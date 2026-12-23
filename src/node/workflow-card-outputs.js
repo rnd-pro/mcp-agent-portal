@@ -16,6 +16,9 @@ const OUTPUT_LINE = /^[ \t]*OUTPUT_FILE:[ \t]*(\S.*)$/;
 const PIECE_BYTES = 256 * 1024;
 const OVERLAP = 16 * 1024;
 const MAX_MEGABYTES = 64;
+const MAX_FOLDERS = 100;
+// What an audited file never is, so a kept file of this kind is another one.
+const OTHER_FILE = /^(?:is not a file|is larger than|contains a secret)/;
 
 /**
  * @typedef {object} OutputFile
@@ -131,22 +134,26 @@ async function linkOnTheWay(dir, name) {
 /**
  * The folder for the audited files of a card. Bytes kept there before stay as they are: when a file of the same name
  * has other content, or a file and a folder share a name, the files go to the next folder, `<dir>-2` and so on.
+ * A folder that cannot be judged ends the search with an error.
  * @param {string} dir the first choice
  * @param {PinnedOutputs|null|undefined} pinned
  * @returns {Promise<string>}
  */
 export async function freeOutputsDir(dir, pinned) {
-  for (let count = 1; ; count += 1) {
+  for (let count = 1; count <= MAX_FOLDERS; count += 1) {
     let candidate = count === 1 ? dir : `${dir}-${count}`;
     let taken = false;
     for (let file of pinned?.files ?? []) {
-      let kept = await checkOutput(candidate, file.path);
+      let { sha256, reason } = await checkOutput(candidate, file.path);
+      if (sha256 === file.sha256) continue;
       // A link is left to the copy, which refuses it.
-      let free = kept.sha256 === file.sha256 || ['is missing', 'is reached through a link'].includes(kept.reason);
-      taken ||= !free || await fileOnTheWay(candidate, file.path);
+      let isFree = ['is missing', 'is reached through a link'].includes(reason);
+      if (!sha256 && !isFree && !OTHER_FILE.test(reason)) throw new Error(`${path.join(candidate, file.path)} ${reason}`);
+      taken ||= !isFree || await fileOnTheWay(candidate, file.path);
     }
     if (!taken) return candidate;
   }
+  throw new Error(`${dir} and the ${MAX_FOLDERS - 1} folders after it hold other files of the same names`);
 }
 
 /**

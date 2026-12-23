@@ -1,8 +1,12 @@
 // Only a removal ends with this text. Records from before `removalRequestedAt` hold no other sign of one.
 const REMOVAL_NOT_CONFIRMED = 'the removed link still answers HTTP';
 
-function removalRequested({ removalRequestedAt, state, reason }) {
-  return Boolean(removalRequestedAt) || (state === 'not_confirmed' && String(reason ?? '').includes(REMOVAL_NOT_CONFIRMED));
+/**
+ * @param {any} preview the record of a card, of this or an earlier version
+ * @returns {boolean} whether its removal was requested and no publication was confirmed since
+ */
+export function removalRequested({ removalRequestedAt, state, reason }) {
+  return Boolean(removalRequestedAt) || state === 'removing' || (state === 'not_confirmed' && String(reason ?? '').includes(REMOVAL_NOT_CONFIRMED));
 }
 
 /**
@@ -14,6 +18,6 @@ function removalRequested({ removalRequestedAt, state, reason }) {
 export function openPreview(card) {
   let preview = card.metadata?.publication?.preview;
   let isOpen = preview?.link && preview.publishedAt > (preview.removedAt ?? 0)
-    && !['removing', 'removed'].includes(preview.state) && !removalRequested(preview);
+    && preview.state !== 'removed' && !removalRequested(preview);
   return isOpen ? preview : null;
 }

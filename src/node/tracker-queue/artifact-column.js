@@ -118,6 +118,11 @@ export function createArtifactColumn({ settings, source, lookup, assignedHere, f
       message: `${where}: ${displaced.message}`,
       summary: `${where}: ${displaced.summary}`,
     });
+    // The queue replaced its own text there: an emptied cell is not a person's wish then, and is filled again.
+    for (let hit of displaced.taskIds) {
+      let written = journal.artifactTexts(hit);
+      if (written.length) journal.noteArtifacts(hit, [...new Set([...written, ''])]);
+    }
   }
 
   /**

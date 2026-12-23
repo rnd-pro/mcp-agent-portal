@@ -476,6 +476,30 @@ for (let access of [
     assert.equal(cell(google.state.history, 3), textOf('one'));
   });
 
+  it('fills a cell again that a person emptied after a displaced write replaced the own text of the queue', async (t) => {
+    setup([], [row('T-1'), row('T-2')]);
+    t.mock.method(console, 'error', () => {});
+    results = {
+      'T-2': [preview('two')],
+    };
+    await queueWith().poll();
+    results['T-1'] = [preview('one')];
+    google.state.beforeNextWrite = () => {
+      google.state.history.splice(1, 2, google.state.history[2], google.state.history[1]);
+    };
+    await queueWith().poll();
+    assert.deepEqual(reasons(), ['write_displaced']);
+    assert.equal(cell(google.state.history, 2), textOf('one'));
+
+    google.state.history[1][HEADER.indexOf('Artifacts')] = '';
+    await queueWith().poll();
+    assert.equal(cell(google.state.history, 2), textOf('two'));
+
+    google.state.history[1][HEADER.indexOf('Artifacts')] = '';
+    await queueWith().poll();
+    assert.equal(cell(google.state.history, 2), '');
+  });
+
   it('reports the replaced text when the row went to the other tab during a write without an answer', async (t) => {
     setup([row('T-1'), row('T-2', 'words of a person')], [row('T-3')]);
     results = {

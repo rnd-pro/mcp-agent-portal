@@ -184,7 +184,8 @@ OUTPUT_FILE: tmp/report.md
   of them set, the files go to `.agent-portal-worktrees/evidence/<cardId>` in the base repo,
   where earlier versions kept them. Those files stay where they are and stay readable.
 - Kept bytes are never written over: another content under the same name, or a file
-  where a folder is needed, goes to the folder `<cardId>-2`, and so on. No cleanup takes anything from either folder.
+  where a folder is needed, goes to the folder `<cardId>-2`, and so on up to
+  100 folders. A folder that cannot be read keeps the worktree instead. No cleanup takes anything from either folder.
 - The Portal opens kept files only below the roots set now. After a change of the projects root, files kept
   under the former one stay on disk and are listed as missing until the root is set again.
 - Any process on this computer can read the list of results and the listed files over the loopback address without
@@ -198,7 +199,8 @@ OUTPUT_FILE: tmp/report.md
   check of the preview publication). The auditor sees the reason.
 - A refused, changed or uncopied file keeps the worktree. The reason is under
   `metadata.worktree.retained` with the code `outputs`. The card still closes, and later runs of the task, also
-  of the parent card, read the file and the reason in place of the file list.
+  of the parent card, read the file and the reason in place of the file list. The copy is tried again every
+  10 minutes; once it succeeds, the worktree can be removed.
 - Any other ignored file is not copied, also one the answer mentions. It keeps the worktree
   ([rules](#reaping-each-drive-pass)).
 - A new declaration replaces the earlier one. What the card delivered before stays on disk and is listed under

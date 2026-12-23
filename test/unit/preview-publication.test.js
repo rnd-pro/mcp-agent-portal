@@ -825,6 +825,22 @@ describe('publication of an audited card preview', () => {
       ...earlier,
       reason: 'the change is on the site branch, but the live check failed: the site could not be reached; ask again to repeat the check',
     })), shownAs(link));
+
+    for (let state of ['not_confirmed', 'removing']) {
+      stateGraph.merge('workflowCards/card', cardWith({
+        ...earlier,
+        state,
+        removalRequestedAt: null,
+      }), 'test');
+      start({
+        serve: async () => new Response('', {
+          status: 503,
+        }),
+      });
+      assert.equal((await ask(album, {})).error, 'not_confirmed');
+      assert.equal(previewOf().reason.includes('removed link'), false);
+      assert.deepEqual(shownPreview(service.getCard('card')), shownAs());
+    }
   });
 
   it('reports a link that does not open yet, and settles it on the next request', async () => {

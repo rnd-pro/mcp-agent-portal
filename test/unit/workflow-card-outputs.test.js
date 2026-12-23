@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { declaredOutputs, pinOutputs, redeclaredOutputs } from '../../src/node/workflow-card-outputs.js';
+import { declaredOutputs, freeOutputsDir, pinOutputs, redeclaredOutputs } from '../../src/node/workflow-card-outputs.js';
 import { cardOutputsFolder, preserveCardEvidence } from '../../src/node/workflow-worktree.js';
 import { closeBoards, HUMAN, openBoard } from './fixtures/card-ordering-board.js';
 import { initAuditRepository } from './support/audit-repository.js';
@@ -179,6 +179,64 @@ describe('output files of a card', () => {
       assert.equal((await deliver('a', 'findings\n')).dir, path.join(artifacts, 'a-2'));
       write(path.join(artifacts, 'b', REPORT), 'part.md', 'an earlier delivery\n');
       assert.equal((await deliver('b', 'findings\n')).dir, path.join(artifacts, 'b-2'));
+    });
+
+    it('ends the pass while the artifacts folder cannot be read, and keeps the files once it can', async () => {
+      let root = await execute('a', DECLARED, {
+        [REPORT]: 'findings\n',
+      });
+      await startAudit('a');
+      await endAudit('a', 'Read everything.\nCOMPLETION_PROOF: PASS');
+      let plain = await execute('b', 'Nothing to change.\nWORKFLOW_RESULT: completed', {});
+      await startAudit('b');
+      let drive = await endAudit('b', 'Read everything.\nCOMPLETION_PROOF: PASS');
+      let folder = path.dirname(artifacts);
+      fs.mkdirSync(folder, {
+        recursive: true,
+      });
+      fs.chmodSync(folder, 0);
+      try {
+        for (let cardId of ['a', 'b']) {
+          let decided = await harness.service.commitCardForCard({
+            cardId,
+            decision: 'no_commit',
+            reason: 'The result is a report.',
+          }, HUMAN);
+          assert.equal(decided.ok, true, JSON.stringify(decided));
+        }
+        await drive();
+
+        assert.equal(harness.card('b').columnId, 'done');
+        assert.equal(fs.existsSync(plain), false, 'the card without files gives its worktree up');
+        assertWorktreeKept('a', root, /output files cannot be kept: .*report\.md cannot be read/);
+      } finally {
+        fs.chmodSync(folder, 0o755);
+      }
+
+      harness.clock.value += 10 * 60_000;
+      await drive();
+      await drive();
+      let { outputs, worktree } = harness.card('a').metadata;
+      assert.equal(worktree, undefined);
+      assert.equal(fs.existsSync(root), false);
+      assert.equal(fs.readFileSync(path.join(outputs.dir, REPORT), 'utf8'), 'findings\n');
+    });
+
+    it('takes a further folder only for other files, and not without end', async () => {
+      write(repo, REPORT, 'findings\n');
+      let pinned = await pinOutputs(repo, [REPORT]);
+      let dir = path.join(artifacts, 'a');
+      write(dir, REPORT, 'findings\n');
+      assert.equal(await freeOutputsDir(dir, pinned), dir);
+
+      fs.linkSync(path.join(dir, REPORT), path.join(dir, 'tmp/second-name.md'));
+      await assert.rejects(freeOutputsDir(dir, pinned), /is a hard link/);
+
+      fs.rmSync(dir, {
+        recursive: true,
+      });
+      for (let count = 1; count <= 100; count += 1) write(count === 1 ? dir : `${dir}-${count}`, REPORT, 'other\n');
+      await assert.rejects(freeOutputsDir(dir, pinned), /99 folders after it hold other files/);
     });
 
     it('keeps the worktree when the artifacts folder leads elsewhere', async () => {

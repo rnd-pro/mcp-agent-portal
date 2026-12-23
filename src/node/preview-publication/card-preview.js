@@ -4,6 +4,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { readConfig } from '../config-store.js';
+import { removalRequested } from '../../iso/design-preview.js';
 import { cardAlias } from '../workflow-commit-gate.js';
 import { baseHead } from '../workflow-worktree.js';
 import { previewRequest, snapshotPreview } from './preview-content.js';
@@ -187,13 +188,16 @@ export function createCardPreview(deps, {
       return refused(card, new PreviewRefusal('publication_in_progress', 'another publication of this card is running; wait for it and ask again'));
     }
     if (!job) {
+      let previous = recorded(card) ?? {};
       record(card, {
         state: request.kind === 'remove' ? 'removing' : 'publishing',
         slug: request.slug,
         rule: request.rule,
         reason: null,
-        // Stays until a later publication is confirmed, however the removal ends.
-        ...(request.kind === 'remove' ? { removalRequestedAt: now() } : {}),
+        // Stays until a later publication is confirmed, however the removal ends. A record of an earlier version gets
+        // it here, because the reason that shows its removal is cleared.
+        ...(request.kind === 'remove' || removalRequested(previous)
+          ? { removalRequestedAt: previous.removalRequestedAt ?? now() } : {}),
       });
       let started = {
         key,
