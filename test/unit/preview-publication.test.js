@@ -300,6 +300,8 @@ describe('publication of an audited card preview', () => {
       `Other. Mode: prohibited. None.\n\n### Withdrawn\n\nAgent Permissions · Owner 2026-01-02 · ${permission}`,
       `Other. Mode: prohibited. None.\n\nWithdrawn\n---\n\nAgent Permissions · Owner 2026-01-02 · ${permission}`,
       `Other. Mode: prohibited. None.\n\n\`\`\`text\nAgent Permissions · Owner 2026-01-02 · ${permission}\n\`\`\``,
+      `Other. Mode: prohibited. None.\n\n- \`\`\`text\n  Agent Permissions · Owner 2026-01-02 · ${permission}\n  \`\`\``,
+      `Other. Mode: prohibited. None.\n\n- \`\`\`\n  code\n\n\`\`\`\nAgent Permissions · Owner 2026-01-02 · ${permission}\n\`\`\``,
       `Other. Mode: prohibited. None.\n\n~~~~\n~~~\nAgent Permissions · Owner 2026-01-02 · ${permission}\n~~~~`,
       `Other. Mode: prohibited. None.\n\n<!--\nAgent Permissions · Owner 2026-01-02 · ${permission}\n-->`,
       `Other. Mode: prohibited. None.\n\n<!-- not closed\nAgent Permissions · Owner 2026-01-02 · ${permission}`,
@@ -308,10 +310,26 @@ describe('publication of an audited card preview', () => {
     ];
     for (let entry of denied) {
       writeRules(entry);
-      let quote = entry.split(' · ').at(-1).split(/\n+(?:```|~~~|-->)/)[0];
+      let quote = entry.split(' · ').at(-1).split(/\n+ *(?:```|~~~|-->)/)[0];
       assert.equal((await ask({ ...album, permission: quote })).error, 'owner_decision_required', entry);
     }
     assert.equal(published().length, 0);
+  });
+
+  it('reads a fence closed with one space as closed', async () => {
+    let other = 'Other. Mode: prohibited. None.';
+    let entry = `Agent Permissions · Owner 2026-01-02 · ${permission}`;
+    let counts = async text => {
+      writeRules(`${other}\n\n${text}`);
+      return Boolean(await quotedProjectRule({ name: 'example-project' }, permission, 'example/site', { memory: null }));
+    };
+    for (let fence of ['```', '~~~']) {
+      for (let open of [fence, ` ${fence}`]) {
+        let block = `${open}\ncode\n ${fence}\n\n`;
+        assert.equal(await counts(`${block}${open}\n${entry}\n${open}`), false, `example after ${block}`);
+        assert.equal(await counts(`${block}${entry}`), true, `entry after ${block}`);
+      }
+    }
   });
 
   it('stops before the push when the rule, the settings or the audit are gone', async () => {
@@ -461,14 +479,25 @@ describe('publication of an audited card preview', () => {
       `file://${['', 'Users', 'person'].join('/')}`, 'open ~/.config/tool', 'open "~/Documents/plan"', '/Volumes/Disk',
       `https://demo.example.com/p/${id}/older/`, `href="/p/${id}/older/"`, `https://chat.example.com/chat/${uuid}`, `https://chat.example.com/public/artifacts/${uuid}`,
       `glpat-${filler}`, ['hf', filler].join('_'), ['sbp', '0a1b2c3d'.repeat(5)].join('_'), ['whsec', filler].join('_'), `https://hooks.slack.com/services/T01/B02/${filler}`,
-      `//registry.example.com/:_authToken=${uuid}`, `aws_secret_access_key = ${filler}`, `{"SecretAccessKey":"${filler}"}`, `token: ${filler}`, `{"token":"${filler}"}`,
+      `//registry.example.com/:_authToken=${uuid}`, `aws_secret_access_key = ${filler}`, `{"SecretAccessKey":"${filler}"}`, `token: ${filler}`, `{"token":"${filler}"}`, `token: ${'0a1b2c3d'.repeat(4)}`, `token=${uuid}`, `{"token":"aB3-${filler}"}`,
       `-----BEGIN ${'ENCRYPTED'} PRIVATE KEY-----`, `Authorization: Basic ${filler}`, `{"Authorization":"Basic ${filler}"}`, 'postgres://app:pass@db.example.com/x',
       'http://localhost:5173/', 'http://127.0.0.1:8080', 'http://192.168.1.20/', 'ws://10.0.0.5:9000', 'http://printer.local/',
     ];
     for (let text of more) assert.ok(contentHit(text), text);
+    let random = 'Ab3dEf6hIjK9mNoPqR2tUv';
+    let hex = '0a1b2c3d4e5f';
+    let shapes = [
+      ['SG', random, random], ['hvs', random], ['s', random], ['dp', 'pt', random], ['sk', `eyJ${random}`, random], ['v4', 'local', random], ['ab12cd', random.slice(0, 16)], [`v1.0-${hex}-${hex}`],
+      [`sha256~${random}`], ['Ab3d-Ef6h-IjK9-mNo4-PqR2'], ['a1b2c3d4-e5f6a7b8-c9d0e1f2'], ['1234-5678-9012-3456-7890'], ['Ab3dEf/hIjKlmN+PqRstU=='], ['Ab3dEf_hIjKlmN-PqRstUv'],
+    ];
+    for (let shape of shapes) {
+      for (let name of ['token', 'api_token', 'bot_token']) assert.ok(contentHit(`{"${name}":"${shape.join('.')}"}`), `${name} ${shape}`);
+    }
+    assert.ok(contentHit(`${`eyJ${random.repeat(200)}`}.${random}.${random}`));
     let ordinary = [
       'let base = "http://localhost"; /^localhost$/.test(host)', 'if (!~/x/.exec(y)) return ~/a/', 'import "~/components/a.js"',
       'import "./p/PanelView/index.js"', 'https://www.example.org/p/release-2026-notes/', 'M10.1.2.3 4 10.20.30.40', '{"password":"Password"}', 'type="password" password:e.password', 'clientSecret = process.env.EXAMPLE_CLIENT_SECRET', 'refreshToken: tokens.refresh_token', 'token:e.nextToken()', 'token = tokens.next.value.toString()', 'Authorization: `Basic ${encoded}`', 'https://example.com:8080/@scope/a',
+      'data-token="color.background.neutral.200"', 'token: "--color-surface-2-strong"', 'token: "color_background_neutral_200"', 'token = this.tokens.list2.current.value', 'token="md.sys.color.primary-container-90"',
     ];
     for (let text of ordinary) assert.equal(contentHit(text), null, text);
     for (let body of ['<p>person@company.io</p>\0', 'person@comp\0any.io', Buffer.from('mail person@company.io', 'utf16le')]) {
@@ -483,6 +512,12 @@ describe('publication of an audited card preview', () => {
     assert.equal(answer.error, 'content_refused');
     assert.match(answer.reason, /three\.webp/);
     assert.equal(answer.reason.includes(secret), false);
+  });
+
+  it('searches hostile text in linear time', () => {
+    let started = performance.now();
+    for (let part of ['token=', 'x_secret=', 'x_password=', 'x-api_key=', 'token=a-', '-eyJaaaaaaaa']) contentHit(part.repeat(1_000_000 / part.length));
+    assert.ok(performance.now() - started < 10_000);
   });
 
   it('covers a file with a non-ASCII name by the audited revision', async () => {

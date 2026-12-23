@@ -12,16 +12,17 @@ const SECRET_FIELD_RE = /\b(authorization|cookie|password|secret|session[_ -]?id
 // A credential name with its value fused on (`session_9f2c1a7b`, `tokenAbC123`, `secret-42ab`): four or more
 // further characters, one of them a digit. Plain words ("session", "tokens", "token budget") stay readable;
 // a value given as `name: value` is caught by SECRET_FIELD_RE.
-const SECRET_WORD_RE = /\b(?:secret|session|token|api[_-]?key)(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,}\b/gi;
+const SECRET_WORD_RE = /\b(?:secret|session|token|api[_-]?key)(?=[A-Za-z0-9_-]{0,200}\d)[A-Za-z0-9_-]{4,}\b/gi;
 export const KEY_PREFIX_RE = /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bnpm_[A-Za-z0-9]{30,}|\bGOCSPX-[A-Za-z0-9_-]{20,}|\bglpat-[A-Za-z0-9_-]{20,}|\bhf_[A-Za-z0-9]{30,}|\bsbp_[a-f0-9]{40}|\bwhsec_[A-Za-z0-9+/=]{24,}|\bhooks\.slack\.com\/(?:services|workflows)\/[\w/]{8,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}/g;
 // Credential shapes the other patterns miss: bot tokens, OAuth access tokens and signed web tokens.
-export const TOKEN_SHAPE_RE = /(?<!\d)\d{6,12}:AA[A-Za-z0-9_-]{30,}|\bya29\.[A-Za-z0-9._-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
+export const TOKEN_SHAPE_RE = /(?<!\d)\d{6,12}:AA[A-Za-z0-9_-]{30,}|\bya29\.[A-Za-z0-9._-]{20,}|(?:(?<![\w-])eyJ[\w-]{8,}|\beyJ[\w-]{8,2000})\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
 // The password part of `scheme://user:password@host`.
 const URL_PASSWORD_RE = /(\/\/[^\/\s:@]+:)[^\/\s@]+@/g;
 // A credential field inside serialized JSON, where the quote after the name hides it from SECRET_FIELD_RE.
 const SECRET_JSON_FIELD_RE = /"(authorization|cookie|password|secret|session[_-]?id|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|bot[_-]?token)"(\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
 const LONG_TOKEN_RE = /[A-Za-z0-9+/_=-]{40,}/g;
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// Matches every run of address characters once, so that long text without an address stays fast.
+const EMAIL_RE = /[A-Za-z0-9._%+-]+(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?/g;
 const SECRET_KEY_NAME_RE = /^(?:authorization|cookie|password|secret|session[_ -]?id|token|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret)$/i;
 
 export const EVENT_BODY_LIMIT = 2048;
@@ -45,7 +46,7 @@ export function redactText(value) {
     .replace(HIDDEN_CHARACTER_RE, '')
     .replace(LOCAL_PATH_RE, '[local-path]')
     .replace(URL_PASSWORD_RE, '$1[redacted]@')
-    .replace(EMAIL_RE, '[email]')
+    .replace(EMAIL_RE, (run, domain) => domain ? '[email]' : run)
     .replace(BEARER_RE, 'Bearer [redacted]')
     .replace(KEY_PREFIX_RE, '[redacted-key]')
     .replace(TOKEN_SHAPE_RE, '[redacted-key]')
