@@ -195,6 +195,28 @@ describe('publication of an audited card preview', () => {
     assert.equal(gitIn(site.checkout, ['worktree', 'list']).split('\n').length, 1, 'no temporary checkout is left');
   });
 
+  it('publishes the audited preview of a card that also changed a submodule, until that submodule moves on', async () => {
+    let library = path.join(root, 'library');
+    fs.mkdirSync(library);
+    gitIn(library, ['init', '-q', '-b', 'main']);
+    setIdentity(library);
+    fs.writeFileSync(path.join(library, 'x.js'), 'one');
+    gitIn(library, ['add', '-A']);
+    gitIn(library, ['commit', '-q', '-m', 'chore: start']);
+    gitIn(worktree, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', library, 'vendor/lib']);
+    commitAsBase();
+    put({ 'preview/one.webp': 'image three\0', 'vendor/lib/x.js': 'two' });
+    await passAudit();
+
+    put({ 'vendor/lib/x.js': 'three' });
+    assert.equal((await ask()).ok, false, 'the submodule changed after the audit');
+    put({ 'vendor/lib/x.js': 'two' });
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+    let { baseSha } = service.getCard('card').metadata.worktree;
+    assert.equal(previewOf().sourceRevision, await workingContentRevision(worktree, baseSha));
+  });
+
   it('publishes an interactive build and keeps the link for the next audited revision', async () => {
     let interactive = { ...album, slug: 'card-app', path: 'build' };
     put({
