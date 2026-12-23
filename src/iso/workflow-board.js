@@ -294,6 +294,18 @@ export function workflowWaitClass(waiting, card = {}) {
   return WAIT_REASON_CLASSES[waiting.reason] ?? 'recovery';
 }
 
+/**
+ * Whether a card waits for an answer or an approval of a person. A recorded commit decision and a reply the board has not
+ * taken yet need no person.
+ * @param {object|null} waiting
+ * @param {object} card
+ * @returns {boolean}
+ */
+export function waitsForPerson(waiting, card) {
+  if (!waiting || waiting.wake?.humanReply) return false;
+  return waiting.reason === 'human' || waiting.reason === 'hold' && !waiting.blockers && !card.metadata?.commitDecision;
+}
+
 export function deriveWorkflowWaiting(card = {}, opts = {}) {
   let waiting = deriveWaitingRecord(card, opts);
   return waiting ? {

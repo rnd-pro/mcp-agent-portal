@@ -9,6 +9,7 @@ import {
   DEFAULT_WORKFLOW_BOARD_ID,
   createDefaultWorkflowBoard,
   deriveWorkflowWaiting,
+  waitsForPerson,
   evaluateWorkflowTransitionGates,
   getWorkflowTransition,
   hasActiveEscalation,
@@ -908,7 +909,7 @@ export function createWorkflowBoardService(opts = {}) {
     asksOwner: card => card.columnId === decisionColumnId(boardOf(card) ?? {}),
     auditPassed: id => checkPassed(getChecks(id).audit),
     revisionOf: workRevisionOf,
-    restOf,
+    progressOf,
   });
   let childOutcomes = createChildOutcomes({
     cardOf: id => stateGraph.get(`workflowCards/${id}`),
@@ -2818,55 +2819,70 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
-  // Asked for many cards in each pass, so only the children are cloned, not the whole collection.
-  // Why an open card rests and the open cards it depends on; null while it goes on by itself, is paused or waits for
-  // a person.
-  function restOf(card) {
+  /**
+   * The proof that an open card goes on, or the best known reason of its rest.
+   * @param {object} card
+   * @returns {import('./orchestration/main-results.js').Progress}
+   */
+  function progressOf(card) {
     let board = boardOf(card);
     if (!board) {
       return {
+        proof: null,
         reason: 'Its board no longer exists.',
-        upstream: [],
       };
     }
     let runs = getRunsForCard(card.id);
-    if (HALTED_BOARD_MODES.includes(board.mode) || runs.some(run => RUNNING_RUN_STATUSES.has(run.status))
-      || hasPausedRun(card.id, runs) || liveQueueEntryForCard(board.id, card.id) || pauseOver(card)) return null;
-    let held = deriveWorkflowWaiting(card, {
+    let review = card.metadata?.independentAudit;
+    let reviewStatus = review?.status === 'running' ? runtimeTaskStatus(stateGraph.get(`tasks/${review.taskId}`) ?? {}) : null;
+    if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status)) || RUNTIME_READY_STATUSES.has(reviewStatus)
+      || RUNTIME_RUNNING_STATUSES.has(reviewStatus)) return { proof: 'works' };
+    let waiting = deriveWorkflowWaiting(card, {
       now: now(),
       inHumanLane: card.columnId === decisionColumnId(board),
       inHoldColumn: card.columnId === releaseTailColumns(board).publishColumnId,
     });
-    if (held?.reason === 'human') return null;
-    let reason = held?.reason === 'guard' ? held.message : card.blockers?.join(' ') || null;
-    if (!reason && held?.reason === 'hold') return null;
-    let retries = normalizeWorkflowBoardAutomation(board.automation).recovery === 'auto';
-    if (!reason && !retries && ['backoff', 'run_error'].includes(held?.reason)) {
-      reason = `Automatic recovery is off. ${card.metadata?.escalation?.detail ?? 'Its last run failed.'}`;
-    }
-    let released = releasedEdgesFor(card);
-    let upstream = cardDependsOn(card).filter(dep => !released.has(dep.cardId))
-      .map(dep => stateGraph.get(`workflowCards/${dep.cardId}`))
-      .filter(Boolean);
-    if (!reason && !held && !runs.length && !upstream.length) reason = intakeRefusal(board, card);
+    if (HALTED_BOARD_MODES.includes(board.mode) || hasPausedRun(card.id, runs) || pauseOver(card)
+      || waitsForPerson(waiting, card) || mainResults.pendingResult(card)) return { proof: 'person' };
+    let retries = waiting?.reason === 'backoff' && waiting.dueAt
+      && normalizeWorkflowBoardAutomation(board.automation).recovery === 'auto';
+    if (retries || liveQueueEntryForCard(board.id, card.id)) return { proof: 'works' };
+    let gap = resolveColumnStaleAgeMs(cardAutomation(board, card)) || DEFAULT_COLUMN_STALE_AGE_MS;
+    if (now() - card.updatedAt < gap) return { proof: 'gap' };
+    let stopped = waiting?.reason === 'guard' ? waiting.message : card.blockers?.join(' ');
+    let undecided = waiting?.reason === 'commit_decision' ? 'Its audit passed, but nobody decided on the commit.' : null;
+    let failed = waiting?.reason === 'backoff' ? card.metadata.escalation.detail : null;
     return {
-      reason,
-      upstream,
+      proof: null,
+      upstream: stopped ? [] : openUpstreamOf(board, card),
+      anyUpstream: Boolean(card.metadata?.joinPolicy),
+      reason: stopped || undecided || failed || 'No agent is working on it and nothing is queued.',
     };
   }
 
-  // Why the board never starts a new card. A full column, a spent budget or a file conflict ends without a person.
-  function intakeRefusal(board, card) {
-    // The intake wakes every card of its own columns; the full check reads the whole task.
-    if (board.mode === 'autonomous' && normalizeWorkflowBoardAutomation(board.automation).pickup === 'auto'
-      && ['classify', 'scope'].includes(cardColumnAction(board, card))) return null;
-    let candidate = autoOrchestrationCandidate(board, {
-      ...card,
-      metadata: withOrchestratorTurn(card.metadata, '', now()),
+  // The cards a card still waits for. A missing one proves nothing, nor does a card above it, which waits for it in turn.
+  function openUpstreamOf(board, card) {
+    let classifier = classifyWorkflowGraph(board);
+    let released = releasedEdgesFor(card);
+    let above = new Set([card.id]);
+    let parentOf = item => stateGraph.get(`workflowCards/${item.parentCardId}`);
+    for (let parent = parentOf(card); parent && !above.has(parent.id); parent = parentOf(parent)) above.add(parent.id);
+    return cardDependsOn(card).filter(dep => !released.has(dep.cardId)).flatMap(dep => {
+      let upstream = stateGraph.get(`workflowCards/${dep.cardId}`);
+      if (!upstream || above.has(upstream.id)) {
+        return [{
+          proof: null,
+          title: upstream?.title ?? dep.cardId,
+          reason: 'The card no longer exists.',
+          circle: Boolean(upstream),
+        }];
+      }
+      return dependencyEdgeSatisfied(dep, upstream, getRunsForCard(upstream.id), getChecks(upstream.id), classifier)
+        ? [] : [upstream];
     });
-    return candidate.ok || candidate.occupancy || candidate.fileConflicts ? null : candidate.reason;
   }
 
+  // Asked for many cards in each pass, so only the children are cloned, not the whole collection.
   function childCardsForParent(parentId) {
     let id = textOrNull(parentId);
     if (!id) return [];
@@ -3974,14 +3990,17 @@ export function createWorkflowBoardService(opts = {}) {
     let principal = daemonPrincipal();
     let currentNow = now();
     let escalated = [];
-    for (let card of boardWorkCards(board.id)) {
+    // MAIN last: a child that this pass sends back to its orchestrator is no stop.
+    for (let card of boardWorkCards(board.id).sort((a, b) => Number(isMainCard(a)) - Number(isMainCard(b)))) {
       if (classifier.isTerminal(card.columnId)) continue;
+      // A queued turn of MAIN reads the state itself.
+      if (isMainCard(card) && (liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card))) continue;
       // A live run is progress, not staleness; and a card never worked is intake, not a stalled run.
       if (activeRunForCard(card.id)) continue;
       let runs = getRunsForCard(card.id);
       if (!runs.length) continue;
       if (asksForStops(card)) {
-        if (!mainResults.childStops(card).length) withdrawStopQuestion(board, card, principal);
+        if (mainResults.childRest(card)?.goesOn ?? true) withdrawStopQuestion(board, card, principal);
         continue;
       }
       // The release tail closes a decided card on its next pass.
@@ -4000,9 +4019,9 @@ export function createWorkflowBoardService(opts = {}) {
       let lastRunEndedAt = Math.max(...runs.map(run => Number(run.completedAt ?? run.updatedAt) || 0));
       let age = currentNow - Math.max(enteredAt, lastRunEndedAt);
       if (age < budget) continue;
-      let stops = mainResults.childStops(card);
-      if (stops.length) {
-        askOwnerAboutStops(board, card, stops, principal);
+      let rest = mainResults.childRest(card);
+      if (rest) {
+        askOwnerAboutStops(board, card, rest.stops, principal);
         escalated.push({ cardId: card.id, columnId: card.columnId, ageMs: age });
         continue;
       }
@@ -4020,14 +4039,6 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, boardId: board.id, escalated };
   }
 
-  // F3 — read-only liveness assertion. `escalateStaleCards` is the ACTIVE occupancy backstop; this is
-  // the passive ALARM beside it. It reports (a) the board's authoring-time liveness warnings and (b)
-  // every card that is genuinely FROZEN — worked (>=1 run), not running, in a non-terminal column the
-  // board intends to auto-advance, yet with NO derived waiting reason to explain the stall. On a
-  // healthy board `frozen` is always empty: a card is always running, waiting on a named axis, parked
-  // for a human, or terminal. A non-empty `frozen` is the exact stall class the AU audit hunted by
-  // hand — now a single queryable signal. Pure read: never mutates. Diagnostics/tests consult it; the
-  // reconcile loop surfaces it through onLivenessAlert.
   // MAIN has read why its child cards stopped, and another turn would find the same: the escalation asks the owner.
   function askOwnerAboutStops(board, card, stops, principal) {
     let ts = now();
@@ -4055,6 +4066,8 @@ export function createWorkflowBoardService(opts = {}) {
       { op: 'set', path: `workflowCards/${card.id}`, value: dependencyLifecycleCard(card, card.lifecycle, principal, ts, metadata) },
       { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
     ], sourceForPrincipal(principal));
+    // At once: a turn queued between the question and a later move into the lane would be lost.
+    driveNeedsDecisionParking(board, principal, ts);
   }
 
   // The open question is still the one the board asked about stopped child cards.
@@ -4082,6 +4095,14 @@ export function createWorkflowBoardService(opts = {}) {
     ], sourceForPrincipal(principal));
   }
 
+  // F3 — read-only liveness assertion. `escalateStaleCards` is the ACTIVE occupancy backstop; this is
+  // the passive ALARM beside it. It reports (a) the board's authoring-time liveness warnings and (b)
+  // every card that is genuinely FROZEN — worked (>=1 run), not running, in a non-terminal column the
+  // board intends to auto-advance, yet with NO derived waiting reason to explain the stall. On a
+  // healthy board `frozen` is always empty: a card is always running, waiting on a named axis, parked
+  // for a human, or terminal. A non-empty `frozen` is the exact stall class the AU audit hunted by
+  // hand — now a single queryable signal. Pure read: never mutates. Diagnostics/tests consult it; the
+  // reconcile loop surfaces it through onLivenessAlert.
   function auditBoardLiveness(boardId) {
     let board = ensureBoard(boardId);
     let classifier = classifyWorkflowGraph(board);
@@ -6608,6 +6629,7 @@ export function createWorkflowBoardService(opts = {}) {
     let entry = opts.queueEntry === undefined ? liveQueueEntryForCard(board.id, card.id) : opts.queueEntry;
     let isTerminal = opts.isTerminal ?? classifier.isTerminal(card.columnId);
     let rests = !isTerminal && !hasActiveRun;
+    let rest = rests ? mainResults.childRest(card) : null;
     let waiting = deriveWorkflowWaiting(card, {
       now: opts.now ?? now(),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
@@ -6619,7 +6641,7 @@ export function createWorkflowBoardService(opts = {}) {
       auditPassed: auditPassedFor(card.id),
       leaseExpired: leaseExpiredAt(card.id, opts.now ?? now()),
       pendingResult: rests ? mainResults.pendingResult(card) : null,
-      childWait: rests ? mainResults.childWait(card) : null,
+      childWait: rest?.stops.length ? null : rest,
     });
     if (waiting?.reason !== 'dependency') return waiting;
     let upstream = cardDependsOn(card).flatMap(dep => {
@@ -9998,7 +10020,7 @@ export function createWorkflowBoardService(opts = {}) {
           if (card.boardId !== board.id) continue;
           // The re-engagement driver owns returns, including their backoff, even in the ready column.
           if (hasActiveEscalation(card) || hasQueuedActionableReturn(card) || card.metadata?.orchestratorBlock) continue;
-          if (mainResults.childWait(card) || mainResults.childStops(card).length || mainResults.pendingResult(card)) continue;
+          if (mainResults.childRest(card) || mainResults.pendingResult(card)) continue;
           // The release tick starts a card that waits for a dependency.
           if (card.lifecycle === 'blocked' && !card.metadata?.dependencyDecision) continue;
           // The release tail closes a card whose commit decision still holds; only new input asks for a turn.
@@ -12035,11 +12057,30 @@ export function createWorkflowBoardService(opts = {}) {
       ...(cardWorktree(card) && card.metadata.outputs?.paths
         ? { outputs: await pinOutputs(cardWorktree(card).path, card.metadata.outputs.paths) } : {}),
     } : null;
-    let fresh = [routedStage === 'audit'
-      ? buildWorkItemPrompt(card, {
-        ...workItemArgs, auditRevision: auditRevision.artifactRevision, outputs: auditRevision.outputs,
-      })
-      : await prepareWorkItemPrompt(card, workItemArgs)];
+    let fresh;
+    try {
+      fresh = [routedStage === 'audit'
+        ? buildWorkItemPrompt(card, {
+          ...workItemArgs, auditRevision: auditRevision.artifactRevision, outputs: auditRevision.outputs,
+        })
+        : await prepareWorkItemPrompt(card, workItemArgs)];
+    } catch (error) {
+      // The same board data fails the same way again: a refusal, not a run to retry.
+      return {
+        ok: false,
+        sideEffects: [{ type: 'delegate_task', status: 'failed', reason: error.message, runId: run.id }],
+        taskIds: [],
+        chatId: card.entityRefs.chatId,
+        goalId: card.entityRefs.goalId,
+        routing: {
+          refused: true,
+          kind: 'prompt',
+          reason: 'prompt_failed',
+          message: error.message,
+          stage: routedStage,
+        },
+      };
+    }
     let delta = reworkInput && checklistLoop.brief(board, card, run.id, reworkInput);
     if (reworkInput) {
       if (research || checklistRound) {
@@ -12286,7 +12327,7 @@ export function createWorkflowBoardService(opts = {}) {
   // A question the orchestrator raised, or an approval step: a column that waits for a person, or a card placed in the
   // decision lane. A stop of the board (a restart, run or resource limit, a lost task) asks nobody.
   function asksPerson(card) {
-    let waiting = deriveCardWaiting(ensureBoard(card.boardId), card);
+    let waiting = boardOf(card) && deriveCardWaiting(ensureBoard(card.boardId), card);
     if (!waiting) return false;
     let { awaitingHuman, escalation, orchestratorBlock } = asObject(card.metadata);
     return Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human')
@@ -12298,7 +12339,7 @@ export function createWorkflowBoardService(opts = {}) {
   function hasOwnerQuestion(card) {
     let { escalation } = asObject(card.metadata);
     return asksPerson(card) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human'
-      && !classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId));
+      && !closedAs(card));
   }
 
   function waitsForOwner(card) {
@@ -12566,6 +12607,10 @@ export function createWorkflowBoardService(opts = {}) {
     if (refusal.kind === 'model_choice') {
       return `The ${stage} run of ${card.id} did not start: ${refusal.message} `
         + 'Decide: choose the model again with patch.metadata.modelChoice, or choose another execute role.';
+    }
+    if (refusal.kind === 'prompt') {
+      return `The ${stage} run of ${card.id} did not start: its task text could not be built (${refusal.message}). `
+        + 'Correct the named data, then answer on the card.';
     }
     let cause = [refusal.kind, refusal.reason].filter(Boolean).join(' ');
     if (refusal.kind === 'context' && refusal.reason === 'mandatory_context_unavailable') {

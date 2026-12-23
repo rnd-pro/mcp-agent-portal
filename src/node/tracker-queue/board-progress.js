@@ -1,3 +1,5 @@
+import { waitsForPerson } from '../../iso/workflow-board.js';
+import { cardPauses } from '../orchestration/card-pause.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 import {
   answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
@@ -60,9 +62,10 @@ export function cardStatus(service, card, column) {
   // The row reports the child cards themselves.
   if (waiting?.cause === 'child_cards') return { active, report };
   let needsDecision = waiting?.reason === 'run_error' && waiting.owner !== 'daemon';
-  if (column?.automation?.action === 'await_human' || waiting?.reason === 'human' || needsDecision) {
+  if (column?.automation?.action === 'await_human' || waitsForPerson(waiting, card) || needsDecision) {
     let escalation = card.metadata?.escalation;
-    let question = needsDecision ? waiting.detail ?? waiting.message : null;
+    let question = needsDecision ? waiting.detail ?? waiting.message
+      : waiting?.reason === 'hold' ? `Approve the finished work in "${columnTitle(column)}", or say what to change.` : null;
     let reason = question ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? columnTitle(column);
     report = {
       state: 'waiting',
@@ -111,7 +114,8 @@ function childStatus(service, { card, column }, ancestors) {
   let { active, report } = cardStatus(service, card, column);
   let queued = card.lifecycle === 'queued' || card.lifecycle === 'admitting';
   let passive = ancestors.has(card.id) && !active && !queued && report.state === 'running';
-  let state = passive ? 'blocked' : childRunState(report);
+  let paused = !active && report.kind !== 'decision' && cardPauses(card).length > 0;
+  let state = passive || paused ? 'blocked' : childRunState(report);
   return {
     id: card.id,
     title: card.title ?? card.id,
