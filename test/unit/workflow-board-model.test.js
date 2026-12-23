@@ -3007,13 +3007,14 @@ priority: high
   // ── Unified escalation channel ──
   // Seed a card with a still-running workflow run whose linked runtime task has gone terminal,
   // carrying the worker's final answer (with an optional typed escalation) on the run's chat.
-  function seedTerminalRun({ card, runId, taskId, text, taskStatus = 'error', taskError = null }) {
+  function seedTerminalRun({ card, runId, taskId, text, taskStatus = 'error', taskError = null, providerLimit = null }) {
     let chat = sg.createChat({ name: `wf-${runId}`, adapter: 'pool', agent: 'backend-engineer' }, 'test');
     if (text) sg.appendChatMessage(chat.id, { role: 'agent', text, taskId });
     let ts = now;
     sg.set(`tasks/${taskId}`, {
       status: taskStatus, chatId: chat.id, startedAt: ts, updatedAt: ts, completedAt: ts, events: [],
       ...(taskError ? { error: taskError } : {}),
+      ...(providerLimit ? { providerLimit } : {}),
     }, 'test');
     sg.commit([{
       op: 'set',
@@ -3063,6 +3064,76 @@ priority: high
     assert.equal(stored.detail, 'Sandbox rejected the command');
     assert.equal(stored.attemptCount, 2, 'the attempt the failed run spent is given back');
     assert.ok(stored.nextAttemptAt > now, 'the retry waits');
+  });
+
+  it('counts a run that only quotes a limit towards the re-engagement cap, not one its provider limited', () => {
+    let settle = (id, detail, providerLimit = null, failures = 12) => {
+      let { card } = service.createOrUpdateCard({
+        title: id,
+        columnId: 'in-progress',
+        projectId: 'agent-portal',
+        domain: 'backend',
+        owner: 'backend-engineer',
+        acceptanceCriteria: ['Edit src/iso'],
+        actor: 'test',
+      });
+      seedTerminalRun({ card, runId: `run-${id}`, taskId: `task-${id}`, text: null, taskError: detail, providerLimit });
+      let stored = sg.get(`workflowCards/${card.id}`);
+      let escalation = {
+        schema: 'workflow-escalation-state/v1',
+        lastEscalation: { kind: 'needs_decision', detail },
+        attemptCount: 5, firstAt: now - 1000, lastAt: now - 1000, nextAttemptAt: 0, humanEscalated: false,
+        lastRunId: 'run-earlier',
+        history: Array.from({ length: failures }, (_, index) => ({ kind: 'needs_decision', detail, runId: `run-${index}`, at: now - 1000 })),
+      };
+      sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: { ...stored, metadata: { ...stored.metadata, escalation } } }], 'test');
+      service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      return service.getCard(card.id).metadata.escalation;
+    };
+    let minutes = ({ nextAttemptAt }) => Math.round((nextAttemptAt - now) / 60_000);
+    let limited = settle('limited', 'usage limit', { until: now + 5 * 3_600_000 });
+    assert.equal(limited.attemptCount, 4, 'the attempt goes back');
+    assert.equal(minutes(limited), 60);
+    let brief = [0, 1, 11, 12].map(failures => settle(`brief-${failures}`, 'usage limit', { until: now + 2000 }, failures));
+    assert.deepEqual(brief.map(minutes), [5, 10, 60, 60], 'repeated limits grow the wait');
+    assert.deepEqual(brief.map(item => item.attemptCount), [4, 4, 4, 5], 'short waits spend attempts after the free ones');
+    for (let text of ['AssertionError: rate limit middleware should answer 429', 'expected usage limit banner, resets in 9h', 'npm ERR! HTTP 429']) {
+      let quoted = settle(`quoted-${text.length}`, text);
+      assert.equal(quoted.attemptCount, 5, text);
+      assert.ok(minutes(quoted) <= 15, text);
+    }
+  });
+
+  it('tells a parent about a failed child, not about one that waits for a provider limit', () => {
+    let returnsAfter = (id, providerLimit, automation = {}, column = {}) => {
+      service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', pickup: 'auto', ...automation } }, actor: 'test', reason: 'test' });
+      service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: column }, actor: 'test', reason: 'test' });
+      let make = (cardId, extra) => service.createOrUpdateCard({
+        id: cardId,
+        title: cardId,
+        columnId: 'in-progress',
+        projectId: 'agent-portal',
+        domain: 'backend',
+        owner: 'backend-engineer',
+        acceptanceCriteria: ['Edit src/iso'],
+        actor: 'test',
+        ...extra,
+      }).card;
+      let parent = make(`parent-${id}`);
+      let child = make(`child-${id}`, { parentCardId: parent.id });
+      seedTerminalRun({ card: child, runId: `run-${id}`, taskId: `task-${id}`, text: null, taskError: "You've hit your session limit", providerLimit });
+      service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      return (service.getCard(parent.id).metadata.returns ?? []).map(item => item.kind);
+    };
+    let limit = { until: now + 3_600_000 };
+    assert.deepEqual(returnsAfter('limited', limit), []);
+    assert.deepEqual(returnsAfter('failed', null), ['failed']);
+    for (let [id, ...rules] of [
+      ['recovery', { recovery: 'manual' }],
+      ['pickup', { pickup: 'manual' }],
+      ['advance', {}, { autoAdvance: false }],
+      ['disabled', {}, { autoAdvance: true, enabled: false }],
+    ]) assert.deepEqual(returnsAfter(id, limit, ...rules), ['failed'], `nothing restarts the child: ${id}`);
   });
 
   it('stores a typed escalation from a terminal blocked run and emits an escalation event', () => {

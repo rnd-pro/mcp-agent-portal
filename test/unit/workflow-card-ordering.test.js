@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { MAIN_SCOPE } from '../../src/node/orchestration/checkpoint-fold.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
@@ -18,6 +19,19 @@ const DEFAULT_BOARD = 'agent-workflow-default';
 const SLUG = 'orchestrator';
 const TASK = 'task-orchestrator-1';
 
+// The board stamps a global task card when its column routes to MAIN.
+function asMainTask(sg, cardId) {
+  let card = sg.get(`workflowCards/${cardId}`);
+  sg.set(`workflowCards/${cardId}`, {
+    ...card,
+    projectId: null,
+    metadata: {
+      ...card.metadata,
+      mainRequest: true,
+    },
+  });
+}
+
 describe('orchestrate run orders its own child cards', () => {
   let tmpDir;
   let sg;
@@ -27,7 +41,7 @@ describe('orchestrate run orders its own child cards', () => {
   let proxyManager;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-child-ordering-'));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-card-ordering-'));
     sg = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state.json'),
       walPath: path.join(tmpDir, 'state.wal'),
@@ -44,6 +58,7 @@ describe('orchestrate run orders its own child cards', () => {
     });
     proxyManager = { workflowBoardService: service };
     makeCard(RUN_CARD, { columnId: 'ready' });
+    asMainTask(sg, RUN_CARD);
     makeCard('child-a', { parentCardId: RUN_CARD, columnId: 'backlog' });
     makeCard('child-b', { parentCardId: RUN_CARD, columnId: 'backlog' });
     makeCard('stranger', { columnId: 'backlog' });
@@ -79,6 +94,7 @@ describe('orchestrate run orders its own child cards', () => {
       taskIds: [TASK],
       roleRouting: { stage: 'orchestrate', agent: SLUG },
       stageProtocol: 'tool',
+      projectOrchestrator: MAIN_SCOPE,
       ...overrides,
     };
     sg.set('workflowRuns/run-1', run);
@@ -106,7 +122,7 @@ describe('orchestrate run orders its own child cards', () => {
     assert.equal(linked.ok, true, JSON.stringify(linked));
     assert.equal(linked.lifecycle, 'blocked');
     let moved = await call({ action: 'transition', cardId: 'child-a', toColumnId: 'ready', runId: 'run-1' });
-    assert.notEqual(moved.reason, 'child_ordering_refused', JSON.stringify(moved));
+    assert.notEqual(moved.reason, 'card_ordering_refused', JSON.stringify(moved));
     assert.equal(sg.get('workflowCards/child-a').columnId, 'ready');
   });
 
@@ -122,7 +138,7 @@ describe('orchestrate run orders its own child cards', () => {
       let before = snapshot(args.cardId);
       let result = await call(args);
       assert.equal(result.ok, false, JSON.stringify(args));
-      assert.equal(result.reason, 'child_ordering_refused', JSON.stringify(result));
+      assert.equal(result.reason, 'card_ordering_refused', JSON.stringify(result));
       assert.equal(snapshot(args.cardId), before, `refusal leaves ${args.cardId} unchanged`);
     }
   });
@@ -131,20 +147,20 @@ describe('orchestrate run orders its own child cards', () => {
     makeCard('forged', { columnId: 'backlog' });
     sg.set('workflowCards/forged', { ...sg.get('workflowCards/forged'), metadata: { rootCardId: RUN_CARD } });
     let result = await call({ action: 'link_dependency', cardId: 'forged', dependsOn: ['child-a'], runId: 'run-1' });
-    assert.equal(result.reason, 'child_ordering_refused', JSON.stringify(result));
+    assert.equal(result.reason, 'card_ordering_refused', JSON.stringify(result));
   });
 
   it('refuses identity that is missing, foreign, finished, another agent or another run', async () => {
     let link = { action: 'link_dependency', cardId: 'child-b', dependsOn: ['child-a'], runId: 'run-1' };
     let before = snapshot('child-b');
-    assert.equal((await call(link, { task: 'task-other' })).reason, 'child_ordering_refused');
-    assert.equal((await call(link, { slug: 'someone-else' })).reason, 'child_ordering_refused');
-    assert.equal((await call({ ...link, runId: 'run-missing' })).reason, 'child_ordering_refused');
+    assert.equal((await call(link, { task: 'task-other' })).reason, 'card_ordering_refused');
+    assert.equal((await call(link, { slug: 'someone-else' })).reason, 'card_ordering_refused');
+    assert.equal((await call({ ...link, runId: 'run-missing' })).reason, 'card_ordering_refused');
     assert.equal(snapshot('child-b'), before);
     seedRun({ status: 'completed' });
-    assert.equal((await call(link)).reason, 'child_ordering_refused');
+    assert.equal((await call(link)).reason, 'card_ordering_refused');
     seedRun({ roleRouting: { stage: 'execute', agent: SLUG } });
-    assert.equal((await call(link)).reason, 'child_ordering_refused');
+    assert.equal((await call(link)).reason, 'card_ordering_refused');
     assert.equal(snapshot('child-b'), before);
   });
 
@@ -152,13 +168,13 @@ describe('orchestrate run orders its own child cards', () => {
     let before = snapshot('child-a');
     for (let toColumnId of ['in-progress', 'quality-audit', 'commit-publish', 'done', 'needs-decision']) {
       let result = await call({ action: 'transition', cardId: 'child-a', toColumnId, runId: 'run-1' });
-      assert.equal(result.reason, 'child_ordering_refused', toColumnId);
+      assert.equal(result.reason, 'card_ordering_refused', toColumnId);
     }
     let forced = await service.requestWorkflowTransition(
       { cardId: 'child-a', toColumnId: 'ready', runId: 'run-1', force: true },
       { principal: agentPrincipal({ slug: SLUG }), verifiedTaskId: TASK },
     );
-    assert.equal(forced.reason, 'child_ordering_refused', JSON.stringify(forced));
+    assert.equal(forced.reason, 'card_ordering_refused', JSON.stringify(forced));
     assert.equal(snapshot('child-a'), before);
     await call({ action: 'link_dependency', cardId: 'child-b', dependsOn: ['child-a'], runId: 'run-1' });
     let cycle = await call({ action: 'link_dependency', cardId: 'child-a', dependsOn: ['child-b'], runId: 'run-1' });
@@ -167,23 +183,23 @@ describe('orchestrate run orders its own child cards', () => {
 
   it('refuses a paused child and a child that waits for the owner', async () => {
     sg.set('workflowCards/child-b', { ...sg.get('workflowCards/child-b'), recoveryFlags: ['blocked'] });
-    assert.equal((await call({ action: 'link_dependency', cardId: 'child-b', dependsOn: ['child-a'], runId: 'run-1' })).reason, 'child_ordering_refused');
+    assert.equal((await call({ action: 'link_dependency', cardId: 'child-b', dependsOn: ['child-a'], runId: 'run-1' })).reason, 'card_ordering_refused');
     sg.set('workflowCards/child-b', { ...sg.get('workflowCards/child-b'), recoveryFlags: [], metadata: { awaitingHuman: { stage: 'backlog', action: 'await_human', at: 1 } } });
-    assert.equal((await call({ action: 'link_dependency', cardId: 'child-b', dependsOn: ['child-a'], runId: 'run-1' })).reason, 'child_ordering_refused');
+    assert.equal((await call({ action: 'link_dependency', cardId: 'child-b', dependsOn: ['child-a'], runId: 'run-1' })).reason, 'card_ordering_refused');
   });
 
   it('resolves the run from the verified task when the call names no run id', async () => {
     let linked = await call({ action: 'link_dependency', cardId: 'child-b', dependsOn: ['child-a'] });
     assert.equal(linked.ok, true, JSON.stringify(linked));
     let moved = await call({ action: 'transition', cardId: 'child-a', toColumnId: 'ready' });
-    assert.notEqual(moved.reason, 'child_ordering_refused', JSON.stringify(moved));
+    assert.notEqual(moved.reason, 'card_ordering_refused', JSON.stringify(moved));
   });
 
   it('keeps the own card of the run to the existing gates, and refuses a link on it', async () => {
     let moved = await call({ action: 'transition', cardId: RUN_CARD, toColumnId: 'backlog' });
-    assert.notEqual(moved.reason, 'child_ordering_refused', JSON.stringify(moved));
+    assert.notEqual(moved.reason, 'card_ordering_refused', JSON.stringify(moved));
     let linked = await call({ action: 'link_dependency', cardId: 'child-b', dependsOn: [RUN_CARD] });
-    assert.equal(linked.reason, 'child_ordering_refused', JSON.stringify(linked));
+    assert.equal(linked.reason, 'card_ordering_refused', JSON.stringify(linked));
   });
 
   it('links a child whose upstream has an active run: only the changed card is checked', async () => {
@@ -201,7 +217,7 @@ describe('orchestrate run orders its own child cards', () => {
 
   it('leaves a task that belongs to no workflow run to the existing gates', async () => {
     let linked = await call({ action: 'link_dependency', cardId: 'stranger', dependsOn: ['child-a'] }, { task: 'task-chat' });
-    assert.notEqual(linked.reason, 'child_ordering_refused', JSON.stringify(linked));
+    assert.notEqual(linked.reason, 'card_ordering_refused', JSON.stringify(linked));
   });
 
   it('fails closed on a run id without a verified binding, and keeps a plain call without run or binding on the card.write gate', async () => {
@@ -210,7 +226,7 @@ describe('orchestrate run orders its own child cards', () => {
       { cardId: 'child-b', dependsOn: ['child-a'], runId: 'run-1' },
       { principal: anonymous },
     );
-    assert.equal(named.reason, 'child_ordering_refused', JSON.stringify(named));
+    assert.equal(named.reason, 'card_ordering_refused', JSON.stringify(named));
     let plain = await service.linkDependency({ cardId: 'stranger', dependsOn: ['child-a'] }, { principal: anonymous });
     assert.equal(plain.ok, true, 'a non-orchestrator call without a run is decided by card.write, as before');
   });
@@ -220,7 +236,7 @@ describe('orchestrate run orders its own child cards', () => {
       { cardId: 'child-b', dependsOn: ['child-a'], runId: 'run-1' },
       { principal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }), verifiedTaskId: TASK },
     );
-    assert.equal(result.reason, 'child_ordering_refused');
+    assert.equal(result.reason, 'card_ordering_refused');
   });
 
   function holdChild(id, cause) {
@@ -326,7 +342,7 @@ describe('orchestrate run starts its ordered children without a manual step', ()
       { op: 'set', path: 'workflowRuns/seed-parent-run', value: {
         schema: 'workflow-run/v1', id: 'seed-parent-run', boardId: harness.board.id, cardId: 'parent',
         status: 'running', taskIds: [parentRunTask], startedAt: 1, updatedAt: 1,
-        roleRouting: { stage: 'orchestrate', agent: SLUG }, stageProtocol: 'tool',
+        roleRouting: { stage: 'orchestrate', agent: SLUG }, stageProtocol: 'tool', projectOrchestrator: MAIN_SCOPE,
       } },
       { op: 'set', path: 'workflowLeases/parent', value: {
         cardId: 'parent', runId: 'seed-parent-run', leaseOwner: 'lease-1', leaseExpiresAt: Date.now() + 1e9,
@@ -370,6 +386,7 @@ describe('orchestrate run starts its ordered children without a manual step', ()
 
   it('starts child-b only after child-a is done', async () => {
     let { service, sg } = harness;
+    asMainTask(sg, 'parent');
     service.updateWorkflowBoard({
       mode: 'autonomous',
       automation: {

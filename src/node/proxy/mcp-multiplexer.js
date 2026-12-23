@@ -366,9 +366,10 @@ function summarizeStaleProcesses(staleProcesses = []) {
  *
  * @param {object} proxyManager
  * @param {object} args
+ * @param {{verifiedTaskId?: string}} [context] the hub binding of the call
  * @returns {Promise<object>}
  */
-export async function resumeChatTool(proxyManager, args = {}) {
+export async function resumeChatTool(proxyManager, args = {}, context = {}) {
   let chatId = args.chatId || args.chat_id;
   let prompt = args.prompt || args.text;
   if (!chatId || !prompt) {
@@ -473,6 +474,7 @@ export async function resumeChatTool(proxyManager, args = {}) {
   let taskId = extractTaskIdFromDelegateResult(result);
   if (taskId) {
     sg.updateChatTask(chatId, taskId);
+    if (context.verifiedTaskId) sg.merge(`tasks/${taskId}`, { delegatedBy: context.verifiedTaskId }, 'mcp');
     workflowRouting = workflowRoutingForDirectTask({ chatId, chat, bypassReason, taskId });
     if (requiresWorkflowBoard(chat) && bypassReason) {
       sg.merge(`tasks/${taskId}`, {

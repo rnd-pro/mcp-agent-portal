@@ -771,7 +771,7 @@ async function _routePortalToolCall(proxyManager, toolName, args = {}, options =
   }
 
   if (toolName === 'resume_chat') {
-    return resumeChatTool(proxyManager, args);
+    return resumeChatTool(proxyManager, args, options.context);
   }
 
   if (isPortalOrchestratorTool(toolName)) {
