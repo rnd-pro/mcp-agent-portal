@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { KEY_PREFIX_RE, LOCAL_ROOTS, TOKEN_SHAPE_RE } from '../chat-events/redaction.js';
 import { git } from '../git-command.js';
-import { changedFiles, contentRevision } from '../project-graph/technical-context.js';
+import { changedFiles, changedSubmoduleDigests, contentRevision } from '../project-graph/technical-context.js';
 import { PUBLIC_CONTENT_PATTERNS } from '../public-content-patterns.js';
 import { isCommitForbiddenPath } from '../workflow-commit-policy.js';
 import { PreviewRefusal } from './preview-refusal.js';
@@ -127,7 +127,9 @@ async function copiedRevision(root, baseSha, folder, copied, target) {
   let differs = diff.stdout.split('\0');
   let unseen = copied.find(file => !changed.includes(file) && (differs.includes(file) || !tracked.includes(`H ${file}`)));
   if (unseen) throw new PreviewRefusal('not_audited', `the audit was not shown this version of the file: ${unseen}`);
-  return contentRevision(changed, file => path.join(file.startsWith(`${folder}/`) ? target : root, file));
+  let submodules = await changedSubmoduleDigests(root, baseSha);
+  if (!submodules) throw new PreviewRefusal('worktree_unreadable', 'the submodules cannot be compared with the audited revision');
+  return contentRevision(changed, file => path.join(file.startsWith(`${folder}/`) ? target : root, file), submodules);
 }
 
 /**
