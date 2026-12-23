@@ -261,6 +261,8 @@ function returnCapFor(board) {
 // most this many times. Audit FAIL rework has no cap of its own; it counts toward the orchestrator return cap
 // (automation.orchestratorReturnCap, workflow-orchestrator-return.js), the bound on automatic retries.
 const LOST_TASK_RESUME_LIMIT = 3;
+// An instruction of an agent. The prefix `reply-` marks a person's words, which release a card that waits for them.
+const AGENT_REPLY_PREFIX = 'agent-reply-';
 const ESCALATION_KIND_PATTERN = /ESCALATION_KIND:\s*([a-z_]+)/i;
 const ESCALATION_DETAIL_PATTERN = /ESCALATION_DETAIL:\s*(.+)/i;
 const ESCALATION_SUGGESTION_PATTERN = /ESCALATION_SUGGESTION:\s*(.+)/i;
@@ -8054,6 +8056,8 @@ export function createWorkflowBoardService(opts = {}) {
   // inbox carried only agent→orchestrator events, so a `needs_decision` could be closed only by another
   // agent run. A reply records an auditable comment AND mints a return into the card's inbox attributed
   // to the human, so the SAME re-engagement driver wakes the orchestrator carrying the person's answer.
+  // An agent steers a card with the same call, but never answers for a person: on a card that asks one, its text is
+  // only a comment, and anywhere else it wakes the orchestrator as an instruction, not as the owner's guidance.
   // Governed by board:control (card.control — the decision-closing capability). `resolve`
   // (default true when a decision is live) also clears the live escalation so the person closes the
   // episode directly; the routed return still wakes the orchestrator to act on the answer.
@@ -8067,6 +8071,15 @@ export function createWorkflowBoardService(opts = {}) {
     // The daemon relays an answer a person gave elsewhere (the tracker owner on the task's row).
     let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control', principal, { boardId: board.id, cardId: card.id });
     if (!verdict.ok) return verdict;
+    let byAgent = principal.kind === 'agent';
+    if (byAgent && asksPerson(card)) {
+      let noted = addCardComment({ ...args, boardId: board.id, kind: 'comment' }, context);
+      return noted.ok ? {
+        ...noted,
+        resolved: false,
+        detail: `Card ${card.id} waits for the owner's answer. Your text is a comment on it; the question stays open.`,
+      } : noted;
+    }
     let ts = now();
     let state = card.metadata?.escalation ? normalizeWorkflowEscalationState(card.metadata.escalation) : null;
     let liveDecision = Boolean(state && !state.humanEscalated && (state.kind === 'needs_decision' || state.kind === 'needs_human'));
@@ -8088,12 +8101,12 @@ export function createWorkflowBoardService(opts = {}) {
     // Mint the reply as a routed actionable return into the inbox. `resolve` answers the open decision
     // (a routed `completed` — wake-driving, non-re-raising, mirroring a join answer routed to its owner);
     // a non-resolving reply is a routed `discovered` contribution that still wakes the loop once. raisedBy
-    // is the HUMAN, so the inbox is no longer an agent-only channel.
-    // Where the relayed answer was written; only the host may state it.
+    // names who wrote it, so the inbox is no longer an agent-only channel.
+    // `source` is where the relayed answer was written; only the host may state it.
     let source = isDaemonPrincipal(principal) ? textOrNull(args.source) : null;
-    let returnDetail = [comment.optionId ? `Human chose: ${comment.optionId}` : null, comment.body]
-      .filter(Boolean).join(' — ') || 'Human reply.';
-    let eventId = `reply-${crypto.createHash('sha256').update(`${card.id}:${comment.id}`).digest('hex').slice(0, 24)}`;
+    let returnDetail = [comment.optionId ? `${byAgent ? 'Agent' : 'Human'} chose: ${comment.optionId}` : null, comment.body]
+      .filter(Boolean).join(' — ');
+    let eventId = `${byAgent ? AGENT_REPLY_PREFIX : 'reply-'}${crypto.createHash('sha256').update(`${card.id}:${comment.id}`).digest('hex').slice(0, 24)}`;
     if (replyId) {
       let previous = Object.values(getCollection(stateGraph, 'workflowTransitions')).find(event =>
         event.cardId === card.id && event.sideEffects?.some(effect =>
@@ -8110,10 +8123,12 @@ export function createWorkflowBoardService(opts = {}) {
     );
     let metadata = card.metadata && typeof card.metadata === 'object' ? { ...card.metadata } : {};
     metadata.returns = coalesceReturnEvents(metadata.returns, returnEvent);
-    metadata.humanAnswer = {
-      optionId: comment.optionId, answer: comment.body, at: ts, by: principal.label,
-      commentId: comment.id, ...(source ? { source } : {}),
-    };
+    if (!byAgent) {
+      metadata.humanAnswer = {
+        optionId: comment.optionId, answer: comment.body, at: ts, by: principal.label,
+        commentId: comment.id, ...(source ? { source } : {}),
+      };
+    }
     releaseOrchestratorBlock(metadata);
     // The person closes the decision: clear the live escalation episode (the routed return remains in the
     // inbox as the durable answer + wakes the orchestrator). The auto-rework budget resets with it.
@@ -8122,7 +8137,7 @@ export function createWorkflowBoardService(opts = {}) {
       delete metadata.reworkCycles;
     }
     let built = buildCommentOps(board, card, comment, principal, ts, metadata, [
-      { type: 'return', status: 'queued', kind: returnEvent.kind, source: 'human', resolved: resolve },
+      { type: 'return', status: 'queued', kind: returnEvent.kind, source: byAgent ? 'agent' : 'human', resolved: resolve },
     ]);
     built.ops.push(...answeredBelowOps(card, principal, ts));
     let entry = liveQueueEntryForCard(board.id, card.id);
@@ -11459,6 +11474,12 @@ export function createWorkflowBoardService(opts = {}) {
     return false;
   }
 
+  // Also a needs_human episode past its attempts and a stop at the restart limit: only a person's answer ends those.
+  function asksPerson(card) {
+    return waitsForOwner(card) || cardWaiting(card.id)?.reason === 'human'
+      || card.metadata?.orchestratorBlock?.cause === RESTART_CAP;
+  }
+
   function waitsForOwner(card) {
     let board = ensureBoard(card.boardId);
     if (classifyWorkflowGraph(board).isTerminal(card.columnId)) return false;
@@ -13220,9 +13241,11 @@ export function createWorkflowBoardService(opts = {}) {
       // Self-feed guard: never re-engage while a run is still active for this card. The backoff
       // window plus this guard mean each round drives exactly one orchestration.
       if (activeRunForCard(card.id) && !args.force) {
-        if (humanReplyWake || hardInterruptWake) {
+        let agentReplied = card.metadata?.returns?.some(item => !item.consumedAt && item.eventId?.startsWith(AGENT_REPLY_PREFIX));
+        if (humanReplyWake || hardInterruptWake || agentReplied) {
           let liveWake = await deliverLiveWake(card, {
-            reason: humanReplyWake ? 'A person replied on this card.' : 'A blocked child asks for a decision on this card.',
+            reason: humanReplyWake ? 'A person replied on this card.'
+              : hardInterruptWake ? 'A blocked child asks for a decision on this card.' : 'An agent sent this card an instruction.',
             pm: context.proxyManager ?? proxyManager,
           });
           if (liveWake) terminated.push(liveWake);

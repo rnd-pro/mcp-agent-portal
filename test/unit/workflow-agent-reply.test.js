@@ -1,0 +1,100 @@
+// An agent may steer the cards it manages, but its words never count as the answer of the owner.
+import { afterEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { agentPrincipal } from '../../src/node/server/principal.js';
+import { closeBoards, HUMAN, item, openBoard, split, UNDECIDED } from './fixtures/card-ordering-board.js';
+
+const AGENT = {
+  principal: agentPrincipal({
+    slug: 'orchestrator',
+  }),
+};
+const WAITS = 'WAIT_FOR: b | the part\nWORKFLOW_RESULT: completed';
+const ASKS = 'ESCALATION_DETAIL: May the old data go?\nWORKFLOW_RESULT: needs_human';
+
+afterEach(closeBoards);
+
+describe('a reply of an agent', () => {
+  // MAIN's task with the child `b`, whose own turn ended with the given answer.
+  async function childAnswered(text) {
+    let harness = openBoard();
+    await split(harness, [item('b', 'shop')]);
+    await harness.finish('task', WAITS);
+    await harness.tick();
+    await harness.finish('b', text);
+    return harness;
+  }
+
+  let reply = (harness, context, extra = {}) => harness.service.replyToCard({
+    cardId: 'b',
+    body: 'Yes, delete it.',
+    ...extra,
+  }, context);
+
+  function assertStillAsks(harness, runs) {
+    assert.equal(harness.service.cardWaiting('b').reason, 'human');
+    assert.equal(harness.card('b').metadata.humanAnswer, undefined);
+    assert.equal(harness.turns('b').length, runs);
+  }
+
+  it('is a comment on a card that asks the owner, whatever it states, and the owner still answers', async () => {
+    let harness = await childAnswered(ASKS);
+    let runs = harness.turns('b').length;
+    for (let extra of [{}, { resolve: true, optionId: 'yes' }, { replyId: 'r-1', source: 'tracker:x' }]) {
+      let result = reply(harness, AGENT, extra);
+      assert.equal(result.ok, true);
+      assert.equal(result.resolved, false);
+      assert.match(result.detail, /waits for the owner's answer/);
+      await harness.tick();
+      assertStillAsks(harness, runs);
+    }
+    let { comments, returns } = harness.card('b').metadata;
+    assert.deepEqual(comments.map(entry => [entry.kind, entry.authorRole]), [['comment', 'agent'], ['comment', 'agent'], ['comment', 'agent']]);
+    assert.equal(returns?.some(event => event.payload?.commentId) ?? false, false);
+
+    assert.equal(reply(harness, HUMAN).resolved, true);
+    await harness.tick();
+    assert.equal(harness.turns('b').length, runs + 1);
+  });
+
+  it('does not end a stop at the restart limit', async () => {
+    let harness = await childAnswered(UNDECIDED);
+    harness.patchCard('b', {}, {
+      orchestratorBlock: {
+        cause: 'restart_cap',
+        at: 1,
+        detail: 'Stopped twice.',
+      },
+    });
+    reply(harness, AGENT);
+    assert.equal(harness.card('b').metadata.orchestratorBlock.cause, 'restart_cap');
+  });
+
+  it('sent before the question does not answer it', async () => {
+    let harness = openBoard();
+    await split(harness, [item('b', 'shop')]);
+    await harness.finish('task', WAITS);
+    await harness.tick();
+    assert.equal(harness.runOf('b').status, 'running');
+    let result = reply(harness, AGENT);
+    assert.ok(result.returnEventId, 'a running card takes the instruction');
+    await harness.finish('b', ASKS);
+    let runs = harness.turns('b').length;
+    await harness.tick();
+    assertStillAsks(harness, runs);
+  });
+
+  it('wakes a card that waits for no person, as an instruction and not as owner guidance', async () => {
+    let harness = await childAnswered(UNDECIDED);
+    let runs = harness.turns('b').length;
+    let result = reply(harness, AGENT, {
+      body: 'Take variant 2.',
+    });
+    assert.equal(result.ok, true);
+    await harness.tick();
+    assert.equal(harness.turns('b').length, runs + 1);
+    assert.match(harness.pool.calls.at(-1).prompt, /Take variant 2\./);
+    assert.equal(harness.card('b').metadata.humanAnswer, undefined);
+  });
+});
