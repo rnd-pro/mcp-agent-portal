@@ -101,7 +101,9 @@ A manifest may list a submodule path. Every changed file of a dirty submodule
 is named as `<submodule>/<file>`; a submodule path alone is listed only for a
 clean submodule whose pin moves, or for its removal. Forbidden paths are checked
 against the pin the parent commits (HEAD), whether the new pin is staged or not;
-a newly added submodule is checked in full. Forbidden paths and nested submodule
+a newly added submodule is checked in full. Every commit between that pin and the
+new one is checked too, so a key that was added and deleted again is refused. The
+commits of a newly added submodule are not. Forbidden paths and nested submodule
 changes refuse the review. A submodule without a checkout is refused. A git
 repository that the index does not record as a submodule before the review is
 refused, staged or not; a gitlink already staged before the review is reviewed

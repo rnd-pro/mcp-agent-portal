@@ -92,6 +92,16 @@ async function committedPin(worktreePath, linkPath) {
   return { ok: true, pin: match && match[1] === GITLINK_MODE ? match[2] : null };
 }
 
+// The paths any commit of the range adds or changes, also those a later commit deletes again. A merge counts with the
+// paths that differ from all its parents: the others belong to the commits it merges.
+async function writtenPaths(dir, from, to) {
+  let log = await git([
+    '-c', 'log.showRoot=true', 'log', '-c', '--no-renames', '--diff-filter=d', '--name-only', '--format=', '-z', `${from}..${to}`,
+  ], dir, { timeout: 30_000 });
+  if (!log.ok) return { ok: false, detail: (log.stderr || '').trim() };
+  return { ok: true, paths: [...new Set(log.stdout.split('\0').filter(Boolean))] };
+}
+
 // A pin that differs from the checked-out HEAD moves the pin to commits that are not in the manifest's content
 // review; their files are listed for the reviewer, and forbidden ones refuse the review. The earlier pin is the one
 // the parent commits (HEAD), so the result does not depend on whether the new pin is staged. A submodule that the
@@ -114,6 +124,12 @@ async function pinMoveOf(worktreePath, linkPath) {
   let files = range.stdout.split('\0').filter(Boolean);
   let forbidden = files.filter(isCommitForbiddenPath);
   if (forbidden.length) return { ok: false, reason: `forbidden paths in ${span}: ${forbidden.join(', ')}` };
+  if (from) {
+    let history = await writtenPaths(dir, from, to);
+    if (!history.ok) return { ok: false, reason: `cannot read the commits of ${span}: ${history.detail}` };
+    let passing = history.paths.filter(isCommitForbiddenPath);
+    if (passing.length) return { ok: false, reason: `forbidden paths in the commits of ${span}: ${passing.join(', ')}; a push would publish them` };
+  }
   return { ok: true, pinMove: { path: linkPath, from, to, paths: files } };
 }
 

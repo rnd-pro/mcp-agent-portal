@@ -554,6 +554,58 @@ describe('/commit with a submodule in the card worktree (real git fixtures)', ()
     assert.equal(await workingContentRevision(card.path, baseSha), fileOnly);
   });
 
+  it('refuses a pin move whose commits add a key and delete it again', async () => {
+    writeFile(subDir, 'deploy.key', 'fixture\n');
+    git(['add', '-f', '--', 'deploy.key'], subDir);
+    git(['commit', '-qm', 'add a key'], subDir);
+    git(['rm', '-q', '--', 'deploy.key'], subDir);
+    writeFile(subDir, 'x.js', 'export const x = 2;\n');
+    git(['commit', '-qam', 'remove the key'], subDir);
+    let clean = await review(['vendor/lib']);
+    assert.equal(clean.committable, false);
+    assert.match(clean.reason, /forbidden paths in the commits of the range .*vendor\/lib: deploy\.key/);
+
+    writeFile(subDir, 'x.js', 'export const x = 3;\n');
+    let dirty = await review(['vendor/lib/x.js']);
+    assert.equal(dirty.committable, false);
+    assert.match(dirty.reason, /forbidden paths in the commits of the range .*vendor\/lib: deploy\.key/);
+  });
+
+  it('refuses a key that only a merge commit of the range holds', async () => {
+    git(['checkout', '-q', '-b', 'side'], subDir);
+    writeFile(subDir, 'y.js', 'export const y = 1;\n');
+    git(['add', '--', 'y.js'], subDir);
+    git(['commit', '-qm', 'side'], subDir);
+    git(['checkout', '-q', '--detach', 'HEAD~1'], subDir);
+    git(['merge', '-q', '--no-ff', '--no-commit', 'side'], subDir);
+    writeFile(subDir, 'deploy.key', 'fixture\n');
+    git(['add', '-f', '--', 'deploy.key'], subDir);
+    git(['commit', '-qm', 'merge side'], subDir);
+    git(['rm', '-q', '--', 'deploy.key'], subDir);
+    git(['commit', '-qm', 'remove the key'], subDir);
+    let reviewed = await review(['vendor/lib']);
+    assert.equal(reviewed.committable, false);
+    assert.match(reviewed.reason, /: deploy\.key/);
+  });
+
+  it('accepts a pin move that merges a range without forbidden files into a history that already had one', async () => {
+    let start = git(['rev-parse', 'HEAD'], subDir);
+    writeFile(subDir, 'old.log', 'fixture\n');
+    git(['add', '-f', '--', 'old.log'], subDir);
+    git(['commit', '-qm', 'published before'], subDir);
+    let pin = git(['rev-parse', 'HEAD'], subDir);
+    git(['add', '--', 'vendor/lib'], card.path);
+    git(['commit', '-qm', 'pin the published commit'], card.path);
+    git(['checkout', '-q', '--detach', start], subDir);
+    writeFile(subDir, 'y.js', 'export const y = 1;\n');
+    git(['add', '--', 'y.js'], subDir);
+    git(['commit', '-qm', 'side'], subDir);
+    git(['merge', '-q', '--no-ff', '-m', 'merge the published commit', pin], subDir);
+    let reviewed = await review(['vendor/lib']);
+    assert.equal(reviewed.committable, true, reviewed.reason);
+    assert.deepEqual(reviewed.pinMoves[0].paths, ['y.js']);
+  });
+
   it('refuses a committed .env in a submodule with a staged pin and a named dirty file', async () => {
     writeFile(subDir, '.env', 'SECRET=1\n');
     git(['add', '-f', '--', '.env'], subDir);
