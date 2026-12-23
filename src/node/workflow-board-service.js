@@ -1001,7 +1001,12 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function orchestratorKeyOf(card) {
-    return projectOrchestratorKey({ projectId: card.projectId, cwd: cardBaseRepo(card) });
+    let project = {
+      projectId: card.projectId,
+      cwd: cardBaseRepo(card),
+    };
+    // A task card of MAIN belongs to no project, also when its repository is a registered one.
+    return isMainCard(card) ? projectOrchestratorKey(project) : projectOrchestrators.keyOf(project);
   }
 
   // A read-only run without a worktree still belongs to the card's registered project.
@@ -11833,24 +11838,51 @@ export function createWorkflowBoardService(opts = {}) {
       || (hasActiveEscalation(card) && normalizeWorkflowEscalationState(card.metadata.escalation).kind === 'needs_human');
   }
 
-  function stageAuthority(run, card) {
-    if (!run || !card || run.stageProtocol !== 'tool' || !isOrchestratorRun(run)) return false;
-    if (!RUNNING_RUN_STATUSES.has(run.status) || run.cardId !== card.id || run.boardId !== card.boardId) {
-      return false;
+  // The first check that denies a run the next stage of a card, or null when it has the authority.
+  function stageAuthorityFailure(run, card) {
+    if (!run || !card || run.stageProtocol !== 'tool' || !isOrchestratorRun(run)) {
+      return createFailure('orchestrator_run', 'The run is not an orchestrator turn that requests stages with this tool.');
     }
-    if (run.inputRevision !== workRevisionOf(card) || run.stageScopeRevision !== stageScopeRevision(card)) {
-      return false;
+    if (!RUNNING_RUN_STATUSES.has(run.status) || run.cardId !== card.id || run.boardId !== card.boardId) {
+      return createFailure('active_run', 'The run is not the active run of this card.');
+    }
+    if (run.inputRevision !== workRevisionOf(card)) {
+      return createFailure('input_revision', 'The input revision of the card changed after the run started.');
+    }
+    if (run.stageScopeRevision !== stageScopeRevision(card)) {
+      return createFailure('card_scope', 'The scope or the execution settings of the card changed after the run started.');
     }
     let key = orchestratorKeyOf(card);
     if (!run.projectOrchestrator || run.projectOrchestrator === MAIN_SCOPE
       || run.projectOrchestrator !== key) {
-      return false;
+      return createFailure('project_orchestrator', 'The run belongs to another orchestrator than the project of the card.');
     }
     let lease = stateGraph.get(`workflowLeases/${card.id}`);
-    if (!lease || lease.runId !== run.id || lease.leaseOwner !== run.leaseOwner
-      || !Number.isFinite(lease.leaseExpiresAt) || lease.leaseExpiresAt <= now()) return false;
-    if (orchestratorInboxes.read(key).runId !== run.id) return false;
-    return !orchestratorLeases || orchestratorLeases.holder(key)?.runId === run.id;
+    if (!lease || lease.runId !== run.id || lease.leaseOwner !== run.leaseOwner) {
+      return createFailure('card_lease', 'The run does not hold the lease of the card.');
+    }
+    if (!Number.isFinite(lease.leaseExpiresAt) || lease.leaseExpiresAt <= now()) {
+      return createFailure('card_lease', 'The lease of the run on the card has expired.');
+    }
+    if (orchestratorInboxes.read(key).runId !== run.id) {
+      return createFailure('orchestrator_turn', 'The run is not the current turn of the project orchestrator.');
+    }
+    if (orchestratorLeases && orchestratorLeases.holder(key)?.runId !== run.id) {
+      return createFailure('orchestrator_lease', 'The run does not hold the session lease of the project orchestrator.');
+    }
+    return null;
+  }
+
+  // Which check of the caller's task, role and card denies the request, before the run itself is judged.
+  function stageCallerFailure(run, args, principal, taskId) {
+    if (principal.kind !== 'agent' || !taskId || !run?.taskIds?.includes(taskId)) {
+      return createFailure('caller_task', 'The call does not come from the verified task of this run.');
+    }
+    if (run.roleRouting?.agent !== principal.id) {
+      return createFailure('caller_role', 'The caller does not have the role of this run.');
+    }
+    return run.cardId === args.cardId ? null
+      : createFailure('active_run', 'The run is not the active run of this card.');
   }
 
   function stageScopeRevision(card) {
@@ -11891,7 +11923,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   function validStageIntent(run, card) {
     let intent = run?.stageIntent;
-    return Boolean(stageAuthority(run, card) && intent && ['execute', 'audit'].includes(intent.stage)
+    return Boolean(!stageAuthorityFailure(run, card) && intent && ['execute', 'audit'].includes(intent.stage)
       && typeof intent.plan === 'string' && intent.plan.trim() && intent.plan.length <= PLAN_TEXT_LIMIT
       && (intent.testingMode === undefined || TESTING_MODES.includes(intent.testingMode))
       && !changedDecisionParts(intent, card).length && intent.runId === run.id
@@ -11902,6 +11934,11 @@ export function createWorkflowBoardService(opts = {}) {
   function requestWorkflowStage(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let reject = reason => ({ ok: false, reason });
+    let rejectWith = (reason, failures) => ({
+      ...reject(reason),
+      failures,
+      message: failures.map(failure => `${failure.gate}: ${failure.reason}`).join(' '),
+    });
     if (Object.keys(args).some(key => !['cardId', 'runId', 'stage', 'plan', 'testingMode'].includes(key))
       || typeof args.cardId !== 'string' || !args.cardId.trim()
       || typeof args.runId !== 'string' || !args.runId.trim()
@@ -11912,9 +11949,8 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let run = stateGraph.get(`workflowRuns/${args.runId}`);
     let card = stateGraph.get(`workflowCards/${args.cardId}`);
-    if (principal.kind !== 'agent' || !context.verifiedTaskId || !run
-      || !run.taskIds?.includes(context.verifiedTaskId) || run.roleRouting?.agent !== principal.id
-      || run.cardId !== args.cardId || !stageAuthority(run, card)) return reject('stage_authority_mismatch');
+    let denied = stageCallerFailure(run, args, principal, context.verifiedTaskId) ?? stageAuthorityFailure(run, card);
+    if (denied) return rejectWith('stage_authority_mismatch', [denied]);
     let intent = {
       runId: run.id, leaseOwner: run.leaseOwner, revisions: stageDecisionRevisions(card),
       agent: principal.id, taskId: context.verifiedTaskId, stage: args.stage, plan: args.plan,
@@ -11926,9 +11962,7 @@ export function createWorkflowBoardService(opts = {}) {
         ? { ok: true, recorded: true, replay: true } : reject('stage_intent_conflict');
     }
     let failures = stageRequestFailures(run, card, args.stage);
-    if (failures.length) {
-      return { ...reject('stage_not_available'), failures, message: failures.map(failure => `${failure.gate}: ${failure.reason}`).join(' ') };
-    }
+    if (failures.length) return rejectWith('stage_not_available', failures);
     stateGraph.commit([{
       op: 'set', path: `workflowRuns/${run.id}`,
       value: normalizeWorkflowRunInput({ ...run, stageIntent: intent }, { id: run.id, now: now() }),
