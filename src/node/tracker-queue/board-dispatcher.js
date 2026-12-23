@@ -1,9 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
-
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
-import { projectTabsFor } from '../project-tabs.js';
 import { cardReport } from './board-progress.js';
+import { createRowProjects } from './row-project.js';
 import { trackerGroup } from '../resource-policy/execution-groups.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { TASK_NUMBER_COLUMN } from './tracker-rows.js';
@@ -219,44 +216,11 @@ export function createBoardDispatcher(options) {
     })?.id ?? null;
   }
 
-  function approvedProjectRoot(task) {
-    let root = rowValue(task, cardFields.projectRoot);
-    if (!root) return null;
-    if (path.isAbsolute(root)) {
-      let resolved = path.resolve(root);
-      let approved = (options.allowedProjectRoots ?? []).some(candidate =>
-        typeof candidate === 'string' && path.isAbsolute(candidate) && path.resolve(candidate) === resolved);
-      if (approved) {
-        try {
-          if (fs.statSync(resolved).isDirectory()) return fs.realpathSync(resolved);
-        } catch {
-          // An unavailable approved directory is not safe to use.
-        }
-      }
-    }
-    throw new Error(`Unapproved or unavailable project root for task ${task.taskId}: ${root}`);
-  }
-
-  function assignment(task, projectId) {
-    let cwd = approvedProjectRoot(task);
-    let url = rowValue(task, cardFields.repository);
-    if (!url && !cwd) return {};
-    let tabs = projectTabsFor(service.orchestration.stateGraph);
-    if (url) {
-      let project = tabs.projectForRemote(url, options.allowedProjectRoots ?? []);
-      if (!project || (cwd && cwd !== fs.realpathSync(project.path))) {
-        throw new Error('Tracker repository must match one approved registered checkout for ' + task.taskId);
-      }
-      cwd = fs.realpathSync(project.path);
-    }
-    let directory = tabs.resolveProjectIdentity({ cwd });
-    let declared = projectId ? tabs.resolveProjectIdentity({ projectId }) : null;
-    if (directory.candidates.length || declared?.candidates.length
-      || (directory.projectId && projectId && directory.projectId !== declared.projectId)) {
-      throw new Error('Resolve conflicting tracker project and repository for ' + task.taskId);
-    }
-    return { cwd, ...(directory.projectId ? { projectId: directory.projectId } : {}) };
-  }
+  let projects = createRowProjects({
+    service,
+    allowedProjectRoots: options.allowedProjectRoots,
+    context,
+  });
 
   function rowResultDocument(task) {
     return rowValue(task, cardFields.resultDocument) || null;
@@ -416,7 +380,13 @@ export function createBoardDispatcher(options) {
         };
       }
       let { deliverable, ...target } = placement(task);
-      let project = assignment(task, fromRow.projectId);
+      let project = projects.assignment(task.taskId, {
+        root: rowValue(task, cardFields.projectRoot),
+        repository: rowValue(task, cardFields.repository),
+        projectId: fromRow.projectId,
+      });
+      let column = service.ensureBoard(boardId).columns.find(item => item.id === target.columnId);
+      let question = project.cwd ? {} : projects.openQuestion(column, fromRow.projectId);
       let revision = task.revision ?? 1;
       // Named from the first delegation on, so that delegation records the document's baseline revision.
       let resultDocumentId = documentIdOf(rowResultDocument(task));
@@ -448,6 +418,7 @@ export function createBoardDispatcher(options) {
               relatedCardIds,
             } : {}),
           },
+          ...question,
           ...(deliverable ? { deliverable } : {}),
           ...(resultDocumentId ? {
             resultDocument: {
@@ -461,7 +432,7 @@ export function createBoardDispatcher(options) {
         throw new Error(`Workflow board refused task ${task.taskId}: ${reason}`);
       }
       takeIntake(task, existingCard(result.card.id) ?? result.card);
-      if (target.owner && result.orchestration?.ok === false) {
+      if (target.owner && !question.escalation && result.orchestration?.ok === false) {
         warnNotStarted(task, result.orchestration.reason);
       }
       return {
@@ -490,6 +461,7 @@ export function createBoardDispatcher(options) {
         return 'running';
       }
       if (!card) return 'unknown';
+      if (projects.answerWhenRegistered(card)) card = service.getCard(sessionId);
       return cardReport(service, card);
     },
   };

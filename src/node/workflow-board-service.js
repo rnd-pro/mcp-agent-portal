@@ -6976,7 +6976,9 @@ export function createWorkflowBoardService(opts = {}) {
       // The person already answered: the reply itself wakes the orchestrator, which is not another return.
       if (deriveCardWaiting(board, card, { now: ts })?.wake?.humanReply === true) continue;
       let state = card.metadata?.escalation ? normalizeWorkflowEscalationState(card.metadata.escalation) : null;
-      if (state?.kind === 'needs_human' && isOrchestratorRun(stateGraph.get(`workflowRuns/${state.lastRunId}`))) continue;
+      // A question of the orchestrator, or one the intake asked before any run, stays with the person.
+      if (state?.kind === 'needs_human'
+        && (!state.lastRunId || isOrchestratorRun(stateGraph.get(`workflowRuns/${state.lastRunId}`)))) continue;
       let parkEvent = listEvents({ cardId: card.id, limit: Number.MAX_SAFE_INTEGER })
         .filter(event => event.toColumnId === laneId && event.fromColumnId !== laneId)
         .at(-1);

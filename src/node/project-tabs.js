@@ -162,7 +162,8 @@ export function createProjectTabs({
 
   /**
    * The registry project of a piece of work: its registry id; else a project name matching exactly one
-   * registry project (case-insensitive) that no repository match contradicts; else the registry project of
+   * registry project (case-insensitive) that no repository match contradicts, or without a repository match the
+   * folder name of exactly one, which is also its Team Memory workspace name; else the registry project of
    * its repository (a worktree counts as its main checkout); else the one registry project with the same
    * origin remote. Anything else is unresolved.
    * @param {{projectId?: string|null, cwd?: string|null, repoRoot?: string|null}} work
@@ -181,7 +182,11 @@ export function createProjectTabs({
     }
 
     if (text) {
-      let named = all.filter(item => textOrNull(item.name)?.toLowerCase() === text.toLowerCase());
+      let key = text.toLowerCase();
+      let named = all.filter(item => textOrNull(item.name)?.toLowerCase() === key);
+      if (!named.length && !repoMatches.length) {
+        named = all.filter(item => textOrNull(item.path) && path.basename(item.path).toLowerCase() === key);
+      }
       if (named.length > 1) return unresolved('ambiguous_name', named.map(item => item.id));
       if (named.length === 1) {
         let conflict = repoMatches.find(item => item.id !== named[0].id);
