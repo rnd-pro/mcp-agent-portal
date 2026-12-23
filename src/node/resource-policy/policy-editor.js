@@ -9,11 +9,13 @@ import {
   OBSERVED_MODEL_ACTIONS,
   OBSERVED_MODEL_DEVIATIONS,
   builtInModelRouting,
+  exactModel,
   mergeModelRouting,
 } from '../../../packages/agent-pool-mcp/src/runner/model-routing.js';
 import { CLAUDE_REASONING_EFFORTS, isReasoningEffort } from '../../../packages/agent-pool-mcp/src/runner/reasoning-effort.js';
 import { providerSettingsOf } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { VALID_PROVIDERS } from '../../../packages/agent-pool-mcp/src/runner/provider-registry.js';
+import { premiumRoleErrors } from '../../../packages/agent-pool-mcp/src/runner/model-restrictions.js';
 import { enforceRoute } from '../../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
 import { consultationPolicyErrors, resolveConsultation } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
@@ -95,6 +97,25 @@ function pinErrors(overrides, label) {
   for (let kind of ['stages', 'roles']) {
     for (let [key, model] of Object.entries(isObject(overrides?.[kind]) ? overrides[kind] : {})) {
       if (typeof model !== 'string' || !model.trim()) errors.push(`${label}.overrides.${kind}.${key}: must be a model id`);
+    }
+  }
+  return errors;
+}
+
+function premiumRolePolicyErrors(modelRouting) {
+  let setting = modelRouting.premiumRoles;
+  if (setting === undefined) return [];
+  if (!isObject(setting)) return ['modelRouting.premiumRoles: must be an object'];
+  let routing = mergeModelRouting(builtInModelRouting(), modelRouting);
+  let errors = Object.entries(premiumRoleErrors(setting))
+    .flatMap(([role, found]) => found.map(problem => `modelRouting.premiumRoles.${role}: ${problem}`));
+  for (let [role, entry] of Object.entries(routing.premiumRoles)) {
+    let label = `modelRouting.premiumRoles.${role}`;
+    for (let stage of entry.stages) {
+      if (!Object.hasOwn(routing.stages, stage)) errors.push(`${label}.stages: unknown stage "${stage}"`);
+    }
+    for (let model of entry.models) {
+      if (exactModel('claude', model, routing) !== model) errors.push(`${label}.models: "${model}" is an alias, not an exact model id`);
     }
   }
   return errors;
@@ -192,6 +213,7 @@ export function validatePolicyDocument(document) {
   if (readOnlyStages !== undefined && (!Array.isArray(readOnlyStages) || readOnlyStages.some(stage => typeof stage !== 'string' || !stage.trim()))) {
     errors.push('modelRouting.readOnlyStages: must be a list of stage names');
   }
+  errors.push(...premiumRolePolicyErrors(modelRouting));
   errors.push(...contextBudgetErrors(modelRouting));
   errors.push(...delegationPolicyErrors(modelRouting));
   errors.push(...consultationPolicyErrors(modelRouting));
@@ -203,6 +225,7 @@ export function validatePolicyDocument(document) {
       continue;
     }
     errors.push(...ceilingErrors(layer, label));
+    if (layer.premiumRoles !== undefined) errors.push(`${label}.premiumRoles: a project cannot approve a premium model`);
     if (layer.provider && !VALID_PROVIDERS.has(String(layer.provider))) errors.push(`${label}.provider: unknown provider "${layer.provider}"`);
     errors.push(...tierErrors(layer.stages, `${label}.stages`));
     errors.push(...tierErrors(layer.roles, `${label}.roles`));
@@ -287,6 +310,7 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
       stage,
       projectId: context.projectId ?? null,
       role: context.role ?? null,
+      approvalRole: context.role ?? null,
       complexity: context.complexity ?? null,
       provider: context.provider ?? null,
       model: context.model ?? null,

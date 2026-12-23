@@ -160,6 +160,7 @@ function promptWithChatGoal(prompt, chat, sg, chatId, queueArgs = {}, { resumedR
  * @param {object} [options]
  * @param {import('../state-graph.js').StateGraph} [options.stateGraph]
  * @param {string} [options.source]
+ * @param {string|null} [options.approvalRole] the role the board resolved for its stage run (stageApprovalRole)
  * @param {object|null} [options.teamMemory] Team Memory in Google Workspace (default: the installation's, null
  *   when it is not configured)
  * @param {object|null} [options.workspace] the google-workspace plugin service (default: the running one)
@@ -359,6 +360,8 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   // stage and task layers. Agent Pool checks it at launch and never re-resolves it. A resource group
   // picks its own profiles in Agent Pool, which checks each against the same policy.
   let projectId = next.project_id ?? contextChat?.projectId ?? null;
+  // A standing model approval applies only to the role the board resolved, and only when the run takes that role.
+  let approvalRole = options.approvalRole === next.agent_slug ? options.approvalRole : null;
   if (next.resource_group) {
     let role = next.stage || (contextChat?.parentChatId ? 'subagent' : 'orchestrate');
     if (next.stage === 'delegate') role = 'subagent';
@@ -373,6 +376,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
         route: resolveRoute({
           stage: next.stage ?? null,
           role: next.agent_slug,
+          approvalRole,
           projectId,
           provider,
           model,
@@ -385,6 +389,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     next.route = resolveRoute({
       stage: next.stage ?? null,
       role: next.agent_slug ?? null,
+      approvalRole,
       projectId,
       complexity: next.complexity ?? null,
       provider: next.provider ?? null,

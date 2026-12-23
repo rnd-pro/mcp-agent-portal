@@ -1359,6 +1359,15 @@ export function normalizeWorkflowRouting(value) {
     let text = textOrNull(value[field]);
     if (text) routing[field] = text;
   }
+  let given = /** @type {{ authorization?: { source?: string } }} */ (value).authorization;
+  let authorization = normalizeModelAuthorization(given);
+  let approvalSource = textOrNull(given?.source);
+  if (authorization) {
+    routing.authorization = {
+      ...authorization,
+      ...(approvalSource ? { source: approvalSource } : {}),
+    };
+  }
   if (value.refused === true) routing.refused = true;
   if (value.deterministic === true) routing.deterministic = true;
   if (value.orchestrateOnly === true) routing.orchestrateOnly = true;
@@ -1391,16 +1400,17 @@ export function normalizeWorkflowRouting(value) {
 }
 
 /**
- * An owner's authorization for a model above the approved tier: who approved it and why. Null unless
- * both are present.
+ * An owner's authorization for a model above the approved tier: who approved it, why and, when given, the
+ * recorded decision. Null without an approver or a reason.
  * @param {unknown} value
- * @returns {{approvedBy: string, reason: string}|null}
+ * @returns {{approvedBy: string, reason: string, decision?: string}|null}
  */
 export function normalizeModelAuthorization(value) {
   if (!value || typeof value !== 'object') return null;
   let approvedBy = textOrNull(value.approvedBy ?? value.approved_by);
   let reason = textOrNull(value.reason);
-  return approvedBy && reason ? { approvedBy, reason } : null;
+  let decision = textOrNull(/** @type {{ decision?: string }} */ (value).decision);
+  return approvedBy && reason ? { approvedBy, reason, ...(decision ? { decision } : {}) } : null;
 }
 
 function normalizeKnownValue(value, supported, fallback) {

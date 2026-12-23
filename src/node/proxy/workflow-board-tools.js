@@ -905,6 +905,8 @@ function serviceArgsForAction(action, args = {}) {
       assignedAgent: args.assignedAgent,
       resourceGroup: args.resourceGroup,
       approvalMode: args.approvalMode,
+      // Never applied from here: the service reports it as a denied rights field.
+      modelAuthorization: args.modelAuthorization ?? args.model_authorization,
       acceptanceCriteria: args.acceptanceCriteria,
       context: args.context,
       routingHints: args.routingHints,
