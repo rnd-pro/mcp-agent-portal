@@ -565,6 +565,41 @@ describe('what wakes MAIN while its child cards work', () => {
     assert.equal(asked(), 2);
   });
 
+  it('keeps the open question on the row beside an answer to the owner, in whichever order they come', async () => {
+    let harness = await started();
+    let note = () => harness.row('T-1').notification;
+    let answer = body => harness.service.answerOwner({
+      cardId: MAIN,
+      body,
+    }, AGENT);
+    harness.closeChild('b');
+    await harness.tick();
+    answer('The margin is wide now.');
+    await harness.finish(MAIN, 'ESCALATION_DETAIL: Which margin?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'Waiting for user');
+    assert.match(note(), /Which margin\?/, 'one poll sees the answer and the question');
+    assert.match(note(), /The margin is wide now\./);
+
+    answer('Both fit.');
+    await harness.poll();
+    assert.match(note(), /Which margin\?/);
+    assert.match(note(), /Both fit\./);
+    let shown = note();
+    await harness.poll();
+    assert.equal(note(), shown);
+
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Wide.',
+    }, HUMAN);
+    await harness.tick();
+    answer('Taken.');
+    await harness.poll();
+    assert.equal(note(), 'Taken.', 'an answer given while the turn runs');
+  });
+
   it('wakes MAIN for a failed run, a stopped child, a question and an edit of the owner', async () => {
     let wakes = {
       failure: harness => harness.patchCard(MAIN, {

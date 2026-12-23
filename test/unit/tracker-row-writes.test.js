@@ -29,16 +29,17 @@ function createFixture() {
 }
 
 describe('tracker row writer: owner answer and waiting notes', () => {
-  it('keeps the owner answer on the notification through a running report and lets a waiting note replace it', async () => {
+  it('shows an owner answer until a waiting note replaces it, and does not bring it back', async () => {
     let { row, writer, task, entry } = createFixture();
-    let answered = await writer.reportAnswer(entry, task, { key: 'a1', text: 'Yes, in English.' });
+    let answer = { key: 'a1', text: 'Yes, in English.' };
+    let answered = await writer.reportProgress(entry, task, { state: 'running', answer });
     assert.equal(row.notification, 'Yes, in English.');
 
-    let waiting = await writer.reportProgress(answered, task, { state: 'waiting', kind: 'capacity', reason: 'dependency' });
+    let waiting = await writer.reportProgress(answered, task, { state: 'waiting', kind: 'capacity', reason: 'dependency', answer });
     assert.equal(row.notification, 'Waiting: dependency', 'a newer waiting note replaces the answer');
 
-    let running = await writer.reportProgress(waiting, task, { state: 'running' });
-    assert.equal(row.notification, 'Yes, in English.', 'running again restores the answer, not the waiting note');
+    let running = await writer.reportProgress(waiting, task, { state: 'running', answer });
+    assert.equal(row.notification, '', 'running again clears the note');
     assert.equal(row.status, 'In progress', 'a non-decision wait keeps the status');
     assert.equal(running.answeredKey, 'a1');
   });

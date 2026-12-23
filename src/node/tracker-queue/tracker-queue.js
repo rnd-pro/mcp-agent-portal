@@ -373,8 +373,7 @@ export function createTrackerQueue(options) {
       }
       if (report.state === 'running' || report.state === 'waiting') {
         let progressed = await reportProgress(entry, task, report);
-        let answered = await reportAnswer(progressed, task, report.answer ?? null);
-        if (await renewClaim(answered, task) === 'conflict') await yieldToClaimHolder(answered, task);
+        if (await renewClaim(progressed, task) === 'conflict') await yieldToClaimHolder(progressed, task);
         else if (report.state === 'waiting') notOccupying.add(entry.taskId);
         return;
       }

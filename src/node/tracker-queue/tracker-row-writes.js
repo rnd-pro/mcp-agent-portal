@@ -218,8 +218,13 @@ export function createRowWriter(context) {
     else alert('task_done', `Task ${entry.taskId} is done${output ? `: ${output}` : ''}.`, entry.taskId);
   }
 
+  function isNewAnswer(entry, answer) {
+    return Boolean(answer) && entry.answeredKey !== answer.key;
+  }
+
   // Running and waiting runs report their state to the row once per change: a decision wait writes
-  // waitingPatch and alerts, other waits only a note, and running again clears the note.
+  // waitingPatch and alerts, other waits only a note, and running again clears the note. A new answer for the owner is
+  // part of that write: it stands below an open question and replaces any other note.
   // A changed state or snapshot (progress, stage) is one write with its note or status; the last update follows it.
   async function reportProgress(entry, task, report) {
     let waiting = report.state === 'waiting';
@@ -228,7 +233,8 @@ export function createRowWriter(context) {
     let stateChanged = (entry.reported ?? 'running') !== reported;
     let shown = shownOf(report, entry.shown);
     let shownChanged = !sameShown(shown, entry.shown);
-    if (!stateChanged && !shownChanged) return entry;
+    let answer = isNewAnswer(entry, report.answer) ? report.answer : null;
+    if (!stateChanged && !shownChanged && !answer) return entry;
     let decision = waiting && report.kind === 'decision';
     // A question stays announced while other questions come and go, and while a turn runs in between.
     let unannounced = (report.questions ?? []).filter(question => !entry.announced?.includes(question.key));
@@ -239,21 +245,21 @@ export function createRowWriter(context) {
       ...(decision && report.questions ? { announced: report.questions.map(question => question.key) } : {}),
       updatedAt: now(),
     };
-    if (stateChanged) {
+    if (stateChanged || answer) {
       let wasDecision = String(entry.reported ?? '').startsWith('waiting:decision:');
       let note = waiting ? fillTemplate(notifications[decision ? 'decision' : 'waiting'], {
         taskId: entry.taskId,
         owner,
         sessionId: entry.sessionId ?? '',
         reason: report.reason ?? report.kind ?? 'waiting',
-      }) : (entry.answerText ?? '');
-      let statusPatch = decision ? patches.waiting : wasDecision ? patches.claimed : {};
+      }) : '';
+      if (answer) note = decision ? `${note}\n\n${answer.text}` : answer.text;
+      let statusPatch = !stateChanged ? {} : decision ? patches.waiting : wasDecision ? patches.claimed : {};
       updated = withWrittenStatus({
         ...updated,
         reported,
         note,
-        // A question is newer than the last answer, which must not come back once the question is answered.
-        ...(decision ? { answerText: undefined } : {}),
+        ...(answer ? { answeredKey: answer.key } : {}),
       }, statusPatch);
       Object.assign(patch, statusPatch, notePatch(updated));
     }
@@ -355,19 +361,18 @@ export function createRowWriter(context) {
   }
 
   /**
-   * The orchestrator's answer for the owner, written once per answer: the row's notification shows it. A task
-   * this worker no longer claims is left for the next poll.
+   * The orchestrator's answer for the owner before the result of a finished run, written once per answer: the row's
+   * notification shows it. A task this worker no longer claims is left for the next poll.
    * @param {object} entry
    * @param {object} task
    * @param {{ key: string, text: string }|null} answer
    * @returns {Promise<object>} the entry with the answer recorded
    */
   async function reportAnswer(entry, task, answer) {
-    if (!answer || entry.answeredKey === answer.key || task.claim?.token !== entry.token) return entry;
+    if (!isNewAnswer(entry, answer) || task.claim?.token !== entry.token) return entry;
     let updated = {
       ...(await acknowledge(entry, task, answer.text)),
       answeredKey: answer.key,
-      answerText: answer.text,
     };
     journal.put(updated);
     return updated;
