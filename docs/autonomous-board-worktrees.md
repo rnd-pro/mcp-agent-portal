@@ -132,7 +132,8 @@ right before the push. The quote, document and revision are kept on the card; th
 site commit names document and revision.
 
 To withdraw the permission, change the mode or remove the entry. Any further
-heading ends the section, and text in code blocks or HTML comments does not count.
+heading ends the section, and text in fenced code blocks or HTML comments does not
+count. Text that is only indented does count.
 The host checks only this form. It does not see a note such as "suspended" inside
 an entry that keeps `Mode: allowed within stated scope.`; that is left to the
 orchestrator and the audit.
