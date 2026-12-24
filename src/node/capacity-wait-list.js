@@ -1,10 +1,10 @@
 // The capacity waits of a period, by reason and by length. It reads the records where they are: the wait events of
 // cards and runs in their chats, the queue entries of cards without a chat, and the registered operations in Agent
-// Pool's ledger and history. Waits recorded
-// before the readings were kept count as `not_recorded`.
+// Pool's ledger and history. Waits recorded before the readings were kept count as `not_recorded`.
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 
 import { cleanCapacityWait } from '../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
+import { deriveWorkflowWaiting } from '../iso/workflow-board.js';
 import { cardLine, treePause } from './orchestration/card-pause.js';
 import { journalEvents } from './orchestration/orchestration-journal.js';
 
@@ -121,31 +121,62 @@ function finishedWaits(waits) {
 }
 
 /**
- * When each card itself was paused, from the board's journal. A pause the card no longer has, although the journal
- * lacks its end, ended by the card's last write.
- * @param {object} stateGraph
- * @returns {Map<string, {from: number, to: number}[]>}
+ * A time in which a card did not wait for capacity.
+ * @typedef {object} Hold
+ * @property {number} from
+ * @property {number} to Infinity while it lasts
+ * @property {boolean} [lost] it is over, but the journal lacks its end
  */
-function readPauses(stateGraph) {
+
+/** The columns whose cards wait for a person (the board's `human` and `hold` waits). */
+const HOLD_ACTIONS = [
+  'await_human',
+  'publish',
+];
+
+/**
+ * When each card itself was paused, and when it rested in a column that waits for a person, from the board's journal.
+ * @param {object} stateGraph
+ * @returns {{pauses: Map<string, Hold[]>, rests: Map<string, Hold[]>, restsNow: (card: any) => boolean}}
+ */
+function readHolds(stateGraph) {
+  let holdColumns = new Set(Object.values(stateGraph.get('workflowBoards') ?? {}).flatMap(board => (board?.columns ?? [])
+    .filter(column => HOLD_ACTIONS.includes(column?.automation?.action)).map(column => `${board.id} ${column.id}`)));
   let pauses = new Map();
-  for (let { cardId, createdAt, sideEffects } of journalEvents(stateGraph)) {
+  let rests = new Map();
+  let begin = (holds, cardId, from) => {
+    if (!holds.has(cardId)) holds.set(cardId, []);
+    let times = holds.get(cardId);
+    if (times.at(-1)?.to !== Infinity) times.push({
+      from,
+      to: Infinity,
+    });
+  };
+  let end = (holds, cardId, to) => {
+    let last = holds.get(cardId)?.at(-1);
+    if (last?.to === Infinity) last.to = to;
+  };
+  for (let { cardId, boardId, fromColumnId, toColumnId, status, createdAt, sideEffects } of journalEvents(stateGraph)) {
     for (let { control } of sideEffects ?? []) {
-      let last = pauses.get(cardId)?.at(-1);
-      if (control === 'pause' && !(last?.to === Infinity)) {
-        pauses.set(cardId, [...pauses.get(cardId) ?? [], {
-          from: createdAt,
-          to: Infinity,
-        }]);
-      }
-      if (control === 'resume' && last?.to === Infinity) last.to = createdAt;
+      if (control === 'pause') begin(pauses, cardId, createdAt);
+      if (control === 'resume') end(pauses, cardId, createdAt);
+    }
+    if (status === 'accepted' && toColumnId !== fromColumnId) {
+      (holdColumns.has(`${boardId} ${toColumnId}`) ? begin : end)(rests, cardId, createdAt);
     }
   }
   let cardOf = id => stateGraph.get(`workflowCards/${id}`);
-  for (let [cardId, times] of pauses) {
-    let last = times.at(-1);
-    if (last.to === Infinity && !treePause(cardOf(cardId), cardOf)) last.to = cardOf(cardId)?.updatedAt ?? last.from;
-  }
-  return pauses;
+  let markLost = (holds, holdsNow) => {
+    for (let [cardId, times] of holds) times.at(-1).lost = times.at(-1).to === Infinity && !holdsNow(cardOf(cardId));
+  };
+  markLost(pauses, card => treePause(card, cardOf));
+  let restsNow = card => holdColumns.has(`${card?.boardId} ${card?.columnId}`);
+  markLost(rests, restsNow);
+  return {
+    pauses,
+    rests,
+    restsNow,
+  };
 }
 
 /**
@@ -174,15 +205,21 @@ function partOf(wait, startedAt, endedAt) {
 }
 
 /**
- * A pause of the card or of one above it is no wait for capacity: the wait ends when it begins, and a new one starts
- * after it.
+ * A hold is no wait for capacity: the wait ends when it begins, and a new one starts after it. When the end of the
+ * hold is lost, the next start or refusal recorded shows that the card waited again; without one the rest has no known
+ * length.
  * @param {ListedWait} wait
- * @param {{from: number, to: number}[]} pauses
+ * @param {Hold[]} holds
  * @returns {ListedWait[]}
  */
-function withoutPauses(wait, pauses) {
+function withoutHolds(wait, holds) {
   let end = wait.endedAt ?? Infinity;
-  let within = pauses.filter(({ from, to }) => to > wait.startedAt && from < end).sort((a, b) => a.from - b.from);
+  let waitedAgain = from => [wait.startedAt, ...(wait.record?.phases ?? []).map(phase => phase.at)].find(at => at > from);
+  let within = holds.map(({ from, to, lost }) => ({
+    from,
+    to: lost ? waitedAgain(from) ?? Infinity : to,
+    lost,
+  })).filter(({ from, to }) => to > wait.startedAt && from < end).sort((a, b) => a.from - b.from);
   if (!within.length || wait.unknownEnd) return [wait];
   let parts = [];
   let start = wait.startedAt;
@@ -190,7 +227,15 @@ function withoutPauses(wait, pauses) {
     if (from > start) parts.push(partOf(wait, start, from));
     start = Math.max(start, to);
   }
-  return start < end ? [...parts, partOf(wait, start, wait.endedAt)] : parts;
+  if (start < end) return [...parts, partOf(wait, start, wait.endedAt)];
+  let lost = within.find(hold => hold.lost && hold.to === Infinity);
+  if (!lost) return parts;
+  let rest = partOf(wait, lost.from, null);
+  for (let phase of rest.record?.phases ?? []) phase.until = null;
+  return [...parts, {
+    ...rest,
+    unknownEnd: true,
+  }];
 }
 
 /**
@@ -265,18 +310,35 @@ export async function listCapacityWaits({ stateGraph, operations, from, to, now 
   for (let wait of recorded) {
     if (wait.endedAt === null) wait.unknownEnd = !(wait.kind === 'card' ? queued : waitingTasks).has(wait.id);
   }
-  let pauses = readPauses(stateGraph);
+  let { pauses, rests, restsNow } = readHolds(stateGraph);
   let cardOf = id => stateGraph.get(`workflowCards/${id}`);
-  let parts = waits => waits.flatMap((wait) => {
+  let parts = (wait, holds = [], held = false) => {
     if (wait.kind !== 'card') return [wait];
-    let line = [...cardLine(cardOf(wait.id), cardOf)];
-    return withoutPauses(wait, line.flatMap(card => pauses.get(card.id) ?? [])).map(part => ({
+    let card = cardOf(wait.id);
+    let paused = [...cardLine(card, cardOf)].flatMap(item => pauses.get(item.id) ?? []);
+    return withoutHolds(wait, [...paused, ...holds]).map(part => ({
       ...part,
-      // Paused, but the journal does not say since when.
-      unknownEnd: part.unknownEnd || part.endedAt === null && Boolean(treePause(line[0], cardOf)),
+      // Paused or held, but nothing recorded says since when.
+      unknownEnd: part.unknownEnd || part.endedAt === null && (held || Boolean(treePause(card, cardOf))),
     }));
-  });
-  let chatParts = parts(recorded);
+  };
+  // The chat of a card has its holds already; a queue entry goes on over them. A hold before the wait does not fit it.
+  let queueParts = (entry) => {
+    let card = cardOf(entry.cardId);
+    let waiting = deriveWorkflowWaiting(card, {
+      capacityWait: entry.capacityWait,
+      inHumanLane: restsNow(card),
+    });
+    let held = waiting?.reason !== 'capacity';
+    return queueWaits([entry]).flatMap(wait => parts(wait, [
+      ...rests.get(wait.id) ?? [],
+      ...held && waiting?.since > wait.startedAt ? [{
+        from: waiting.since,
+        to: Infinity,
+      }] : [],
+    ], held));
+  };
+  let chatParts = recorded.flatMap(wait => parts(wait));
   // The chat may have the wait of an entry in several parts, each begun a moment later.
   let inChat = part => chatParts.some(wait => wait.kind === 'card' && wait.id === part.id && (wait.startedAt >= part.startedAt
     ? wait.startedAt < (part.endedAt ?? Infinity)
@@ -284,7 +346,7 @@ export async function listCapacityWaits({ stateGraph, operations, from, to, now 
   let { waits: finished, completeFrom } = operations.waitHistory();
   let found = [
     ...chatParts,
-    ...parts(queueWaits(entries)).filter(part => !inChat(part)),
+    ...entries.flatMap(queueParts).filter(part => !inChat(part)),
     ...leaseWaits(leases),
     ...finishedWaits(finished),
   ];
