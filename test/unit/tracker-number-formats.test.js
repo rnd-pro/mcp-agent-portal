@@ -25,7 +25,7 @@ const PERCENT = {
 };
 const DATE_TIME = {
   type: 'DATE_TIME',
-  pattern: 'yyyy-mm-dd hh:mm:ss',
+  pattern: 'yyyy-mm-dd hh:mm',
 };
 const DATE = {
   type: 'DATE',
@@ -182,5 +182,118 @@ describe('tracker number formats over the REST sheet', () => {
       numberFormat: DATE,
     }]);
     assert.equal(google.state.grid[2][3], Math.floor(serialOf(WRITTEN_AT)));
+  });
+
+  const OWNER_FORMAT = {
+    type: 'DATE_TIME',
+    pattern: 'dd.mm.yyyy',
+  };
+  const FINISHED = {
+    Finished: {
+      type: 'time',
+      epochMs: WRITTEN_AT,
+      dateOnly: false,
+    },
+  };
+
+  function isTabRead({ method, url }) {
+    return method === 'GET' && decodeURIComponent(url.pathname).endsWith(`/values/'${SHEET}'`);
+  }
+
+  // A person edits the sheet right after the guard read: before the write when another request comes first, else after it.
+  function editAfterGuardRead(edit) {
+    let guarded = false;
+    google.state.onRequest = (request) => {
+      if (!guarded) {
+        guarded = isTabRead(request);
+        return;
+      }
+      google.state.onRequest = null;
+      if (request.method === 'GET') edit();
+      else google.state.afterNextWrite = edit;
+    };
+  }
+
+  function swapRows() {
+    let { grid, cellFormats } = google.state;
+    [grid[1], grid[2]] = [grid[2], grid[1]];
+    let [first, second] = ['2:4', '3:4'].map(key => cellFormats.get(key));
+    cellFormats.set('2:4', second);
+    cellFormats.set('3:4', first);
+  }
+
+  it('keeps a format the owner sets after the guard read', async () => {
+    editAfterGuardRead(() => google.state.cellFormats.set('2:4', {
+      numberFormat: OWNER_FORMAT,
+    }));
+
+    await source.updateRow('2', FINISHED, {
+      'Task ID': 't-1',
+    });
+
+    assert.deepEqual(google.state.cellFormats.get('2:4').numberFormat, OWNER_FORMAT);
+    assert.equal(google.state.grid[1][3], serialOf(WRITTEN_AT));
+  });
+
+  it('writes to its own row when rows are swapped after the guard read', async () => {
+    editAfterGuardRead(swapRows);
+
+    await source.updateRow('2', FINISHED, {
+      'Task ID': 't-1',
+    });
+
+    assert.deepEqual(google.state.grid.slice(1).map(row => [row[0], row[3]]), [
+      ['t-2', ''],
+      ['t-1', serialOf(WRITTEN_AT)],
+    ]);
+    assert.equal(google.state.cellFormats.get('2:4'), undefined);
+    assert.deepEqual(google.state.cellFormats.get('3:4').numberFormat, DATE_TIME);
+  });
+
+  it('names the format it set in the report of a write that hit another row', async () => {
+    google.state.beforeNextWrite = swapRows;
+
+    await assert.rejects(source.updateRow('2', FINISHED, {
+      'Task ID': 't-1',
+    }, {
+      id: 'Task ID',
+    }), (error) => {
+      assert.equal(error.displaced, true);
+      for (let text of [error.report.message, error.report.summary]) {
+        assert.match(text, /Task ID t-2, row 2/);
+        assert.match(text, /also set the number format of Finished/);
+      }
+      return true;
+    });
+  });
+
+  it('names no format in the report when the write set none', async () => {
+    for (let key of ['2:4', '3:4']) google.state.cellFormats.set(key, {
+      numberFormat: OWNER_FORMAT,
+    });
+    google.state.beforeNextWrite = swapRows;
+
+    await assert.rejects(source.updateRow('2', FINISHED, {
+      'Task ID': 't-1',
+    }, {
+      id: 'Task ID',
+    }), error => error.displaced && !error.report.message.includes('number format'));
+  });
+
+  it('writes a time without a format and logs it when the formats cannot be read', async (t) => {
+    let { mock } = t.mock.method(console, 'error', () => {});
+    google.state.onRequest = ({ url }) => {
+      if (!url.searchParams.has('ranges')) return;
+      google.state.onRequest = null;
+      google.state.refuseReads = 1;
+    };
+
+    await source.updateRow('2', FINISHED, {
+      'Task ID': 't-1',
+    });
+
+    assert.equal(google.state.grid[1][3], serialOf(WRITTEN_AT));
+    assert.deepEqual(google.state.formatWrites, []);
+    assert.match(String(mock.calls[0].arguments[0]), /number formats of row 2 .*Finished/);
   });
 });

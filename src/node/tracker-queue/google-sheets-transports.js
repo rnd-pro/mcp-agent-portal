@@ -122,10 +122,11 @@ export function columnLetter(index) {
  * @property {(ranges: string[]) => Promise<Array<{ range?: string, values?: string[][] }>>} readRanges fails when one
  *   of the ranges cannot be read
  * @property {() => Promise<string[]>} readTabNames
- * @property {(sheet: string, cells: Array<{ row: number, column: number, numberFormat: object }>) => Promise<void>} [writeNumberFormats] sets
+ * @property {(sheetId: number, cells: Array<{ row: number, column: number, numberFormat: object }>) => Promise<void>} [writeNumberFormats] sets
  *   number formats only, never values; REST only
- * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string|number, numberFormat?: object }>) => Promise<void>} writeCells
- *   1-based row and column numbers; `numberFormat` sets the format of a cell and leaves its value and other formatting
+ * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string|number, numberFormat?: object }>, sheetId?: number) => Promise<void>} writeCells
+ *   1-based row and column numbers, in one request; `numberFormat` sets the format of a cell and leaves its other
+ *   formatting, and needs the `sheetId` that `readCells` answered
  * @property {(ranges: string[], options?: { computed?: boolean }) => Promise<{ sheetId: number, rowCount: number, blocks: SheetBlock[] }>} [readCells]
  *   what the cells hold, one block per range; `computed` also tells the cells a formula elsewhere fills,
  *   the formats and the validation rules
@@ -290,15 +291,8 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
     return (await api('GET', `${baseUrl}?${query}`)).sheets;
   }
 
-  async function tabId(sheet) {
-    let data = await api('GET', `${baseUrl}?fields=sheets.properties(sheetId,title)`);
-    let tab = data.sheets?.find(entry => entry.properties.title === sheet);
-    if (!tab) throw new Error(`The spreadsheet has no "${sheet}" tab.`);
-    return tab.properties.sheetId;
-  }
-
   // A cell that takes a number format is written with its value in one batchUpdate. The mask names exactly the
-  // fields the cell sets: the value, and the format only when it is missing. Other formatting stays as it was.
+  // fields the cell sets: the value, and the format only when the caller names one. Other formatting stays as it was.
   function updateCellRequest(sheetId, { row, column, value, numberFormat }) {
     return {
       updateCells: {
@@ -400,8 +394,7 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
       return data.properties?.timeZone;
     },
     // Sets number formats only; the cells' values are not part of the write.
-    async writeNumberFormats(sheet, cells) {
-      let sheetId = await tabId(sheet);
+    async writeNumberFormats(sheetId, cells) {
       await batchUpdate(cells.map(({ row, column, numberFormat }) => ({
         updateCells: {
           start: {
@@ -424,9 +417,10 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
         },
       })));
     },
-    async writeCells(sheet, cells) {
+    // The caller has checked the row just before, so nothing else is requested here.
+    async writeCells(sheet, cells, sheetId) {
       if (cells.some(cell => cell.numberFormat)) {
-        let sheetId = await tabId(sheet);
+        if (sheetId === undefined) throw new Error('A write with a number format needs the sheet id.');
         await batchUpdate(cells.map(cell => updateCellRequest(sheetId, cell)));
         return;
       }

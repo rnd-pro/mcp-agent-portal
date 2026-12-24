@@ -39,7 +39,7 @@ const DATE_FORMAT = {
 };
 const DATE_TIME_FORMAT = {
   type: 'DATE_TIME',
-  pattern: 'yyyy-mm-dd hh:mm:ss',
+  pattern: 'yyyy-mm-dd hh:mm',
 };
 
 const FORMAT_BY_KIND = {

@@ -1,6 +1,7 @@
 // The format-only repair of the Google Sheets tracker: it sets the number formats that the named tasks' cells lack.
-// It never writes a value, and never replaces a format that is already set. It lists, without changing them, the Task #
-// stored as text and the computed cells that lack their formula.
+// It never writes a value, and leaves out every cell that has a format when it reads them right before the write. Sheets
+// has no conditional write, so a format set, or a row moved, while the write is under way is still hit. It lists, without
+// changing them, the Task # stored as text and the computed cells that lack their formula.
 import { quoteSheet } from './google-sheets-transports.js';
 import { kindFormat } from './google-sheets-values.js';
 import { RowChangedError } from './task-sources.js';
@@ -28,22 +29,15 @@ const TEXT_NUMBER = /^#?\d+$/;
 /**
  * @param {import('./google-sheets-transports.js').SheetsTransport} transport
  * @param {string} sheet
- * @returns {Promise<object>} the whole tab, with formats and formulas
+ * @returns {Promise<{ sheetId: number, block: import('./google-sheets-transports.js').SheetBlock }>} the whole tab, with
+ *   formats and formulas
  */
 async function readSheet(transport, sheet) {
-  let { blocks: [block] } = await transport.readCells([quoteSheet(sheet)], { computed: true });
-  return block;
-}
-
-/**
- * @param {import('./google-sheets-transports.js').SheetsTransport} transport
- * @param {string} sheet
- * @param {string} rowKey
- * @returns {Promise<(column: number) => object|undefined>} the number format of a cell of that row
- */
-async function formatOf(transport, sheet, rowKey) {
-  let { blocks: [block] } = await transport.readCells([`${quoteSheet(sheet)}!${rowKey}:${rowKey}`], { computed: true });
-  return column => block?.rows[0]?.[column - block.column]?.format?.numberFormat;
+  let { sheetId, blocks: [block] } = await transport.readCells([quoteSheet(sheet)], { computed: true });
+  return {
+    sheetId,
+    block,
+  };
 }
 
 function holding(rows, idField, taskId) {
@@ -132,27 +126,37 @@ function planRepairs({ block, columns, rows, idField, numberField, names, kinds,
   };
 }
 
-async function confirmRows(readTable, plan, idField) {
-  let confirmed = (await readTable()).rows;
+/**
+ * The planned cells that still lack a format, read again right before the write. Their formats come from the last read,
+ * which also shows a row that moved after its position was confirmed, unless its Task ID is a formula or a number.
+ * @param {object} context
+ * @param {import('./google-sheets-transports.js').SheetsTransport} context.transport
+ * @param {string} context.sheet
+ * @param {() => Promise<{ columns: Map<string, number>, rows: Array<{ rowKey: string, fields: Record<string, string> }> }>} context.readTable
+ * @param {RepairCell[]} context.plan
+ * @param {string} context.idField
+ * @returns {Promise<{ sheetId: number, cells: RepairCell[] }>}
+ */
+async function confirmPlan({ transport, sheet, readTable, plan, idField }) {
+  let { columns, rows } = await readTable();
+  let { sheetId, block } = await readSheet(transport, sheet);
   for (let { taskId, rowKey } of plan) {
-    let held = holding(confirmed, idField, taskId);
-    if (held.length !== 1 || held[0].rowKey !== rowKey) throw new RowChangedError(rowKey, taskId);
+    let held = holding(rows, idField, taskId);
+    let id = cellOf(block, rowKey, columns.get(idField));
+    let shownOtherwise = id?.formula || id?.computed || typeof id?.value === 'number';
+    let moved = !shownOtherwise && String(id?.value ?? '').trim() !== taskId;
+    if (held.length !== 1 || held[0].rowKey !== rowKey || moved) throw new RowChangedError(rowKey, taskId);
   }
+  return {
+    sheetId,
+    cells: plan.filter(({ rowKey, column }) => !cellOf(block, rowKey, column)?.format?.numberFormat),
+  };
 }
 
-async function writeFormats(transport, sheet, plan) {
-  if (!plan.length) return;
-  await transport.writeNumberFormats(sheet, plan.map(({ rowKey, column, numberFormat }) => ({
-    row: Number(rowKey),
-    column,
-    numberFormat,
-  })));
-}
-
-async function verifyFormats(transport, sheet, plan) {
-  for (let { rowKey, column, numberFormat } of plan) {
-    let formatted = await formatOf(transport, sheet, rowKey);
-    if (formatted(column)?.pattern !== numberFormat.pattern) {
+async function verifyFormats(transport, sheet, written) {
+  let { block } = await readSheet(transport, sheet);
+  for (let { rowKey, column, numberFormat } of written) {
+    if (cellOf(block, rowKey, column)?.format?.numberFormat?.pattern !== numberFormat.pattern) {
       throw new Error(`The number format of row ${rowKey}, column ${column} is not confirmed after the write.`);
     }
   }
@@ -165,20 +169,22 @@ async function verifyFormats(transport, sheet, plan) {
  * @param {() => Promise<{ columns: Map<string, number>, rows: Array<{ rowKey: string, fields: Record<string, string> }> }>} deps.readTable
  * @param {number} deps.headerRow
  * @returns {(options: { idField: string, numberField?: string, kinds: Record<string, string>, taskIds: string[], apply?: boolean }) =>
- *   Promise<{ applied: boolean, plan: RepairCell[], notRepaired: NotRepairedCell[], refused: Array<{ taskId: string, reason: string }> }>}
+ *   Promise<{ applied: boolean, plan: RepairCell[], written: RepairCell[], notRepaired: NotRepairedCell[], refused: Array<{ taskId: string, reason: string }> }>}
  */
 export function createFormatRepair({ transport, sheet, readTable, headerRow }) {
   /**
    * Sets the missing formats of the named tasks' cells. A dry run (the default) only lists them. The apply refuses
-   * while a named task has no row or more than one; it re-reads the tab before writing, and reads the formats back.
-   * `notRepaired` lists, in both modes, what this repair never changes.
+   * while a named task has no row or more than one; it reads the rows and the formats again before writing, and
+   * reads the written formats back. `plan` lists the cells without a format at the start, `written` those that were
+   * set: a cell that got a format in between is left out. `notRepaired` lists, in both modes, what this repair never
+   * changes.
    */
   return async function repairFormats({ idField, numberField = 'Task #', kinds, taskIds, apply = false }) {
     let names = Object.keys(kinds);
     let { columns, rows } = await readTable();
     let missing = names.filter(name => !columns.has(name));
     if (missing.length) throw new Error(`The tracker sheet has no ${missing.join(', ')} column in header row ${headerRow}.`);
-    let block = await readSheet(transport, sheet);
+    let { block } = await readSheet(transport, sheet);
     let { plan, refused, notRepaired } = planRepairs({
       block,
       columns,
@@ -189,18 +195,32 @@ export function createFormatRepair({ transport, sheet, readTable, headerRow }) {
       kinds,
       taskIds,
     });
-    if (!apply || refused.length) return {
+    if (!apply || refused.length || !plan.length) return {
       applied: false,
       plan,
+      written: [],
       notRepaired,
       refused,
     };
-    await confirmRows(readTable, plan, idField);
-    await writeFormats(transport, sheet, plan);
-    await verifyFormats(transport, sheet, plan);
-    return {
-      applied: plan.length > 0,
+    let { sheetId, cells } = await confirmPlan({
+      transport,
+      sheet,
+      readTable,
       plan,
+      idField,
+    });
+    if (cells.length) {
+      await transport.writeNumberFormats(sheetId, cells.map(({ rowKey, column, numberFormat }) => ({
+        row: Number(rowKey),
+        column,
+        numberFormat,
+      })));
+      await verifyFormats(transport, sheet, cells);
+    }
+    return {
+      applied: cells.length > 0,
+      plan,
+      written: cells,
       notRepaired,
       refused: [],
     };

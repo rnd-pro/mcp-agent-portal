@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Sets the missing number formats of the named tracker tasks in a Google Sheets tracker. A dry run is the default; a
-// write needs --apply. It sets formats only: no value, text or present format is changed.
+// write needs --apply. It sets formats only, on cells that have none when it reads them right before the write.
 import path from 'node:path';
 
 import { readConfig } from '../src/node/config-store.js';
@@ -15,7 +15,8 @@ const USAGE = `Usage: node scripts/tracker-format-repair.js --spreadsheet <id> -
 
 Sets the number format of the named tasks' cells that have none. Without --apply it only lists the cells. The run
 refuses when a named Task ID has no row or more than one. The notRepaired list names a Task # stored as text and a
-computed cell without its formula; these items are listed and not changed. It uses the Google sign-in of the portal (see
+computed cell without its formula; these items are listed and not changed. After --apply, written lists the cells that
+were set. It uses the Google sign-in of the portal (see
 scripts/google-workspace-auth.js) and only the REST access of the tracker.`;
 
 function optionOf(args, name, fallback = '') {

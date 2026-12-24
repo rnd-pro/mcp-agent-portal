@@ -262,4 +262,76 @@ describe('format-only repair of the tracker', () => {
     });
     assert.deepEqual(result.notRepaired.filter(({ reason }) => reason === 'number_stored_as_text'), []);
   });
+
+  // The apply reads the tab's rows, its formats, and both again before the write. `edit` comes before the numbered read.
+  function editBeforeRead(google, number, edit) {
+    let reads = 0;
+    google.state.onRequest = ({ method }) => {
+      if (method !== 'GET') return;
+      reads += 1;
+      if (reads === number) edit();
+    };
+  }
+
+  function applyTo(source, taskIds) {
+    return source.repairFormats({
+      idField: 'Task ID',
+      kinds: KINDS,
+      taskIds,
+      apply: true,
+    });
+  }
+
+  for (let [read, when] of [
+    [3, 'after the plan'],
+    [4, 'after its rows were confirmed'],
+  ]) it(`writes nothing when a row moved ${when}`, async () => {
+    let { google, source } = setup(grid());
+    editBeforeRead(google, read, () => {
+      google.state.grid.splice(1, 0, google.state.grid.pop());
+    });
+    await assert.rejects(applyTo(source, ['T-1']), {
+      code: 'row_changed',
+    });
+    assert.deepEqual(google.state.formatWrites, []);
+  });
+
+  it('keeps a format that was set after the plan and reports only the cells it wrote', async () => {
+    let { google, source } = setup(grid());
+    let ownerFormat = {
+      numberFormat: {
+        type: 'DATE',
+        pattern: 'dd.mm.yyyy',
+      },
+    };
+    editBeforeRead(google, 3, () => google.state.cellFormats.set('2:8', ownerFormat));
+    let result = await applyTo(source, ['T-1']);
+    assert.deepEqual(google.state.cellFormats.get('2:8'), ownerFormat);
+    assert.deepEqual(google.state.formatWrites.map(({ row, column }) => [row, column]), [[2, 9]]);
+    assert.equal(result.applied, true);
+    assert.deepEqual(result.plan.map(({ field }) => field), ['Started', 'Finished']);
+    assert.deepEqual(result.written.map(({ field }) => field), ['Finished']);
+  });
+
+  it('reports that nothing was written when every planned cell got a format meanwhile', async () => {
+    let { google, source } = setup(grid());
+    editBeforeRead(google, 3, () => {
+      for (let key of ['2:8', '2:9']) google.state.cellFormats.set(key, {
+        numberFormat: {
+          type: 'DATE',
+          pattern: 'dd.mm.yyyy',
+        },
+      });
+    });
+    let result = await applyTo(source, ['T-1']);
+    assert.equal(result.applied, false);
+    assert.deepEqual(result.written, []);
+    assert.deepEqual(google.state.formatWrites, []);
+  });
+
+  it('fails when a format did not land', async () => {
+    let { google, source } = setup(grid());
+    google.state.afterNextWrite = () => google.state.cellFormats.delete('2:8');
+    await assert.rejects(applyTo(source, ['T-1']), /number format of row 2, column 8 is not confirmed/);
+  });
 });

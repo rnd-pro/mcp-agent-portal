@@ -22,7 +22,7 @@ const REFUSED_CODES = new Set([
  * @typedef {object} GoogleSheetsSourceConfig
  * @property {string} spreadsheetId
  * @property {string} sheet tab name
- * @property {string} [historySheet] tab the owner moves finished rows to, with the same header ('' for none). Without
+ * @property {string} [historySheet] tab the owner moves finished rows to, with the same header ('' or null for none). Without
  *   this setting a tab named `History` counts once it was read with a task ID column.
  * @property {string} [archiveBy] the installation whose queue moves finished rows to the history tab (default: none);
  *   needs `access` `rest`
@@ -89,7 +89,8 @@ function rowFields(columns, cells, firstColumn) {
  * @returns {import('./task-sources.js').TrackerTaskSource & { pollDelayMs?: (baseMs: number) => number }}
  */
 export function createGoogleSheetsTaskSource(config, deps = {}) {
-  let { spreadsheetId, sheet, headerRow = 1, historySheet = DEFAULT_HISTORY_SHEET } = config ?? {};
+  let { spreadsheetId, sheet, headerRow = 1, historySheet: historyTab = DEFAULT_HISTORY_SHEET } = config ?? {};
+  let historySheet = historyTab ?? '';
   if (!SPREADSHEET_ID_PATTERN.test(String(spreadsheetId ?? ''))) {
     throw new Error('The google-sheets tracker task source needs a spreadsheetId.');
   }
@@ -173,22 +174,39 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     throw new RowChangedError(check.rowKey, check.identity.id);
   }
 
-  // Reads the row's formats before the table and the guard are read, so the extra call adds no gap before the guard.
-  // Only a transport that reads formats can tell; the other transports write no format at all.
-  async function rowHasFormat(range, row) {
-    if (!transport.readCells) return () => true;
-    let { blocks } = await transport.readCells([`${range}!${row}:${row}`], { computed: true });
-    let block = blocks[0];
-    return column => Boolean(block?.rows[0]?.[column - block.column]?.format?.numberFormat);
+  /**
+   * Which cells of the row lack a number format, and the id of their tab for the write. A transport that reads no
+   * formats writes none, and neither does a write whose formats could not be read: the value matters more.
+   * @param {string} range the written tab
+   * @param {number} row
+   * @param {string[]} timedFields
+   * @returns {Promise<{ sheetId?: number, lacksFormat: (column: number) => boolean }>}
+   */
+  async function rowFormats(range, row, timedFields) {
+    let unknown = {
+      lacksFormat: () => false,
+    };
+    if (!timedFields.length || !transport.readCells) return unknown;
+    try {
+      let { sheetId, blocks: [block] } = await transport.readCells([`${range}!${row}:${row}`], { computed: true });
+      return {
+        sheetId,
+        lacksFormat: column => !block?.rows[0]?.[column - block.column]?.format?.numberFormat,
+      };
+    } catch (error) {
+      console.error(`[tracker-queue] the number formats of row ${row} cannot be read, so ${timedFields.join(', ')} is written without one: ${error.message}`);
+      return unknown;
+    }
   }
 
   async function writeRow(name, rowKey, patch, guard = {}, identity = undefined) {
     let range = quoteSheet(name);
     let row = rowNumber(rowKey);
-    // Read before the row, so nothing comes between the guard check and the write.
+    // Everything the write needs is read before the guard, so no request comes between the guard check and the write.
+    // Sheets has no conditional write: a row moved while the write is under way, and a format set since the formats
+    // were read, are still hit. `confirmWrite` finds the moved row; an overwritten format stays unnoticed.
     let zone = await timeZoneFor(patch);
-    let timedFields = Object.keys(patch).filter(field => isTimed(patch[field]));
-    let hasFormat = timedFields.length ? await rowHasFormat(range, row) : () => true;
+    let { sheetId, lacksFormat } = await rowFormats(range, row, Object.keys(patch).filter(field => isTimed(patch[field])));
     let { columns, rows } = await readTable(range);
     assertRowGuard(rowKey, rows.find(item => item.rowKey === String(row))?.fields ?? {}, guard);
     let cells = Object.entries(patch).map(([name, value]) => {
@@ -198,7 +216,7 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
         row,
         column,
         value: sheetCellValue(value, zone),
-        ...(isTimed(value) && !hasFormat(column) ? { numberFormat: sheetNumberFormat(value) } : {}),
+        ...(isTimed(value) && lacksFormat(column) ? { numberFormat: sheetNumberFormat(value) } : {}),
       };
     });
     if (!cells.length) return;
@@ -208,9 +226,10 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
       patch,
       guard,
       rows,
+      formatted: Object.keys(patch).filter((field, index) => cells[index].numberFormat),
     });
     try {
-      await transport.writeCells(name, cells);
+      await transport.writeCells(name, cells, sheetId);
     } catch (error) {
       if (!check || isRefused(error)) throw error;
       throw new WriteUnconfirmedError({
