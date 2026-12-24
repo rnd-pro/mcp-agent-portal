@@ -7,17 +7,13 @@ import http from 'node:http';
 import path from 'node:path';
 
 /**
- * The stub `claude` (no model is called). It replays a stream-json run. In the execute stage it works in
- * steps; before each step it makes a tool call through the PreToolUse hook the Agent Pool installed, as Claude
- * Code does, so a suspension stops it at that checkpoint and a resume (`--resume <session>`) goes on from the
- * step it stopped before. Each step that ran is one line in the effects log: a step that appears twice is a
- * duplicate effect. At `buildStep` the agent stages a Portal release (a copy of the running one with its own
- * commit id). The orchestrator requests the next stage with its own task credential over the Portal MCP endpoint,
- * as a real turn does, and the auditor returns the proof marker.
- * @param {{port: number, stateFile: string, effectsFile: string, logFile: string, steps: number, stepMs: number, buildStep: number, build: {from: string, to: string, manifest: object}}} config
+ * What every stub `claude` shares: the stream-json frame of a run, the PreToolUse hook the Agent Pool installed, the
+ * step it stopped before, and the Portal hub with the task credential of the run.
+ * @param {{logFile: string, stateFile: string, callTimeoutMs?: number}} config the other fields are for `work`
+ * @param {string} work the code of the run
  * @returns {string}
  */
-export function stubClaudeSource(config) {
+export function stubAgentSource(config, work) {
   return `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
@@ -62,17 +58,8 @@ function saveStep(step) {
   state[sessionId] = step;
   fs.writeFileSync(CONFIG.stateFile, JSON.stringify(state));
 }
-// The release appears complete or not at all: it is built beside its place and renamed into it.
-function buildRelease() {
-  let partial = CONFIG.build.to + '.partial';
-  cp.execFileSync('cp', ['-Rc', CONFIG.build.from, partial]);
-  for (let gitFile of cp.execFileSync('find', [partial, '-name', '.git', '-maxdepth', '3']).toString().split('\\n').filter(Boolean)) fs.rmSync(gitFile, { recursive: true, force: true });
-  fs.writeFileSync(path.join(partial, 'release.json'), JSON.stringify(CONFIG.build.manifest));
-  fs.renameSync(partial, CONFIG.build.to);
-  log({ event: 'built', releaseDir: CONFIG.build.to });
-}
 // The hub Agent Pool configured for this run: its address and the task credential the server identifies the run by.
-async function boardCall(args) {
+async function hubCall(name, args) {
   let hub = JSON.parse(fs.readFileSync(arg('--mcp-config'), 'utf8')).mcpServers['agent-portal'];
   let session = {};
   let send = async (id, method, params) => {
@@ -80,7 +67,7 @@ async function boardCall(args) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...hub.headers, ...session },
       body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(CONFIG.callTimeoutMs || 10000),
     });
     session = { 'Mcp-Session-Id': response.headers.get('mcp-session-id') };
     let answer = await response.json();
@@ -88,7 +75,31 @@ async function boardCall(args) {
     return answer.result;
   };
   await send(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'rehearsal-agent', version: '1' } });
-  return send(2, 'tools/call', { name: 'workflow_board', arguments: args });
+  return send(2, 'tools/call', { name, arguments: args });
+}
+${work}`;
+}
+
+/**
+ * The stub `claude` (no model is called). It replays a stream-json run. In the execute stage it works in
+ * steps; before each step it makes a tool call through the PreToolUse hook the Agent Pool installed, as Claude
+ * Code does, so a suspension stops it at that checkpoint and a resume (`--resume <session>`) goes on from the
+ * step it stopped before. Each step that ran is one line in the effects log: a step that appears twice is a
+ * duplicate effect. At `buildStep` the agent stages a Portal release (a copy of the running one with its own
+ * commit id). The orchestrator requests the next stage with its own task credential over the Portal MCP endpoint,
+ * as a real turn does, and the auditor returns the proof marker.
+ * @param {{port: number, stateFile: string, effectsFile: string, logFile: string, steps: number, stepMs: number, buildStep: number, build: {from: string, to: string, manifest: object}}} config
+ * @returns {string}
+ */
+export function stubClaudeSource(config) {
+  return stubAgentSource(config, `// The release appears complete or not at all: it is built beside its place and renamed into it.
+function buildRelease() {
+  let partial = CONFIG.build.to + '.partial';
+  cp.execFileSync('cp', ['-Rc', CONFIG.build.from, partial]);
+  for (let gitFile of cp.execFileSync('find', [partial, '-name', '.git', '-maxdepth', '3']).toString().split('\\n').filter(Boolean)) fs.rmSync(gitFile, { recursive: true, force: true });
+  fs.writeFileSync(path.join(partial, 'release.json'), JSON.stringify(CONFIG.build.manifest));
+  fs.renameSync(partial, CONFIG.build.to);
+  log({ event: 'built', releaseDir: CONFIG.build.to });
 }
 async function decideStage() {
   let url = 'http://127.0.0.1:' + CONFIG.port;
@@ -106,7 +117,7 @@ async function decideStage() {
   if (card.metadata?.commitDecisionPending || card.metadata?.commitDecision) return finish(PASS);
   let executed = runs.some(run => run.cardId === cardId && run.routing?.stage === 'execute' && run.status === 'completed');
   let next = executed ? 'audit' : 'execute';
-  let answer = await boardCall({ action: 'request_stage', cardId, runId: own.id, stage: next, plan: 'Plan: do the synthetic work and verify its result.' });
+  let answer = await hubCall('workflow_board', { action: 'request_stage', cardId, runId: own.id, stage: next, plan: 'Plan: do the synthetic work and verify its result.' });
   log({ event: 'stage_requested', cardId, requested: next, answer: answer.content?.[0]?.text?.slice(0, 300) });
   finish('Requested the ' + next + ' stage.\\nWORKFLOW_RESULT: completed');
 }
@@ -135,7 +146,7 @@ if (stage === 'orchestrate') {
   };
   setTimeout(next, CONFIG.stepMs);
 }
-`;
+`);
 }
 
 /**
