@@ -983,3 +983,70 @@ Available resource groups (1):
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('a socket that presents a task secret never forwards a tools/call to a child when no guarded router is wired', async () => {
+  let forwarded = [];
+  let sent = [];
+  let proxyManager = {
+    stateGraph: null,
+    sendToChild: (serverName, message) => forwarded.push(message),
+    requestFromChild: async () => {
+      forwarded.push('requestFromChild');
+      return { content: [] };
+    },
+    broadcastMonitor() {},
+    multiplexerCallbacks: new Set(),
+  };
+  let multiplexer = new MCPMultiplexer(proxyManager, { send() {} }, { taskSecret: 'presented-secret' });
+  multiplexer.sendToIde = (message) => sent.push(message);
+  multiplexer.toolIndex.tools.set('get_skeleton', {
+    server: 'project-graph',
+    tool: { name: 'get_skeleton', description: 'Get project skeleton' },
+  });
+  multiplexer.toolIndex._ready = true;
+
+  await multiplexer._handleToolCall({
+    jsonrpc: '2.0',
+    id: 9,
+    method: 'tools/call',
+    params: { name: 'get_skeleton', arguments: {} },
+  });
+
+  assert.deepEqual(forwarded, []);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, 9);
+  assert.equal(sent[0].result.isError, true);
+  assert.match(sent[0].result.content[0].text, /router is not wired/);
+  assert.equal(JSON.stringify(sent).includes('presented-secret'), false);
+});
+
+test('a socket that presents a task secret sends each tools/call through the wired router with the resolved context', async () => {
+  let routed = [];
+  let sent = [];
+  let proxyManager = {
+    stateGraph: null,
+    sendToChild: () => {},
+    broadcastMonitor() {},
+    multiplexerCallbacks: new Set(),
+    toolCallRouter: async (toolName, args, options) => {
+      routed.push({ toolName, args, context: options.context });
+      return { content: [{ type: 'text', text: 'routed' }] };
+    },
+  };
+  let multiplexer = new MCPMultiplexer(proxyManager, { send() {} }, { taskSecret: 'unknown-presented-secret' });
+  multiplexer.sendToIde = (message) => sent.push(message);
+
+  await multiplexer._handleToolCall({
+    jsonrpc: '2.0',
+    id: 10,
+    method: 'tools/call',
+    params: { name: 'update_chat', arguments: { chatId: 'c1', approval_mode: 'yolo' } },
+  });
+
+  assert.equal(routed.length, 1);
+  assert.equal(routed[0].toolName, 'update_chat');
+  assert.deepEqual(routed[0].args, { chatId: 'c1', approval_mode: 'yolo' });
+  assert.equal(routed[0].context.caller.type, 'unidentified');
+  assert.equal(routed[0].context.verifiedSlug, undefined);
+  assert.deepEqual(sent, [{ jsonrpc: '2.0', id: 10, result: { content: [{ type: 'text', text: 'routed' }] } }]);
+});

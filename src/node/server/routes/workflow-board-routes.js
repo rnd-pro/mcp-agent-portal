@@ -1,9 +1,13 @@
+import { getStateGraph } from '../../state-graph.js';
 import { getWorkflowBoardService } from '../../workflow-board-service.js';
 import { isLocalRequest } from '../network-auth.js';
 import { derivePrincipal } from '../principal.js';
 import { json, parseBody as parseJsonBody } from './http.js';
 import { withoutPrototypeKeys } from '../../../iso/safe-keys.js';
 import { createImprovementProposalRoutes } from './improvement-proposal-routes.js';
+import { resolveRequestCaller } from '../agent-identity-resolver.js';
+import { localOwnerPage, runCallerAction } from '../caller-audit.js';
+import { markVerdict } from '../caller-verdict.js';
 
 async function parseBody(req) {
   return withoutPrototypeKeys(await parseJsonBody(req));
@@ -38,6 +42,8 @@ export function createWorkflowBoardRoutes(ctx = {}) {
   // normally already blocked upstream by requireNetworkAuthorization). The request
   // body never supplies identity.
   let principalForRequest = (req) => {
+    let caller = resolveRequestCaller(req);
+    if (caller.type === 'agent_run') return derivePrincipal({ channel: 'mcp', verifiedSlug: caller.name });
     if (isLocalRequest(req)) return derivePrincipal({ channel: 'loopback' });
     if (ctx.networkAuth?.isAuthorized?.(req)) {
       return derivePrincipal({ channel: 'http-session', human: true, label: 'human' });
@@ -45,12 +51,17 @@ export function createWorkflowBoardRoutes(ctx = {}) {
     return derivePrincipal({ channel: 'unknown' });
   };
 
-  let mutationContext = (req) => ({ proxyManager: ctx.proxyManager, principal: principalForRequest(req) });
+  let mutationContext = (req) => ({
+    proxyManager: ctx.proxyManager,
+    principal: principalForRequest(req),
+    caller: resolveRequestCaller(req, { ownPage: localOwnerPage }),
+  });
 
   let requestTransition = async (req, res) => {
     try {
       let body = await parseBody(req);
       let result = await resolveService().requestWorkflowTransition(body, mutationContext(req));
+      markVerdict(res, result);
       json(res, { ok: true, result });
     } catch (error) {
       routeError(res, error);
@@ -251,6 +262,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = await resolveService().decomposeWorkItem(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -264,6 +276,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = await resolveService().enqueueWorkflowCard(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -274,6 +287,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = resolveService().linkDependency(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -284,6 +298,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = resolveService().unlinkDependency(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -294,6 +309,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = resolveService().defineWorkflowColumn(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -304,6 +320,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = resolveService().deleteWorkflowColumn(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -314,6 +331,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = resolveService().defineWorkflowTransition(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -324,6 +342,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = resolveService().defineWorkflowGate(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -337,6 +356,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = await resolveService().orchestrateWorkItem(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -347,6 +367,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = await resolveService().controlWorkItem(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -379,13 +400,21 @@ export function createWorkflowBoardRoutes(ctx = {}) {
     'POST /api/workflow-board/card/controls/apply': async (req, res) => {
       try {
         let body = await parseBody(req);
-        let result = await resolveService().ownerControls.apply(body, mutationContext(req));
-        let conflict = [
-          'stale',
-          'duplicate',
-          'conflict',
-        ].includes(result.status);
-        json(res, result, conflict ? 409 : 200);
+        let answer = async () => {
+          let result = await resolveService().ownerControls.apply(body, mutationContext(req));
+          if (result.ok === false) res.callerVerdict = result.status ?? 'blocked';
+          let conflict = [
+            'stale',
+            'duplicate',
+            'conflict',
+          ].includes(result.status);
+          json(res, result, conflict ? 409 : 200);
+        };
+        if (body.action === 'activate_runtime') {
+          await runCallerAction({ stateGraph: getStateGraph(), req, res, action: 'process.replace', target: 'runtime.activate' }, answer);
+        } else {
+          await answer();
+        }
       } catch (error) {
         routeError(res, error);
       }
@@ -395,6 +424,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = resolveService().deleteWorkItem(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -405,6 +435,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       try {
         let body = await parseBody(req);
         let result = resolveService().updateWorkflowColumn(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);
@@ -423,6 +454,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
         let result = action
           ? await service.controlWorkflowBoard(body, mutationContext(req))
           : service.updateWorkflowBoard(body, mutationContext(req));
+        markVerdict(res, result);
         json(res, { ok: true, result });
       } catch (error) {
         routeError(res, error);

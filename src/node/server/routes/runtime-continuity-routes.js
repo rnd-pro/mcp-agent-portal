@@ -52,7 +52,7 @@ export function createRuntimeContinuityRoutes() {
       }
     },
 
-    'POST /api/runtime/continuity/release': async (_req, res) => {
+    'POST /api/runtime/continuity/release': async (req, res) => {
       let service = runtimeContinuity();
       await service?.drain.release();
       json(res, { ok: true });

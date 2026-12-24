@@ -42,7 +42,8 @@ export function journalEventId(prefix, identity) {
  * @param {object} stateGraph
  * @param {object} input
  * @param {string} input.id deterministic id (journalEventId)
- * @param {string} input.eventType intake, decision, dependency or delivery
+ * @param {string} input.eventType intake, decision, dependency, delivery or caller action
+ * @param {string} [input.status] workflow transition status; accepted by default
  * @param {string|null} input.boardId
  * @param {string|null} input.cardId
  * @param {string} input.reason
@@ -68,7 +69,7 @@ export function appendJournalEvent(stateGraph, input, source = 'orchestration', 
     actor: input.actor ?? 'main',
     mode: 'auto',
     reason: input.reason,
-    status: 'accepted',
+    status: input.status ?? 'accepted',
     sideEffects: input.records,
     createdAt: input.at,
   }, {

@@ -14,10 +14,26 @@ import { readProjectTree } from '../../project-graph/conditional-tree.js';
 import { readScanSettings } from '../../workspace-lifecycle/settings.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
+import { guardToolCall, localOwnerPage, recordCallerAction } from '../caller-audit.js';
+import { childToolAction } from '../caller-actions.js';
+import { resolveRequestCaller } from '../agent-identity-resolver.js';
+import { screenDelegationArguments } from '../../orchestration/caller-stamp.js';
 import { appendDirectRunEvents, directMessages } from '../../chat-events/direct-run.js';
 import { publicHistory } from '../../chat-events/public-history.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const KNOWN_DELEGATION_TOOLS = new Set([
+  'delegate_task',
+  'consult_peer',
+  'request_consultation',
+  'schedule_task',
+  'wake_task',
+  'cancel_task',
+  'suspend_task',
+  'run_pipeline',
+  'workflow_board',
+]);
 
 /**
  * @param {object} ctx
@@ -36,12 +52,16 @@ export function createOperationRoutes(ctx) {
   });
 
   return {
-    'POST /api/stop': (_req, res) => {
+    'POST /api/stop': (req, res) => {
       json(res, { ok: true });
       setTimeout(() => process.exit(0), 200);
     },
 
-    'POST /api/restart': (_req, res) => {
+    'POST /api/runtime/start-refused': (req, res) => {
+      json(res, { error: 'A Portal backend may not be started or replaced from an agent run; the running backend is unchanged.' }, 409);
+    },
+
+    'POST /api/restart': (req, res) => {
       json(res, { ok: true, message: 'Restarting...' });
       setTimeout(async () => {
         let { removePortFile } = await import('../backend-lifecycle.js');
@@ -88,6 +108,17 @@ export function createOperationRoutes(ctx) {
           res.end('Missing serverName or method');
           return;
         }
+        let guarded = method === 'tools/call' ? childToolAction(serverName, params?.name) : null;
+        if (guarded) {
+          let verdict = await guardToolCall({
+            stateGraph: getStateGraph(),
+            caller: resolveRequestCaller(req, { ownPage: localOwnerPage }),
+            action: guarded.action,
+            target: guarded.target,
+          }, () => proxyManager.requestFromChild(serverName, method, params));
+          if (verdict.refusal) return json(res, { error: verdict.refusal, refused: true }, 403);
+          return json(res, verdict.result);
+        }
         let projectTool = serverName === 'project-graph' && method === 'tools/call';
         if (projectTool && params?.name === 'get_skeleton' && typeof treeRevision === 'string' && portalCycleEnabled()) {
           let result = await readProjectTree(context, () => ctx.networkAuth?.identityFor(req) ?? null,
@@ -101,6 +132,20 @@ export function createOperationRoutes(ctx) {
         let callParams = projectTool
           ? resolveProjectScopedToolParams(params || {}, projectDirFor, readScanSettings(context.stateGraph))
           : params || {};
+        if (method === 'tools/call' && callParams?.arguments) {
+          let caller = resolveRequestCaller(req, { ownPage: localOwnerPage });
+          let screened = screenDelegationArguments(caller, callParams.arguments);
+          if (screened.claim) {
+            recordCallerAction(getStateGraph(), {
+              caller,
+              action: 'model.authorization',
+              target: KNOWN_DELEGATION_TOOLS.has(callParams.name) ? callParams.name : 'unknown-tool',
+              result: 'refused',
+              reason: 'model authorization claim not from owner page',
+            });
+          }
+          callParams = { ...callParams, arguments: screened.args };
+        }
         let result = await proxyManager.requestFromChild(serverName, method, callParams);
         json(res, result);
       } catch (err) {

@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { getStateGraph } from '../../src/node/state-graph.js';
 import { Readable } from 'node:stream';
 
 import { callerRoute } from '../../src/node/google-workspace/agent-scope.js';
@@ -398,6 +399,27 @@ describe('capability grants through intake and the hub', () => {
     assert.equal((await decide(writer.route)).code, 'self_approval');
     assert.equal((await decide(illustrator.route)).code, 'no_decide_authority');
     assert.equal((await decide(director.route, atStep.request.id)).code, 'outside_limits', 'the step allows only the illustrator');
+    let decideRows = [...Object.values(getStateGraph().get('workflowTransitions') || {})]
+      .map(event => event?.records?.[0] ?? event?.sideEffects?.[0])
+      .filter(row => row?.action === 'capability.decide');
+    assert.deepEqual(decideRows.map(row => [row.result, row.reason]), [
+      ['refused', 'self_approval'],
+      ['refused', 'no_decide_authority'],
+      ['refused', 'outside_limits'],
+    ]);
+    assert.ok(decideRows.every(row => row.target.startsWith('request:') && !('note' in row)));
+
+    let marker = 'LEAK-MARKER-4471';
+    let hostile = await call('capability_decide', {
+      request_id: `${marker} ${'x'.repeat(300)}`,
+      decision: `${marker} approve`,
+    }, writer.route);
+    assert.equal(hostile.ok, false);
+    let hostileRows = [...Object.values(getStateGraph().get('workflowTransitions') || {})]
+      .map(event => event?.records?.[0] ?? event?.sideEffects?.[0])
+      .filter(row => row?.action === 'capability.decide' && String(row.target).includes('invalid'));
+    assert.ok(hostileRows.length >= 1);
+    assert.equal(JSON.stringify(getStateGraph().get('workflowTransitions') || {}).includes(marker), false);
 
     let routes = createCapabilityRoutes({
       ledgerDir: () => operations.dir,

@@ -23,6 +23,10 @@
  */
 
 import { getTaskSecretStore } from '../../../packages/agent-pool-mcp/src/runner/task-secret-store.js';
+import { classifyCaller } from './principal.js';
+import { localToolCaller, TOOL_TOKEN_HEADER } from './local-tool-token.js';
+
+export const TASK_SECRET_HEADER = 'x-agent-portal-task-secret';
 
 // Short positive cache to avoid a file read per tool call. The TTL is far below
 // the secret's own lifetime (24h in task-secret-store.js), so a cached binding
@@ -39,6 +43,8 @@ const cache = new Map();
  * @param {object} [opts]
  * @param {object} [opts.store] - TaskSecretStore override (tests).
  * @param {() => number} [opts.now] - Clock override (tests).
+ * @param {boolean} [opts.fresh] - Read the store now: no cached positive binding, so a revoked or expired secret is
+ *   refused on the very next call (used per tools/call on a WebSocket).
  * @returns {{slug: string, taskId: string|null, scope: object|null}|null} null when unresolvable; `scope` is the
  *   task's resolved access scope when the task was started with one.
  */
@@ -47,7 +53,8 @@ export function resolveVerifiedBinding(taskSecret, opts = {}) {
 
   let now = opts.now || (() => Date.now());
 
-  if (!opts.store) {
+  let cached = !opts.store && !opts.fresh;
+  if (cached) {
     let hit = cache.get(taskSecret);
     if (hit && hit.expiresAt > now()) return hit.binding;
     if (hit) cache.delete(taskSecret);
@@ -67,7 +74,7 @@ export function resolveVerifiedBinding(taskSecret, opts = {}) {
     return null;
   }
 
-  if (!opts.store && binding) {
+  if (cached && binding) {
     cache.set(taskSecret, {
       binding,
       expiresAt: now() + CACHE_TTL_MS,
@@ -90,4 +97,101 @@ export function resolveVerifiedSlug(taskSecret, opts = {}) {
 /** Clear the positive-resolution cache (tests only). */
 export function _resetVerifiedSlugCache() {
   cache.clear();
+}
+
+let verifiedRunLookup = () => null;
+
+/**
+ * Wire the live-run lookup of the workflow board: verified task id to {runId, cardId, main}, or null.
+ * @param {(taskId: string) => {runId: string, cardId: string, main: boolean}|null} lookup
+ */
+export function setVerifiedRunLookup(lookup) {
+  verifiedRunLookup = lookup;
+}
+
+/**
+ * Limits of the live run of a verified task: the card's own approval mode and resource group, the same limits the
+ * board applies to the children of that card. Null when the task has no live run on a card.
+ * @param {string|null|undefined} taskId
+ * @returns {{approvalMode: string|null, resourceGroup: string|null}|null}
+ */
+export function verifiedRunLimitsOf(taskId) {
+  return verifiedRunOf(taskId)?.limits ?? null;
+}
+
+function verifiedRunOf(taskId) {
+  if (!taskId) return null;
+  try {
+    return verifiedRunLookup(taskId) ?? null;
+  } catch {
+    // A failed run lookup counts as no live run: the caller keeps agent rights without MAIN.
+    return null;
+  }
+}
+
+/**
+ * Caller of a per-task secret. An unresolvable secret is unidentified; a resolved one is an agent run whose MAIN
+ * status comes from its live run on a global MAIN card, never from the role name.
+ *
+ * @param {string|undefined|null} secret plaintext secret, absent when undefined or null
+ * @param {object} [deps]
+ * @param {boolean} [deps.ownPage] owner page provenance, used only when no secret is presented
+ * @param {object} [deps.store] TaskSecretStore override (tests)
+ * @param {() => number} [deps.now] clock override (tests)
+ * @returns {ReturnType<typeof classifyCaller>}
+ */
+export function callerFromTaskSecret(secret, deps = {}) {
+  let secretPresented = secret !== undefined && secret !== null;
+  let binding = secretPresented
+    ? resolveVerifiedBinding(String(secret), { store: deps.store, now: deps.now, fresh: deps.fresh })
+    : null;
+  let run = binding ? verifiedRunOf(binding.taskId) : null;
+  return classifyCaller({
+    secretPresented,
+    binding: binding ? { ...binding, runId: run?.runId ?? null } : null,
+    localTool: deps.localTool ?? null,
+    toolPresented: Boolean(deps.toolPresented),
+    ownPage: Boolean(deps.ownPage),
+    isMainTask: () => run?.main === true,
+  });
+}
+
+/**
+ * Caller of an HTTP request. Reads only the task-secret header and the page-provenance check the caller supplies;
+ * body, client info and user agent are never consulted.
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @param {object} [deps] see callerFromTaskSecret; `ownPage` is a predicate on the request here
+ * @returns {ReturnType<typeof classifyCaller>}
+ */
+export function resolveRequestCaller(req, deps = {}) {
+  let header = req?.headers?.[TASK_SECRET_HEADER];
+  let toolHeader = req?.headers?.[TOOL_TOKEN_HEADER];
+  let localTool = header === undefined && toolHeader !== undefined
+    ? localToolCaller(toolHeader, deps.toolTokenDir)
+    : null;
+  return callerFromTaskSecret(header, {
+    ...deps,
+    localTool,
+    toolPresented: toolHeader !== undefined && localTool === null,
+    ownPage: Boolean(deps.ownPage?.(req)),
+  });
+}
+
+/**
+ * Tool-call context of a presented per-task secret, shared by every MCP transport: the verified slug, task id and
+ * scope, and the caller. The WebSocket path passes fresh: true so that a revoked or expired secret, or a run that
+ * has ended, is seen on the next call.
+ * @param {string|undefined|null} taskSecret plaintext secret, absent when no header was presented
+ * @param {object} [deps] see callerFromTaskSecret; fresh bypasses the positive cache
+ * @returns {{verifiedSlug?: string, verifiedTaskId?: string, verifiedScope?: object, caller: ReturnType<typeof classifyCaller>}}
+ */
+export function verifiedToolContext(taskSecret, deps = {}) {
+  let binding = resolveVerifiedBinding(taskSecret, { fresh: deps.fresh });
+  return {
+    verifiedSlug: binding?.slug || undefined,
+    verifiedTaskId: binding?.taskId || undefined,
+    verifiedScope: binding?.scope || undefined,
+    caller: callerFromTaskSecret(taskSecret, deps),
+  };
 }

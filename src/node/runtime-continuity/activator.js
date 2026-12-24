@@ -12,6 +12,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { agentStartRefusal } from '../server/agent-start-guard.js';
 import { readReleaseManifest, readBuildIdentity } from './build-identity.js';
 import { continuityDir, readGeneration } from './generation.js';
 import { advanceActivation, createActivation, listActivations, readActivation } from './activation-record.js';
@@ -222,6 +223,8 @@ export async function runOfflineRollback({ stateDir, releaseDir, port, projectRo
 }
 
 async function main() {
+  let refusal = agentStartRefusal();
+  if (refusal) throw new Error(refusal);
   let { values } = parseArgs({
     options: {
       'state-dir': { type: 'string' },

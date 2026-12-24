@@ -126,6 +126,14 @@ async function main() {
       process.exit(1);
     }
   } else {
+    let { agentStartRefusal, reportRefusedStart } = await import('./src/node/server/agent-start-guard.js');
+    let refusal = agentStartRefusal();
+    if (refusal) {
+      console.error(refusal);
+      await reportRefusedStart();
+      process.exit(1);
+    }
+
     // Guard: never use '/' as project root — filesystem is read-only on macOS
     // and child processes (agent-pool) will fail writing temp files there.
     if (projectRoot === '/') {
@@ -165,6 +173,12 @@ async function main() {
 
     let { server, proxyManager, networkAccess, startBackgroundServices } =
       startWebServer(projectRoot, { desktopTrial });
+    try {
+      let { localToolToken } = await import('./src/node/server/local-tool-token.js');
+      localToolToken();
+    } catch (err) {
+      console.error('[portal] Local tool token unavailable, the CLI will act unidentified:', err.message);
+    }
     if (continuity) {
       let { getStateGraph } = await import('./src/node/state-graph.js');
       continuity.attachRuntimeContinuity({

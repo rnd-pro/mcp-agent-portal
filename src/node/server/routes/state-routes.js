@@ -1,6 +1,8 @@
 import { getStateGraph } from '../../state-graph.js';
 import { browserOps, browserPath, browserSnapshot, browserWritable } from '../../proxy/browser-state.js';
 import { json, parseBody } from './http.js';
+import { runCallerAction } from '../caller-audit.js';
+import { touchesLimitState } from '../state-write-guard.js';
 
 export function createStateRoutes() {
   return {
@@ -75,8 +77,9 @@ export function createStateRoutes() {
         }
         let sg = getStateGraph();
         if (!browserWritable(ops)) return json(res, { error: 'Invalid state path' }, 403);
-        let v = sg.commit(ops, body.source || 'http');
-        json(res, { ok: true, v });
+        let commit = () => json(res, { ok: true, v: sg.commit(ops, body.source || 'http') });
+        if (!touchesLimitState(ops)) return commit();
+        await runCallerAction({ stateGraph: sg, req, res, action: 'settings.limits', target: 'state.commit' }, commit);
       } catch (err) {
         json(res, { error: err.message }, 400);
       }

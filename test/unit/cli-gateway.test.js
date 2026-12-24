@@ -12,11 +12,19 @@ const CLI_PATH = resolve(__dirname, '../../bin/mcp-agent-portal.js');
 let tmpDir;
 let configPath;
 
+function isolatedEnv() {
+  let env = { ...process.env };
+  for (let key of Object.keys(env)) {
+    if (key.startsWith('PORTAL_') || key === 'AGENT_PORTAL_TASK_SECRET') delete env[key];
+  }
+  return env;
+}
+
 function runCli(args, extraEnv = {}) {
   return execFileSync('node', [CLI_PATH, ...args], {
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...isolatedEnv(),
       HOME: tmpDir,
       PORTAL_CONFIG_PATH: configPath,
       ...extraEnv,

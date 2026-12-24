@@ -1,5 +1,6 @@
 import { configBackups, confirmConfigRollback, previewConfigRollback } from '../../ops/config-file.js';
 import { describeVersions, restoreConsequences } from '../../ops/config-history.js';
+import { markVerdict } from '../caller-verdict.js';
 import { json, parseBody } from './http.js';
 
 const ERROR_STATUS = {
@@ -57,10 +58,9 @@ export function createConfigHistoryRoutes() {
     'POST /api/settings/config-history/rollback': async (req, res) => {
       try {
         let { backupId, confirmToken } = await parseBody(req);
-        json(res, {
-          ok: true,
-          ...confirmConfigRollback(String(backupId ?? ''), String(confirmToken ?? '')),
-        });
+        let result = confirmConfigRollback(String(backupId ?? ''), String(confirmToken ?? ''));
+        markVerdict(res, result);
+        json(res, { ok: true, ...result });
       } catch (error) {
         fail(res, error);
       }

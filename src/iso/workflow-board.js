@@ -1469,8 +1469,8 @@ export function normalizeWorkflowAutomation(input = {}) {
     agents: textArray(automation.agents ?? automation.agentPool ?? automation.agent_pool),
     // Skills of the stage, by name from the skill catalog, added to the stage agent's role context.
     skills: textArray(automation.skills),
-    approvalMode: textOrNull(automation.approvalMode ?? automation.approval_mode),
-    resourceGroup: textOrNull(automation.resourceGroup ?? automation.resource_group),
+    approvalMode: textOrNull(automation.approvalMode) ?? textOrNull(automation.approval_mode),
+    resourceGroup: textOrNull(automation.resourceGroup) ?? textOrNull(automation.resource_group),
     // Opt-in cap on the runs of the column; absent, Agent Pool's host and provider admission decides.
     parallelLimit: positiveIntegerOrUndefined(automation.parallelLimit ?? automation.parallel_limit),
     // Occupancy WIP cap (Axis C): bounds how many cards may OCCUPY the column at once — including a
@@ -1923,12 +1923,12 @@ export function normalizeWorkflowCardInput(input = {}, opts = {}) {
     cwd: textOrNull(input.cwd ?? input.workingDirectory ?? input.working_directory ?? input.metadata?.cwd),
     owner: textOrNull(input.owner),
     assignedAgent: textOrNull(input.assignedAgent ?? input.assigned_agent ?? input.agent ?? input.agentSlug ?? input.agent_slug),
-    resourceGroup: textOrNull(input.resourceGroup ?? input.resource_group),
+    resourceGroup: textOrNull(input.resourceGroup) ?? textOrNull(input.resource_group),
     provider: textOrNull(input.provider),
     model: textOrNull(input.model),
     complexity: WORKFLOW_COMPLEXITY_LEVELS.includes(textOrNull(input.complexity)) ? textOrNull(input.complexity) : null,
     modelAuthorization: normalizeModelAuthorization(input.modelAuthorization ?? input.model_authorization),
-    approvalMode: textOrNull(input.approvalMode ?? input.approval_mode),
+    approvalMode: textOrNull(input.approvalMode) ?? textOrNull(input.approval_mode),
     acceptanceCriteria: textArray(input.acceptanceCriteria ?? input.acceptance_criteria),
     context: textArray(input.context),
     routingHints: textArray(input.routingHints ?? input.routing_hints),

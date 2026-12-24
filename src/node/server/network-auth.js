@@ -20,6 +20,28 @@ export function isLocalRequest(req) {
 
 let pageGuard = null;
 
+const approvedNetworkRequests = new WeakSet();
+
+/**
+ * A request whose session cookie a network-auth controller accepted in this process: the person approved this
+ * browser on the portal. Set only by the controller, never from the request payload.
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {boolean}
+ */
+export function isApprovedNetworkRequest(req) {
+  return Boolean(req) && approvedNetworkRequests.has(req);
+}
+
+/**
+ * Refusal for a request that acts for the person at this machine and must come from the portal's own page.
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {string|null} refusal reason, null when allowed
+ */
+export function pageSameOriginRefusal(req) {
+  pageGuard ||= createRequestGuard();
+  return pageGuard.crossSiteRefusal(req, { sameOriginOnly: true });
+}
+
 /**
  * A request that acts for the person at this machine (their Google account, a native dialog, a stored credential)
  * must come from this machine and from the portal's own page: a cross-site page in the same browser could otherwise
@@ -146,7 +168,9 @@ export function createNetworkAuthController(options = {}) {
     if (isLocalRequest(req)) return 'local';
     try {
       let token = parseCookies(req.headers.cookie).get(COOKIE_NAME);
-      return sessions.get(token)?.id ?? null;
+      let id = sessions.get(token)?.id ?? null;
+      if (id) approvedNetworkRequests.add(req);
+      return id;
     } catch {
       return null;
     }

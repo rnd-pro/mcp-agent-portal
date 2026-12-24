@@ -37,6 +37,9 @@ import {
 import { createAnthropicGatewayHandler } from './anthropic-gateway.js';
 import { createNetworkAccessStatus, getNetworkAccessConfig, resolveRequestedPort } from './network-access.js';
 import { createNetworkAuthController } from './network-auth.js';
+import { guardToolCall, journalChatRunGate, journalOrLog, withCallerAudit } from './caller-audit.js';
+import { guardChatLimits, requestedChatLimits } from './chat-limit-guard.js';
+import { CALLER_ACTIONS, childToolAction, guardedToolNamed } from './caller-actions.js';
 import { createPortalMux } from '../proxy/portal-mux.js';
 import { workspaceView } from '../workspace-view.js';
 import { hostFeed } from '../host-feed.js';
@@ -312,6 +315,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
   let serverDemoMode = createServerDemoMode({ projectRoot });
   let requestGuard = createRequestGuard({ publicHost: serverDemoMode.enabled });
   let proxyManager = new MCPProxyManager(projectRoot, { deferStartupEffects: Boolean(desktopTrial) });
+  proxyManager.setToolCallRouter((toolName, args, options) => _routeToolCall(proxyManager, toolName, args, { ...options, projectRoot }));
   proxyManager.initStateSync();
   if (!desktopTrial) projectTabsFor(getPortalStateGraph()).watchChildCards();
   let routes = createRoutes({
@@ -339,6 +343,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
   if (serverDemoMode.enabled) {
     allRoutes = { ...allRoutes, ...serverDemoMode.routes };
   }
+  allRoutes = withCallerAudit(allRoutes, CALLER_ACTIONS, getPortalStateGraph);
   let anthropicGatewayHandler = createAnthropicGatewayHandler();
 
   // ── MCP HTTP Gateway ──────────────────────────────────
@@ -443,6 +448,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
 
     if (['/api/chats/run', '/api/chats/command'].includes(url.pathname)
       && (!cycle || !identityFor(req))) {
+      journalChatRunGate(getPortalStateGraph(), req);
       res.writeHead(403);
       res.end();
       return;
@@ -630,6 +636,16 @@ export async function _routeToolCall(proxyManager, toolName, args, options = {})
   }
 
   if (isInternalMcpToolName(toolName)) {
+    let guarded = guardedToolNamed(toolName);
+    if (guarded) {
+      journalOrLog(getPortalStateGraph(), {
+        caller: options.context?.caller ?? { type: 'unidentified', name: 'unidentified', taskId: null, runId: null },
+        action: guarded.action,
+        target: guarded.target,
+        result: 'refused',
+        reason: 'internal_tool',
+      });
+    }
     return internalMcpToolBlockedResult(toolName);
   }
 
@@ -643,11 +659,21 @@ export async function _routeToolCall(proxyManager, toolName, args, options = {})
           let refusal = await browserChildToolRefusal(serverName, toolName, args, options.projectRoot);
           if (refusal) return browserToolBlockedResult(refusal);
         }
-        return proxyManager.requestFromChild(serverName, 'tools/call', {
+        let guarded = childToolAction(serverName, toolName);
+        let childCall = async () => proxyManager.requestFromChild(serverName, 'tools/call', {
           name: toolName,
           arguments: args,
           ...await _callerMeta(proxyManager, serverName, options),
         }, 600_000); // 10 min timeout for long-running tools
+        if (!guarded) return childCall();
+        let verdict = await guardToolCall({
+          stateGraph: getPortalStateGraph(),
+          caller: options.context?.caller ?? { type: 'unidentified', name: 'unidentified', taskId: null, runId: null },
+          action: guarded.action,
+          target: guarded.target,
+        }, childCall);
+        if (verdict.refusal) return browserToolBlockedResult(verdict.refusal);
+        return verdict.result;
       }
     }
   }
@@ -727,6 +753,13 @@ async function _routePortalToolCall(proxyManager, toolName, args = {}, options =
       projectId,
     });
     if (limitRefusal) return jsonTextResult({ ok: false, error: limitRefusal.message, refusal: limitRefusal }, { isError: true });
+    let chatLimit = guardChatLimits({
+      sg,
+      caller: options.context?.caller,
+      projectId,
+      requested: requestedChatLimits(args),
+    });
+    if (chatLimit) return jsonTextResult({ ok: false, error: chatLimit.error, refusal: chatLimit.refusal }, { isError: true });
     let resourceGroup = args.resource_group || null;
     let chat = sg.createChat({
       name: args.name,

@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { isRecord, validKey } from '../../../iso/portal-view.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
+import { journalChatRunGate, localOwnerPage } from '../caller-audit.js';
+import { resolveRequestCaller } from '../agent-identity-resolver.js';
 
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_RECEIPTS = 4096;
@@ -64,7 +66,7 @@ export function createChatRunRoute(proxy, identityFor, graph = getStateGraph()) 
           ...expired.map(key => ({ op: 'delete', path: 'chatRunReceipts/' + key })),
           { op: 'set', path, value: pending },
         ], 'chat-command', { durable: true });
-        let execution = proxy.chatWsServer.runCommand(action, { ...params, sessionId: null, taskId: chat.pendingTaskId })
+        let execution = proxy.chatWsServer.runCommand(action, { ...params, sessionId: null, taskId: chat.pendingTaskId }, resolveRequestCaller(req, { ownPage: localOwnerPage }))
           .then(result => {
             graph.commit([{ op: 'set', path, value: { ...pending, result } }], 'chat-command', { durable: true });
             return result;
@@ -76,6 +78,7 @@ export function createChatRunRoute(proxy, identityFor, graph = getStateGraph()) 
       if (identityFor(req) !== principal) return json(res, { error: 'Access expired' }, 403);
       json(res, result);
     } catch (error) {
+      if (error.status === 403) journalChatRunGate(graph, req);
       json(res, { error: error.message }, error.status ?? 400);
     }
   };

@@ -216,8 +216,9 @@ describe('browser tool allow-list', () => {
         arguments: action ? { action } : {},
       })), /not available to the browser/, `${serverName}/${name}.${action}`);
     }
-    for (let method of ['resources/read', 'prompts/get', 'initialize', undefined]) {
+    for (let method of ['resources/read', 'prompts/get', 'initialize']) {
       assert.match(String(browserToolRefusal('project-graph', method, {})), /method .* not available/, String(method));
     }
+    assert.notEqual(browserToolRefusal('project-graph', undefined, {}), null);
   });
 });

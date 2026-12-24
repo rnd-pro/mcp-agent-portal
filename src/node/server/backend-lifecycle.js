@@ -7,6 +7,7 @@ import { createConnection } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import '../ops/isolation.js';
 import { isProcessAlive } from '../ops/process.js';
+import { agentStartRefusal, reportRefusedStart } from './agent-start-guard.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const LOCAL_GATEWAY_ROOT = process.env.PORTAL_LOCAL_GATEWAY_DIR
@@ -228,6 +229,12 @@ export async function ensureBackend(rootPath, { force } = {}) {
     return existing.port;
   }
 
+  let refusal = agentStartRefusal();
+  if (refusal) {
+    await reportRefusedStart();
+    throw new Error(refusal);
+  }
+
   const releaseLock = await acquireBackendLock(absPath);
 
   try {
@@ -284,6 +291,12 @@ export async function ensureBackend(rootPath, { force } = {}) {
 }
 
 export function startStdioProxy(port, buffered = [], options = {}) {
+  const env = options.env || process.env;
+  const taskSecret = env.AGENT_PORTAL_TASK_SECRET || '';
+  if ([...taskSecret].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)) {
+    throw new Error('AGENT_PORTAL_TASK_SECRET contains control characters; the task secret was not sent and the proxy did not start.');
+  }
+  const secretHeader = taskSecret ? `X-Agent-Portal-Task-Secret: ${taskSecret}\r\n` : '';
   const MAX_RETRIES = options.maxRetries ?? 5;
   const retryBaseMs = options.retryBaseMs ?? 500;
   const retryMaxMs = options.retryMaxMs ?? 8000;
@@ -567,7 +580,7 @@ export function startStdioProxy(port, buffered = [], options = {}) {
     const targetPort = currentPort;
     const socket = openConnection({ host: '127.0.0.1', port: targetPort }, () => {
       if (shuttingDown) return;
-      socket.write(`GET /mcp-ws HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+      socket.write(`GET /mcp-ws HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n${secretHeader}\r\n`);
     });
     ws = socket;
 

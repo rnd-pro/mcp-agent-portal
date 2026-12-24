@@ -105,10 +105,12 @@ const PATH_ARGUMENTS = [
  * @returns {string|null} refusal reason, null when the call is on the allow-list
  */
 export function browserToolRefusal(serverName, method, params) {
-  if (!BROWSER_METHODS.has(String(method))) return `method ${method} is not available to the browser`;
+  if (typeof serverName !== 'string' || typeof method !== 'string') return 'the server and method must be strings';
+  if (!BROWSER_METHODS.has(method)) return `method ${method} is not available to the browser`;
   if (method !== 'tools/call') return null;
-  let tools = BROWSER_TOOL_ALLOWLIST[String(serverName)];
-  let toolName = String(params?.name || '');
+  if (typeof params?.name !== 'string') return 'the tool name must be a string';
+  let tools = Object.hasOwn(BROWSER_TOOL_ALLOWLIST, serverName) ? BROWSER_TOOL_ALLOWLIST[serverName] : null;
+  let toolName = params.name;
   let allowed = tools && Object.hasOwn(tools, toolName) ? tools[toolName] : null;
   if (!allowed) return `tool ${serverName}/${toolName} is not available to the browser`;
   // Agent Pool trusts a route: it carries the approval of a model. Only the Portal resolves one.

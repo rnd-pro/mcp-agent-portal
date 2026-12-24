@@ -1,5 +1,9 @@
 // @ctx mcp-proxy.ctx
 import { browserOps, browserSnapshot, browserWritable } from './browser-state.js';
+import { journalOrLog, localOwnerPage } from '../server/caller-audit.js';
+import { resolveRequestCaller, TASK_SECRET_HEADER } from '../server/agent-identity-resolver.js';
+import { callerRefusal } from '../server/principal.js';
+import { touchesLimitState } from '../server/state-write-guard.js';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
@@ -998,8 +1002,21 @@ export class MCPProxyManager {
         try {
           let msg = JSON.parse(raw.toString());
           if (msg.method === 'commit' && Array.isArray(msg.params?.ops)) {
-            if (!browserWritable(msg.params.ops)) return;
-            sg.commit(msg.params.ops, msg.params?.source || 'browser');
+            let ops = msg.params.ops;
+            if (!browserWritable(ops)) return;
+            if (!touchesLimitState(ops)) {
+              sg.commit(ops, msg.params?.source || 'browser');
+              return;
+            }
+            let caller = resolveRequestCaller(req, { ownPage: localOwnerPage });
+            let refusal = callerRefusal(caller, 'settings.limits');
+            if (refusal) {
+              journalOrLog(sg, { caller, action: 'settings.limits', target: 'state.ws', result: 'refused', reason: refusal });
+              ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32003, message: refusal } }));
+              return;
+            }
+            sg.commit(ops, msg.params?.source || 'browser');
+            journalOrLog(sg, { caller, action: 'settings.limits', target: 'state.ws', result: 'accepted', reason: null });
           }
         } catch (err) {
           console.error('[StateWS] message error:', err.message);
@@ -1087,13 +1104,24 @@ export class MCPProxyManager {
     return false;
   }
 
+  /**
+   * Install the guarded tool-call router of the HTTP gateway. Sockets that present a task secret route every tools/call
+   * through it, so the WebSocket and HTTP paths share one guard and one journal.
+   * @param {(toolName: string, args: object, options: object) => Promise<object>} router
+   */
+  setToolCallRouter(router) {
+    this.toolCallRouter = router;
+  }
+
   handleIdeWs(req, socket, head) {
     let wss = new WebSocketServer({ noServer: true });
     wss.handleUpgrade(req, socket, head, (ws) => {
       this.trackMcpClient(ws);
       ws.on('close', () => this.untrackMcpClient(ws));
       ws.on('error', () => this.untrackMcpClient(ws));
-      let multiplexer = new MCPMultiplexer(this, ws);
+      let presented = req.headers[TASK_SECRET_HEADER];
+      let taskSecret = presented === undefined ? undefined : String(presented);
+      let multiplexer = new MCPMultiplexer(this, ws, { taskSecret });
       multiplexer.listen();
       // Project registration happens in multiplexer on initialize (from IDE roots)
     });
