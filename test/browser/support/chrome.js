@@ -1,5 +1,6 @@
 // Dependency-free browser driver for the browser checks: a local headless Chrome (muted, temporary profile)
-// over the DevTools protocol through the existing `ws` dependency. CHROME_PATH selects the browser binary;
+// over the DevTools protocol through the existing `ws` dependency. CHROME_PATH selects the browser binary,
+// otherwise a test browser from the Puppeteer cache comes before an installed browser;
 // the debugging port is always a free one.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -15,9 +16,64 @@ const CHROME_CANDIDATES = [
   '/usr/bin/chromium-browser',
 ];
 
-/** @returns {string | null} */
-export function findChrome() {
-  return [process.env.CHROME_PATH, ...CHROME_CANDIDATES].find((file) => file && fs.existsSync(file)) ?? null;
+const MAC_APP = 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+// Chrome for Testing executables inside one `<platform>-<version>` folder of the Puppeteer cache.
+const TESTING_EXECUTABLES = {
+  'darwin-arm64': [
+    `chrome-mac-arm64/${MAC_APP}`,
+    `chrome-mac-x64/${MAC_APP}`,
+  ],
+  'darwin-x64': [
+    `chrome-mac-x64/${MAC_APP}`,
+  ],
+  'linux-x64': [
+    'chrome-linux64/chrome',
+  ],
+};
+
+/**
+ * @param {string} file
+ */
+function isExecutable(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The newest complete Chrome for Testing in the Puppeteer cache. The default cache is below the account home,
+ * because the test preload moves HOME.
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} target `<platform>-<arch>`
+ */
+function findTestingChrome(env, target) {
+  let cache = path.join(env.PUPPETEER_CACHE_DIR || path.join(os.userInfo().homedir, '.cache', 'puppeteer'), 'chrome');
+  if (!fs.existsSync(cache)) return null;
+  let version = (folder) => folder.slice(folder.lastIndexOf('-') + 1);
+  return fs.readdirSync(cache)
+    .sort((a, b) => version(b).localeCompare(version(a), 'en', { numeric: true }))
+    .flatMap((folder) => (TESTING_EXECUTABLES[target] ?? []).map((file) => path.join(cache, folder, file)))
+    .find(isExecutable) ?? null;
+}
+
+/**
+ * CHROME_PATH, then the test browser, then an installed browser.
+ * @param {object} [options]
+ * @param {NodeJS.ProcessEnv} [options.env]
+ * @param {string} [options.target] `<platform>-<arch>`
+ * @param {string[]} [options.candidates] installed browsers, in order of preference
+ * @returns {string | null}
+ */
+export function findChrome({
+  env = process.env,
+  target = `${process.platform}-${process.arch}`,
+  candidates = CHROME_CANDIDATES,
+} = {}) {
+  if (env.CHROME_PATH && fs.existsSync(env.CHROME_PATH)) return env.CHROME_PATH;
+  return findTestingChrome(env, target) ?? candidates.find((file) => fs.existsSync(file)) ?? null;
 }
 
 let delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
