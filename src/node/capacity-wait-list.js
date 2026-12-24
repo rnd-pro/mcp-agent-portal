@@ -16,7 +16,10 @@ const LENGTH_CLASSES = [
   null,
 ];
 
-/** Starts that can wait for capacity without a record. */
+/**
+ * What the list cannot tell: starts that can wait for capacity without a record, and holds of a card that left no
+ * journal event when they were cleared (their time can count as waiting).
+ */
 const NOT_COVERED = [
   'pool_schedules',
   'pipeline_steps',
@@ -24,6 +27,7 @@ const NOT_COVERED = [
   'direct_runs_without_chat',
   'tasks_without_chat',
   'cards_ended_without_chat',
+  'cleared_holds',
 ];
 
 /**
@@ -33,6 +37,7 @@ const NOT_COVERED = [
  * @property {number} startedAt
  * @property {number|null} endedAt null while it waits, or when its end is unknown
  * @property {boolean} [unknownEnd] recorded as open, but it waits no longer
+ * @property {number|null} [overAt] with an unknown end: when the recorded wait was over at the latest
  * @property {import('../../packages/agent-pool-mcp/src/runner/capacity-wait.js').CapacityWait|null} record
  */
 
@@ -235,6 +240,7 @@ function withoutHolds(wait, holds) {
   return [...parts, {
     ...rest,
     unknownEnd: true,
+    overAt: wait.endedAt,
   }];
 }
 
@@ -356,7 +362,7 @@ export async function listCapacityWaits({ stateGraph, operations, from, to, now 
     waits: 0,
   }));
   let waits = found
-    .filter(wait => wait.startedAt <= to && (wait.endedAt ?? now) >= from)
+    .filter(wait => wait.startedAt <= to && (wait.endedAt ?? wait.overAt ?? now) >= from)
     .map((wait) => {
       let { kind, id, startedAt, endedAt, unknownEnd, record } = wait;
       let end = unknownEnd ? null : endedAt ?? now;

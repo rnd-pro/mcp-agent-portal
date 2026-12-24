@@ -740,7 +740,7 @@ describe('capacity waits of a run and the list of a period', () => {
       { source: 'queue', completeFrom: null },
       { source: 'operations', completeFrom: 450_000 },
     ]);
-    assert.ok(list.notCovered.includes('pool_schedules') && list.notCovered.includes('telegram_replies'));
+    assert.ok(list.notCovered.includes('pool_schedules') && list.notCovered.includes('telegram_replies') && list.notCovered.includes('cleared_holds'));
     let part = await listCapacityWaits({ stateGraph: sg, operations, from: 502_000, to: 509_000, now: 1_000_000 });
     assert.deepEqual(part.waits.map(wait => wait.id), ['task-1', 'op-1']);
 
@@ -883,6 +883,9 @@ describe('capacity waits of a run and the list of a period', () => {
       let operations = { read: () => ({ operations: {} }), waitHistory: () => ({ waits: [], completeFrom: null }) };
       let { byReason } = await listCapacityWaits({ stateGraph: sg, operations, from: 0, to: 1000, now: 1000 });
       assert.deepEqual(byReason, [{ reason: 'host_cpu', waits: 2, ms: 100 }]);
+      let inPeriod = async (from, to) => (await listCapacityWaits({ stateGraph: sg, operations, from, to, now: 1000 })).waits;
+      assert.deepEqual(spans(await inPeriod(400, 1000)), [[200, null, 'unknown']], 'the recorded end of the wait lies in the period');
+      assert.deepEqual(await inPeriod(800, 1000), [], 'the wait was over before the period');
       sg.appendChatEvent(chatId, { key: 'older', class: 'observed', kind: 'wait', type: 'card_wait', status: 'ended', ts: 600, updatedTs: 700, links: { cardId: 'card-a' }, details: { waitReason: 'capacity' } });
       assert.deepEqual(spans(await list()).at(-1), [600, 700, 'known']);
     });
