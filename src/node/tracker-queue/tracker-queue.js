@@ -11,6 +11,7 @@ import { createArchivedTasks } from './archived-tasks.js';
 import { canonicalTasks } from './canonical-rows.js';
 import { createCheckedWrites, RETRY_CODES } from './tracker-checked-writes.js';
 import { createTrackerHistory } from './tracker-history.js';
+import { createRowCheck } from './row-collisions.js';
 import { createRowWriter } from './tracker-row-writes.js';
 import { createContinuation, isFinished } from './continuation.js';
 import { createRedeliver } from './redeliver.js';
@@ -217,6 +218,14 @@ export function createTrackerQueue(options) {
   });
   let history = createTrackerHistory({
     source, fields, identity, journal, alert,
+  });
+  let rowCheck = createRowCheck({
+    filePath: path.join(stateDir, `${sourceKey}.row-memory.json`),
+    identity,
+    fields,
+    alert,
+    now,
+    assertCurrent: reason => fence?.assertCurrent(reason),
   });
 
   async function readTasks() {
@@ -675,6 +684,11 @@ export function createTrackerQueue(options) {
         let listing = await history.read();
         if (await checked.settleAll(listing.tasks, listing.archive?.tasks ?? null)) listing = await history.read();
         let { tasks, archive } = listing;
+        try {
+          rowCheck.check(listing);
+        } catch (error) {
+          console.error(`[tracker-queue] the row check was skipped this poll: ${error.message}`);
+        }
         // The owner may accept a result and move its row to the history before this poll sees the status.
         let listed = [...tasks, ...(archive?.tasks ?? [])];
         for (let task of listed) {

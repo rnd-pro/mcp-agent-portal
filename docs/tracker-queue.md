@@ -124,6 +124,20 @@ Move finished rows to a second tab with the same header row to keep the task tab
 - When the row of a running or waiting task is moved nevertheless with a cancel or done status (`statusEvents`), the next poll cancels or completes the task as on the task tab, without writing to the sheet. A task with rows on both tabs, or twice on the history tab, is not ended by them and raises `history_conflict`. While the history tab cannot be read, a task without a row stays open.
 - When the row of an unconfirmed result was moved, the queue looks for the written text on the history tab and closes the task by the status of the row. It only reads there; a result that is missing raises `write_dropped`, unless the row is rejected.
 
+### Row check
+
+Each poll checks the rows it has read and never writes the sheet. It reports:
+
+- a Task # held by two rows; a row without a Task ID counts too, and a placeholder such as `-` or a formula error such as `#REF!` is not a number;
+- a Task ID held by two rows, on one tab or across both;
+- a known task that no row holds any more. The alert names as a possible replacement the rows with the lost Task #, or else the row now in its last place, and says that none has been seen only when there is neither.
+
+A finding is raised once, when two polls about 30 seconds apart see it with the same rows, so a renumbering in progress stays silent. A duplicate is raised again when the rows that hold it change: they are compared by Task ID, or by Task # for a double Task ID, so sorting, moving rows and restarts raise nothing. An archived task is reported as lost only while the history tab still holds at least one task seen there before; otherwise the tab counts as switched off, exchanged or emptied, and its missing tasks are forgotten without an alert. The loss of the only known archived task, or of all of them at once, therefore stays silent. While the history tab cannot be read, neither a lost task nor a changed duplicate is judged, and a Task ID first seen then is not recorded as known.
+
+An alert names the Task ID, Task #, title, status, tab and row of up to five rows for each finding and counts the others. Lost tasks found in the same poll share one alert, which names the first ones, those of the task tab before at most five archived ones, and counts the rest. For an archived task it gives the Task ID, Task # and last row, since no title is stored. Titles are cut at 120 characters everywhere. The app log records, for each finding, these fields and the description of all rows concerned, cut at 4000 characters. The file `<source>.row-memory.json` in the queue state directory keeps the Task # of each known Task ID, its row on the history tab, and its row, title, status and description when it was last seen on the task tab (also when it is on both), together with the findings already raised. No other column is stored. The file is private and written only when it changes. A lost task is remembered until its row is back.
+
+The check cannot recognise a row that was lost before the first poll saw it. A row without a Task ID is checked only against the Task # rule.
+
 ### Cell values
 
 - `progress` is written as a number from 0 to 1 (95 % is 0.95).
