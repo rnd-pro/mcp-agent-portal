@@ -417,7 +417,7 @@ export async function prepareRunContext(input) {
     project ? `Project: ${project.name ?? project.id}${project.path ? ` (${project.path})` : ''}.` : null,
     contextMissing ? `Project context missing: ${CONTEXT_MISSING[contextMissing](project)}` : null,
     loaded.length || linked.length ? `Project and platform contexts: ${[...loaded.map(contextLabel), ...linked.map(item => originalLabel(item, catalog))].join('; ')}.` : null,
-    ...contexts.notices,
+    ...contexts.notices, ...list(input.accessNotes),
     toRead.length ? `Skills and workflows named by the role or the project, not loaded; read the one the task needs: ${toRead.map(item => `${item.path} (${item.link})`).join('; ')}.` : null,
     `Permissions: tool ceiling ${args.route?.approvalMode ?? args.approval_mode ?? 'default'}${input.orchestrateOnly ? '; orchestrate-only (plan and delegate, no execution)' : ''}${grant ? `; Google ${['docs', 'drive', 'sheets'].map(product => `${product} ${grant[product] ?? 'none'}`).join(', ')}, writes ${grant.write.length ? grant.write.join(', ') : 'none'}${grant.trackerDenied ? ', task trackers denied (intake and reporting go through the Portal)' : ''}, scope ${grant.scope}` : ''}.`,
     list(args.files).length ? `Focus files: ${list(args.files).join(', ')}.` : null,

@@ -312,7 +312,7 @@ async function processMessage(msg, req, opts, sessionId) {
   if (method === 'tools/list') {
     let tools = [];
     if (typeof opts.getTools === 'function') {
-      tools = await opts.getTools();
+      tools = await opts.getTools(verifiedToolContext(sessions.get(sessionId)?.taskSecret));
     } else {
       tools = opts.tools || [];
     }

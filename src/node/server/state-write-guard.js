@@ -1,7 +1,8 @@
 // State that an agent run may not write through any state transport: the limits the owner decides (settings), the
 // board and runtime records of the workflow (every root starting with `workflow`, including the journal), the records
-// that decide which orchestrator is MAIN, the task records that hold a run's verified limits, and the limit fields of
-// chats. Agents change the board through the board tool instead, and chats through their own routes.
+// that decide which orchestrator is MAIN, the task records that hold a run's verified limits, the run preparations that
+// record its scope and grants, and the limit fields of chats. Agents change the board through the board tool instead, and
+// chats through their own routes.
 const LIMIT_STATE_PATHS = [
   'settings/agentPortal',
   'settings/anthropicGateway',
@@ -9,6 +10,7 @@ const LIMIT_STATE_PATHS = [
   'projectOrchestrators',
   'tasks',
   'mainRights',
+  'runPreparations',
 ];
 
 const LIMIT_STATE_ROOT_PREFIX = 'workflow';

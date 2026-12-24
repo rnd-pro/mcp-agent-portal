@@ -241,6 +241,7 @@ describe('one resolved scope per task', () => {
     }), {
       enforced: true,
       deniedIds: [TRACKER],
+      working: true,
     });
     sg.flush();
   });

@@ -24,9 +24,13 @@ import {
 } from '../proxy/portal-orchestrator-tools.js';
 import { resolveChatCreationAgent } from '../proxy/chat-delegate-routing.js';
 import {
+  callableTools,
+  filterPublicMcpTools,
+  hubToolRefusal,
   internalMcpToolBlockedResult,
   isInternalMcpToolName,
   isPublicMcpToolServer,
+  refusedToolResult,
   splitMcpHealthStatus,
 } from '../proxy/mcp-tool-visibility.js';
 import {
@@ -356,8 +360,8 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     if (mcpHttpHandler) return mcpHttpHandler;
     // Lazy-create with live tools from proxy manager
     mcpHttpHandler = createMcpHttpHandler({
-      getTools: async () => {
-        return await _collectAllTools(proxyManager);
+      getTools: async (context) => {
+        return callableTools(await _collectAllTools(proxyManager), context);
       },
       onToolCall: async (name, args, options) => {
         return _routeToolCall(proxyManager, name, args, { ...options, projectRoot });
@@ -538,6 +542,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     servicesStarted = true;
     let port = server.address().port;
     if (desktopTrial) projectTabsFor(getPortalStateGraph()).watchChildCards();
+    proxyManager.connectedTools = () => _connectedTools(proxyManager);
     proxyManager.portalMcpUrl = `http://127.0.0.1:${port}/mcp`;
     let projectName = path.basename(projectRoot);
     Object.assign(networkAccessStatus, createNetworkAccessStatus(port, networkAccess));
@@ -644,6 +649,8 @@ async function _refreshToolCache(proxyManager) {
  * @returns {Promise<object>}
  */
 export async function _routeToolCall(proxyManager, toolName, args, options = {}) {
+  let refusal = hubToolRefusal(toolName, options.context);
+  if (refusal) return refusedToolResult(refusal);
   if (META_TOOLS.some(t => t.name === toolName)) {
     if (options.browserOrigin && !BROWSER_META_TOOLS.has(toolName)) return browserToolBlockedResult(`tool ${toolName} is not available to the browser`);
     return _routePortalToolCall(proxyManager, toolName, args, options);
@@ -709,7 +716,9 @@ async function _callerMeta(proxyManager, serverName, options) {
 
 async function _routePortalToolCall(proxyManager, toolName, args = {}, options = {}) {
   if (toolName === 'discover_tools') {
-    let tools = await _collectChildTools(proxyManager);
+    let children = await _collectChildTools(proxyManager);
+    let callable = new Set(callableTools(children.map(item => item.tool), options.context));
+    let tools = children.filter(item => callable.has(item.tool));
     let query = (args.query || '').toLowerCase();
     let serverFilter = (args.server || '').toLowerCase();
     let results = [];
@@ -850,6 +859,15 @@ async function _collectChildTools(proxyManager) {
     for (let tool of cached.tools) tools.push({ tool, server });
   }
   return tools;
+}
+
+// The catalog a run's tool record is derived from: a fresh listing, so no server drops out with an expired cache entry.
+async function _connectedTools(proxyManager) {
+  let children = await _collectChildTools(proxyManager);
+  return filterPublicMcpTools([
+    ...withProposalActions(META_TOOLS),
+    ...children.map(item => item.tool),
+  ]);
 }
 
 /**
