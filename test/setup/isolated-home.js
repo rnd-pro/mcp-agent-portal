@@ -8,6 +8,8 @@
 // variables set (packages/agent-pool-mcp/src/runtime/harness-isolation.js): no built-in local gateway, bundled
 // core MCP servers, secrets in a file store. A test file run directly without this preload is still guarded:
 // the path helpers (src/node/ops/isolation.js) install the same guards.
+// The preload also drops what a running Portal passes to its backend and agent runs, so a suite started from an
+// agent's shell gives the same results as one started from a terminal.
 import { tmpdir } from 'node:os';
 import { delimiter, resolve } from 'node:path';
 
@@ -16,6 +18,20 @@ import { assertDestination } from '../../packages/agent-pool-mcp/src/isolation/p
 
 const { HARNESS_CLEAR_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } = await import('../../packages/agent-pool-mcp/src/runtime/harness-isolation.js');
 const { getPortalStatePath } = await import('../../packages/agent-pool-mcp/src/runtime/paths.js');
+
+const RUNNING_PORTAL_VARIABLES = [
+  'AGENT_POOL_DEPTH',
+  'AGENT_PORTAL_TASK_SECRET',
+  'PORTAL_CONFIG_REQUIRED',
+  'PORTAL_DESKTOP_BUNDLE',
+  'PORTAL_DESKTOP_MANAGED',
+  'PORTAL_DESKTOP_PID',
+  'PORTAL_DESKTOP_TRIAL',
+  'PORTAL_MCP_URL',
+  'PORTAL_MODE',
+  'PORTAL_RUNTIME_ACTIVATION',
+  'PORTAL_RUNTIME_GENERATION',
+];
 
 // TMPDIR can be inside a real checkout. Fixtures may discover only repositories below it.
 let ceiling = resolve(tmpdir());
@@ -28,7 +44,10 @@ const { home } = await startIsolatedRun({
   owner: 'agent-portal-tests',
   profiles: [...HARNESS_PROFILES],
   prefix: 'agent-portal-test-home',
-  clearEnv: [...HARNESS_CLEAR_VARIABLES],
+  clearEnv: [
+    ...HARNESS_CLEAR_VARIABLES,
+    ...RUNNING_PORTAL_VARIABLES,
+  ],
   productEnv: harnessIsolatedEnv,
 });
 
