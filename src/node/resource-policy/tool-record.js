@@ -14,17 +14,18 @@ import { agentToolName } from '../google-workspace/workspace-service.js';
 const CLI_PREFIX = 'mcp__agent-portal__';
 // Only Claude Code takes a list of allowed tools, and only outside its bypass mode does the list decide.
 const ROLE_LIST_PROVIDER = 'claude';
-const CATALOG_TIMEOUT_MS = 10_000;
+const CATALOG_TIMEOUT_MS = 1_000;
 
 export const TOOL_WARNINGS = Object.freeze({
   UNKNOWN: 'unknown_tool',
   CONTRADICTION: 'listed_but_refused',
   LINKED_UNREACHABLE: 'linked_files_unreachable',
   FOLDER: 'folder_refused',
+  NOT_LISTED: 'server_not_listed',
 });
 
 /** @typedef {{name: string, inputSchema?: any, annotations?: {readOnlyHint?: boolean}}} CatalogTool */
-/** @typedef {{tools: CatalogTool[], failed: string[]}} Catalog the hub's tools, and the servers that did not list theirs */
+/** @typedef {{tools: CatalogTool[], failed: string[]}} Catalog the hub's tools, and the servers whose tools are not known for sure: down, silent, or not yet listed again */
 
 /**
  * The hub's catalog, or null when it cannot be read in time: the run then starts without a record.
@@ -57,14 +58,16 @@ export function accessNotes(scope) {
   let withheld = unreleased.length ? [`Google files linked in the task whose metadata and download are not released to this run: ${unreleased.join(', ')}. The links did not come from the owner, the tracker row or the parent card. The tools that read a file's content may open them; do not try the metadata or download tool on them.`] : [];
   if (!scope.working) return withheld;
   let entries = toolEntries(scope.tools);
+  let unlisted = (scope.tools?.warnings ?? []).filter(warning => warning.code === TOOL_WARNINGS.NOT_LISTED).map(warning => warning.name);
   let notes = [...new Set(entries.map(entry => entry.provider))].map((provider) => {
     let own = entries.filter(entry => entry.provider === provider);
     let callable = own.filter(entry => entry.callable).map(entry => entry.name);
     let refused = own.filter(entry => !entry.callable).map(entry => entry.name);
     let text = refused.length < callable.length
       ? `all connected ones${refused.length ? ` except ${refused.join(', ')}` : ''}` : callable.join(', ') || 'none';
-    return `Portal tools this run can call (${provider}): ${text}. Every other one is refused, through call_tool too.`;
+    return `Portal tools this run can call (${provider}): ${text}. Every other one ${unlisted.length ? 'of the servers that listed their tools ' : ''}is refused, through call_tool too.`;
   });
+  if (unlisted.length) notes.push(`The list of Portal tools is incomplete. These servers did not list their tools at the start of this run: ${unlisted.join(', ')}. A tool of theirs that is missing above is not an unknown tool.`);
   for (let group of (scope.tools?.groups ?? []).filter(item => item.count)) {
     notes.push(`Portal tools this run can call (${group.provider}): none, ${group.reason}.`);
   }
@@ -223,6 +226,11 @@ export function deriveToolRecord(args, { scope, catalog, toolMode = null, refuse
   }
   let resourceGroup = resolveRunGroup(args.cwd ?? process.cwd(), args.resource_group, args).group;
   let { tools } = catalog;
+  warnings.push(...catalog.failed.map(name => ({
+    code: TOOL_WARNINGS.NOT_LISTED,
+    name,
+    layer: null,
+  })));
   let groups = [];
   for (let provider of providers) {
     let guard = claudeRunGuard({

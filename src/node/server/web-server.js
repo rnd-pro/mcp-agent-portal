@@ -33,6 +33,7 @@ import {
   refusedToolResult,
   splitMcpHealthStatus,
 } from '../proxy/mcp-tool-visibility.js';
+import { toolCatalogOf } from '../proxy/tool-catalog.js';
 import { recordCreatedChat } from '../orchestration/chat-access.js';
 import {
   buildDevelopmentMap,
@@ -321,6 +322,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
   let serverDemoMode = createServerDemoMode({ projectRoot });
   let requestGuard = createRequestGuard({ publicHost: serverDemoMode.enabled });
   let proxyManager = new MCPProxyManager(projectRoot, { deferStartupEffects: Boolean(desktopTrial) });
+  toolCatalogOf(proxyManager).watch();
   proxyManager.connectedTools = () => _connectedTools(proxyManager);
   proxyManager.setToolCallRouter((toolName, args, options) => _routeToolCall(proxyManager, toolName, args, { ...options, projectRoot }));
   proxyManager.initStateSync();
@@ -589,10 +591,6 @@ export default startWebServer;
 //  MCP HTTP Gateway helpers
 // ═══════════════════════════════════════════════════════
 
-/** @type {Map<string, {tools: Array, ts: number}>} Cached tool lists per server */
-const _toolCache = new Map();
-const TOOL_CACHE_TTL = 10_000; // 10s
-
 /**
  * Collect all tools from all child MCP servers.
  * Returns a flat array of MCP tool definitions.
@@ -600,52 +598,9 @@ const TOOL_CACHE_TTL = 10_000; // 10s
  * @returns {Promise<Array<object>>}
  */
 async function _collectAllTools(proxyManager) {
-  let allTools = [...withProposalActions(META_TOOLS)];
-  for (let serverName of proxyManager.servers.keys()) {
-    if (!isPublicMcpToolServer(serverName)) continue;
-    let cached = _toolCache.get(serverName);
-    if (cached && Date.now() - cached.ts < TOOL_CACHE_TTL) {
-      allTools.push(...cached.tools);
-    }
-  }
-  // If cache is empty, trigger async refresh and AWAIT IT
-  if (allTools.length === META_TOOLS.length) {
-    await _refreshToolCache(proxyManager).catch(() => {});
-    
-    // Collect tools again after refresh
-    for (let serverName of proxyManager.servers.keys()) {
-      if (!isPublicMcpToolServer(serverName)) continue;
-      let cached = _toolCache.get(serverName);
-      if (cached && Date.now() - cached.ts < TOOL_CACHE_TTL) {
-        allTools.push(...cached.tools);
-      }
-    }
-  }
-  return allTools;
-}
-
-/**
- * @param {MCPProxyManager} proxyManager
- * @returns {Promise<string[]>} the servers that did not list their tools
- */
-async function _refreshToolCache(proxyManager) {
-  let failed = [];
-  await Promise.all([...proxyManager.servers.keys()].map(async (serverName) => {
-    if (!isPublicMcpToolServer(serverName)) {
-      _toolCache.delete(serverName);
-      return;
-    }
-    // Only a server's first listing sets its place, which decides the owner of a name two servers share.
-    if (!_toolCache.has(serverName)) _toolCache.set(serverName, { tools: [], ts: 0 });
-    try {
-      let result = await proxyManager.requestFromChild(serverName, 'tools/list', {});
-      if (result?.tools) _toolCache.set(serverName, { tools: result.tools, ts: Date.now() });
-      else failed.push(serverName);
-    } catch {
-      failed.push(serverName);
-    }
-  }));
-  return failed;
+  let catalog = toolCatalogOf(proxyManager);
+  await catalog.refresh({ onlyOld: true });
+  return [...withProposalActions(META_TOOLS), ...catalog.entries().map(({ tool }) => tool)];
 }
 
 /**
@@ -681,32 +636,33 @@ export async function _routeToolCall(proxyManager, toolName, args, options = {})
   }
 
   // Find which server owns this tool; on a cache miss refresh once and look again.
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (attempt) await _refreshToolCache(proxyManager);
-    for (let [serverName, cached] of _toolCache) {
-      if (!isPublicMcpToolServer(serverName)) continue;
-      if (cached.tools.some(t => t.name === toolName)) {
-        if (options.browserOrigin) {
-          let refusal = await browserChildToolRefusal(serverName, toolName, args, options.projectRoot);
-          if (refusal) return browserToolBlockedResult(refusal);
-        }
-        let guarded = childToolAction(serverName, toolName);
-        let childCall = async () => proxyManager.requestFromChild(serverName, 'tools/call', {
-          name: toolName,
-          arguments: args,
-          ...await _callerMeta(proxyManager, serverName, options),
-        }, 600_000); // 10 min timeout for long-running tools
-        if (!guarded) return childCall();
-        let verdict = await guardToolCall({
-          stateGraph: getPortalStateGraph(),
-          caller: options.context?.caller ?? { type: 'unidentified', name: 'unidentified', taskId: null, runId: null },
-          action: guarded.action,
-          target: guarded.target,
-        }, childCall);
-        if (verdict.refusal) return browserToolBlockedResult(verdict.refusal);
-        return verdict.result;
-      }
+  let catalog = toolCatalogOf(proxyManager);
+  let ownerOf = () => catalog.entries().find(({ tool }) => tool.name === toolName)?.server;
+  let serverName = ownerOf();
+  if (!serverName) {
+    await catalog.refresh();
+    serverName = ownerOf();
+  }
+  if (serverName) {
+    if (options.browserOrigin) {
+      let refusal = await browserChildToolRefusal(serverName, toolName, args, options.projectRoot);
+      if (refusal) return browserToolBlockedResult(refusal);
     }
+    let guarded = childToolAction(serverName, toolName);
+    let childCall = async () => proxyManager.requestFromChild(serverName, 'tools/call', {
+      name: toolName,
+      arguments: args,
+      ...await _callerMeta(proxyManager, serverName, options),
+    }, 600_000); // 10 min timeout for long-running tools
+    if (!guarded) return childCall();
+    let verdict = await guardToolCall({
+      stateGraph: getPortalStateGraph(),
+      caller: options.context?.caller ?? { type: 'unidentified', name: 'unidentified', taskId: null, runId: null },
+      action: guarded.action,
+      target: guarded.target,
+    }, childCall);
+    if (verdict.refusal) return browserToolBlockedResult(verdict.refusal);
+    return verdict.result;
   }
 
   return { content: [{ type: 'text', text: `Unknown tool: ${toolName}` }], isError: true };
@@ -863,27 +819,16 @@ async function _routePortalToolCall(proxyManager, toolName, args = {}, options =
 }
 
 async function _collectChildTools(proxyManager) {
-  await _refreshToolCache(proxyManager);
-  return _cachedChildTools();
+  let catalog = toolCatalogOf(proxyManager);
+  await catalog.refresh();
+  return catalog.entries();
 }
 
-function _cachedChildTools() {
-  let tools = [];
-  for (let [server, cached] of _toolCache) {
-    if (!isPublicMcpToolServer(server)) continue;
-    for (let tool of cached.tools) tools.push({ tool, server });
-  }
-  return tools;
-}
-
-// The catalog a run's tool record is derived from: a fresh listing, so no server drops out with an expired cache entry.
+// The catalog a run's tool record is derived from. A start waits for it, so it never waits for a slow server.
 async function _connectedTools(proxyManager) {
-  let failed = await _refreshToolCache(proxyManager);
+  let { tools, failed } = await toolCatalogOf(proxyManager).snapshot();
   return {
-    tools: filterPublicMcpTools([
-      ...withProposalActions(META_TOOLS),
-      ..._cachedChildTools().map(item => item.tool),
-    ]),
+    tools: filterPublicMcpTools([...withProposalActions(META_TOOLS), ...tools]),
     failed,
   };
 }

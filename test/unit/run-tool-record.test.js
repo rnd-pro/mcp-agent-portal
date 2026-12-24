@@ -86,7 +86,9 @@ describe('tool record of a run', () => {
     });
     forwarded = [];
     proxy = {
-      servers: new Map(Object.keys(GOOGLE_TOOLS).map(product => [`google-${product}`, {}])),
+      servers: new Map(Object.keys(GOOGLE_TOOLS).map(product => [`google-${product}`, {
+        process: {},
+      }])),
       async requestFromChild(server, method, params) {
         let product = server.slice('google-'.length);
         if (method === 'tools/list') return { tools: googleTools(product) };
@@ -557,20 +559,26 @@ describe('tool record of a run', () => {
     assert.match(call.run_context, /can call \(claude\): none/);
   });
 
-  it('does not call a listed tool unknown while a server fails to list its tools', async () => {
+  it('names the servers that did not list their tools instead of calling a listed tool unknown', async () => {
     writeGroup({
       execute: ['google_docs_raed_doc', ...READ_TOOLS],
     });
-    let warningsWith = async failed => (await prepare({
+    let preparedWith = failed => prepare({
       options: {
         connectedTools: async () => ({
           tools: catalog(),
           failed,
         }),
       },
-    })).scope.tools.warnings.map(warning => warning.code);
-    assert.deepEqual(await warningsWith([]), ['unknown_tool']);
-    assert.deepEqual(await warningsWith(['google-docs']), []);
+    });
+    let warningsOf = ({ scope }) => scope.tools.warnings.map(warning => [warning.code, warning.name]);
+    let complete = await preparedWith([]);
+    assert.deepEqual(warningsOf(complete), [['unknown_tool', 'mcp__agent-portal__google_docs_raed_doc']]);
+    assert.doesNotMatch(complete.call.run_context, /incomplete/);
+    let incomplete = await preparedWith(['google-docs']);
+    assert.deepEqual(warningsOf(incomplete), [['server_not_listed', 'google-docs']]);
+    assert.match(incomplete.call.run_context, /list of Portal tools is incomplete.*: google-docs\./);
+    assert.match(incomplete.call.run_context, /Every other one of the servers that listed their tools is refused/);
   });
 
   it('does not wait for a hub that never answers', async () => {
@@ -611,7 +619,10 @@ describe('tool record of a run', () => {
       for (let tool of googleTools(product)) assert.ok(named.includes(tool.name), tool.name);
     }
     failing = 'google-docs';
-    assert.deepEqual((await proxyManager.connectedTools()).failed, ['google-docs']);
+    await _routeToolCall(proxyManager, 'discover_tools', {});
+    connected = await proxyManager.connectedTools();
+    assert.deepEqual(connected.failed, ['google-docs']);
+    assert.ok(connected.tools.some(tool => tool.name === 'google_docs_read_doc'), 'the last answer is kept');
     failing = null;
 
     writeGroup({
