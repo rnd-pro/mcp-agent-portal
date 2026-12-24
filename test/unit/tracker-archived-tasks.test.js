@@ -110,6 +110,10 @@ describe('tracker tasks whose row a person moved or whose event is refused', () 
       ], 'test');
     }
     assert.equal(dispatcher.rests(CARD_ID), true);
+    let { pendingResult } = harness.service;
+    harness.service.pendingResult = () => ({ summary: 'Ready' });
+    assert.equal(dispatcher.rests(CARD_ID), false, 'a result the owner has not accepted');
+    harness.service.pendingResult = pendingResult;
     let child = columnId => sg.commit([
       {
         op: 'set',

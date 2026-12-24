@@ -484,6 +484,48 @@ describe('automatic archiving of finished tracker rows', () => {
     assert.deepEqual(google.state.grid.find(cells => cells[1] === 'T-2')[4], ruled('Work 2', { note: 'new' }));
   });
 
+  describe('after a shift made a restore take another row', () => {
+    let queue;
+    let other;
+
+    beforeEach(async () => {
+      let intended = row(1);
+      intended[4] = NOTED;
+      other = row(9);
+      other[4] = ruled('Other', { note: 'Another note' });
+      useSheet([intended], [HEADER, other]);
+      queue = createQueue();
+      await polls(queue, 2);
+      google.state.beforeNextWrite = () => google.state.history.splice(1, 0, google.state.history.pop());
+      assert.equal((await queue.restoreArchived('T-1')).reason, 'restored_row_differs');
+      assert.deepEqual(taskIds(), ['T-9']);
+      assert.match(alerts.at(-1).message, /T-9 changed the tab/);
+    });
+
+    it('takes that row back with its own note, and then restores the right one', async () => {
+      assert.deepEqual(await queue.restoreArchived('T-9'), { ok: true });
+      assert.deepEqual(google.state.history.find(cells => cells[1] === 'T-9'), other);
+      assert.deepEqual(taskIds(), []);
+      assert.deepEqual(await queue.restoreArchived('T-1'), { ok: true });
+      assert.deepEqual(google.state.grid[1][4], NOTED);
+      assert.deepEqual(await queue.restoreArchived('T-9'), { ok: true }, 'an ordinary restore again');
+      assert.deepEqual(taskIds(), ['T-1', 'T-9']);
+    });
+
+    it('archives it with its own note once the setting was off', async () => {
+      await polls(createQueue({ archiveBy: '' }), 1);
+      await polls(createQueue(), 2);
+      assert.deepEqual(taskIds(), []);
+      assert.deepEqual(google.state.history.find(cells => cells[1] === 'T-9'), other);
+    });
+
+    it('restores it as usual when somebody put it back by hand', async () => {
+      google.state.history.push(google.state.grid.pop());
+      assert.deepEqual(await queue.restoreArchived('T-9'), { ok: true });
+      assert.deepEqual(google.state.grid[1], other);
+    });
+  });
+
   it('restores none of two equal rows without an ID or number', async () => {
     let twin = row(1, {
       'Task ID': '',
@@ -579,6 +621,23 @@ describe('automatic archiving of finished tracker rows', () => {
     'the row has a text beside the header': () => useSheet([[...row(1), 'beside']]),
     'a formula of another cell fills the row': () => useSheet([[...row(1).slice(0, 11), filledByFormula('x')]]),
     'a formula of the row reads another row': () => useSheet([[...row(1).slice(0, 11), formula('=D2&$D9', 'x')]]),
+    'an array runs down beside a formula column': () => useSheet([row(1)], [
+      HEADER,
+      ...[2, 3, 4].map(number => {
+        let cells = row(number, { Related: formula(`=D${number}`, 'Done') });
+        cells[11] = number === 2 ? formula('=SEQUENCE(3)', '1') : filledByFormula(String(number - 1));
+        return cells;
+      }),
+    ]),
+    'an array with an empty cell runs down beside a formula column': () => useSheet([row(1)], [
+      HEADER,
+      ...[2, 3, 4].map(number => {
+        let cells = row(number, { Related: formula(`=D${number}`, 'Done') });
+        cells[11] = [formula('=FILTER(D2:D4,TRUE)', '1'), '', filledByFormula('3')][number - 2];
+        return cells;
+      }),
+    ]),
+    'an open row has a note beside the header': () => useSheet([row(1), [...row(2, OPEN), ruled('', { note: 'beside' })]]),
     'an array formula stands below the tasks': () => useSheet([
       row(1),
       row(5, OPEN),
@@ -807,6 +866,36 @@ describe('automatic archiving of finished tracker rows', () => {
     let queue = createQueue({ transport: hooked({ after: edit }) });
     assert.deepEqual(await queue.restoreArchived('T-1'), { ok: true });
     assert.deepEqual(google.state.grid[1][4], ruled('Work 1', { note: 'just now' }));
+  });
+
+  it('moves nothing when a text or a note beside the header comes in after the read', async () => {
+    for (let beside of ['beside', ruled('', { note: 'beside' })]) {
+      useSheet([row(1)]);
+      await polls(createQueue(), 2);
+      let edit = once(() => google.state.history[1].push(beside));
+      let { ok, reason, message } = await createQueue({ transport: hooked({ after: edit }) }).restoreArchived('T-1');
+      assert.deepEqual([ok, reason], [false, 'blocked']);
+      assert.match(message, /beside the header columns/);
+      assert.deepEqual(google.state.history[1].at(-1), beside);
+      fs.rmSync(path.join(dir, 'queue'), { recursive: true });
+    }
+  });
+
+  it('keeps and reports a text that is written beside the header right before the move, both ways', async () => {
+    useSheet([row(1)]);
+    let queue = createQueue();
+    await polls(queue, 1);
+    google.state.beforeNextWrite = () => google.state.grid[1].push('beside');
+    await polls(queue, 1);
+    assert.equal(google.state.history[1][12], 'beside');
+    assert.deepEqual(reasons(), ['archive_stopped']);
+    assert.match(alerts[0].message, /beside its header columns/);
+    assert.equal((await queue.restoreArchived('T-1')).reason, 'blocked');
+
+    google.state.history[1].pop();
+    google.state.beforeNextWrite = () => google.state.history[1].push('again');
+    assert.equal((await queue.restoreArchived('T-1')).reason, 'restored_row_differs');
+    assert.equal(google.state.grid[1][12], 'again');
   });
 
   it('gives up a restore while the row keeps changing', async () => {
@@ -1055,11 +1144,12 @@ describe('automatic archiving of finished tracker rows', () => {
       ]);
       let queue = withArtifacts();
       await slowPolls(queue, 1);
+      let other = withArtifacts();
       links['T-2'] = 'https://preview.example.test/changed';
       google.state.failNextWrite = 'after';
       await slowPolls(queue, 1);
       assert.deepEqual(historyIds(), []);
-      assert.deepEqual(await queue.restoreArchived('T-1'), {
+      for (let each of [queue, other]) assert.deepEqual(await each.restoreArchived('T-1'), {
         ok: false,
         reason: 'write_unsettled',
       });
@@ -1143,9 +1233,9 @@ describe('what holds a finished row on the task tab', () => {
     },
   };
 
-  function reason({ entry, openWrite, dispatcher = {} } = {}) {
+  function reason({ entry, openWrite, dispatcher = {}, claim = null } = {}) {
     let finishedRows = createArchiveRules({
-      fields: {},
+      fields: { claim: 'Claim' },
       numberField: 'Task #',
       questionFields: ['Input'],
       notifications: {
@@ -1163,7 +1253,7 @@ describe('what holds a finished row on the task tab', () => {
       },
       inputFingerprint: () => 'read',
     });
-    return finishedRows([task])[0].reason;
+    return finishedRows([{ ...task, claim }])[0].reason;
   }
 
   let located = (card, rests) => ({
@@ -1194,6 +1284,7 @@ describe('what holds a finished row on the task tab', () => {
     assert.equal(held('Blocked by issue #123 until Friday'), null);
     assert.equal(held('Ask team@example #12 until 5 May'), null);
     assert.equal(held(`${FOREIGN_CLAIM}\nWaiting`), '"Note" holds a claim');
+    assert.equal(reason({ claim: { owner: 'w9@other' } }), '"Claim" holds a claim', 'as the source read it');
   });
 
   it('is a card that is open, still works or cannot be named', () => {

@@ -86,7 +86,8 @@ export function createFakeRowMoves({ state, sheet, sheetId, displayed }) {
     copyPaste(tabs, { source, destination, pasteType }) {
       let from = tabs[source.sheetId][source.startRowIndex] ?? [];
       let into = tabs[destination.sheetId][destination.startRowIndex];
-      for (let index = 0; index < source.endColumnIndex; index += 1) {
+      let width = Math.min(source.endColumnIndex, Math.max(from.length, into.length));
+      for (let index = 0; index < width; index += 1) {
         let { value, format, validation, chipRuns, textFormatRuns } = partsOf(from[index]);
         into[index] = cellOf({
           ...partsOf(into[index]),

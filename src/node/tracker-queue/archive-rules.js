@@ -187,6 +187,7 @@ export function judgeMove(move, tabs, columns) {
   else if (gone.length) problem = `${gone.join(', ')} is gone`;
   else if (move.places[move.name] && !places[move.name]) problem = 'its row is on neither tab';
   else if (difference) problem = `the ${difference} differs from before`;
+  else if (moved && row.beside) problem = `text was written beside its header columns and moved with it to the ${move.to} tab, where it has to be cleared before the row can move again`;
   return {
     moved,
     strayed,

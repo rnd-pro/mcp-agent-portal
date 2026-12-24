@@ -31,8 +31,8 @@ import { isFormula, RowMoveError, rowContent, rowProblem } from './google-sheets
  *   `shown`: a hash of their texts, which saves the look at the formulas
  * @property {PendingMove|null} pending a move that is not compared yet
  * @property {{ at: number, message: string }|null} stopped
- * @property {Record<string, { own: string[], written: string[] }>} strayed rows that moved by mistake: their notes, and
- *   those of the intended row that they got
+ * @property {Record<string, { own: string[], written: string[], to?: 'task'|'history' }>} strayed rows that moved by
+ *   mistake: their notes, those of the intended row that they got, and the tab they got to
  */
 
 /** @typedef {{ held: { taskId: string, reason: string }[], stopped: string|null }} ArchiveStatus */
@@ -41,6 +41,12 @@ import { isFormula, RowMoveError, rowContent, rowProblem } from './google-sheets
 const RESTORE_TRIES = 3;
 
 let notesOf = stored => stored.map(cell => cell.note ?? '');
+
+// The cells of a row with the notes that a wrong move replaced, unless somebody changed the notes since.
+function withOwnNotes(stored, notes) {
+  if (!notes || !isDeepStrictEqual(notesOf(stored), notes.written)) return stored;
+  return stored.map(({ note: _, ...cell }, index) => (notes.own[index] ? { ...cell, note: notes.own[index] } : cell));
+}
 
 /**
  * @param {object} context
@@ -122,11 +128,12 @@ export function createRowArchive(context) {
     if (problem) return problem;
     let { repeated } = rowPlaces(tabs, identity);
     if (repeated.length) return `${repeated.join(', ')} is there more than once on the task and history tabs.`;
-    let filling = tabs.task.filling ?? tabs.history.filling;
-    if (filling) return `the formula in cell ${filling} fills other cells.`;
+    for (let tab of /** @type {const} */ (['task', 'history'])) {
+      if (tabs[tab].filling) return `the formula in cell ${tabs[tab].filling} of the ${tab} tab fills other cells.`;
+    }
     // A shift could move that row, and the copy ends with the header.
-    let beside = from && tabs[from].beside;
-    return beside ? `row ${beside} has text beside the header columns.` : null;
+    let beside = from && tabs[from].rows.find(row => row.beside);
+    return beside ? `row ${beside.row} of the ${from} tab has text or a note beside the header columns.` : null;
   }
 
   /**
@@ -144,12 +151,13 @@ export function createRowArchive(context) {
       if (saved) state.strayed[name] = {
         own: notesOf(saved.stored),
         written: notesOf(pending.stored),
+        to: pending.to,
       };
     }
     if (problem) {
       state.stopped = {
         at: now(),
-        message: `Archiving stopped after the move of ${pending.name}: ${problem}. Nothing more is moved until the setting was off for one poll. POST /api/tracker-queue/restore brings a row back by the name given here; the rows as they were are saved in ${backups.dir}.`,
+        message: `Archiving stopped after the move of ${pending.name}: ${problem}. Nothing more is moved until the setting was off for one poll. POST /api/tracker-queue/restore takes a row that moved by mistake back by the name given here; the rows as they were are saved in ${backups.dir}.`,
       };
     } else if (moved) {
       let { header } = tabs[pending.to];
@@ -178,7 +186,7 @@ export function createRowArchive(context) {
     let cells = stored.map(cell => cell.formattedValue ?? '');
     let problem = from && rowProblem({ row, cells, stored }, archive.headerRow);
     if (problem) throw new RowMoveError(problem, { row: true });
-    let { header, rows, sheetId } = tabs[from ?? to];
+    let { header, rows, sheetId, columns } = tabs[from ?? to];
     let backup = from && backups.save(header, rows.map(item => ({
       name: rowName(header, item, identity),
       row: item.row,
@@ -203,10 +211,12 @@ export function createRowArchive(context) {
         source: from && {
           tab: from,
           sheetId,
+          columns,
           row,
         },
         target: {
           sheetId: tabs[to].sheetId,
+          columns: tabs[to].columns,
           row: rowPosition(cells, tabs[to], identity, archive.headerRow),
         },
       });
@@ -230,7 +240,8 @@ export function createRowArchive(context) {
         from: 'task',
         to: 'history',
         row: row.row,
-        stored: row.stored,
+        stored: withOwnNotes(row.stored, state.strayed[name]),
+        read: row.stored,
       });
       alert.forget('archive_blocked');
     } catch (error) {
@@ -338,25 +349,25 @@ export function createRowArchive(context) {
 
   async function restoreOnce(state, name) {
     let tabs = await archive.readTabs();
-    if (rowsNamed(tabs.task, name, identity).length) return { ok: false, reason: 'row_present' };
-    let found = rowsNamed(tabs.history, name, identity);
-    let from = found.length ? /** @type {const} */ ('history') : null;
+    let notes = state.strayed[name];
+    // A restore that took this row instead of another one is undone the same way.
+    let present = rowsNamed(tabs.task, name, identity);
+    let back = present.length > 0 && notes?.to === 'task';
+    if (present.length && !back) return { ok: false, reason: 'row_present' };
+    let found = back ? present : rowsNamed(tabs.history, name, identity);
+    let from = back ? /** @type {const} */ ('task') : found.length ? /** @type {const} */ ('history') : null;
     let problem = tabsProblem(tabs, from) ?? (found.length > 1 ? `${name} is there more than once.` : null);
     if (problem) return { ok: false, reason: 'blocked', message: problem };
     let row = found[0] ?? backups.find(name);
     if (!row) return { ok: false, reason: 'no_backup' };
     if (!from && !isDeepStrictEqual(row.header, tabs.task.header)) return { ok: false, reason: 'header_changed' };
-    let notes = state.strayed[name];
-    let stored = notes && from && isDeepStrictEqual(notesOf(row.stored), notes.written)
-      ? row.stored.map(({ note: _, ...cell }, index) => (notes.own[index] ? { ...cell, note: notes.own[index] } : cell))
-      : row.stored;
     let { stopped } = state;
     await transfer(state, tabs, {
       name,
       from,
-      to: 'task',
+      to: back ? 'history' : 'task',
       row: row.row,
-      stored,
+      stored: from ? withOwnNotes(row.stored, notes) : row.stored,
       read: row.stored,
     });
     if (state.stopped !== stopped) return { ok: false, reason: 'restored_row_differs', message: state.stopped.message };
@@ -384,8 +395,9 @@ export function createRowArchive(context) {
       }
     },
     /**
-     * Moves a row from the history tab back to the task tab as it is now, wherever it stands there. Only a row that is
-     * on neither tab is written from its last backup.
+     * Moves a row from the history tab back to the task tab as it is now, wherever it stands there; a row that an
+     * earlier restore took by mistake goes back to the history tab. Only a row that is on neither tab is written from
+     * its last backup.
      * @param {string} name a task ID, or the name an alert gave a row without one
      * @returns {Promise<{ ok: boolean, reason?: string, message?: string }>}
      */

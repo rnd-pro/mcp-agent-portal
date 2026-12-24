@@ -18,16 +18,17 @@ const COMPARED_PARTS = [
   'formattedValue',
   ...WRITTEN_PARTS,
 ];
-const SHEET_FIELDS = `sheets(properties(sheetId,title),data(startRow,rowData(values(${COMPARED_PARTS.join(',')}))))`;
+const SHEET_FIELDS = `sheets(properties(sheetId,title,gridProperties(columnCount)),data(startRow,rowData(values(${COMPARED_PARTS.join(',')}))))`;
 // What a formula may hold beside references to its own row: texts, and fixed cells or whole columns of another tab.
 const HARMLESS = /"[^"]*"|(?:'[^']*'|[\w.]+)!(?:\$?[A-Z]{1,3}\$\d+(?::\$?[A-Z]{1,3}\$\d+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3})(?![\w$(:])/g;
 const WHOLE_ROWS = /(?<![\w$.])\$?\d+:\$?\d+/;
 const OPEN_COLUMNS = /(?<![\w$.])\$?[A-Z]{1,3}\$?\d*:\$?[A-Z]{1,3}(?![\w$(])/;
 const CELL_ROW = /(?<![\w.$])\$?[A-Z]{1,3}(\$?)(\d+)(?![\w(])/g;
 
-/** @typedef {{ row: number, cells: string[], stored: object[] }} SheetRow `cells` as displayed, `stored` as Sheets describes them */
-/** @typedef {{ sheetId: number, header: string[], rows: SheetRow[], beside: number|null, filling: string|null }} SheetTab
- *   `beside`: a row with text beside the header; `filling`: a cell whose formula fills others */
+/** @typedef {{ row: number, cells: string[], stored: object[], beside?: boolean }} SheetRow `cells` as displayed,
+ *   `stored` as Sheets describes them, `beside`: it has a text or a note beside the header columns */
+/** @typedef {{ sheetId: number, columns?: number, header: string[], rows: SheetRow[], filling: string|null }} SheetTab
+ *   `filling`: a cell whose formula fills others */
 
 /** The row or the tabs do not allow the move. Nothing was written. */
 export class RowMoveError extends Error {
@@ -46,6 +47,7 @@ export class RowMoveError extends Error {
 
 let formulaOf = cell => cell?.userEnteredValue?.formulaValue;
 let isFilled = cell => Boolean(cell?.formattedValue && !cell.userEnteredValue);
+let hasBeside = (values, width) => values.slice(width).some(cell => cell.formattedValue?.trim() || cell.note);
 
 // A formula that names its own row, in another row.
 function formulaInRow(formula, from, to) {
@@ -121,10 +123,15 @@ function columnFilling(grid, headerRow) {
       if (row === headerRow - 1 && spills({ formula: formulaOf(cell) })) return `${columnLetter(index + 1)}${row + 1}`;
       let left = index;
       while (isFilled(values[left])) left -= 1;
-      if (left === index || formulaOf(values[left])) continue;
+      if (left === index) continue;
       let top = row;
       while (isFilled(grid[top]?.[index])) top -= 1;
-      if (top < row - 1 || isFormula(grid[top]?.[index])) return `${columnLetter(index + 1)}${top + 1}`;
+      // An array may show nothing in some of its cells.
+      let source = top;
+      while (source > 0 && !grid[source]?.[index]?.userEnteredValue) source -= 1;
+      if (spills({ formula: formulaOf(grid[source]?.[index]) })) return `${columnLetter(index + 1)}${source + 1}`;
+      // A formula to the left explains the cell only when none stands above it.
+      if (isFormula(grid[top]?.[index]) || (top < row - 1 && !isFormula(values[left]))) return `${columnLetter(index + 1)}${top + 1}`;
     }
   }
   return null;
@@ -141,13 +148,14 @@ function sheetTab({ properties, data: [{ rowData = [] }] }, headerRow) {
   while (header.length && !header.at(-1)) header.pop();
   return {
     sheetId: properties.sheetId ?? 0,
+    columns: properties.gridProperties?.columnCount,
     header,
     rows: lines.map(({ row, cells, stored }) => ({
       row,
       cells: header.map((_, index) => cells[index] ?? ''),
       stored: header.map((_, index) => stored[index] ?? {}),
+      beside: hasBeside(stored, header.length),
     })),
-    beside: lines.find(line => line.cells.slice(header.length).some(text => text.trim()))?.row ?? null,
     filling: columnFilling(rowData.map(({ values = [] }) => values), headerRow),
   };
 }
@@ -197,7 +205,8 @@ export function createSheetArchive({ transport, sheet, historySheet, headerRow }
       cells: [],
       stored: read.map((_, index) => values[index] ?? {}),
     };
-    let difference = rowDifference(read.map((_, index) => columnLetter(index + 1)), { row, stored: read }, now);
+    let difference = hasBeside(values, read.length) ? 'text or a note beside the header columns'
+      : rowDifference(read.map((_, index) => columnLetter(index + 1)), { row, stored: read }, now);
     if (difference) throw new RowMoveError(`Row ${row} changed while it was read (${difference}).`, { changed: true });
   }
 
@@ -221,18 +230,20 @@ export function createSheetArchive({ transport, sheet, historySheet, headerRow }
     /**
      * Inserts the row into one tab and, with `source`, copies it from there and deletes it there. Without `source`
      * its cells are written as they were saved.
-     * @param {{ stored: object[], read: object[], source: { tab: 'task'|'history', sheetId: number, row: number }|null,
-     *   savedRow: number, target: { sheetId: number, row: number } }} move `read`: the cells as last read, `stored`: as
+     * @param {{ stored: object[], read: object[], source: { tab: 'task'|'history', sheetId: number, columns?: number, row: number }|null,
+     *   savedRow: number, target: { sheetId: number, columns?: number, row: number } }} move `read`: the cells as last read, `stored`: as
      *   they shall be
      */
     async moveRow({ stored, read, source, savedRow, target }) {
       if (source) await assertUnchanged(source, read);
+      // As wide as both tabs are: a text that somebody writes beside the header right now comes along and is seen.
+      let width = Math.max(stored.length, Math.min(source?.columns ?? 0, target.columns ?? 0));
       let area = ({ sheetId, row }) => ({
         sheetId,
         startRowIndex: row - 1,
         endRowIndex: row,
         startColumnIndex: 0,
-        endColumnIndex: stored.length,
+        endColumnIndex: width,
       });
       let copy = pasteType => ({
         copyPaste: {
