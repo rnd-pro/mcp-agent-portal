@@ -63,9 +63,15 @@ Before a card's first file-mutating run is dispatched, the board provisions
   as untracked even in a repo whose `.gitignore` does not list it.
 - A worktree that exists stays where it is, also after the setting changed. Its folder is used
   only when it really is the checkout of the card branch in this repo, not a link to another one.
+- When the folder that held a card's worktree is missing, for example on a volume that is not
+  connected, the run stops, names the folder and changes nothing, also when that root is no longer
+  set. If only the worktree itself is gone, its Git record is replaced, and no other. A record with
+  commits that are on no branch, or in no submodule of the base checkout, stops the run too.
 - The worktree's git admin dir gets an owner marker naming the installation (a
   hash of its state file), so the reaper of another installation sharing the repo
-  leaves it alone.
+  leaves it alone, and a record of the checkout and ref it was cut from.
+- Untracked instruction files in the main checkout, for example a local `AGENTS.md`, are not seen by a
+  worktree in the managed folder, which is not below that checkout. Track them or put them at the root.
 - The base repo's `node_modules` is symlinked into the worktree so the release
   gate and the worker see the installed dependency tree (the link is gitignored).
 
@@ -200,7 +206,8 @@ OUTPUT_FILE: tmp/report.md
   where a folder is needed, goes to the folder `<cardId>-2`, and so on up to
   100 folders. A folder that cannot be read keeps the worktree instead. No cleanup takes anything from either folder.
 - The Portal opens kept files only below the roots set now. After a change of the projects root, files kept
-  under the former one stay on disk and are listed as missing until the root is set again.
+  under the former one stay on disk and are listed as missing until the root is set again. The same holds for
+  result files not yet delivered: those in a managed worktree are not listed after the workspace root is removed.
 - Any process on this computer can read the list of results and the listed files over the loopback address without
   a login. Over the network only an authorized session can.
 - Later runs of the cards of the same task get the file list, and a read-only
@@ -457,7 +464,9 @@ reclaims worktrees that should no longer exist, from two sources:
   the log instead of removed. The project root is swept every pass;
   the other repos cards use (registered projects, card base repos) every 10 minutes,
   and there only worktrees carrying this installation's owner marker are removed.
-  A worktree marked by another installation is never removed.
+  A worktree marked by another installation is never removed. Whichever repo finds it, a worktree
+  is judged by the checkout and ref it was cut from; one in the managed folder without that record
+  is left alone.
 
 A **done** card keeps its worktree until all of this holds as well:
 

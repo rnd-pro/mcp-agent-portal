@@ -5,6 +5,7 @@ Managed, disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`workt
 - `layout.js`: the managed folder, identifier validation, per-host and per-executor root overrides, nested-root refusal.
 - `settings.js`: the `workspaceLifecycle` Portal setting (paths and numbers only; unknown keys are refused so a credential cannot be stored).
 - `worktree.js`: the checked path for a new worktree, for those made here and for [card copies](../../../docs/autonomous-board-worktrees.md#one-worktree--branch-per-card).
+- `managed-folders.js`: the folders of an existing root. A missing root is reported and never created; a pass goes on with the others.
 - `exclusion.js`: the one predicate that project open, Project Graph calls and any watcher use to skip managed paths, the card copies a repository holds, and links into either.
 - `registry.js`: the record of environments the Portal created. Only registered entries can ever be acted on; a path alone never proves ownership.
 - `inventory.js`: read-only facts for a git copy (branch, unique commits, dirty, untracked, ignored, size, owner marker) with an `uncertainty` list.
