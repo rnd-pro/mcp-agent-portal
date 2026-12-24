@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { runActivation, runOfflineRollback } from '../../src/node/runtime-continuity/activator.js';
 import { advanceActivation, createActivation, readActivation } from '../../src/node/runtime-continuity/activation-record.js';
 import { readGeneration } from '../../src/node/runtime-continuity/generation.js';
+import { processExists, readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 import { getJson, healthGate, processState, startRelease, stopProcess } from '../../src/node/runtime-continuity/release-launch.js';
 
 // The one-shot activator (M4) against stand-in releases: each release's backend claims the next generation and
@@ -125,6 +128,53 @@ describe('one-shot runtime activator', () => {
       recursive: true,
       force: true,
     });
+  });
+
+  // A `ps` that answers `reads` more times and then fails, as it does on a host where it hangs until its timeout.
+  async function withFailingPs(reads, work) {
+    let binDir = path.join(tmpDir, 'bin');
+    let left = path.join(binDir, 'left');
+    fs.mkdirSync(binDir);
+    fs.writeFileSync(left, 'x'.repeat(reads));
+    fs.writeFileSync(path.join(binDir, 'ps'), `#!/bin/sh
+left=$(cat '${left}')
+[ -n "$left" ] || exit 1
+printf %s "\${left#x}" > '${left}'
+exec /bin/ps "$@"
+`, { mode: 0o755 });
+    let previousPath = process.env.PATH;
+    process.env.PATH = `${binDir}${path.delimiter}${previousPath}`;
+    try {
+      return await work();
+    } finally {
+      process.env.PATH = previousPath;
+    }
+  }
+
+  it('does not call a process stopped while the process table cannot be read', async () => {
+    let child = spawn(process.execPath, ['-e', `
+      process.on('SIGTERM', () => setTimeout(() => process.exit(0), 700));
+      setInterval(() => {}, 1000);
+      process.stdout.write('ready');
+    `], { stdio: ['ignore', 'pipe', 'ignore'] });
+    await once(child.stdout, 'data');
+    let identity = readProcessIdentity(child.pid);
+    started.push(identity);
+    let result = await withFailingPs(1, () => stopProcess(identity, { graceMs: 5_000 }));
+    assert.equal(processExists(child.pid), false, 'the process is still running');
+    assert.equal(result, 'stopped');
+  });
+
+  it('starts no candidate beside a generation it cannot prove stopped', async () => {
+    let current = release('current', { commit: 'a'.repeat(40) });
+    let candidate = release('candidate', { commit: 'b'.repeat(40) });
+    let identity = await startCurrent(current);
+    drainedActivation('act-unread', current, candidate, identity);
+    let code = await withFailingPs(0, () => runActivation(stateDir, 'act-unread'));
+    assert.equal(code, 1);
+    assert.equal(readActivation(stateDir, 'act-unread').phase, 'failed');
+    assert.equal(readGeneration(stateDir).generation, 1);
+    assert.equal((await getJson(PORT, '/')).identity.commit, current.commit);
   });
 
   it('rolls a candidate that fails its health gate back to the previous release within the limit', async () => {
