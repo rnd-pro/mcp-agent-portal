@@ -189,7 +189,8 @@ import {
 } from './workflow-run-liveness.js';
 import { auditVerdict, continueRunsReason, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
 import { boundedAnswer, decidingTurn, quotedText } from './run-answer-turns.js';
-import { resultsFolder } from './workspace-lifecycle/stored-results.js';
+import { sanitizeToken } from './card-worktree-location.js';
+import { resultsFolder, resultsFolderName } from './workspace-lifecycle/stored-results.js';
 import { orchestratorReports, REPORT_LIMIT } from './orchestration/stored-reports.js';
 import { normalizeChatGoalInput } from '../iso/chat-goals.js';
 import { projectReviewFacts } from './workflow-review-facts.js';
@@ -1227,7 +1228,20 @@ export function createWorkflowBoardService(opts = {}) {
     if (!card) return null;
     let repoRoot = cardBaseRepo(card);
     let projectsRoot = deliverablesRoot(stateGraph, repoRoot);
-    return resultsFolder(cardOutputsFolder(repoRoot, card.id, projectsRoot), projectsRoot);
+    return resultsFolder(cardOutputsFolder(repoRoot, card.id, projectsRoot), projectsRoot, resultsFinishedAt);
+  }
+
+  // When the card of a results folder was closed or deleted. Different ids can give one folder name: every card of that
+  // name counts, and one that is open or whose state is unknown makes it null.
+  function resultsFinishedAt(folderName) {
+    let isNamed = id => resultsFolderName(sanitizeToken(id)).toLowerCase() === folderName.toLowerCase();
+    let cards = Object.values(stateGraph.get('workflowCards') ?? {});
+    let known = new Set(cards.map(card => card.id));
+    let times = [
+      ...cards.filter(card => isNamed(card.id)).map(card => (closedAs(card) ? card.metadata?.enteredColumnAt : null)),
+      ...storedRuns().filter(run => !known.has(run.cardId) && isNamed(run.cardId)).map(run => run.deletedCard?.deletedAt),
+    ];
+    return times.length && times.every(Number.isFinite) ? Math.max(...times) : null;
   }
 
   function orchestratorKeyOf(card) {
@@ -11826,6 +11840,7 @@ export function createWorkflowBoardService(opts = {}) {
           ...run,
           deletedCard: {
             ...deletedCard,
+            deletedAt: ts,
             doneAt: run.deletedCard?.doneAt ?? deletedCard.doneAt,
             ownerInputAt: Math.max(run.deletedCard?.ownerInputAt ?? 0, ownerInputAt(card)),
           },

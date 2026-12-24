@@ -233,25 +233,42 @@ describe('large and binary tool results', () => {
     assert.deepEqual(files().map(name => sha256(read(name))).sort(), [...new Set(texts.map(sha256))].sort());
   });
 
-  it('are removed after 30 days; reports and delivered files stay', async () => {
+  it('are removed 30 days after the card was finished; every other card, reports and delivered files stay', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    let now = Date.now();
     let project = path.dirname(folder.dir);
-    let old = (Date.now() - 31 * 24 * 60 * 60 * 1000) / 1000;
-    let place = (dir, name) => {
-      fs.mkdirSync(dir, {
+    let daysAgo = days => now - days * 24 * 60 * 60 * 1000;
+    let place = (...parts) => {
+      let file = path.join(project, ...parts);
+      fs.mkdirSync(path.dirname(file), {
         recursive: true,
       });
-      fs.writeFileSync(path.join(dir, name), 'x');
-      return path.join(dir, name);
+      fs.writeFileSync(file, 'x');
+      fs.utimesSync(file, daysAgo(400) / 1000, daysAgo(400) / 1000);
+      return file;
     };
-    let stale = place(path.join(folder.dir, RESULT_KINDS.TOOLS), 'old.txt');
+    let states = {
+      'finished+results': () => daysAgo(31),
+      'recent+results': () => daysAgo(29),
+      'paused+results': () => null,
+      'unknown+results': () => undefined,
+      'unreadable+results': () => {
+        throw new Error('state is not readable');
+      },
+    };
+    let asked = [];
+    let tools = Object.fromEntries(Object.keys(states).map(name => [name, place(name, 'tools', 'old.txt')]));
     let kept = [
-      place(path.join(folder.dir, RESULT_KINDS.REPORTS), 'execute-run-1.md'),
-      place(path.join(project, 'card-1', RESULT_KINDS.TOOLS), 'delivered.txt'),
+      place('finished+results', 'reports', 'execute-run-1.md'),
+      place('finished', 'tools', 'delivered.txt'),
     ];
-    for (let file of [stale, ...kept]) fs.utimesSync(file, old, old);
-    let fresh = place(path.join(folder.dir, RESULT_KINDS.TOOLS), 'new.txt');
-    await pruneToolResults(project);
-    assert.deepEqual([stale, ...kept, fresh].map(file => fs.existsSync(file)), [false, true, true, true]);
+    await pruneToolResults(project, (name) => {
+      asked.push(name);
+      return states[name]();
+    }, now);
+    assert.deepEqual(Object.keys(tools).filter(name => !fs.existsSync(tools[name])), ['finished+results']);
+    assert.ok(kept.every(file => fs.existsSync(file)));
+    assert.deepEqual(asked.sort(), Object.keys(states).sort());
   });
 
   it('above the limit of the Portal are refused by name, with the limit and the handoff', async () => {

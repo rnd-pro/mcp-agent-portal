@@ -195,4 +195,72 @@ describe('the reports an orchestrator gets', () => {
       assert.equal(call.read_dirs?.includes(own) ?? false, readable, stage);
     }
   });
+
+  describe('and the cleanup of tool results', () => {
+    let finishedAt = id => harness.service.resultsFolderOf('a').finishedAt(`${id}+results`);
+    let place = (id, columnId, metadata) => harness.patchCard(id, {
+      columnId,
+      lifecycle: 'idle',
+    }, {
+      enteredColumnAt: 4000,
+      ...metadata,
+    });
+
+    it('count a card as finished only when it is done, rejected or deleted', () => {
+      for (let [columnId, expected] of [['done', 4000], ['rejected', 4000], ['ready', null], ['in-progress', null], ['quality-audit', null], ['backlog', null]]) {
+        place('b', columnId);
+        assert.equal(finishedAt('b'), expected, columnId);
+      }
+      place('b', 'in-progress', {
+        paused: true,
+      });
+      assert.equal(finishedAt('b'), null, 'a paused card');
+    });
+
+    it('count a deleted card from its deletion, and not at all when the time was not recorded', () => {
+      let run = report('b', 'execute', 'Done.');
+      let before = harness.clock.value;
+      harness.service.deleteWorkItem({
+        cardId: 'b',
+        force: true,
+      });
+      let { deletedCard } = harness.sg.get(`workflowRuns/${run}`);
+      assert.ok(deletedCard.deletedAt >= before);
+      assert.equal(finishedAt('b'), deletedCard.deletedAt);
+      harness.sg.merge(`workflowRuns/${run}`, {
+        deletedCard: {
+          ...deletedCard,
+          deletedAt: undefined,
+        },
+      }, 'test');
+      assert.equal(finishedAt('b'), null);
+    });
+
+    it('count no card whose state cannot be read, and none that shares its folder name with an open card', () => {
+      assert.equal(finishedAt('never-seen'), null);
+      place('b', 'done', {
+        enteredColumnAt: undefined,
+      });
+      assert.equal(finishedAt('b'), null, 'no time');
+      place('b', 'done');
+      let card = harness.card('b');
+      harness.sg.commit([
+        {
+          op: 'set',
+          path: 'workflowCards/B',
+          value: {
+            ...card,
+            id: 'B',
+            columnId: 'ready',
+          },
+        },
+      ], 'test');
+      assert.equal(finishedAt('b'), null, 'the same folder name');
+      harness.patchCard('B', {
+        columnId: 'done',
+        boardId: 'gone',
+      });
+      assert.equal(finishedAt('b'), null, 'a board that is gone');
+    });
+  });
 });

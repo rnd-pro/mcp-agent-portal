@@ -2057,6 +2057,7 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     deletedCard: input.deletedCard ? {
       rootCardId: textOrNull(input.deletedCard.rootCardId),
       above: textArray(input.deletedCard.above),
+      deletedAt: nonNegativeNumberOrNull(input.deletedCard.deletedAt),
       doneAt: nonNegativeNumberOrNull(input.deletedCard.doneAt),
       ownerInputAt: nonNegativeNumberOrNull(input.deletedCard.ownerInputAt),
     } : null,

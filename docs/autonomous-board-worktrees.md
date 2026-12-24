@@ -237,14 +237,19 @@ OUTPUT_FILE: tmp/report.md
 
 The host stores what does not fit into an agent's context in
 `<projects root>/.agent-workspaces/artifacts/<repository folder>/<cardId>+results/`. It lies beside the folder of
-the delivered files, because that one is opened as a whole to every card of the task. Without a projects root it lies below the evidence folder of the base repo
-in the same way.
+the delivered files, because that one is opened as a whole to every card of the task. Without a projects
+root it lies below the evidence folder of the base repo in the same way.
 
 - `tools/`: binary parts of a tool result (from 1000 characters of base64; an image up to 1 MB
   stays in the answer) and text parts of a result above 40,000 characters. The agent gets path, size, type and
   SHA-256 in their place. This holds for a run of a working role on a card with Claude Code, the only provider that
   can be given a folder to read. MAIN, audits, consultations, other providers and a chat without a card get the
-  answer unchanged. The files are removed 30 days after they were last stored, checked at most once a day.
+  answer unchanged.
+- Cleanup of `tools/`: only when the card is finished (done, rejected or deleted) and 30 days have passed since then.
+  A paused, waiting or unfinished card keeps its files, however old they are, and so does a card whose state cannot
+  be read, or one deleted before the Portal recorded the time. The check runs at most once a day for a repository
+  folder, when a new tool result is stored in it. The managed cleanup of previews and worktrees refuses every
+  path in `artifacts/`, so only this rule acts here.
 - `reports/`: when an orchestrator turn starts, the full report of its card's newest execution and audit if the
   prompt cuts it (4000 characters), and the reports of the newest 10 such runs of the cards that
   its task created below it. The prompt holds the short text, path, size and SHA-256. Reports are not removed.

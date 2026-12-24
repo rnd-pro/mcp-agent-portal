@@ -19,7 +19,7 @@ const STORE_TIMEOUT_MS = 10_000;
 const PIECE_BYTES = 256 * 1024;
 const OVERLAP = 16 * 1024;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const TOOL_RESULT_DAYS = 30;
+const KEPT_DAYS = 30;
 const FAILURES = Object.freeze({
   ENOSPC: 'the disk is full',
   EDQUOT: 'the disk is full',
@@ -30,10 +30,16 @@ const FAILURES = Object.freeze({
 });
 
 /**
+ * When the card of a results folder was closed or deleted; null while it is open or its state cannot be read.
+ * @typedef {(folderName: string) => number|null} FinishedAt
+ */
+
+/**
  * @typedef {object} ResultsFolder
  * @property {string} base the folder below which no link is followed
  * @property {string} dir
  * @property {string|null} projectsRoot the root whose managed folder holds `base`
+ * @property {FinishedAt|null} finishedAt without it no tool result is ever removed
  */
 
 /**
@@ -60,15 +66,25 @@ export class NotStored extends Error {
 }
 
 /**
+ * @param {string} card the name of the card's folder
+ * @returns {string}
+ */
+export function resultsFolderName(card) {
+  return `${card}${SUFFIX}`;
+}
+
+/**
  * @param {import('./deliverables.js').DeliverablesFolder} outputs the folder of the card's delivered files
  * @param {string|null} projectsRoot
+ * @param {FinishedAt|null} [finishedAt]
  * @returns {ResultsFolder}
  */
-export function resultsFolder(outputs, projectsRoot) {
+export function resultsFolder(outputs, projectsRoot, finishedAt = null) {
   return {
     base: outputs.base,
-    dir: `${outputs.dir}${SUFFIX}`,
+    dir: resultsFolderName(outputs.dir),
     projectsRoot,
+    finishedAt,
   };
 }
 
@@ -124,27 +140,32 @@ async function writeWhole(target, bytes) {
 }
 
 /**
- * Remove tool results of a project that nobody stored again for 30 days.
+ * Remove the tool results of cards that were finished 30 days ago. A card whose state is open or cannot be read keeps them.
  * @param {string} project the folder that holds the folders of its cards
+ * @param {FinishedAt} finishedAt asked again directly before each folder
  * @param {number} [now]
  * @returns {Promise<void>}
  */
-export async function pruneToolResults(project, now = Date.now()) {
+export async function pruneToolResults(project, finishedAt, now = Date.now()) {
   for (let card of await fs.readdir(project, { withFileTypes: true })) {
+    if (!card.isDirectory() || !card.name.endsWith(SUFFIX)) continue;
     let folder = path.join(project, card.name, RESULT_KINDS.TOOLS);
-    if (!card.isDirectory() || !card.name.endsWith(SUFFIX) || !(await fs.lstat(folder).catch(() => null))?.isDirectory()) continue;
-    for (let name of await fs.readdir(folder)) {
-      let stat = await fs.lstat(path.join(folder, name)).catch(() => null);
-      if (stat?.isFile() && now - stat.mtimeMs > TOOL_RESULT_DAYS * DAY_MS) await fs.rm(path.join(folder, name), { force: true });
+    try {
+      if (!(await fs.lstat(folder)).isDirectory()) continue;
+      let at = finishedAt(card.name);
+      if (typeof at === 'number' && now - at > KEPT_DAYS * DAY_MS) await fs.rm(folder, { recursive: true });
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.error(`[stored-results] ${folder} is kept: ${error.message}`);
     }
   }
 }
 
-function pruneSometimes(project) {
+function pruneSometimes({ dir, finishedAt }) {
+  let project = path.dirname(dir);
   let now = Date.now();
-  if (now - (pruned.get(project) ?? 0) < DAY_MS) return;
+  if (!finishedAt || now - (pruned.get(project) ?? 0) < DAY_MS) return;
   pruned.set(project, now);
-  pruneToolResults(project, now).catch(error => console.error(`[stored-results] cleanup of ${project} failed: ${error.message}`));
+  pruneToolResults(project, finishedAt, now).catch(error => console.error(`[stored-results] cleanup of ${project} failed: ${error.message}`));
 }
 
 async function write(folder, { kind, name, type, bytes }) {
@@ -164,7 +185,7 @@ async function write(folder, { kind, name, type, bytes }) {
   } else {
     await writeWhole(target, bytes);
   }
-  if (kind === RESULT_KINDS.TOOLS) pruneSometimes(path.dirname(folder.dir));
+  if (kind === RESULT_KINDS.TOOLS) pruneSometimes(folder);
   return {
     path: target,
     bytes: bytes.length,
