@@ -11,6 +11,7 @@ import { runtimeStatusView } from '../runtime-snapshot/status-view.js';
 import { answerTurns, boundedAnswer } from '../run-answer-turns.js';
 import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
+import { rightsRuntime } from '../main-rights/rights-runtime.js';
 import { MAIN_RIGHTS_TOOL, handleMainRightsTool } from './main-rights-tools.js';
 import { guardChatLimits, requestedChatLimits } from '../server/chat-limit-guard.js';
 import {
@@ -1190,7 +1191,7 @@ export async function handlePortalOrchestratorTool(
   }
 
   if (toolName === MAIN_RIGHTS_TOOL.name) {
-    return handleMainRightsTool(await getStateGraph(options), args, options.context);
+    return handleMainRightsTool(await getStateGraph(options), args, options.context, rightsRuntime(proxyManager));
   }
 
   if (isConsultationTool(toolName)) {

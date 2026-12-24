@@ -1,9 +1,4 @@
 import { portalCycleEnabled } from '../../ops/isolation.js';
-import { spawn } from 'node:child_process';
-import { openSync, unlinkSync } from 'node:fs';
-import { homedir } from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { browserMcpCallRefusal } from '../browser-tool-policy.js';
 import { knownProjectRoots, portalContainmentContext, resolveContainedPath } from '../project-containment.js';
 import { lintFile } from '../lint-service.js';
@@ -14,14 +9,13 @@ import { readProjectTree } from '../../project-graph/conditional-tree.js';
 import { readScanSettings } from '../../workspace-lifecycle/settings.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
+import { scheduleBackendRestart } from '../restart-backend.js';
 import { guardToolCall, localOwnerPage, recordCallerAction } from '../caller-audit.js';
 import { childToolAction } from '../caller-actions.js';
 import { resolveRequestCaller } from '../agent-identity-resolver.js';
 import { screenDelegationArguments } from '../../orchestration/caller-stamp.js';
 import { appendDirectRunEvents, directMessages } from '../../chat-events/direct-run.js';
 import { publicHistory } from '../../chat-events/public-history.js';
-
-let __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const KNOWN_DELEGATION_TOOLS = new Set([
   'delegate_task',
@@ -63,34 +57,11 @@ export function createOperationRoutes(ctx) {
 
     'POST /api/restart': (req, res) => {
       json(res, { ok: true, message: 'Restarting...' });
-      setTimeout(async () => {
-        let { removePortFile } = await import('../backend-lifecycle.js');
-        let backendScript = path.join(__dirname, '..', 'backend.js');
-        let currentAddress = typeof getServerAddress === 'function' ? getServerAddress() : null;
-        let currentPort = currentAddress?.port || null;
-        proxyManager.stopAll();
-        removePortFile(projectRoot);
-        let gwDir = process.env.PORTAL_LOCAL_GATEWAY_DIR || path.join(homedir(), '.local-gateway');
-        try { unlinkSync(path.join(gwDir, 'gateway.pid')); } catch {}
-        let logFile = path.join(gwDir, 'restart.log');
-        let logFd = openSync(logFile, 'a');
-        let restartCommand = [
-          'sleep 2 && exec',
-          JSON.stringify(process.execPath),
-          JSON.stringify(backendScript),
-          JSON.stringify(path.resolve(projectRoot)),
-        ].join(' ');
-        spawn('/bin/sh', ['-c', restartCommand], {
-          detached: true,
-          stdio: ['ignore', logFd, logFd],
-          env: {
-            ...process.env,
-            PORTAL_BACKEND: '1',
-            ...(currentPort ? { AGENT_PORTAL_PORT: String(currentPort) } : {}),
-          },
-        }).unref();
-        setTimeout(() => process.exit(0), 300);
-      }, 200);
+      scheduleBackendRestart({
+        proxyManager,
+        projectRoot,
+        getPort: () => (typeof getServerAddress === 'function' ? getServerAddress()?.port : null) || null,
+      });
     },
 
     'POST /api/mcp-call': async (req, res) => {

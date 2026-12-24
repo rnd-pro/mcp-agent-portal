@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { recordCallerAction } from '../server/caller-audit.js';
 import { MAIN_RIGHT, RightRefusal, rightSpecOf } from './rights.js';
+import { restartRight } from './restart-right.js';
 import { settingsRight } from './settings-right.js';
 
 /**
@@ -23,8 +24,9 @@ import { settingsRight } from './settings-right.js';
  *
  * @typedef {object} RightHandler
  * @property {(deps: RightDeps, args: any) => RightChange|Promise<RightChange>} preview changes nothing
- * @property {(deps: RightDeps, change: RightChange, announce: () => void) => unknown} apply `announce` writes the
- *   journal row and the history entry; a handler whose action ends the process calls it first
+ * @property {(deps: RightDeps, change: RightChange, steps: {announce: () => void, fail: () => void}) => unknown} apply `announce` writes the
+ *   journal row and the history entry; a handler whose action ends the process calls it first. `fail` records an error
+ *   that comes after the answer.
  * @property {(deps: RightDeps, record: RightChange) => unknown} [undo] absent when the right has no undo
  */
 
@@ -36,6 +38,7 @@ const HISTORY_VIEW_LIMIT = 50;
 
 /** @type {Readonly<Record<string, RightHandler>>} */
 const HANDLERS = Object.freeze({
+  [MAIN_RIGHT.RESTART]: restartRight,
   [MAIN_RIGHT.SETTINGS]: settingsRight,
 });
 
@@ -188,8 +191,12 @@ export function applyPreview(deps, args) {
       saveRecord(sg, record);
       journalRight(sg, caller, { action: 'apply', target: entry.target, result: 'accepted' });
     };
+    let fail = () => {
+      saveRecord(sg, { ...record, failed: true });
+      journalRight(sg, caller, { action: 'apply', target: entry.target, result: 'failed', reason: 'error' });
+    };
     try {
-      await handlerOf(entry.right).apply(deps, entry, announce);
+      await handlerOf(entry.right).apply(deps, entry, { announce, fail });
     } catch (error) {
       if (record) saveRecord(sg, { ...record, failed: true });
       throw error;
