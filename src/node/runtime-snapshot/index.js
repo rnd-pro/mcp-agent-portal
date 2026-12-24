@@ -18,8 +18,13 @@ import { createRuntimeSampler } from './sampler.js';
 import { taskOwnerOf } from './task-binding.js';
 import {
   reading,
+  clock,
+  freshness,
   renderRuntimeSnapshotText,
+  SAMPLE_LIMIT_MS,
   scopeRuntimeSnapshot,
+  shortReason,
+  unknownRuntimeText,
 } from './snapshot.js';
 
 /**
@@ -297,16 +302,6 @@ function assembleSnapshot({ sample, failure, slots, operations, attribution, ide
 }
 
 /**
- * The failure now: the sampler's current failure, else the last attribution failure.
- * @param {() => string|null} samplerFailure
- * @param {string|null} attributionFailure
- * @returns {string|null}
- */
-function currentFailure(samplerFailure, attributionFailure) {
-  return samplerFailure() ?? attributionFailure;
-}
-
-/**
  * @param {object} [options]
  * @param {() => string} [options.ledgerDir]
  * @param {() => string} [options.recordsFile]
@@ -332,6 +327,12 @@ export function createRuntimeSnapshotService({
   let latest = null;
   let latestAt = null;
   let attributionFailure = null;
+  let joinFailure = null;
+
+  // The failure now: the sampler's, else the last reading that could not be processed, else the attribution's.
+  function currentFailure() {
+    return sampler.failure() ?? joinFailure ?? attributionFailure;
+  }
 
   function loadRecords() {
     if (records) return records;
@@ -348,7 +349,17 @@ export function createRuntimeSnapshotService({
     persisted = text;
   }
 
+  // Runs in the worker's message handler: an exception that leaves it would end the backend.
   function onSample(sample) {
+    try {
+      joinFailure = null;
+      join(sample);
+    } catch (error) {
+      joinFailure = `reading not processed: ${shortReason(error)} (${clock(now())})`;
+    }
+  }
+
+  function join(sample) {
     let joinStart = performance.now();
     let at = now();
     let dir = ledgerDir();
@@ -401,7 +412,7 @@ export function createRuntimeSnapshotService({
     });
     latest = assembleSnapshot({
       sample,
-      failure: currentFailure(() => sampler.failure(), attributionFailure),
+      failure: currentFailure(),
       slots,
       operations: classifyOperations(slots.leases, table, { runs: liveRuns, taskOwner }),
       attribution,
@@ -424,9 +435,14 @@ export function createRuntimeSnapshotService({
     stop() {
       sampler.stop();
     },
-    subscribe: listener => sampler.subscribe(listener),
+    subscribeChecks: listener => sampler.subscribeChecks(listener),
+    /**
+     * @returns {number|null} the free space of the last reading; null without a reading or when it is old
+     */
     diskFreeMb() {
-      return sampler.latest()?.host?.disk?.freeMb?.value ?? null;
+      let sample = sampler.latest();
+      let freeMb = reading(sample?.host?.disk?.freeMb?.value, 'MB', sample?.readAt);
+      return freshness(freeMb, now(), SAMPLE_LIMIT_MS) === 'fresh' ? freeMb.value : null;
     },
     /**
      * The last assembled snapshot, with the failure as it is now: a failure after the last reading is shown, and the
@@ -434,7 +450,7 @@ export function createRuntimeSnapshotService({
      * @returns {RuntimeSnapshot}
      */
     current() {
-      let failure = currentFailure(() => sampler.failure(), attributionFailure);
+      let failure = currentFailure();
       if (latest) return { ...latest, sampler: { ...latest.sampler, failure } };
       return assembleSnapshot({
         sample: null,
@@ -449,8 +465,17 @@ export function createRuntimeSnapshotService({
     snapshotFor(scope) {
       return scopeRuntimeSnapshot(this.current(), scope);
     },
+    /**
+     * The block of an orchestrator turn. A snapshot that cannot be built is reported as unknown; the turn goes on.
+     * @param {{kind: 'main'}|{kind: 'project', projectId: string}|{kind: 'totals'}} scope
+     * @returns {string}
+     */
     promptText(scope) {
-      return renderRuntimeSnapshotText(this.snapshotFor(scope), now());
+      try {
+        return renderRuntimeSnapshotText(this.snapshotFor(scope), now());
+      } catch (error) {
+        return unknownRuntimeText(error);
+      }
     },
     takenAt: () => latestAt,
   };

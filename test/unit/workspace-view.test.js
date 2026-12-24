@@ -212,7 +212,7 @@ test('an open board shows and ends the low disk warning without a commit', (t) =
   let freeMb = 1024;
   let checks = new Set();
   t.mock.method(runtimeSnapshot, 'diskFreeMb', () => freeMb);
-  t.mock.method(runtimeSnapshot, 'subscribe', (listener) => {
+  t.mock.method(runtimeSnapshot, 'subscribeChecks', (listener) => {
     checks.add(listener);
     return () => checks.delete(listener);
   });

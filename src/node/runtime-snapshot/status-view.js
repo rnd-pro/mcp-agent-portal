@@ -8,6 +8,7 @@ import {
   renderRuntimeSnapshotText,
   scopeRuntimeSnapshot,
   STATUS_LIST_CAP,
+  unknownRuntimeText,
 } from './snapshot.js';
 
 /**
@@ -47,15 +48,22 @@ export function verifiedRuntimeScope({ stateGraph, proxyManager, context }) {
  * @param {object|null} [options.proxyManager]
  * @param {{verifiedSlug?: string, verifiedTaskId?: string}|null} [options.context]
  * @param {{full?: boolean}} [options.detail] full lists every item; otherwise the lists are capped
- * @returns {{scope: object, text: string, snapshot: object}}
+ * @returns {{scope: object, text: string, snapshot: object|null}} snapshot null when it could not be built; text has the reason
  */
 export function runtimeStatusView({ stateGraph, proxyManager = null, context = null }, { full = false } = {}) {
-  let scope = verifiedRuntimeScope({ stateGraph, proxyManager, context });
-  let now = Date.now();
-  let scoped = scopeRuntimeSnapshot(runtimeSnapshot.current(), scope);
-  return {
-    scope,
-    text: renderRuntimeSnapshotText(scoped, now, { full }),
-    snapshot: full ? scoped : limitRuntimeItems(scoped, STATUS_LIST_CAP),
-  };
+  try {
+    let scope = verifiedRuntimeScope({ stateGraph, proxyManager, context });
+    let scoped = scopeRuntimeSnapshot(runtimeSnapshot.current(), scope);
+    return {
+      scope,
+      text: renderRuntimeSnapshotText(scoped, Date.now(), { full }),
+      snapshot: full ? scoped : limitRuntimeItems(scoped, STATUS_LIST_CAP),
+    };
+  } catch (error) {
+    return {
+      scope: { kind: 'totals' },
+      text: unknownRuntimeText(error),
+      snapshot: null,
+    };
+  }
 }

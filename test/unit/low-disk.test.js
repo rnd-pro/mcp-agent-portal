@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 
 import { readConfig } from '../../src/node/config-store.js';
+import { createRuntimeSnapshotService, runtimeSnapshot } from '../../src/node/runtime-snapshot/index.js';
 import { createLowDiskWatch, lowDiskThresholdMb } from '../../src/node/low-disk.js';
 import { createSettingsRoutes } from '../../src/node/server/routes/settings-routes.js';
 import { installBoardNotifier } from '../../web/common/board-notifier.js';
@@ -114,8 +115,52 @@ describe('low disk warning', () => {
     assert.equal(readConfig().agentPortal.hostResources.lowDiskWarningMb, 5000);
   });
 
-  it('reports nothing before the runtime snapshot has a disk reading', () => {
-    assert.equal(createLowDiskWatch({ readThresholdMb: () => Number.MAX_SAFE_INTEGER }).current(), null);
+  it('takes the reading of the runtime snapshot, and measures the real disk while the sampler gives none', (t) => {
+    let warning = () => createLowDiskWatch({ readThresholdMb: () => Number.MAX_SAFE_INTEGER }).current();
+    let reading = t.mock.method(runtimeSnapshot, 'diskFreeMb', () => 3 * GB);
+    assert.equal(warning().freeGb, 3);
+    reading.mock.mockImplementation(() => null);
+    assert.ok(Number.isInteger(warning().freeGb));
+  });
+
+  it('warns the followers when every check of the sampler fails', (t) => {
+    let checks = new Set();
+    t.mock.method(runtimeSnapshot, 'subscribeChecks', (listener) => {
+      checks.add(listener);
+      return () => checks.delete(listener);
+    });
+    let real = createLowDiskWatch({ readThresholdMb: () => Number.MAX_SAFE_INTEGER });
+    let told = 0;
+    let stop = real.follow(() => { told += 1; });
+    for (let check of checks) check();
+    assert.equal(told, 1);
+    stop();
+    assert.equal(checks.size, 0);
+  });
+
+  it('treats a reading older than the snapshot limit as no reading', () => {
+    let readAt = Date.now();
+    let service = createRuntimeSnapshotService({
+      sampler: {
+        latest: () => ({ readAt, host: { disk: { freeMb: { value: 5 * GB } } } }),
+        failure: () => null,
+        subscribe: () => () => {},
+      },
+      now: () => Date.now(),
+    });
+    assert.equal(service.diskFreeMb(), 5 * GB);
+    mock.timers.tick(200_000);
+    assert.equal(service.diskFreeMb(), null);
+  });
+
+  it('tells the other followers when one throws', (t) => {
+    t.mock.method(console, 'error', () => {});
+    let told = 0;
+    watch.follow(() => { throw new Error('damaged board'); });
+    watch.follow(() => { told += 1; });
+    freeMb = 10 * GB;
+    assert.doesNotThrow(runtimeCheck);
+    assert.equal(told, 1);
   });
 
   it('notifies once for each episode, whichever board shows it', () => {

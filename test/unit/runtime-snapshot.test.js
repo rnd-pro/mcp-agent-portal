@@ -5,9 +5,9 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import { attributeBrowsers } from '../../src/node/runtime-snapshot/attribution.js';
-import { classifyOperations, createRuntimeSnapshotService } from '../../src/node/runtime-snapshot/index.js';
+import { classifyOperations, createRuntimeSnapshotService, runtimeSnapshot } from '../../src/node/runtime-snapshot/index.js';
 import { createRuntimeSampler } from '../../src/node/runtime-snapshot/sampler.js';
-import { verifiedRuntimeScope } from '../../src/node/runtime-snapshot/status-view.js';
+import { runtimeStatusView, verifiedRuntimeScope } from '../../src/node/runtime-snapshot/status-view.js';
 import { renderRuntimeSnapshotText, scopeRuntimeSnapshot } from '../../src/node/runtime-snapshot/snapshot.js';
 
 const T = 1_800_000_000_000;
@@ -275,6 +275,86 @@ describe('runtime snapshot', () => {
     assert.match(sampler.failure(), /no reading within 0\.02 s/);
     sampler.tick();
     assert.equal(created, 2);
+    sampler.stop();
+  });
+
+  it('keeps the last good snapshot when a reading cannot be processed, names the cause, and recovers', () => {
+    let sampler = fakeSampler();
+    let damaged = false;
+    let service = createRuntimeSnapshotService({
+      ledgerDir: () => '/nonexistent-runtime-snapshot',
+      recordsFile: () => '/nonexistent-runtime-snapshot/records.json',
+      appStatus: () => null,
+      identity: () => ({}),
+      sampler,
+      now: () => T + 200_000,
+      pausedRuns: () => {
+        if (damaged) throw new Error('damaged run record\nsecond line');
+        return [];
+      },
+    });
+    sampler.emit(sampleOf(T));
+    damaged = true;
+    assert.doesNotThrow(() => sampler.emit(sampleOf(T + 190_000)));
+    assert.equal(service.current().cpu.loadRatio.at, T);
+    let text = service.promptText({ kind: 'main' });
+    assert.match(text, /load ratio per CPU 0\.50 \(\d{2}:\d{2}:\d{2}Z, old\)/);
+    assert.match(text, /failure now: reading not processed: damaged run record \(\d{2}:\d{2}:\d{2}Z\)/);
+    damaged = false;
+    sampler.emit(sampleOf(T + 195_000));
+    assert.equal(service.current().sampler.failure, null);
+    assert.equal(service.current().cpu.loadRatio.at, T + 195_000);
+  });
+
+  it('says that the runtime state is unknown, with the reason, when the block cannot be built', (t) => {
+    let service = createRuntimeSnapshotService({
+      sampler: fakeSampler(),
+      appStatus: () => {
+        throw new Error('update monitor damaged');
+      },
+      identity: () => ({}),
+    });
+    assert.match(service.promptText({ kind: 'main' }), /^Runtime snapshot at .* is unknown \(update monitor damaged\)/);
+    t.mock.method(runtimeSnapshot, 'current', () => {
+      throw new Error('snapshot damaged');
+    });
+    let view = runtimeStatusView({ stateGraph: { get: () => null } });
+    assert.match(view.text, /is unknown \(snapshot damaged\)/);
+    assert.equal(view.snapshot, null);
+  });
+
+  it('goes on with the other subscribers and the next check when a subscriber throws, and tells failed checks', (t) => {
+    let logged = t.mock.method(console, 'error', () => {});
+    let handlers = {};
+    let posted = 0;
+    let sampler = createRuntimeSampler({
+      createWorker: () => ({
+        on(event, handler) { handlers[event] = handler; },
+        postMessage() { posted += 1; },
+        unref() {},
+        terminate() {},
+      }),
+    });
+    let told = [];
+    sampler.subscribe(() => { throw new Error('damaged'); });
+    sampler.subscribe(() => told.push('reading'));
+    sampler.subscribeChecks(() => { throw new Error('damaged'); });
+    sampler.subscribeChecks(() => told.push('check'));
+    sampler.tick();
+    handlers.message({ host: {}, hostReadAt: T, rows: [], tableReadAt: T, tableError: null, durationMs: 1 });
+    assert.deepEqual(told.splice(0), ['reading', 'check']);
+    sampler.tick();
+    handlers.message({ error: 'no host reading' });
+    assert.deepEqual(told.splice(0), ['check']);
+    sampler.tick();
+    handlers.error(new Error('worker ended'));
+    assert.deepEqual(told.splice(0), ['check']);
+    assert.match(sampler.failure(), /worker ended/);
+    sampler.tick();
+    handlers.exit(1);
+    assert.deepEqual(told.splice(0), ['check']);
+    assert.equal(posted, 4);
+    assert.equal(logged.mock.callCount(), 5);
     sampler.stop();
   });
 

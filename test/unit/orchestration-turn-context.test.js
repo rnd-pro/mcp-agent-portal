@@ -8,6 +8,7 @@ import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { validatePolicyDocument } from '../../src/node/resource-policy/policy-editor.js';
 import { resolveContextBudget } from '../../src/node/resource-policy/context-budget.js';
 import { prepareOrchestratorTurn } from '../../src/node/orchestration/turn-context.js';
+import { runtimeSnapshot } from '../../src/node/runtime-snapshot/index.js';
 
 // The context of a project orchestrator turn: the budget from the resource policy, the checkpoint restore
 // of a new session, the replacement of a resumed session that outgrew the budget, and the park when the
@@ -53,6 +54,28 @@ describe('orchestrator turn context and budget', () => {
     assert.deepEqual(resolveContextBudget({}, {}), { tokens: 100_000, source: 'built-in' });
     let errors = validatePolicyDocument({ modelRouting: { contextBudget: { tokens: 10 } } });
     assert.ok(errors.some(error => /contextBudget/.test(error)), JSON.stringify(errors));
+  });
+
+  it('starts the turn with an unknown runtime state when the snapshot cannot be built', (t) => {
+    writePolicy({});
+    harness = createBoardHarness();
+    let { orchestration } = harness.service;
+    let main = orchestration.ensureMain();
+    t.mock.method(runtimeSnapshot, 'current', () => {
+      throw new Error('damaged record');
+    });
+    let args = {
+      prompt: 'What is open?',
+    };
+    let { refusal } = prepareOrchestratorTurn({
+      stateGraph: harness.sg,
+      orchestration,
+      args,
+      chatId: main.chatId,
+    });
+    assert.equal(refusal, null);
+    assert.match(args.prompt, /^Runtime snapshot at .* is unknown \(damaged record\)/);
+    assert.match(args.prompt, /What is open\?$/);
   });
 
   it('starts a MAIN chat turn from the MAIN checkpoint', () => {

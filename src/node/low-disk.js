@@ -1,5 +1,6 @@
 // The low disk space warning. Agent Pool's host signals measure the free space; this only decides when it is
 // low, and holds nothing back: the disk reserve of the host settings does that for operations.
+import { readHostSignals } from '../../packages/agent-pool-mcp/src/operations/host-signals.js';
 import { BUILT_IN_HOST_POLICY, resolveHostResourcesPolicy } from '../../packages/agent-pool-mcp/src/operations/profiles.js';
 import { readConfig } from './config-store.js';
 import { runtimeSnapshot } from './runtime-snapshot/index.js';
@@ -31,19 +32,25 @@ export function lowDiskThresholdMb(hostResources) {
   return (resolveHostResourcesPolicy(hostResources).reserve.diskMb || BUILT_IN_HOST_POLICY.reserve.diskMb) * 1.5;
 }
 
+// The runtime snapshot's reading; without a fresh one the disk is read here, so a failing sampler never silences the
+// warning. Without a platform no command is started; the disk reading needs none.
+function readDiskFreeMb() {
+  return runtimeSnapshot.diskFreeMb() ?? readHostSignals({ platform: 'none' }).disk.freeMb.value;
+}
+
 /**
  * @param {object} [options]
- * @param {() => number|null|undefined} [options.readFreeMb] the free space of the last runtime snapshot reading
+ * @param {() => number|null|undefined} [options.readFreeMb]
  * @param {() => number} [options.readThresholdMb]
  * @param {() => number} [options.now]
- * @param {(listener: () => void) => () => void} [options.subscribe] the runtime snapshot's 60-second check
+ * @param {(listener: () => void) => () => void} [options.subscribe] the runtime snapshot's 60-second check, failed ones included
  * @returns {{ current: () => { freeGb: number, since: number }|null, follow: (listener: () => void) => () => void }}
  */
 export function createLowDiskWatch({
-  readFreeMb = () => runtimeSnapshot.diskFreeMb(),
+  readFreeMb = readDiskFreeMb,
   readThresholdMb = () => lowDiskThresholdMb(readConfig().agentPortal?.hostResources),
   now = () => Date.now(),
-  subscribe = listener => runtimeSnapshot.subscribe(listener),
+  subscribe = listener => runtimeSnapshot.subscribeChecks(listener),
 } = {}) {
   let low = null;
   let sampledAt = -Infinity;
@@ -66,7 +73,13 @@ export function createLowDiskWatch({
     let freeGb = Math.floor(freeMb / 1024);
     if (isLow === Boolean(low) && (!low || low.freeGb === freeGb)) return;
     low = isLow ? { freeGb, since: low?.since ?? sampledAt } : null;
-    for (let listener of [...listeners]) listener();
+    for (let listener of [...listeners]) {
+      try {
+        listener();
+      } catch (error) {
+        console.error(`[low-disk] A follower failed: ${error.message}`);
+      }
+    }
   }
 
   function current() {

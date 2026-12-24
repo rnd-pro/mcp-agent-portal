@@ -1,7 +1,10 @@
 // The one 60-second check of the runtime snapshot. Readings run in a worker thread so that a slow host command never
 // blocks the app; one request is in flight at a time. A worker that fails or does not answer in time is replaced at
 // the next tick, and the last reading stays available with its own time and the reason.
+// A subscriber that throws is logged; the other subscribers and the next check go on.
 import { Worker } from 'node:worker_threads';
+
+import { clock, shortReason } from './snapshot.js';
 
 const SAMPLE_INTERVAL_MS = 60_000;
 const SAMPLE_TIMEOUT_MS = 20_000;
@@ -22,7 +25,7 @@ const SAMPLE_TIMEOUT_MS = 20_000;
  * @param {number} [options.timeoutMs]
  * @param {() => {on: Function, postMessage: Function, terminate: Function, unref: Function}} [options.createWorker]
  * @param {() => number} [options.now]
- * @returns {{start: () => void, stop: () => void, tick: () => void, latest: () => SampleReading|null, failure: () => string|null, subscribe: (listener: (reading: SampleReading) => void) => () => void}}
+ * @returns {{start: () => void, stop: () => void, tick: () => void, latest: () => SampleReading|null, failure: () => string|null, subscribe: (listener: (reading: SampleReading) => void) => () => void, subscribeChecks: (listener: () => void) => () => void}}
  */
 export function createRuntimeSampler({
   intervalMs = SAMPLE_INTERVAL_MS,
@@ -36,11 +39,23 @@ export function createRuntimeSampler({
   let last = null;
   let failureText = null;
   let listeners = new Set();
+  let checkListeners = new Set();
+
+  function notify(targets, value) {
+    for (let listener of [...targets]) {
+      try {
+        listener(value);
+      } catch (error) {
+        console.error(`[runtime-snapshot] A subscriber failed: ${shortReason(error)}`);
+      }
+    }
+  }
 
   function fail(reason) {
     if (pending) clearTimeout(pending.timer);
     pending = null;
-    failureText = `${reason} (${new Date(now()).toISOString().slice(11, 19)}Z)`;
+    failureText = `${reason} (${clock(now())})`;
+    notify(checkListeners);
   }
 
   function stopWorker() {
@@ -71,12 +86,12 @@ export function createRuntimeSampler({
 
   function onMessage(message) {
     if (!pending) return;
-    clearTimeout(pending.timer);
-    pending = null;
     if (message.error) {
-      failureText = `reader failed: ${message.error}`;
+      fail(`reader failed: ${message.error}`);
       return;
     }
+    clearTimeout(pending.timer);
+    pending = null;
     last = {
       host: message.host,
       readAt: message.hostReadAt,
@@ -86,7 +101,8 @@ export function createRuntimeSampler({
       durationMs: message.durationMs,
     };
     failureText = message.tableError ? `process table not read: ${message.tableError}` : null;
-    for (let listener of [...listeners]) listener(last);
+    notify(listeners, last);
+    notify(checkListeners);
   }
 
   function tick() {
@@ -127,6 +143,11 @@ export function createRuntimeSampler({
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+    // Told at the end of every check, also of one that gave no reading.
+    subscribeChecks(listener) {
+      checkListeners.add(listener);
+      return () => checkListeners.delete(listener);
     },
   };
 }

@@ -2,7 +2,7 @@
 // prompt, get_orchestrator_status and the cost reporting of #120 read this one object. Each reading carries its own
 // time and a reason when it is missing; a missing value is never reported as 0.
 
-const SAMPLE_LIMIT_MS = 150_000;
+export const SAMPLE_LIMIT_MS = 150_000;
 export const UPDATE_LIMIT_MS = 2 * 60 * 60_000;
 const PROMPT_LIST_CAP = 3;
 export const STATUS_LIST_CAP = 5;
@@ -175,6 +175,25 @@ export function limitRuntimeItems(snapshot, cap = STATUS_LIST_CAP) {
     },
     pausedRuns: { ...snapshot.pausedRuns, items: snapshot.pausedRuns.items.slice(0, cap) },
   };
+}
+
+/**
+ * The cause of a failure on one short line.
+ * @param {unknown} error
+ * @returns {string}
+ */
+export function shortReason(error) {
+  let text = error instanceof Error ? error.message : String(error);
+  return text.split('\n', 1)[0].slice(0, 160) || 'no reason given';
+}
+
+/**
+ * The block for a turn or a status reader when the snapshot could not be built.
+ * @param {unknown} error
+ * @returns {string}
+ */
+export function unknownRuntimeText(error) {
+  return `Runtime snapshot at unknown time: the state of the computer and of the work is unknown (${shortReason(error)}). Unknown means not measured, never zero.`;
 }
 
 const STATE_ORDER = { left_over: 0, running: 1, unknown: 2, queued: 3 };
