@@ -5,7 +5,7 @@
 // before and after and whether the read-back confirmed the write; without it the event says only that the call
 // succeeded. Claude Code reports no memory-write event of its own.
 import { AGENT_ROUTE_META } from '../google-workspace/agent-servers.js';
-import { fileIdsOf } from '../google-workspace/agent-scope.js';
+import { fileIdsOf } from '../google-workspace/tool-arguments.js';
 import { cloudTeamMemory } from '../team-memory/team-memory-agents.js';
 import { appendTaskChatEvent, chatOfTask, stateGraphOf } from './task-chat.js';
 

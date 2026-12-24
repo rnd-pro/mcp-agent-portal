@@ -11,33 +11,33 @@
 //   on a newer revision, and is read back after it ran.
 // - The metadata and download tools reach only linked files whose link has a trusted source (linked-files.js), whatever
 //   the lists allow and also with the scope off, in every verified run and chat except MAIN, audits and consultations.
+//   A folder with such a link counts for the files directly inside it (linked-folders.js) once its source is recorded. Where
+//   a file lies is read again at each call, because it can be moved.
 // A working role (every stage run except those three) is held tighter: denied files stay denied while the scope is off,
-// and an enabled scope with nothing in its lists refuses every file, search and list.
+// an enabled scope with nothing in its lists refuses every file, search and list, and a folder linked in the task
+// counts for reading by the same rule as for metadata and download. Only the configured folders reach deeper. An argument
+// that could name a file unseen refuses the call (tool-arguments.js).
 // The product permission (`permissions.agents`) stays the ceiling: the scope only narrows it.
 
 // The task tracker ids come from the same reader Agent Pool's run guard denies them with.
 export { trackerSpreadsheetIds } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
 export { googleIdsIn } from './google-links.js';
+export { normalizeAgentScope } from './scope-setting.js';
 import { taskScopeOf } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
-import { linkedIds, trustedLinks } from './linked-files.js';
+import { withinFolders } from './folder-ancestry.js';
+import { idList, isLinkedFileTool, LINKED_FILE_ARGUMENTS, linkedIds, sourcedFolders, trustedLinks } from './linked-files.js';
+import {
+  filesInside,
+  FOLDER_REFUSALS,
+  insideRefusal,
+  isFolderListing,
+  LINKED_FOLDER_ARGUMENTS,
+  linkedFolderRefusal,
+  readsContent,
+} from './linked-folders.js';
+import { argumentRefusal, fileIdsOf, hiddenFileRefusal } from './tool-arguments.js';
 
-const FILE_ARGUMENTS = [
-  'documentId',
-  'spreadsheetId',
-  'fileId',
-  'folderId',
-  'parentId',
-];
-const MAX_ANCESTRY_DEPTH = 12;
 export const EXPECTED_REVISION_ARGUMENT = 'expectedRevision';
-
-// The arguments of the Drive tools a run may use on the released files of its task and on no others. Another argument could
-// name a second file, so it refuses the call.
-const LINKED_FILE_ARGUMENTS = Object.freeze({
-  get_file_metadata: ['fileId', 'excludeContentSnippets'],
-  download_file_content: ['fileId', 'exportMimeType'],
-});
-export const LINKED_FILE_TOOLS = Object.freeze(Object.keys(LINKED_FILE_ARGUMENTS));
 const NON_WORKING_STAGES = new Set(['audit', 'consult']);
 
 /**
@@ -53,8 +53,9 @@ const NON_WORKING_STAGES = new Set(['audit', 'consult']);
  * @property {string[]} [write] the resolved scope's write grant
  * @property {string[]} [deny] the resolved scope's denied files
  * @property {boolean} [working] the resolved scope belongs to a working role
- * @property {boolean|null} [linkedOnly] LINKED_FILE_TOOLS reach only `releasedFiles`
+ * @property {boolean|null} [linkedOnly] LINKED_FILE_TOOLS reach only `releasedFiles` and the files directly inside `releasedFolders`
  * @property {string[]} [releasedFiles] the `taskFiles` whose link has a trusted source
+ * @property {string[]} [releasedFolders] the folders among them whose trusted source is recorded
  */
 
 /**
@@ -69,7 +70,7 @@ export function isWorkingRoute(route) {
 }
 
 /**
- * Whether LINKED_FILE_TOOLS reach only the released files of the route's task. A route without a statement of its own (an
+ * Whether LINKED_FILE_TOOLS reach only what the links of the route's task release. A route without a statement of its own (an
  * older scope, a route the hub derived) is judged by its stage.
  * @param {AgentRoute|null|undefined} route
  * @returns {boolean}
@@ -92,17 +93,30 @@ export function isRestricted({ allow }) {
 /**
  * Why a Google tool is refused for a route whatever file a call names, or null.
  * @param {{product: string, tool: string, readOnly: boolean}} call
- * @param {{enabled: boolean, working: boolean, linkedOnly: boolean, releasedFiles: string[], restricted: boolean, write: Set<string>}} access
+ * @param {{enabled: boolean, working: boolean, linkedOnly: boolean, releasedFiles: string[], releasedFolders: string[], restricted: boolean, write: Set<string>}} access
  * @returns {{reason: string, message: string}|null}
  */
-export function googleToolRefusal({ product, tool, readOnly }, { enabled, working, linkedOnly, releasedFiles, restricted, write }) {
+export function googleToolRefusal({ product, tool, readOnly }, { enabled, working, linkedOnly, releasedFiles, releasedFolders, restricted, write }) {
   if (enabled && !readOnly && !write.has(product)) {
     return {
       reason: 'write_not_granted',
       message: `it writes, and there is no ${product} write grant (agentScope roles and projects)`,
     };
   }
-  if (linkedOnly && product === 'drive' && LINKED_FILE_TOOLS.includes(tool) && !releasedFiles.length) {
+  let listsFolder = isFolderListing(product, tool);
+  if (listsFolder && !linkedOnly) {
+    return {
+      reason: 'linked_only_tool',
+      message: 'it is for runs that are held to the links of their task; use the Drive search',
+    };
+  }
+  if (listsFolder && !releasedFolders.length) {
+    return {
+      reason: 'nothing_linked',
+      message: `the task links no folder whose source is recorded, and ${FOLDER_REFUSALS.not_listed}`,
+    };
+  }
+  if (linkedOnly && isLinkedFileTool(product, tool) && !releasedFiles.length) {
     return {
       reason: 'nothing_linked',
       message: 'it reaches only files linked in the task by a trusted source, and there is none',
@@ -117,90 +131,15 @@ export function googleToolRefusal({ product, tool, readOnly }, { enabled, workin
   return null;
 }
 
-function idList(value) {
-  return Array.isArray(value) ? value.map(item => String(item ?? '').trim()).filter(Boolean) : [];
-}
-
-function grantOf(entry = {}) {
-  return {
-    files: idList(entry.allow?.files),
-    folders: idList(entry.allow?.folders),
-    write: idList(entry.write),
-  };
-}
-
-/**
- * The scope setting with unknown parts dropped.
- * @param {any} config
- * @param {object} [options]
- * @param {string[]} [options.trackerIds] spreadsheet ids of the configured task trackers
- */
-export function normalizeAgentScope(config = {}, { trackerIds = [] } = {}) {
-  let deny = new Set(idList(config?.deny?.files));
-  if (config?.deny?.trackerSources !== false) {
-    for (let id of trackerIds) deny.add(id);
-  }
-  let byKey = (map) => Object.fromEntries(Object.entries(map && typeof map === 'object' ? map : {})
-    .map(([key, entry]) => [
-      key,
-      grantOf(entry),
-    ]));
-  return {
-    enabled: config?.enabled === true,
-    deny,
-    allow: grantOf({
-      allow: config?.allow,
-    }),
-    roles: byKey(config?.roles),
-    projects: byKey(config?.projects),
-    revisionGuard: config?.revisionGuard !== false,
-  };
-}
-
-/**
- * File ids a tool call names.
- * @param {object} args
- * @returns {string[]}
- */
-export function fileIdsOf(args = {}) {
-  return FILE_ARGUMENTS.map(name => args?.[name]).filter(id => typeof id === 'string' && id);
-}
-
-/**
- * Whether a file is one of the folders or lies under one of them, up to a fixed depth of parents.
- * @param {string} id
- * @param {Set<string>} folders
- * @param {(fileId: string) => Promise<string[]>} parentsOf parent folder ids of a file
- * @returns {Promise<boolean>}
- */
-export async function withinFolders(id, folders, parentsOf) {
-  if (folders.has(id)) return true;
-  let frontier = [id];
-  let seen = new Set(frontier);
-  for (let depth = 0; depth < MAX_ANCESTRY_DEPTH && frontier.length; depth += 1) {
-    let next = [];
-    for (let item of frontier) {
-      for (let parent of await parentsOf(item)) {
-        if (folders.has(parent)) return true;
-        if (!seen.has(parent)) {
-          seen.add(parent);
-          next.push(parent);
-        }
-      }
-    }
-    frontier = next;
-  }
-  return false;
-}
-
 /**
  * The scope check for one installation.
  * @param {object} options
- * @param {ReturnType<typeof normalizeAgentScope>} options.scope
+ * @param {ReturnType<typeof import('./scope-setting.js').normalizeAgentScope>} options.scope
  * @param {(fileId: string) => Promise<string[]>} options.parentsOf parent folder ids of a file
+ * @param {import('./linked-folders.js').FileReader} [options.fileOf] without it no linked folder releases a file
  * @param {(fileId: string) => Promise<string|null>} options.revisionOf current revision of a file
  */
-export function createAgentScope({ scope, parentsOf, revisionOf }) {
+export function createAgentScope({ scope, parentsOf, fileOf = async () => ({}), revisionOf }) {
   /** @type {Map<string, Promise<string[]>>} */
   let parentCache = new Map();
 
@@ -210,6 +149,60 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
       parentCache.set(id, value);
     }
     return parentCache.get(id);
+  }
+
+  function isDenied(id, route) {
+    return scope.deny.has(id) || Boolean(route?.deny?.includes(id));
+  }
+
+  function configuredLists(route) {
+    let role = route?.verified && route.role ? scope.roles[route.role] : null;
+    let project = route?.verified && route.projectId ? scope.projects[route.projectId] : null;
+    return {
+      role,
+      project,
+      files: [
+        ...scope.allow.files,
+        ...(role?.files ?? []),
+        ...(project?.files ?? []),
+      ],
+      folders: [
+        ...scope.allow.folders,
+        ...(role?.folders ?? []),
+        ...(project?.folders ?? []),
+      ],
+    };
+  }
+
+  /**
+   * What only the links of a working role's task give, and the grant without it: a task scope holds both in one list.
+   * @param {AgentRoute|null} route
+   */
+  function splitGrant(route) {
+    let all = grant(route);
+    let configured = configuredLists(route);
+    let linked = isWorkingRoute(route) ? idList(route.taskFiles) : [];
+    let taskFiles = new Set(linked.filter(id => !configured.files.includes(id)));
+    let taskFolders = new Set(linked.filter(id => !configured.folders.includes(id)));
+    return {
+      taskFiles,
+      taskFolders,
+      configured: {
+        ...all,
+        files: new Set([...all.files].filter(id => !taskFiles.has(id))),
+        folders: new Set([...all.folders].filter(id => !taskFolders.has(id))),
+      },
+    };
+  }
+
+  // Why a working role may not use a file, or null. The own link of a file or its direct folder is asked before the
+  // configured folders, whose depth can take many requests. A folder that the lists hold keeps what they give.
+  async function workingRefusal(id, call, { taskFiles, configured, releasedFolders }) {
+    let reads = readsContent(call.product, call.tool);
+    if (configured.files.has(id) || (reads && taskFiles.has(id))) return null;
+    let inside = reads ? await insideRefusal(id, releasedFolders, fileOf) : 'elsewhere';
+    if (!inside || await withinAllow(id, configured)) return null;
+    return taskFiles.has(id) ? linkedFolderRefusal(id, call, fileOf) : inside;
   }
 
   /**
@@ -226,19 +219,14 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
         restricted: isRestricted(route),
       };
     }
-    let role = route?.verified && route.role ? scope.roles[route.role] : null;
-    let project = route?.verified && route.projectId ? scope.projects[route.projectId] : null;
+    let { role, project, ...configured } = configuredLists(route);
     let taskFiles = route?.verified ? idList(route.taskFiles) : [];
     let files = new Set([
-      ...scope.allow.files,
-      ...(role?.files ?? []),
-      ...(project?.files ?? []),
+      ...configured.files,
       ...taskFiles,
     ]);
     let folders = new Set([
-      ...scope.allow.folders,
-      ...(role?.folders ?? []),
-      ...(project?.folders ?? []),
+      ...configured.folders,
       ...taskFiles,
     ]);
     let write = new Set((role?.write ?? []).filter(product => !project || project.write.includes(product)));
@@ -252,7 +240,7 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
 
   async function withinAllow(id, routeGrant) {
     if (!routeGrant.restricted || routeGrant.files.has(id)) return true;
-    return withinFolders(id, routeGrant.folders, parents);
+    return routeGrant.folders.size > 0 && withinFolders(id, routeGrant.folders, parents);
   }
 
   function routeLabel(route) {
@@ -280,20 +268,23 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
      * @returns {Promise<{ reason: string, message: string } | null>}
      */
     async authorize({ product, tool, args, readOnly }, route) {
+      let refuse = (reason, id, message) => ({
+        reason,
+        message: `Google ${product} ${tool}${id ? ` on ${id}` : ''} is refused for ${routeLabel(route)}: ${message}.`,
+      });
       let working = isWorkingRoute(route);
       let linkedOnly = isLinkedOnlyRoute(route);
-      let onlyLinked = linkedOnly && product === 'drive' && LINKED_FILE_TOOLS.includes(tool);
+      let listsFolder = isFolderListing(product, tool);
+      let onlyLinked = listsFolder || (linkedOnly && isLinkedFileTool(product, tool));
       if (!scope.enabled && !working && !onlyLinked) return null;
       let ids = fileIdsOf(args);
-      let denied = ids.find(id => scope.deny.has(id) || route?.deny?.includes(id));
+      let denied = ids.find(id => isDenied(id, route));
       if (denied) {
-        return {
-          reason: 'file_denied',
-          message: `Google ${product} ${tool} on ${denied} is refused for ${routeLabel(route)}: this file is outside every agent route (task trackers are read and written only by the Portal's intake and reporting path).`,
-        };
+        return refuse('file_denied', denied, 'this file is outside every agent route (task trackers are read and written only by the Portal\'s intake and reporting path)');
       }
       let routeGrant = grant(route);
-      let releasedFiles = idList(route?.releasedFiles);
+      let releasedFiles = idList(route?.releasedFiles).filter(id => !isDenied(id, route));
+      let releasedFolders = idList(route?.releasedFolders).filter(id => releasedFiles.includes(id));
       let refusal = googleToolRefusal({
         product,
         tool,
@@ -303,50 +294,72 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
         working,
         linkedOnly,
         releasedFiles,
+        releasedFolders,
         restricted: routeGrant.restricted,
         write: routeGrant.write,
       });
-      if (refusal) {
-        return {
-          reason: refusal.reason,
-          message: `Google ${product} ${tool} is refused for ${routeLabel(route)}: ${refusal.message}.`,
-        };
-      }
+      if (refusal) return refuse(refusal.reason, null, refusal.message);
       if (onlyLinked) {
-        let unknown = Object.keys(args ?? {}).find(name => !LINKED_FILE_ARGUMENTS[tool].includes(name));
-        if (unknown) {
-          return {
-            reason: 'unknown_argument',
-            message: `Google ${product} ${tool} is refused for ${routeLabel(route)}: it takes only ${LINKED_FILE_ARGUMENTS[tool].join(', ')}, not ${unknown}.`,
-          };
+        let accepted = listsFolder ? LINKED_FOLDER_ARGUMENTS : LINKED_FILE_ARGUMENTS[tool];
+        let unknown = Object.keys(args ?? {}).find(name => !accepted.includes(name));
+        if (unknown) return refuse('unknown_argument', null, `it takes only ${accepted.join(', ')}, not ${unknown}`);
+        if (listsFolder) {
+          return releasedFolders.includes(args.folderId) ? null : refuse('not_linked', ids[0], FOLDER_REFUSALS.not_listed);
         }
-        let unlinked = ids.find(id => !releasedFiles.includes(id));
-        if (ids.length && !unlinked) return null;
-        return {
-          reason: 'not_linked',
-          message: `Google ${product} ${tool}${unlinked ? ` on ${unlinked}` : ''} is refused for ${routeLabel(route)}: it reaches only files linked in the task by a trusted source.`,
-        };
+        if (!ids.length) return refuse('not_linked', null, 'it reaches only files linked in the task by a trusted source');
+        for (let id of ids.filter(item => !releasedFiles.includes(item))) {
+          let reason = await insideRefusal(id, releasedFolders, fileOf);
+          if (reason === 'elsewhere') return refuse('not_linked', id, `it reaches only files linked in the task by a trusted source. ${FOLDER_REFUSALS.elsewhere}`);
+          if (reason) return refuse(reason, id, FOLDER_REFUSALS[reason]);
+        }
+        return null;
       }
       if (!scope.enabled) return null;
+      let split = working ? { ...splitGrant(route), releasedFolders } : null;
       for (let id of ids) {
-        if (!await withinAllow(id, routeGrant)) {
-          return {
-            reason: 'outside_scope',
-            message: `Google ${product} ${tool} on ${id} is refused for ${routeLabel(route)}: the file is outside its allowed files and folders.`,
-          };
-        }
+        let reason = 'elsewhere';
+        if (split) reason = await workingRefusal(id, { product, tool, args, readOnly }, split);
+        else if (await withinAllow(id, routeGrant)) reason = null;
+        if (reason === 'elsewhere') return refuse('outside_scope', id, `the file is outside its allowed files and folders${split && readOnly ? `. ${FOLDER_REFUSALS.elsewhere}` : ''}`);
+        if (reason) return refuse(reason, id, FOLDER_REFUSALS[reason]);
       }
       return null;
     },
 
     /**
+     * Why a call names something the check of its files cannot see, or null. With the scope off no argument is checked.
+     * @param {{product: string, tool: string, args: Record<string, any>, schema: any}} call
+     * @param {AgentRoute|null} route
+     * @returns {{ reason: string, message: string } | null}
+     */
+    argumentRefusal({ product, tool, args, schema }, route) {
+      if (!scope.enabled) return null;
+      let refusal = isWorkingRoute(route) ? argumentRefusal(args, schema) : hiddenFileRefusal(args, schema);
+      return refusal && {
+        reason: refusal.reason,
+        message: `Google ${product} ${tool} is refused for ${routeLabel(route)}: ${refusal.message}.`,
+      };
+    },
+
+    /**
+     * The files of a Drive search that lie directly inside a linked folder, without the denied ones.
+     * @param {any} items
+     * @param {string} folderId
+     * @param {AgentRoute|null} route
+     */
+    filesInside(items, folderId, route) {
+      return filesInside(items, folderId, id => isDenied(id, route));
+    },
+
+    /**
      * A list or search result without the files the route may not see. Files are judged by their id and
-     * direct parents as the result reports them, without further requests.
+     * direct parents as the result reports them, without further requests for them. For a working role a folder
+     * linked in the task shows nothing here (`filesInside` lists it), unless it lies under a configured one.
      * @param {any} value parsed tool result
      * @param {AgentRoute|null} route
-     * @returns {{ value: any, removed: number }}
+     * @returns {Promise<{ value: any, removed: number }>}
      */
-    filterListing(value, route) {
+    async filterListing(value, route) {
       if (!scope.enabled && !isWorkingRoute(route)) {
         return {
           value,
@@ -354,17 +367,23 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
         };
       }
       let routeGrant = grant(route);
+      let { taskFolders, configured } = splitGrant(route);
+      let hidden = new Set();
+      let text = JSON.stringify(value);
+      for (let id of taskFolders) {
+        if (text.includes(id) && !await withinAllow(id, configured)) hidden.add(id);
+      }
       let removed = 0;
       let visible = (item) => {
         let id = typeof item?.id === 'string' ? item.id : null;
         if (!id) return true;
-        if (scope.deny.has(id) || route?.deny?.includes(id)) return false;
+        if (isDenied(id, route)) return false;
         if (!scope.enabled || !routeGrant.restricted || routeGrant.files.has(id)) return true;
         let itemParents = [
           ...idList(item.parents),
           ...idList([item.parentId]),
         ];
-        return itemParents.some(parent => routeGrant.folders.has(parent));
+        return itemParents.some(parent => routeGrant.folders.has(parent) && !hidden.has(parent));
       };
       let walk = (node) => {
         if (Array.isArray(node)) {
@@ -433,8 +452,10 @@ export function callerRoute(context = {}, stateGraph = null) {
   // The scope the task was resolved with at intake, carried by its per-task secret.
   let resolved = role ? taskScopeOf(context?.verifiedScope) : null;
   if (resolved) {
+    let own = resolved.workItemId ? stateGraph?.get?.(`workflowCards/${resolved.workItemId}`) : null;
     return {
       ...resolved,
+      releasedFolders: sourcedFolders(own),
       verified: true,
       taskId,
       role: resolved.role ?? role,
@@ -461,5 +482,6 @@ export function callerRoute(context = {}, stateGraph = null) {
     projectId: task?.projectId ?? null,
     taskFiles: linkedIds(card),
     releasedFiles: trustedLinks(card, id => stateGraph.get(`workflowCards/${id}`)),
+    releasedFolders: sourcedFolders(card),
   };
 }

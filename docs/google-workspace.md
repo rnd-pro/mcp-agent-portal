@@ -96,27 +96,45 @@ Each consumer has a level per product: `none`, `read` or `write`. Read allows on
 
 A caller without a valid per-task secret, such as another client on this computer, is unverified. With `enabled` it reads what the common `allow` lists and never writes. With `enabled` set to `false` only the permission levels limit it. The rules below for linked files and working roles do not reach it.
 
-Metadata and download: in every verified run and chat except MAIN, audits and consultations, `google_drive_get_file_metadata` and `google_drive_download_file_content` reach only files linked in the task by a trusted source (see below), whatever `allow` lists and also while `enabled` is `false`. Links in a chat or its goal have no such source, so both are refused there. To offer them, add both names with the prefix `mcp__agent-portal__` to `allowed_tools` of the role in the resource group.
+Metadata and download: in every verified run and chat except MAIN, audits and consultations, `google_drive_get_file_metadata` and `google_drive_download_file_content` reach only files linked in the task by a trusted source and the files directly inside a folder linked that way (see below), whatever `allow` lists and also while `enabled` is `false`. `google_drive_list_folder`, a tool of the Portal, lists those files. Links in a chat or its goal have no such source, so all three are refused there. To offer them, add the names with the prefix `mcp__agent-portal__` to `allowed_tools` of the role in the resource group.
 
 Working roles (every stage run except MAIN, audits and consultations, read-only runs included, and the chats that such a run creates) are held tighter:
 
-- Files in `deny`, the task trackers included, stay denied while `enabled` is `false`.
+- Files in `deny`, the task trackers included, stay denied while `enabled` is `false`. The Portal then finds them only by the documented arguments of the tools: the check of [arguments](#arguments-of-google-tools) needs `enabled`.
 - With `enabled` and nothing in the lists that apply, every file, search and list is refused.
+- With `enabled`, a folder linked in the task counts for reading only as described under [Linked folders](#linked-folders). Folders in `allow` keep reaching everything below them, up to 12 levels.
 
 ### Trusted links for metadata and download
 
-Every linked file can be read. Agents can edit a card, so metadata and download are released only for a link for which the Portal recorded a trusted source at the moment the text was written:
+Every file that is linked itself can be read. Agents can edit a card, so metadata and download are released only for a link for which the Portal recorded a trusted source at the moment the text was written:
 
 - the owner's page, for links the save adds. A link that an agent wrote before stays unreleased until the owner removes it and adds it again;
-- the tracker row, as the Portal reads it;
+- the tracker row, as the Portal reads it. When the row's text changes, the links of the row as it is then count and all earlier ones end, also where the card still holds the link in a field the row leaves empty. To release such a link again, write it into the row;
 - the text the owner typed in a chat (its latest 200 links), for a card created by a run that the owner started there. The goal, attached context and queued messages do not count: agents can write a goal and its queue, so a queued message is not proven to be the owner's. A run that another run delegated into the chat gets nothing from it. Messages sent before the Portal recorded them do not count;
 - the parent card, for a new child card whose text repeats a link that is released there.
 
 A link that a run, an approved proposal, a chat goal or another local client brings in stays readable, but its metadata and download are not released. The run context says so. Cards written before this record existed are judged by origin: cards of tracker rows and cards created on the owner's page have their links released, and so do their child cards. Edits that agents made to those cards earlier were not recorded, so such a link is still released. Records of the first version, which could take a goal link for the owner's, only narrow what the origin gives; to release a file the owner added to an agent's card then, remove the link and add it again. MAIN, audits and consultations have no such limit.
 
+### Linked folders
+
+A link to a folder (an address with `/folders/`) counts when the Portal recorded its trusted source as above at the moment the text was written. A card that is only judged by its origin releases nothing here, also after an edit; its links to single files keep counting. To release the folder, the owner removes the link and adds it again, or the tracker row brings it with its next change. A folder link that counts releases the files directly inside the folder, for these operations only:
+
+- `google_drive_list_folder` (`folderId`, `pageToken`) lists their id, name, type and size. The Portal builds the query from the folder id; there is no search text. A file search shows a working role nothing of such a folder. Only runs and chats held to their linked files can call this tool; MAIN, audits and consultations have the search.
+- Reading (`google_drive_read_file_content`, `google_docs_read_doc`, `google_sheets_get_values`, `google_sheets_get_spreadsheet`), metadata and download take the id of such a file. Any other tool, such as the one for permissions or revisions, is refused. The Portal reads where the file lies again at every call, so a file that was moved out is refused at the next one.
+
+Subfolders and their files, shortcuts and their targets, and files that a document inside links to are not released; a subfolder counts when it is linked itself. A file in `deny` stays denied. When the parents of a file cannot be read, the call is refused (`parents_unreadable`). Working roles get no write from a linked folder, whatever `write` lists: no new or changed file in it, no change of its sharing. A folder that lies under a configured one keeps what the configuration gives, also when the task links to it. A refusal says what would release the file. Audits, consultations, MAIN and the owner's chats read below a linked folder as before.
+
+With a service account, Google may want a confirmation for the listing. The saved answer belongs to Google's `search_files`: `"approvals": { "drive": { "search_files": "ALLOW_TOOL_ALWAYS" } }`.
+
+### Arguments of Google tools
+
+With `enabled`, a call of a working role is refused when it names an argument that the tool's own schema does not have (`unknown_argument`), when the tool gives no schema (`schema_unknown`), and when an argument can name a file or drive that the Portal does not check (`unchecked_file_argument`). Of the official tools the last rule closes `copy_sheet_to_another_spreadsheet` and `get_shared_drive_metadata`.
+
+For every other route (audits, consultations, MAIN, chats, unverified callers) `enabled` refuses only what could carry a denied file past `deny`: an argument outside the tool's schema whose name can stand for a file, such as `file_id`, and a file id that is not one text value. Calls that follow the tool's schema stay as they are, so these routes can still name a destination spreadsheet or a shared drive that `deny` does not check.
+
 ### Tools of a run
 
-At every start the Portal derives which connected tools the run can call and stores the result in its task scope: per tool the CLI provider, whether it is callable, and the layer and reason that refuse it. The record only narrows the role's `allowed_tools`. For a working role, the launch list, the run guard, the hub's tool list and the run context follow it, and a refusal names the layer. A role without `allowed_tools` gets no connected tool from Claude Code outside its bypass mode; the record then holds only their number. The card inspector shows the counts and warns about a name in `allowed_tools` that no connected tool has, a listed tool that the stage refuses, and released Google files without the two tools above. A start uses the tool lists the Portal already has; servers are asked when they connect, report a change or were last asked more than 10 seconds ago. Only a server that has just connected gets up to 250 ms. A server that is down or has not answered is named in the record, the card and the run context, and a listed name is then not called unknown.
+At every start the Portal derives which connected tools the run can call and stores the result in its task scope: per tool the CLI provider, whether it is callable, and the layer and reason that refuse it. The record only narrows the role's `allowed_tools`. For a working role, the launch list, the run guard, the hub's tool list and the run context follow it, and a refusal names the layer. A role without `allowed_tools` gets no connected tool from Claude Code outside its bypass mode; the record then holds only their number. The card inspector shows the counts and warns about a name in `allowed_tools` that no connected tool has, a listed tool that the stage refuses, and released Google files without the two tools above, or a released folder without the listing. A start uses the tool lists the Portal already has; servers are asked when they connect, report a change or were last asked more than 10 seconds ago. Only a server that has just connected gets up to 250 ms. A server that is down or has not answered is named in the record, the card and the run context, and a listed name is then not called unknown.
 
 ### Folders handed over to a card
 

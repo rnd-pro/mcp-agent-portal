@@ -1,5 +1,5 @@
 import { pluginServices } from '../plugins/plugin-services.js';
-import { withinFolders } from './agent-scope.js';
+import { withinFolders } from './folder-ancestry.js';
 
 /**
  * Google Docs access through the Google Workspace integration: reading a Doc's revision and text, a
