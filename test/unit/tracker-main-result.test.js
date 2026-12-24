@@ -279,7 +279,6 @@ describe('the result of a MAIN task on its row', () => {
   }
 
   for (let [name, close] of [
-    ['failed', { column: 'rejected' }],
     ['was closed without an audit', { audit: null }],
     ['failed its audit', { audit: 'failed' }],
   ]) {
@@ -297,6 +296,98 @@ describe('the result of a MAIN task on its row', () => {
     });
   }
 
+  it('waits for the owner when a rejected child stands beside a delivered one, and names it', async () => {
+    let harness = await started(['a', 'b'], {
+      rows: [LAYOUT, THEME],
+    });
+    await harness.finish('tracker-t-2', `WAIT_FOR: ${MAIN} | the layout\nWORKFLOW_RESULT: completed`);
+    harness.closeChild('a');
+    await harness.service.retireWorkItem({
+      cardId: 'b',
+      reason: 'Replaced by part a.',
+    }, HUMAN);
+    await harness.tick();
+    await harness.finish(MAIN, REPORT);
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.card().metadata.orchestratorBlock, undefined);
+    assert.equal(harness.card().columnId, 'ready');
+    assert.equal(harness.service.cardWaiting(MAIN).reason, 'acceptance');
+    assert.equal(harness.row('T-1').status, 'Ready for Review');
+    assert.match(harness.row('T-1').output, /Closed as rejected, not delivered: "Part b"\.\s+Both parts are in place\./);
+    assert.equal(harness.row('T-2').stage, 'Waiting: dependency on #1');
+    let waited = harness.turns('tracker-t-2').length;
+
+    harness.editRow('T-1', { status: 'Done' });
+    await harness.poll();
+    assert.equal(harness.card().columnId, 'done');
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'Done');
+    assert.equal(harness.turns('tracker-t-2').length, waited + 1);
+  });
+
+  it('does not finish when a rejected child stands beside an unaudited one or an open one', async () => {
+    let harness = await started(['a', 'b', 'c']);
+    harness.closeChild('a');
+    harness.closeChild('b', { column: 'rejected' });
+    await harness.tick();
+    await harness.finish(MAIN, REPORT);
+    assert.equal(harness.card().metadata.awaitingAcceptance, undefined);
+    assert.equal(harness.service.cardWaiting(MAIN).cause, 'child_cards');
+    harness.closeChild('c', { audit: null });
+    await harness.tick();
+    await harness.finish(MAIN, REPORT);
+    await harness.poll();
+    assert.equal(harness.card().metadata.awaitingAcceptance, undefined);
+    assert.match(harness.row('T-1').stage, /Child card c closed without a delivered result/);
+  });
+
+  it('reads a rejection that came during its turn in a new turn before it finishes', async () => {
+    for (let split of [false, true]) {
+      let harness = await started();
+      if (split) {
+        await harness.split(['b1'], 'b');
+        harness.closeChild('b1');
+      }
+      harness.closeChild('a');
+      await harness.tick();
+      let turns = harness.turns().length;
+      assert.equal(harness.turns().at(-1).status, 'running');
+      harness.closeChild('b', {
+        column: 'rejected',
+        audit: null,
+      });
+      await harness.finish(MAIN, REPORT);
+      assert.equal(harness.card().metadata.awaitingAcceptance, undefined);
+      assert.equal(harness.card().metadata.orchestratorBlock, undefined);
+      await harness.tick();
+      assert.equal(harness.turns().length, turns + 1);
+      await harness.finish(MAIN, REPORT);
+      await harness.poll();
+      assert.equal(harness.row('T-1').status, 'Ready for Review');
+    }
+  });
+
+  it('finishes after a reply to a card that stopped on a child without a delivered result', async () => {
+    let harness = await started();
+    harness.closeChild('a');
+    harness.closeChild('b', { audit: null });
+    await harness.tick();
+    await harness.finish(MAIN, REPORT);
+    assert.match(harness.card().metadata.orchestratorBlock.detail, /Child card b closed without a delivered result/);
+    harness.closeChild('b', { column: 'rejected' });
+    await harness.service.replyToCard({
+      cardId: MAIN,
+      message: 'Part a replaced part b.',
+    }, HUMAN);
+    await harness.tick();
+    await harness.finish(MAIN, REPORT);
+    await harness.poll();
+    assert.equal(harness.card().metadata.orchestratorBlock, undefined);
+    assert.equal(harness.row('T-1').status, 'Ready for Review');
+  });
+
   it('does not finish when a child was cancelled', async () => {
     let harness = await started(['a']);
     await harness.service.retireWorkItem({
@@ -307,6 +398,7 @@ describe('the result of a MAIN task on its row', () => {
     await harness.finish(MAIN, REPORT);
     await harness.poll();
     assert.equal(harness.row('T-1').status, 'In progress');
+    assert.match(harness.row('T-1').stage, /Child card a closed without a delivered result/);
   });
 
   it('does not finish while a child is open or a card below a split child is', async () => {
@@ -525,6 +617,23 @@ describe('a delivered MAIN card that waits for the owner', () => {
       await change(harness);
       assert.equal(harness.service.cardWaiting(MAIN)?.cause, 'child_cards', name);
     }
+  });
+
+  it('ends the result when a child is rejected later or a rejected one is reopened, until a new turn has read it', async () => {
+    let harness = await started();
+    harness.closeChild('a');
+    harness.closeChild('b', { column: 'rejected' });
+    await harness.tick();
+    await harness.finish(MAIN, REPORT);
+    let accepts = () => harness.service.cardWaiting(MAIN)?.reason === 'acceptance';
+    assert.equal(accepts(), true);
+    harness.patchCard('b', {}, { columnId: 'in-progress' });
+    assert.equal(accepts(), false);
+    harness.closeChild('b', { column: 'rejected' });
+    assert.equal(accepts(), false);
+    await harness.tick();
+    await harness.finish(MAIN, REPORT);
+    assert.equal(accepts(), true);
   });
 
   it('shows an independent audit of the card before the acceptance', async () => {

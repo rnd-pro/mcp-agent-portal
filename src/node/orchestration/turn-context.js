@@ -132,7 +132,7 @@ const START_CONDITIONS = [
   'A finished prerequisite is not owner acceptance or activation. An edited row is activation only if it says so. Never lift or work around a pause of the owner.',
   'Run independent tasks in parallel. Order tasks that share files or results.',
   'While your child cards work, end the turn: the board wakes you when one closes, stops or asks.',
-  'Finish: when every child card is closed, committed and audited and you checked the results, report them to the owner and end with WORKFLOW_RESULT: completed and no WAIT_FOR line. The row then shows the result, and the owner closes the task. If a child failed, was cancelled or has no passed audit, use Ask.',
+  'Finish: when every child card is closed, the delivered ones are committed and audited and you checked the results, report them to the owner and end with WORKFLOW_RESULT: completed and no WAIT_FOR line. The row then shows the result, and the owner closes the task. A child closed as rejected does not prevent this if another child was delivered and nothing of the task is missing: say what replaced its work. If work is missing or a child has no passed audit, use Ask.',
 ];
 
 /**

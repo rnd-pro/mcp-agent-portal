@@ -60,10 +60,15 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return orchestratorBlock ? orchestratorBlock.at : askedAt;
   }
 
-  // A child outcome that no turn of MAIN has read.
+  function isRejected(child) {
+    return closedAs(child) === 'rejected' && !isOpen(child);
+  }
+
+  // A child outcome that no turn of MAIN has read. The work below a rejected child does not show when the child itself
+  // was rejected.
   function hasUnreadOutcome(card) {
     let since = lastTurn(card)?.startedAt ?? 0;
-    return workBelow(card).some(child => {
+    return [...workBelow(card), ...childrenOf(card.id).filter(isRejected)].some(child => {
       let at = changedAt(child);
       return at !== null && at > since;
     });
@@ -73,6 +78,18 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     if (closedAs(child) !== 'done' || auditHolds(child)) return false;
     let below = childrenOf(child.id);
     return below.every(isDelivered) && (below.length > 0 || auditPassed(child.id));
+  }
+
+  // The children that keep a result from the owner. A rejected child does not once another one was delivered.
+  function blockingChildren(card) {
+    let children = childrenOf(card.id);
+    let undelivered = children.filter(child => !isDelivered(child));
+    return undelivered.length < children.length ? undelivered.filter(child => !isRejected(child)) : undelivered;
+  }
+
+  function rejectedNote(children) {
+    let titles = children.filter(isRejected).map(child => `"${child.title}"`);
+    return titles.length ? `Closed as rejected, not delivered: ${titles.join(', ')}.\n\n` : '';
   }
 
   // The progress of a card or of the work below it. A card reached again while it is judged proves nothing.
@@ -142,7 +159,8 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
 
   /**
    * The result a finished turn leaves for the owner, or null: MAIN reported `completed` without a wait, after it
-   * could read the outcome of every child, and every child was delivered with a passed audit.
+   * could read the outcome of every child, and every child was delivered with a passed audit. Children closed as
+   * rejected are allowed beside a delivered one; the summary names them.
    * @param {object} card
    * @param {object} run
    * @param {string|null} answer
@@ -153,19 +171,20 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     let text = decidingTurn(answer);
     if (!isMain(card) || lastWorkflowResult(text) !== 'completed' || WAIT_LINE.test(text)) return null;
     let children = childrenOf(card.id);
-    if (!children.length || !children.every(isDelivered) || hasUnreadOutcome(card)) return null;
+    if (!children.length || blockingChildren(card).length || hasUnreadOutcome(card)) return null;
     let revision = revisionOf(card);
     if ((run.inputRevision ?? null) !== revision) return null;
     return {
       runId: run.id,
       revision,
-      summary: boundedAnswer(text.replace(CONTROL_LINES, '').trim(), SUMMARY_LIMIT),
+      summary: rejectedNote(children) + boundedAnswer(text.replace(CONTROL_LINES, '').trim(), SUMMARY_LIMIT),
       at,
     };
   }
 
   /**
-   * The result that waits for the owner's acceptance. A newer turn, a newer input revision or a reopened child ends it.
+   * The result that waits for the owner's acceptance. A newer turn, a newer input revision, a reopened
+   * child or a child outcome the turn could not read ends it.
    * @param {object} card
    * @returns {{runId: string, revision: number|null, summary: string, at: number}|null}
    */
@@ -173,18 +192,18 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     let result = card.metadata?.awaitingAcceptance;
     if (!result || closedAs(card) || !isMain(card)) return null;
     let current = lastTurn(card)?.id === result.runId && result.revision === revisionOf(card)
-      && childrenOf(card.id).every(isDelivered);
+      && !blockingChildren(card).length && !hasUnreadOutcome(card);
     return current ? result : null;
   }
 
   /**
-   * A closed child that was not delivered, for the reason of a stop.
+   * A closed child that keeps the result from the owner, for the reason of a stop.
    * @param {object} card
    * @returns {object|null}
    */
   function undeliveredChild(card) {
     if (!isMain(card)) return null;
-    return childrenOf(card.id).find(child => !isOpen(child) && !isDelivered(child)) ?? null;
+    return blockingChildren(card).find(child => !isOpen(child)) ?? null;
   }
 
   return {
