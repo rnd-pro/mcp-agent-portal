@@ -4,6 +4,50 @@ import { WorkspaceMcpError } from '../google-workspace/mcp-client.js';
 const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
 
 /**
+ * The field mask of an inserted row: a prepared row carries its template's formats and choice lists, and any cell
+ * with its own format or choice list carries it even without a template.
+ * @param {boolean} prepared
+ * @param {Array<{ format?: object, validation?: object }>} cells
+ * @returns {string}
+ */
+function insertFields(prepared, cells) {
+  let fields = ['userEnteredValue'];
+  if (prepared || cells.some(cell => cell.format)) fields.push('userEnteredFormat');
+  if (prepared || cells.some(cell => cell.validation)) fields.push('dataValidation');
+  return fields.join(',');
+}
+
+/**
+ * A formula copied from a row above into the inserted row: the sheet shifts its relative references, so the copy
+ * computes the new row. The source row is above the insert, so its index does not change.
+ * @param {number} sheetId
+ * @param {number} row the inserted row
+ * @param {{ column: number, sourceRow: number }} formula
+ * @returns {object} a copyPaste request of the Sheets API
+ */
+function copyFormulaRequest(sheetId, row, { column, sourceRow }) {
+  return {
+    copyPaste: {
+      source: {
+        sheetId,
+        startRowIndex: sourceRow - 1,
+        endRowIndex: sourceRow,
+        startColumnIndex: column - 1,
+        endColumnIndex: column,
+      },
+      destination: {
+        sheetId,
+        startRowIndex: row - 1,
+        endRowIndex: row,
+        startColumnIndex: column - 1,
+        endColumnIndex: column,
+      },
+      pasteType: 'PASTE_FORMULA',
+    },
+  };
+}
+
+/**
  * @param {{ userEnteredValue?: Record<string, any>, effectiveValue?: Record<string, any>, userEnteredFormat?: object, dataValidation?: object }} cell of the Sheets API
  * @returns {SheetCell}
  */
@@ -78,14 +122,17 @@ export function columnLetter(index) {
  * @property {(ranges: string[]) => Promise<Array<{ range?: string, values?: string[][] }>>} readRanges fails when one
  *   of the ranges cannot be read
  * @property {() => Promise<string[]>} readTabNames
- * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string|number }>) => Promise<void>} writeCells
- *   1-based row and column numbers
+ * @property {(sheetId: number, cells: Array<{ row: number, column: number, numberFormat: object }>) => Promise<void>} [writeNumberFormats] sets
+ *   number formats only, never values; REST only
+ * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string|number, numberFormat?: object }>, sheetId?: number) => Promise<void>} writeCells
+ *   1-based row and column numbers, in one request; `numberFormat` sets the format of a cell and leaves its other
+ *   formatting, and needs the `sheetId` that `readCells` answered
  * @property {(ranges: string[], options?: { computed?: boolean }) => Promise<{ sheetId: number, rowCount: number, blocks: SheetBlock[] }>} [readCells]
  *   what the cells hold, one block per range; `computed` also tells the cells a formula elsewhere fills,
  *   the formats and the validation rules
- * @property {(insert: { sheetId: number, row: number, column: number, cells: SheetCell[], prepared: boolean }) => Promise<void>} [insertRow]
- *   a new row with its cells in one request; nothing of a present row is overwritten. `prepared`: the cells carry the
- *   formats and validation, else the row takes them from the one above
+ * @property {(insert: { sheetId: number, row: number, column: number, cells: SheetCell[], prepared: boolean, formulas?: Array<{ column: number, sourceRow: number }> }) => Promise<void>} [insertRow]
+ *   a new row with its cells in one batch; nothing of a present row is overwritten. `prepared`: the cells carry the
+ *   formats and validation, else the row takes them from the one above; `formulas` are copied from the rows above
  * @property {(ranges: string[], fields: string) => Promise<any[]>} [readSheets] the tabs of the ranges as the Sheets API
  *   describes them
  * @property {(requests: object[]) => Promise<void>} [batchUpdate] applied together or not at all
@@ -244,6 +291,35 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
     return (await api('GET', `${baseUrl}?${query}`)).sheets;
   }
 
+  // A cell that takes a number format is written with its value in one batchUpdate. The mask names exactly the
+  // fields the cell sets: the value, and the format only when the caller names one. Other formatting stays as it was.
+  function updateCellRequest(sheetId, { row, column, value, numberFormat }) {
+    return {
+      updateCells: {
+        start: {
+          sheetId,
+          rowIndex: row - 1,
+          columnIndex: column - 1,
+        },
+        rows: [
+          {
+            values: [
+              {
+                userEnteredValue: enteredValue(value),
+                ...(numberFormat ? {
+                  userEnteredFormat: {
+                    numberFormat,
+                  },
+                } : {}),
+              },
+            ],
+          },
+        ],
+        fields: numberFormat ? 'userEnteredValue,userEnteredFormat.numberFormat' : 'userEnteredValue',
+      },
+    };
+  }
+
   return {
     access: 'rest',
     batchUpdate,
@@ -277,48 +353,77 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
         })),
       };
     },
-    async insertRow({ sheetId, row, column, cells, prepared }) {
-      await api('POST', `${baseUrl}:batchUpdate`, {
-        requests: [
-          {
-            insertDimension: {
-              range: {
-                sheetId,
-                dimension: 'ROWS',
-                startIndex: row - 1,
-                endIndex: row,
-              },
-              inheritFromBefore: !prepared,
+    async insertRow({ sheetId, row, column, cells, prepared, formulas = [] }) {
+      await batchUpdate([
+        {
+          insertDimension: {
+            range: {
+              sheetId,
+              dimension: 'ROWS',
+              startIndex: row - 1,
+              endIndex: row,
             },
+            inheritFromBefore: !prepared,
           },
-          {
-            updateCells: {
-              start: {
-                sheetId,
-                rowIndex: row - 1,
-                columnIndex: column - 1,
-              },
-              rows: [
-                {
-                  values: cells.map(({ value, formula, format, validation }) => ({
-                    ...(formula ? { userEnteredValue: { formulaValue: formula } } : {}),
-                    ...(value === undefined ? {} : { userEnteredValue: enteredValue(value) }),
-                    ...(format ? { userEnteredFormat: format } : {}),
-                    ...(validation ? { dataValidation: validation } : {}),
-                  })),
-                },
-              ],
-              fields: prepared ? 'userEnteredValue,userEnteredFormat,dataValidation' : 'userEnteredValue',
+        },
+        {
+          updateCells: {
+            start: {
+              sheetId,
+              rowIndex: row - 1,
+              columnIndex: column - 1,
             },
+            rows: [
+              {
+                values: cells.map(({ value, formula, format, validation }) => ({
+                  ...(formula ? { userEnteredValue: { formulaValue: formula } } : {}),
+                  ...(value === undefined ? {} : { userEnteredValue: enteredValue(value) }),
+                  ...(format ? { userEnteredFormat: format } : {}),
+                  ...(validation ? { dataValidation: validation } : {}),
+                })),
+              },
+            ],
+            fields: insertFields(prepared, cells),
           },
-        ],
-      });
+        },
+        ...formulas.map(formula => copyFormulaRequest(sheetId, row, formula)),
+      ]);
     },
     async readTimeZone() {
       let data = await api('GET', `${baseUrl}?fields=properties.timeZone`);
       return data.properties?.timeZone;
     },
-    async writeCells(sheet, cells) {
+    // Sets number formats only; the cells' values are not part of the write.
+    async writeNumberFormats(sheetId, cells) {
+      await batchUpdate(cells.map(({ row, column, numberFormat }) => ({
+        updateCells: {
+          start: {
+            sheetId,
+            rowIndex: row - 1,
+            columnIndex: column - 1,
+          },
+          rows: [
+            {
+              values: [
+                {
+                  userEnteredFormat: {
+                    numberFormat,
+                  },
+                },
+              ],
+            },
+          ],
+          fields: 'userEnteredFormat.numberFormat',
+        },
+      })));
+    },
+    // The caller has checked the row just before, so nothing else is requested here.
+    async writeCells(sheet, cells, sheetId) {
+      if (cells.some(cell => cell.numberFormat)) {
+        if (sheetId === undefined) throw new Error('A write with a number format needs the sheet id.');
+        await batchUpdate(cells.map(cell => updateCellRequest(sheetId, cell)));
+        return;
+      }
       let tab = quoteSheet(sheet);
       await api('POST', `${baseUrl}/values:batchUpdate`, {
         valueInputOption: 'RAW',

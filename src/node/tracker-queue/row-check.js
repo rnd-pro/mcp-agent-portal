@@ -21,6 +21,7 @@ import crypto from 'node:crypto';
  * @property {Record<string, string>} held the guarded and written columns of the row before the write
  * @property {Array<{ rowKey: string, key: string|null, texts: Record<string, string> }>} before every row, with the
  *   written and the identity columns
+ * @property {string[]} [formatted] the columns whose number format the write set
  * @property {boolean} [unanswered] Google did not answer the write, so it may never have been stored
  */
 
@@ -60,9 +61,10 @@ function pick(fields, names) {
  * @param {Record<string, TrackerCellValue>} write.patch
  * @param {Record<string, string>} write.guard
  * @param {TrackerRow[]} write.rows the tab as the guard saw it
+ * @param {string[]} [write.formatted]
  * @returns {WriteCheck}
  */
-export function createWriteCheck({ rowKey, identity, patch, guard, rows }) {
+export function createWriteCheck({ rowKey, identity, patch, guard, rows, formatted = [] }) {
   let written = Object.keys(patch);
   let known = {
     identity,
@@ -81,6 +83,7 @@ export function createWriteCheck({ rowKey, identity, patch, guard, rows }) {
       key: keyOf(row.fields, known),
       texts: pick(row.fields, [...new Set([...named, ...written])]),
     })),
+    ...(formatted.length ? { formatted } : {}),
   };
 }
 
@@ -166,12 +169,15 @@ export function displacedReport({ landed, own, hits }, check) {
   if (landed || (!hits.length && !own)) return null;
   // Without an answer nothing shows that the write was stored, and it could miss only a row that moved.
   if (!hits.length && check.unanswered && own.rowKey === check.rowKey) return null;
+  let formats = check.formatted?.length
+    ? ` The write also set the number format of ${check.formatted.join(', ')} there; the earlier format is in the version history of the sheet.`
+    : '';
   if (!hits.length) {
     let columns = Object.keys(check.patch);
     let state = check.unanswered
       ? `A write to row ${check.rowKey} got no answer and is not on its row. It may not have been stored, or it hit a row that was not recognised.`
       : `A write to row ${check.rowKey} is not on its row, and the row it may have hit was not recognised.`;
-    let message = `${state} Check ${columns.join(', ')} around that row in the version history of the sheet.`;
+    let message = `${state} Check ${columns.join(', ')} around that row in the version history of the sheet.${formats}`;
     return {
       message,
       summary: message,
@@ -199,11 +205,11 @@ export function displacedReport({ landed, own, hits }, check) {
       let cells = previous
         ? `Restore by hand: ${columns.map(column => `${column}: ${previous[column] ? JSON.stringify(previous[column]) : 'empty'}`).join('; ')}.`
         : `The earlier texts of ${columns.join(', ')} are not known; see the version history of the sheet.`;
-      return `Rows moved during a write of the Portal, and it hit another row (${name}). ${cells}`;
+      return `Rows moved during a write of the Portal, and it hit another row (${name}). ${cells}${formats}`;
     }).join('\n'),
     summary: named.map(({ name, columns, previous }) => {
       let texts = previous ? 'The earlier texts are in the app log of this Portal' : 'The earlier texts are not known; see the version history of the sheet';
-      return `Rows moved during a write of the Portal, and it hit another row (${name}). Restore by hand: ${columns.join(', ')}. ${texts}.`;
+      return `Rows moved during a write of the Portal, and it hit another row (${name}). Restore by hand: ${columns.join(', ')}. ${texts}.${formats}`;
     }).join('\n'),
     rows: named.map(({ rowKey, columns }) => ({
       rowKey,

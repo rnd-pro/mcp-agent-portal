@@ -1,6 +1,5 @@
 // The main_rights tool on a temporary board: MAIN's verified context, stubbed server functions and the caller rows.
 import { createBoardHarness } from './orchestration-board.js';
-import { journalEvents } from '../../../src/node/orchestration/orchestration-journal.js';
 import { handleMainRightsTool } from '../../../src/node/proxy/main-rights-tools.js';
 import { resetPendingPreviews } from '../../../src/node/main-rights/main-rights-service.js';
 
@@ -68,8 +67,9 @@ export function createRightsHarness(runtime = {}) {
     return call({ action: 'apply', previewId: preview.previewId }, context);
   }
 
+  // In the order they were written: rows of the same millisecond have no order by time.
   function rows() {
-    return journalEvents(board.sg)
+    return Object.values(board.sg.get('workflowTransitions') ?? {})
       .filter(event => event.eventType === 'caller.action')
       .map(event => event.records?.[0] ?? event.sideEffects?.[0])
       .filter(row => row.action.startsWith('main_right.'));

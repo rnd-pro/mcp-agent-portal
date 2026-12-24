@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import './support/direct-git.js';
+import './support/skip-disk-barrier.js';
 import {
   coalesceReturnEvents, DEFAULT_WORKFLOW_BOARD_ID, deriveWorkflowWaiting, normalizeWorkflowReturnEvent,
 } from '../../src/iso/workflow-board.js';

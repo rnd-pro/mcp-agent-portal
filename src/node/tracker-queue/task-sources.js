@@ -36,9 +36,10 @@ import { withFileLock, writeJsonAtomic } from '../ops/file-lock.js';
  * @property {(rowKey: string, patch: Record<string, import('./tracker-rows.js').TrackerCellValue>,
  *   guard?: Record<string, string>, identity?: import('./row-check.js').RowIdentity) => Promise<void>} updateRow
  * @property {TrackerTaskSource['updateRow']} [updateHistoryRow] the same write on the history tab, for the artifacts column only
- * @property {(patch: Record<string, import('./tracker-rows.js').TrackerCellValue>, idField: string) =>
+ * @property {(patch: Record<string, import('./tracker-rows.js').TrackerCellValue>, idField: string, numberField?: string) =>
  *   Promise<{ rowKey: string, created: boolean }>} [appendRow] adds a row below the last one, unless a row already
- *   holds the patch's `idField` value; writes the patched fields only
+ *   holds the patch's `idField` value; writes the patched fields only. `numberField` names the numeric Task # column:
+ *   the source fills it with the next number across its tabs unless the patch gives one; a sheet without that column gets none
  * @property {{ by: string|null, headerRow: number } & Partial<ReturnType<typeof import('./google-sheets-archive.js').createSheetArchive>>} [archive]
  *   moves one row to the history tab and back; `by` names the installation whose queue does so on its own
  * @property {boolean} [nativeValues] `updateRow` takes typed progress and time values and stores them natively;

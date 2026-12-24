@@ -28,10 +28,15 @@ const HEADER = [
   'Related',
   'Extra',
 ];
+const REVIEW_HEADER = [
+  ...HEADER,
+  'Stage',
+];
+const REVIEW_TEXT = 'Work finished; waits for the owner\'s review.';
 const NOW = Date.UTC(2026, 6, 1);
 const FOREIGN_CLAIM = 'w9@other #abc123 until 2026-06-01T10:00:00.000Z';
 
-function row(number, patch = {}) {
+function row(number, patch = {}, header = HEADER) {
   let fields = {
     'Task #': `#${number}`,
     'Task ID': `T-${number}`,
@@ -42,7 +47,7 @@ function row(number, patch = {}) {
     'Finished': '2026-06-30 10:00',
     ...patch,
   };
-  return HEADER.map(name => fields[name] ?? '');
+  return header.map(name => fields[name] ?? '');
 }
 
 const OPEN = {
@@ -82,20 +87,24 @@ describe('automatic archiving of finished tracker rows', () => {
     });
   });
 
-  function useSheet(rows, history = [HEADER]) {
+  function useSheet(rows, history = [HEADER], header = HEADER) {
     google = createFakeGoogle({
       spreadsheetId: 'test-spreadsheet',
       sheet: SHEET,
       grid: [
-        HEADER,
+        header,
         ...rows,
       ],
       history: history ?? undefined,
+      formats: {
+        Progress: 'percent',
+        Finished: 'datetime',
+      },
     });
     google.state.accessTokens.add('token');
   }
 
-  function createQueue({ archiveBy = INSTALLATION, transport = {}, dispatcher = {}, ...options } = {}) {
+  function createQueue({ archiveBy = INSTALLATION, transport = {}, dispatcher = {}, review = false, ...options } = {}) {
     let source = createGoogleSheetsTaskSource({
       spreadsheetId: 'test-spreadsheet',
       sheet: SHEET,
@@ -138,7 +147,14 @@ describe('automatic archiving of finished tracker rows', () => {
         claim: 'Claim',
         session: '',
         output: '',
+        ...(review ? { stage: 'Stage' } : {}),
       },
+      ...(review ? {
+        donePatch: { Status: 'Ready for Review' },
+        claimedPatch: { Status: 'In progress' },
+        statusEvents: { done: ['done'], cancel: [] },
+        notifications: { review: REVIEW_TEXT },
+      } : {}),
       cardFields: {
         taskNumber: 'Task #',
         related: 'Related',
@@ -1447,6 +1463,92 @@ describe('automatic archiving of finished tracker rows', () => {
       assert.equal(google.state.grid[1][11], lineOf(links['T-2']));
     });
   });
+  describe('acceptance before archiving', () => {
+    let finishedNew = () => row(1, {
+      Status: 'New',
+      Progress: '',
+      Finished: '',
+      Claim: '',
+      Notification: '',
+    }, REVIEW_HEADER);
+    let reviewQueue = () => createQueue({
+      review: true,
+      dispatcher: {
+        status: async () => 'done',
+      },
+    });
+    let setCell = (name, value) => {
+      google.state.grid[1][REVIEW_HEADER.indexOf(name)] = value;
+    };
+    let taskRow = () => google.records()[0];
+    let historyRows = () => google.state.history.slice(1).map(cells => Object.fromEntries(REVIEW_HEADER.map((name, index) => [
+      name,
+      cells[index]?.value ?? cells[index],
+    ])));
+    let failWrite = { status: 500, stored: false };
+    let refusedWrite = { status: 400, stored: false };
+
+    beforeEach(() => {
+      useSheet([finishedNew()], [REVIEW_HEADER], REVIEW_HEADER);
+    });
+
+    it('shows Ready for Review, then the owner Done with its text on the task tab, then moves the row to history', async () => {
+      let queue = reviewQueue();
+      await polls(queue, 2);
+      assert.equal(taskRow().Status, 'Ready for Review');
+      assert.equal(taskRow().Stage, 'Waiting for owner review');
+      let finished = taskRow().Finished;
+      let finishedCell = google.state.grid[1][REVIEW_HEADER.indexOf('Finished')];
+      assert.ok(finished, 'the finish date is set at the end of the work');
+      assert.deepEqual(historyIds(), [], 'a Ready for Review row is not archived');
+      setCell('Status', 'Done');
+      await polls(queue, 1);
+      assert.equal(taskRow().Stage, 'Done');
+      assert.match(taskRow().Notification, /^Done by /);
+      assert.equal(taskRow().Finished, finished);
+      assert.deepEqual(taskIds(), ['T-1'], 'the poll that shows the acceptance does not move the row');
+      await polls(queue, 3);
+      assert.deepEqual(taskIds(), []);
+      assert.deepEqual(historyIds(), ['T-1']);
+      let [moved] = historyRows();
+      assert.equal(moved.Stage, 'Done');
+      assert.match(moved.Notification, /^Done by /);
+      let movedCell = google.state.history[1][REVIEW_HEADER.indexOf('Finished')];
+      assert.deepEqual(movedCell?.value ?? movedCell, finishedCell?.value ?? finishedCell, 'the finish date is unchanged on the history tab');
+    });
+
+    it('keeps an accepted row on the task tab while its display write fails, and moves it after a poll shows it', async () => {
+      let queue = reviewQueue();
+      await polls(queue, 2);
+      setCell('Status', 'Done');
+      google.state.failNextWrite = failWrite;
+      await polls(queue, 1);
+      assert.equal(taskRow().Stage, 'Waiting for owner review');
+      assert.deepEqual(taskIds(), ['T-1'], 'an unconfirmed write keeps the row on the task tab');
+      for (let refusals = 0; refusals < 3; refusals += 1) {
+        google.state.failNextWrite = refusedWrite;
+        await polls(queue, 1);
+        assert.equal(taskRow().Stage, 'Waiting for owner review');
+        assert.deepEqual(taskIds(), ['T-1'], 'a refused write keeps the row on the task tab, with no write left open');
+      }
+      await polls(queue, 1);
+      assert.equal(taskRow().Stage, 'Done', 'the next poll that writes shows the acceptance');
+      assert.deepEqual(taskIds(), ['T-1']);
+      await polls(queue, 3);
+      assert.deepEqual(historyIds(), ['T-1']);
+      assert.equal(historyRows()[0].Stage, 'Done');
+    });
+
+    it('never archives a Ready for Review row, however many polls see it unchanged', async () => {
+      let queue = reviewQueue();
+      await polls(queue, 2);
+      await polls(queue, 6);
+      assert.equal(taskRow().Status, 'Ready for Review');
+      assert.deepEqual(taskIds(), ['T-1']);
+      assert.deepEqual(historyIds(), []);
+    });
+  });
+
 });
 
 describe('formulas of a row that moves', () => {
@@ -1518,18 +1620,25 @@ describe('what holds a finished row on the task tab', () => {
     fields: {
       'Task #': '1',
       'Input': 'Is it?',
+      'Finished': '2026-06-30 10:00',
+      'Progress': '100%',
     },
   };
 
-  function reason({ entry, openWrite, dispatcher = {}, claim = null } = {}) {
+  function reason({
+    entry, openWrite, dispatcher = {}, claim = null, status = task.status,
+    statusEvents = { done: ['done'], cancel: [] }, assignedHere = () => true,
+  } = {}) {
     let finishedRows = createArchiveRules({
-      fields: { claim: 'Claim' },
+      fields: { claim: 'Claim', finishedAt: 'Finished', progress: 'Progress' },
       numberField: 'Task #',
       questionFields: ['Input'],
       notifications: {
         waiting: 'Waiting: {reason}',
         decision: 'Needs decision: {reason}',
       },
+      statusEvents,
+      assignedHere,
       dispatcher,
       journal: {
         get: () => ({
@@ -1541,7 +1650,7 @@ describe('what holds a finished row on the task tab', () => {
       },
       inputFingerprint: () => 'read',
     });
-    return finishedRows([{ ...task, claim }])[0].reason;
+    return finishedRows([{ ...task, status, claim }])[0].reason;
   }
 
   let located = (card, rests) => ({
@@ -1550,6 +1659,15 @@ describe('what holds a finished row on the task tab', () => {
       problem: null,
     }),
     ...(rests === undefined ? {} : { rests: () => rests }),
+  });
+
+  it('holds a finished row until the owner\'s acceptance is shown, only when this queue can show it', () => {
+    let waiting = { state: 'done', shown: { stage: 'Waiting for owner review' } };
+    assert.match(reason({ entry: waiting, status: 'Done' }), /acceptance is not shown/);
+    assert.equal(reason({ entry: { ...waiting, shown: { stage: 'Done' } }, status: 'Done' }), null);
+    assert.equal(reason({ entry: { ...waiting, state: 'running' }, status: 'Done' }), 'this queue still works on it');
+    assert.equal(reason({ entry: waiting, status: 'Done', statusEvents: { done: ['finished'], cancel: [] } }), null);
+    assert.equal(reason({ entry: waiting, status: 'Done', assignedHere: () => false }), null);
   });
 
   it('is the work, a result or a write of this queue that is not over', () => {
