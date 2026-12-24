@@ -230,6 +230,16 @@ describe('orchestration checkpoints: refused transitions', () => {
     harness.moveCard('tracker-t-b', 'rejected');
     await restart();
     assert.deepEqual(linkStates(), ['rejected', 'rejected', 'rejected']);
+    let corrections = harness.events().flatMap(event => event.sideEffects ?? []).filter(record => record.reopened);
+    assert.deepEqual(corrections.map(record => record.rejected), [true, true], 'one record, as both could share one time');
+  });
+
+  it('takes nothing back when the task rests in a closed column', async () => {
+    await linked();
+    leaveWrongRecords();
+    harness.sg.merge('workflowCards/tracker-t-b', { columnId: 'done' });
+    await restart();
+    assert.deepEqual(harness.events().flatMap(event => event.sideEffects ?? []).filter(record => record.reopened), []);
   });
 
   it('leaves a real end alone', async () => {
