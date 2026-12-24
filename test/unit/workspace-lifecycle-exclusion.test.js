@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import {
@@ -30,6 +32,24 @@ describe('workspace lifecycle exclusion', () => {
 
   it('excludes a managed folder of a root that is not configured yet', () => {
     assert.equal(isExcludedFromScanning('/elsewhere/.agent-workspaces/worktrees/p/t', settings), true);
+  });
+
+  it('excludes the card copies an earlier layout keeps inside a repository', () => {
+    assert.equal(isExcludedFromScanning(path.join(ROOT, 'shop', '.agent-portal-worktrees'), settings), true);
+    assert.equal(isExcludedFromScanning(path.join(ROOT, 'shop', '.agent-portal-worktrees', 'card-1', 'src'), settings), true);
+    assert.equal(isExcludedFromScanning(path.join(ROOT, 'shop', '.agent-portal-worktrees-old'), settings), false);
+  });
+
+  it('excludes a link that leads into a managed folder', () => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exclusion-'));
+    try {
+      let copy = path.join(dir, '.agent-workspaces/worktrees/shop/card-1');
+      fs.mkdirSync(copy, { recursive: true });
+      fs.symlinkSync(copy, path.join(dir, 'shop'));
+      assert.equal(isExcludedFromScanning(path.join(dir, 'shop'), settings), true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('keeps ordinary projects and look-alike names discoverable', () => {

@@ -10,6 +10,7 @@ import { isAncestor } from './workflow-submodule-history.js';
 import { headCommits, hiddenChange, statusLines } from './worktree-changes.js';
 import { submoduleWork } from './worktree-submodules.js';
 import { deliverablesFolder, prepareDeliverables } from './workspace-lifecycle/deliverables.js';
+import { REPOSITORY_COPIES_DIR_NAME } from './workspace-lifecycle/layout.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
 export { isGitRepo } from './git-command.js';
@@ -728,7 +729,7 @@ export async function reapOrphanWorktrees({
 // own worktree. A gitignored top-level dir keeps the checkouts out of `git status` while staying inside
 // the project root (so the worker, whose cwd is the worktree, can write freely) and off the `.git/` path.
 export function cardWorktreeRoot(repoRoot) {
-  return path.join(repoRoot, '.agent-portal-worktrees');
+  return path.join(repoRoot, REPOSITORY_COPIES_DIR_NAME);
 }
 
 export const __testing = { sanitizeToken, worktreePathFor, branchFor };

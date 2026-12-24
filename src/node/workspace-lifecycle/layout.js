@@ -1,6 +1,8 @@
 import path from 'node:path';
 
 export const MANAGED_DIR_NAME = '.agent-workspaces';
+/** The folder in a repository for its card copies while no managed root is configured. */
+export const REPOSITORY_COPIES_DIR_NAME = '.agent-portal-worktrees';
 
 export const MANAGED_BUCKETS = Object.freeze({
   worktrees: 'worktrees',
