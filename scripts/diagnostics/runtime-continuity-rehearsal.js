@@ -4,14 +4,16 @@
 // its checkpoint hook) stages release B, and the owner activates B through the owner controls. The drain parks
 // the agent at a checkpoint, the one-shot activator hands over to B, B resumes the session and writes the
 // completion once; a row added mid-handover is picked up by B. Then a broken release C is activated and rolled
-// back, and with Portal down an offline rollback starts release A again. Timings and counts go to --out.
+// back (C hangs, ignores its stop, and ps fails meanwhile), and with Portal down an offline rollback starts A again.
 // Alongside: a row added in Paused is never taken until it moves to New; a row paused while its agent runs stays
 // parked across the handover and continues only after it moves to New (runtime-continuity-rehearsal-paused.js).
 // After the handover a generation 1 row write is refused by the fence; a release card is activated only by the
 // owner command bound to its preview, never by a card or row change.
 // The backend is also stopped while that row is paused, until the lease of its claim has ended, and started again:
 // the pause, the claim, the checkpoint and the session stay, and nothing starts before the row moves to New.
-// The run fails when one of the checks in runtime-continuity-rehearsal-checks.js does.
+// From there the backend runs under a stand-in for the desktop supervisor and is restarted through its restart record,
+// once without an answer and once carried out, while another row works (runtime-continuity-rehearsal-managed.js).
+// Timings and counts go to --out. The run fails when one of the checks in runtime-continuity-rehearsal-checks.js does.
 //
 //   node scripts/diagnostics/runtime-continuity-rehearsal.js --port 49121 --out <dir> [--keep]
 import fs from 'node:fs';
@@ -22,7 +24,8 @@ import { parseArgs } from 'node:util';
 
 import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/isolated-run.js';
 import { HARNESS_CLEAR_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } from '../../packages/agent-pool-mcp/src/runtime/harness-isolation.js';
-import { buildRelease, request, stubClaudeSource, syntheticCommit, waitFor, watchRows } from './runtime-continuity-rehearsal-parts.js';
+import { buildRelease, hangingBackendSource, ownerBindingChecks, request, runningBackends, stubClaudeSource, syntheticCommit, unreliablePsSource, waitFor, watchRows } from './runtime-continuity-rehearsal-parts.js';
+import { createSupervisor, rehearseManagedRestart } from './runtime-continuity-rehearsal-managed.js';
 import { rehearsalChecks } from './runtime-continuity-rehearsal-checks.js';
 import { claimExpiry, claimToken, createPausedProbe } from './runtime-continuity-rehearsal-paused.js';
 
@@ -44,9 +47,7 @@ if (!Number.isInteger(port) || !values.out) {
   process.exit(64);
 }
 let outDir = path.resolve(values.out);
-fs.mkdirSync(outDir, {
-  recursive: true,
-});
+fs.mkdirSync(outDir, { recursive: true });
 
 let run = await startIsolatedRun({
   owner: 'runtime-continuity-rehearsal',
@@ -85,6 +86,7 @@ const { createGenerationFence, readGeneration } = await import('../../src/node/r
 const { fencedSource } = await import('../../src/node/tracker-queue/tracker-continuity.js');
 const { createJsonFileTaskSource } = await import('../../src/node/tracker-queue/task-sources.js');
 const { listActivations, readActivation } = await import('../../src/node/runtime-continuity/activation-record.js');
+const { readManagedRestart } = await import('../../src/node/runtime-continuity/managed-restart.js');
 const { healthGate, startRelease, stopProcess } = await import('../../src/node/runtime-continuity/release-launch.js');
 
 let stateDir = portalStateDir();
@@ -120,6 +122,9 @@ fs.writeFileSync(path.join(binDir, 'claude'), stubClaudeSource({
   buildStep: BUILD_STEP,
   build: { from: path.join(releases, 'a'), to: path.join(releases, 'b'), manifest: manifests.b },
 }), { mode: 0o755 });
+let psFails = path.join(root, 'ps-fails');
+let hangingPid = path.join(root, 'hanging-pid');
+fs.writeFileSync(path.join(binDir, 'ps'), unreliablePsSource(psFails), { mode: 0o755 });
 process.env.PATH = `${binDir}${path.delimiter}${process.env.PATH}`;
 fs.writeFileSync(tasksFile, '[]');
 // A synthetic team memory with the agents the default board's stages name.
@@ -176,6 +181,7 @@ let api = (method, url, body) => request(port, method, url, body);
 let paused = createPausedProbe({ api, rowOf, effectsFile, agentLog, stepsFile });
 const PAUSED_AT_INTAKE = 'Added in Paused';
 const PAUSED_RUNNING = 'Paused while running';
+const RESTARTED = 'Works across the managed restart';
 // How long a row paused mid-execute is watched: longer than the board's 60 s reconcile tick.
 const PARKED_MS = 75_000;
 
@@ -197,35 +203,6 @@ async function activate(cardId) {
   return { preview: preview.body, activationId: applied.body.detail, repeated };
 }
 
-// Owner-only activation: a card carrying a release and edits of that card start nothing, and an apply that is
-// not bound to the preview (another snapshot, an older card revision) is refused and records nothing.
-async function ownerBindingChecks(cardId) {
-  let before = listActivations(stateDir).length;
-  let card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card;
-  let edited = (await api('POST', '/api/workflow-board/cards/update', { cardId, expectedVersion: card.version, patch: { title: `${card.title} (edited)` } })).body?.ok ?? false;
-  await new Promise(resolve => setTimeout(resolve, 3000));
-  let afterEdit = listActivations(stateDir).length;
-  let preview = (await api('POST', '/api/workflow-board/card/controls/preview', { cardId, action: 'activate_runtime', params: {} })).body;
-  card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card;
-  let attempt = async (params, expectedVersion) => (await api('POST', '/api/workflow-board/card/controls/apply', {
-    cardId,
-    action: 'activate_runtime',
-    commandId: `rehearsal-refused-${Date.now()}`,
-    expectedVersion,
-    params,
-  })).body;
-  let otherSnapshot = await attempt({ candidateSha: preview.candidate.commit, snapshotId: `${preview.snapshotId}-other` }, card.version);
-  let olderRevision = await attempt({ candidateSha: preview.candidate.commit, snapshotId: preview.snapshotId }, card.version - 1);
-  return {
-    activationsBefore: before,
-    cardEdited: edited,
-    afterCardEdit: afterEdit,
-    otherSnapshot: { ok: otherSnapshot?.ok ?? null, status: otherSnapshot?.status ?? null, reason: otherSnapshot?.reason ?? null },
-    olderRevision: { ok: olderRevision?.ok ?? null, status: olderRevision?.status ?? null, reason: olderRevision?.reason ?? null },
-    afterRefusals: listActivations(stateDir).length,
-  };
-}
-
 async function setCandidate(cardId, candidate) {
   let card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card;
   let updated = await api('POST', '/api/workflow-board/cards/update', {
@@ -236,7 +213,7 @@ async function setCandidate(cardId, candidate) {
   if (!updated.body?.ok) throw new Error(`Candidate not recorded: ${JSON.stringify(updated.body)}`);
 }
 
-// Stops the backend until the lease of the row's claim has ended and starts the same release again.
+// Stops the backend until the lease of the row's claim has ended; the supervisor starts the same release again.
 async function restartPastLease(title, session) {
   let before = await paused.kept(title, session);
   let previous = readGeneration(stateDir);
@@ -245,8 +222,15 @@ async function restartPastLease(title, session) {
   mark('stopped_while_paused', { stopped, leaseLeftMs: expiresAt - Date.now() });
   await new Promise(resolve => setTimeout(resolve, Math.max(0, expiresAt - Date.now()) + 2000));
   let startedAt = Date.now();
-  let next = startRelease({ releaseDir: previous.releaseDir, projectRoot: workspace, port, generation: previous.generation + 1, activationId: null, logFile: path.join(outDir, 'backend-restarted.log') });
-  started.push(next.identity);
+  supervisor = createSupervisor({
+    releaseDir: previous.releaseDir,
+    projectRoot: workspace,
+    port,
+    logFile: path.join(outDir, 'backend-supervised.log'),
+    readRecord: () => readManagedRestart(stateDir),
+    health: () => api('GET', '/api/health'),
+  });
+  await supervisor.start();
   let gate = await healthGate({ port, expect: { generation: previous.generation + 1, commit: previous.commit }, timeoutMs: 60_000 });
   mark('restarted_while_paused', { healthMs: gate.elapsedMs, leaseEndedMs: startedAt - expiresAt });
   if (!gate.ok) throw new Error(`The restarted backend is not healthy: ${gate.reason}`);
@@ -283,6 +267,7 @@ async function waitForDone(title) {
 }
 
 let parked = null;
+let supervisor = null;
 try {
   // 1. Generation 1 runs release A and parks a live task before taking the release task.
   let first = startRelease({ releaseDir: path.join(releases, 'a'), projectRoot: workspace, port, generation: 1, activationId: null, logFile: path.join(outDir, 'backend-g1.log') });
@@ -391,7 +376,33 @@ try {
   parked = paused.watchParked(PAUSED_RUNNING, { claimToken: heldMid.claimToken, sessions: [session], effects: (await paused.sample(PAUSED_RUNNING, [session])).effects });
   await new Promise(resolve => setTimeout(resolve, PARKED_MS));
   report.paused.restart = { ...restart, parked: parked.stop(), after: await paused.kept(PAUSED_RUNNING, session) };
+
+  // The managed restart: the paused row stays as it is, the working one resumes its session.
+  parked = paused.watchParked(PAUSED_RUNNING, { claimToken: heldMid.claimToken, sessions: [session], effects: (await paused.sample(PAUSED_RUNNING, [session])).effects });
+  let beforeManaged = await paused.kept(PAUSED_RUNNING, session);
+  addRow({ title: RESTARTED, assignee: 'portal-rehearsal', status: 'To do', description: 'Works while the backend is restarted.' });
+  mark('restarted_row_added');
+  report.managed = await rehearseManagedRestart({
+    api,
+    supervisor,
+    probe: paused,
+    rowOf,
+    readRecord: () => readManagedRestart(stateDir),
+    mark,
+    title: RESTARTED,
+  });
+  await waitForDone(RESTARTED);
+  mark('restarted_row_done');
+  Object.assign(report.managed, {
+    steps: paused.effectsOf([report.managed.session]).map(effect => effect.step),
+    claimTokens: [...new Set(rows.changes.filter(change => change.title === RESTARTED && change.claim).map(change => claimToken(change.claim)))],
+    parked: parked.stop(),
+    before: beforeManaged,
+    after: await paused.kept(PAUSED_RUNNING, session),
+  });
   setStatus(PAUSED_RUNNING, 'New');
+  let supervisedLog = path.join(outDir, 'backend-supervised.log');
+  let logged = fs.statSync(supervisedLog).size;
   let resumeAt = mark('paused_row_to_new_again', { parkedSamples: report.paused.restart.parked.samples, violations: report.paused.restart.parked.violations.length });
   await waitForDone(PAUSED_RUNNING);
   mark('paused_running_done');
@@ -399,23 +410,37 @@ try {
   report.paused.resumed = {
     resumedSession: Boolean(resumedStart),
     afterNewMs: resumedStart ? resumedStart.at - resumeAt : null,
+    refusedStarts: fs.readFileSync(supervisedLog).subarray(logged).toString('utf8').split('\n').filter(line => line.includes(`start of card ${pausedCardId} refused`)),
     steps: paused.effectsOf([session]).map(effect => effect.step),
     claimTokens: [...new Set(rows.changes.filter(change => change.title === PAUSED_RUNNING && change.claim).map(change => claimToken(change.claim)))],
   };
   await new Promise(resolve => setTimeout(resolve, 3000));
 
+  // The activator replaces a backend without the desktop app: the supervisor hands B over first.
+  await supervisor.stop();
+  let supervised = readGeneration(stateDir);
+  let alone = startRelease({ releaseDir: supervised.releaseDir, projectRoot: workspace, port, generation: supervised.generation + 1, activationId: null, logFile: path.join(outDir, 'backend-alone.log') });
+  started.push(alone.identity);
+  let aloneGate = await healthGate({ port, expect: { generation: supervised.generation + 1, commit: supervised.commit }, timeoutMs: 60_000 });
+  if (!aloneGate.ok) throw new Error(`The backend without the supervisor is not healthy: ${aloneGate.reason}`);
+
   // 3. A broken release C is activated and rolled back to B.
   buildRelease(path.join(releases, 'a'), path.join(releases, 'c'), manifests.c);
-  fs.writeFileSync(path.join(releases, 'c', 'src', 'node', 'server', 'backend.js'), 'process.exit(3);\n');
+  fs.writeFileSync(path.join(releases, 'c', 'src', 'node', 'server', 'backend.js'), hangingBackendSource({ marker: psFails, pidFile: hangingPid }));
   let created = await api('POST', '/api/workflow-board/cards', { id: 'release-c', title: 'Broken release', columnId: 'ideas', metadata: { runtimeCandidate: { commit: manifests.c.commit, releaseDir: path.join(releases, 'c') } } });
   if (!created.body?.ok) throw new Error(`Card for C not created: ${JSON.stringify(created.body)}`);
-  report.ownerOnly = await ownerBindingChecks('release-c');
+  report.ownerOnly = await ownerBindingChecks({ api, cardId: 'release-c', activations: () => listActivations(stateDir).length });
   mark('owner_binding_checked', report.ownerOnly);
   let broken = await activate('release-c');
   report.ownerOnly.repeatedApply = broken.repeated;
   let rolled = await waitPhase(broken.activationId, ['committed', 'rolled_back', 'failed', 'cancelled'], 120_000);
   started.push(rolled.result?.process);
   report.rollback = rolled;
+  report.rollbackBackends = {
+    hanging: Number(fs.readFileSync(hangingPid, 'utf8')),
+    running: runningBackends(releases),
+    serving: readGeneration(stateDir).process?.pid ?? null,
+  };
   mark('broken_release_ended', { phase: rolled.phase, rollbackMs: rolled.result?.rollbackMs });
 
   // 4. Portal down: an offline rollback starts release A from a shell.
@@ -440,6 +465,7 @@ try {
   };
 } finally {
   parked?.stop();
+  await supervisor?.stop().catch(error => process.stderr.write(`supervisor: ${error.message}\n`));
   rows.stop();
   let effects = fs.existsSync(effectsFile) ? fs.readFileSync(effectsFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
   let perStep = new Map();
@@ -450,6 +476,7 @@ try {
     row2: rows.doneWrites('Row added mid-handover'),
     pausedAtIntake: rows.doneWrites(PAUSED_AT_INTAKE),
     pausedRunning: rows.doneWrites(PAUSED_RUNNING),
+    restarted: rows.doneWrites(RESTARTED),
   };
   report.rowChanges = rows.changes;
   report.timeline = timeline;

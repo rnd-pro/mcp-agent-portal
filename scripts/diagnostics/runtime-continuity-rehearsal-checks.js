@@ -20,6 +20,9 @@ export function sessionsWithTwoAgents(entries) {
   return [...doubled];
 }
 
+/** A resume takes a reconcile of the ended run and one start; a refused start waits for the next board tick. */
+const RESUME_LIMIT_MS = 10_000;
+
 /**
  * @param {any} report the rehearsal report
  * @returns {Array<{name: string, ok: boolean, seen: unknown}>}
@@ -31,7 +34,7 @@ export function rehearsalChecks(report) {
     ok: isDeepStrictEqual(seen, expected),
     seen,
   });
-  let { activation, drain, fence, ownerOnly, paused } = report;
+  let { activation, drain, fence, managed, ownerOnly, paused } = report;
   let { restart, resumed } = paused;
   let allSteps = Array.from({ length: report.steps }, (_, step) => step);
 
@@ -49,11 +52,12 @@ export function rehearsalChecks(report) {
     row2: 1,
     pausedAtIntake: 1,
     pausedRunning: 1,
+    restarted: 1,
   });
   same('every step of every row ran once', report.effects, {
-    total: 4 * report.steps,
+    total: 5 * report.steps,
     duplicates: 0,
-    sessions: 4,
+    sessions: 5,
   });
   same('no session has two agents at once', sessionsWithTwoAgents(report.agentRuns), []);
 
@@ -62,6 +66,7 @@ export function rehearsalChecks(report) {
     'across the handover': paused.parkedAcrossHandover,
     'before the restart': paused.midExecute.parked,
     'after the restart': restart.parked,
+    'across the managed restart': managed.parked,
   })) {
     checks.push({
       name: `the paused row stays parked ${name}`,
@@ -77,11 +82,26 @@ export function rehearsalChecks(report) {
   same('the restart keeps the pause, the claim, the checkpoint and the session', restart.after, restart.before);
   same('the card holds no work lease while it is paused', restart.after.cardLease, null);
   same('the paused row resumes its session after New', resumed.resumedSession, true);
+  checks.push({
+    name: 'the paused row resumes in time, or the log says why its start was refused',
+    ok: resumed.afterNewMs <= RESUME_LIMIT_MS || resumed.refusedStarts.length > 0,
+    seen: [resumed.afterNewMs, resumed.refusedStarts],
+  });
   same('the resumed session runs each step once', resumed.steps, allSteps);
   same('the paused row keeps one claim', resumed.claimTokens.length, 1);
 
+  same('a restart nobody carries out is cancelled by the same backend', [managed.cancelled.phase, managed.keptBackend], ['cancelled', true]);
+  same('the managed restart is completed by the next generation', [managed.done.phase, managed.generations[1]], ['done', managed.generations[0] + 1]);
+  same('the managed restart parks the working agent and leaves none unsettled', [managed.done.drain.suspended, managed.done.drain.unsettled], [1, 0]);
+  same('a second request during the restart is refused', managed.repeated, { status: 409, reason: 'restart_in_progress' });
+  same('only the supervisor starts the backend, once', [managed.starts, managed.supervisor.carriedOut, managed.supervisor.ended, managed.supervisor.error ?? null], [1, [managed.done.id], [], null]);
+  same('the working row goes on in its session, each step once', managed.steps, allSteps);
+  same('the working row keeps one claim', managed.claimTokens.length, 1);
+  same('the managed restart keeps the paused row as it was', managed.after, managed.before);
+
   same('a card edit and unbound applies start nothing', [ownerOnly.cardEdited, ownerOnly.afterCardEdit, ownerOnly.otherSnapshot.ok, ownerOnly.olderRevision.ok, ownerOnly.afterRefusals], [true, ownerOnly.activationsBefore, false, false, ownerOnly.activationsBefore]);
   same('broken release C is rolled back', report.rollback.phase, 'rolled_back');
+  same('the previous release runs alone after the rollback', [report.rollback.history.at(-1).detail?.candidateStop, report.rollbackBackends.running], ['stopped', [report.rollbackBackends.serving]]);
   same('the offline rollback is committed', report.offlineRollback.phase, 'committed');
   same('release A runs at the end', report.finalIdentity?.commit, report.manifests.a.commit);
   return checks;

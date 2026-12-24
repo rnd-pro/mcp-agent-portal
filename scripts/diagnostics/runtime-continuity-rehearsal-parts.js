@@ -156,6 +156,40 @@ export function buildRelease(from, to, manifest) {
 }
 
 /**
+ * A `ps` that fails while `marker` exists, as on a host where it hangs until its timeout.
+ * @param {string} marker
+ * @returns {string}
+ */
+export function unreliablePsSource(marker) {
+  return `#!/bin/sh\n[ -e '${marker}' ] && exit 1\nexec /bin/ps "$@"\n`;
+}
+
+/**
+ * The backend of a broken release: it never answers, ignores SIGTERM, and the process table is unreadable until then.
+ * @param {{marker: string, pidFile: string}} files
+ * @returns {string}
+ */
+export function hangingBackendSource({ marker, pidFile }) {
+  return `import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(marker)}, '');
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.on('SIGTERM', () => fs.rmSync(${JSON.stringify(marker)}, { force: true }));
+setInterval(() => {}, 1000);
+`;
+}
+
+/**
+ * The backends that run from a folder of releases.
+ * @param {string} releases
+ * @returns {number[]} their PIDs
+ */
+export function runningBackends(releases) {
+  return execFileSync('/bin/ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).split('\n')
+    .filter(line => /^\/[^/]+\/(src\/node\/server\/backend|index)\.js( |$)/.test(line.split(releases)[1] ?? ''))
+    .map(line => Number.parseInt(line, 10));
+}
+
+/**
  * A commit-shaped id for a staged build of the same tree (no Git object is written): the rehearsal's
  * candidates differ from the running build by this id only, unless the rehearsal breaks one on purpose.
  * @param {string} head
@@ -272,4 +306,39 @@ export async function waitFor(check, { timeoutMs, intervalMs = 50, what }) {
     await new Promise(resolve => setTimeout(resolve, intervalMs));
   }
   throw new Error(`Timed out waiting for ${what}.`);
+}
+
+/**
+ * Owner-only activation: a card carrying a release and edits of that card start nothing, and an apply that is
+ * not bound to the preview (another snapshot, an older card revision) is refused and records nothing.
+ * @param {object} context
+ * @param {(method: string, url: string, body?: object) => Promise<{status: number, body: any}>} context.api
+ * @param {string} context.cardId
+ * @param {() => number} context.activations how many activations are recorded
+ */
+export async function ownerBindingChecks({ api, cardId, activations }) {
+  let before = activations();
+  let card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card;
+  let edited = (await api('POST', '/api/workflow-board/cards/update', { cardId, expectedVersion: card.version, patch: { title: `${card.title} (edited)` } })).body?.ok ?? false;
+  await new Promise(resolve => setTimeout(resolve, 3000));
+  let afterEdit = activations();
+  let preview = (await api('POST', '/api/workflow-board/card/controls/preview', { cardId, action: 'activate_runtime', params: {} })).body;
+  card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card;
+  let attempt = async (params, expectedVersion) => (await api('POST', '/api/workflow-board/card/controls/apply', {
+    cardId,
+    action: 'activate_runtime',
+    commandId: `rehearsal-refused-${Date.now()}`,
+    expectedVersion,
+    params,
+  })).body;
+  let otherSnapshot = await attempt({ candidateSha: preview.candidate.commit, snapshotId: `${preview.snapshotId}-other` }, card.version);
+  let olderRevision = await attempt({ candidateSha: preview.candidate.commit, snapshotId: preview.snapshotId }, card.version - 1);
+  return {
+    activationsBefore: before,
+    cardEdited: edited,
+    afterCardEdit: afterEdit,
+    otherSnapshot: { ok: otherSnapshot?.ok ?? null, status: otherSnapshot?.status ?? null, reason: otherSnapshot?.reason ?? null },
+    olderRevision: { ok: olderRevision?.ok ?? null, status: olderRevision?.status ?? null, reason: olderRevision?.reason ?? null },
+    afterRefusals: activations(),
+  };
 }
