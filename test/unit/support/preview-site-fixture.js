@@ -2,6 +2,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import './direct-git.js';
+
 // A small site repository with one command for previews, as the publication expects it: a bare origin, the host's
 // checkout of it, and a client that answers from the origin's main branch as the built site would.
 
