@@ -1,5 +1,6 @@
 import { isOrchestratorAgent } from './project-orchestrators.js';
 import { boundedAnswer } from './run-answer-turns.js';
+import { lastWorkflowResult } from './workflow-run-markers.js';
 
 export const ROLE_STAGES = Object.freeze(['execute', 'audit']);
 
@@ -160,6 +161,65 @@ export function reworkContinuity({ previous, current }) {
   if (!previous.cwd || previous.cwd !== current.cwd) return { resume: false, sessionId: null, reason: 'different_worktree' };
   if (modelFamily(previous.model) !== modelFamily(current.model)) return { resume: false, sessionId: null, reason: 'different_model_family' };
   return { resume: true, sessionId: previous.sessionId, reason: 'compatible' };
+}
+
+/**
+ * How many executor runs in a row, up to the newest completed one, left the recorded work version as the run before
+ * them did. An unknown version, a read-only run and a round the checklist loop counted as progress end the row. A card
+ * whose result is an answer has no work version to compare.
+ * @param {object} card
+ * @param {object[]} runs runs of the card, oldest first
+ * @returns {number}
+ */
+export function unchangedExecutorRuns(card, runs) {
+  if (card.kind === 'research' || card.metadata?.deliverable === 'result') return 0;
+  let done = runs.filter(run => run.roleRouting?.stage === 'execute' && run.status === 'completed');
+  let count = 0;
+  for (let index = done.length - 1; index > 0; index--) {
+    let version = done[index].verification?.artifactRevision;
+    if (!version || version !== done[index - 1].verification?.artifactRevision) break;
+    if (done[index].readOnlyCheck || done[index].checklistRound?.idle === false) break;
+    count++;
+  }
+  return count;
+}
+
+/**
+ * Whether the newest executor attempt is `previous` and it ended by itself. A paused, lost or limited attempt did not.
+ * @param {object|null} previous
+ * @param {object[]} runs runs of the card, oldest first
+ * @param {string} runId the run that starts now
+ * @returns {boolean}
+ */
+export function executorEndedNormally(previous, runs, runId) {
+  let newest = runs.findLast(run => run.id !== runId && run.roleRouting?.stage === 'execute' && run.taskIds?.length);
+  return Boolean(previous) && newest?.id === previous.id && previous.status === 'completed' && !previous.stopped;
+}
+
+/**
+ * Why a rework leaves the session of an executor that ended normally, or null to keep it. A first blocker or question
+ * keeps the session, because the rework answers it; a second run without a change does not.
+ * @param {object} input
+ * @param {object} input.previous the previous executor run
+ * @param {number|null} input.contextTokens its context size, null when unknown
+ * @param {number|null} input.tokenLimit null without a limit
+ * @param {number} input.unchangedRuns
+ * @returns {'context_too_large'|'no_change'|null}
+ */
+export function freshReworkReason({ previous, contextTokens, tokenLimit, unchangedRuns }) {
+  if (tokenLimit !== null && contextTokens !== null && contextTokens >= tokenLimit) return 'context_too_large';
+  let asked = ['blocked', 'needs_human'].includes(lastWorkflowResult(previous.verification?.text));
+  return unchangedRuns > (asked ? 1 : 0) ? 'no_change' : null;
+}
+
+/**
+ * What the orchestrator is told after repeated executor runs without a change, or an empty string.
+ * @param {number} count
+ * @returns {string}
+ */
+export function unchangedRunsNotice(count) {
+  return count < 2 ? '' : `The last ${count} completed executor runs changed nothing in the work files of this card; `
+    + 'do not send the same assignment on the same route again: split the work, change the route within the allowed models, or ask.';
 }
 
 /**

@@ -6,8 +6,12 @@ import {
   modelFamily,
   normalizeRoleChoice,
   resolveStageRole,
+  executorEndedNormally,
+  freshReworkReason,
   reworkContinuity,
   reworkDeltaBrief,
+  unchangedExecutorRuns,
+  unchangedRunsNotice,
 } from '../../src/node/workflow-stage-roles.js';
 
 const POOL = [
@@ -231,6 +235,65 @@ describe('rework continuity', () => {
   test('model family is the leading segment of the model id', () => {
     assert.equal(modelFamily('claude-opus-5-5'), 'claude');
     assert.equal(modelFamily('  '), null);
+  });
+});
+
+describe('fresh session of a rework', () => {
+  let run = (artifactRevision, extra = {}) => ({
+    id: 'run',
+    status: 'completed',
+    taskIds: ['task'],
+    roleRouting: { stage: 'execute' },
+    verification: { artifactRevision },
+    ...extra,
+  });
+
+  test('counts the newest completed executor runs that kept the work version', () => {
+    let count = (...runs) => unchangedExecutorRuns({}, runs);
+    assert.equal(count(run('a')), 0, 'nothing to compare with');
+    assert.equal(count(run('a'), run('b')), 0);
+    assert.equal(count(run('a'), run('b'), run('b'), run('b')), 2);
+    assert.equal(count(run('b'), run('b'), run('a')), 0, 'a change ends the row');
+    assert.equal(count(run(null), run(null)), 0, 'an unknown version proves nothing');
+    assert.equal(count(run('a'), run('a', { roleRouting: { stage: 'audit' } })), 0);
+    assert.equal(count(run('a'), run('a', { readOnlyCheck: { before: 'a' } })), 0);
+    assert.equal(count(run('a'), run('a', { checklistRound: { idle: false } })), 0, 'a marked item is progress');
+    assert.equal(unchangedExecutorRuns({ kind: 'research' }, [run('a'), run('a')]), 0);
+    assert.equal(unchangedExecutorRuns({ metadata: { deliverable: 'result' } }, [run('a'), run('a')]), 0);
+  });
+
+  test('a paused, lost or limited newest attempt did not end normally', () => {
+    let previous = run('a');
+    let ended = (...later) => executorEndedNormally(previous, [previous, ...later, run(null, { id: 'now' })], 'now');
+    assert.equal(ended(), true);
+    assert.equal(ended(run(null, { id: 'refused', status: 'failed', taskIds: [] })), true, 'a refused start is no attempt');
+    for (let status of ['stopped', 'error', 'cancelled']) assert.equal(ended(run(null, { id: 'cut', status })), false, status);
+    let limited = run('a', { stopped: { reason: 'ceiling' } });
+    assert.equal(executorEndedNormally(limited, [limited], 'now'), false);
+    assert.equal(executorEndedNormally(null, [], 'now'), false);
+  });
+
+  test('a long context or a run without a change leaves the session, a first blocker keeps it', () => {
+    let reason = input => freshReworkReason({
+      previous: run('a'),
+      contextTokens: null,
+      tokenLimit: 150_000,
+      unchangedRuns: 0,
+      ...input,
+    });
+    assert.equal(reason({ contextTokens: 150_000 }), 'context_too_large');
+    assert.equal(reason({ contextTokens: 149_999 }), null);
+    assert.equal(reason({ contextTokens: 900_000, tokenLimit: null }), null);
+    assert.equal(reason({}), null, 'an unknown size keeps the session');
+    assert.equal(reason({ unchangedRuns: 1 }), 'no_change');
+    let blocked = run('a', { verification: { text: 'Which port?\nWORKFLOW_RESULT: blocked' } });
+    assert.equal(reason({ previous: blocked, unchangedRuns: 1 }), null);
+    assert.equal(reason({ previous: blocked, unchangedRuns: 2 }), 'no_change');
+  });
+
+  test('the notice starts with the second run', () => {
+    assert.equal(unchangedRunsNotice(1), '');
+    assert.match(unchangedRunsNotice(3), /^The last 3 completed executor runs changed nothing/);
   });
 });
 

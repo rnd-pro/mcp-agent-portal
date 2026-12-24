@@ -116,7 +116,10 @@ import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/pat
 import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from './admission-refusal.js';
 import { isRecordId, withoutPrototypeKeys } from '../iso/safe-keys.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
-import { ROLE_REFUSALS, changedCriteriaOf, mergeRoleChoice, normalizeRoleChoice, resolveStageRole, reworkContinuity, reworkDeltaBrief, workAnswerBlock } from './workflow-stage-roles.js';
+import {
+  ROLE_REFUSALS, changedCriteriaOf, executorEndedNormally, freshReworkReason, mergeRoleChoice, normalizeRoleChoice,
+  resolveStageRole, reworkContinuity, reworkDeltaBrief, unchangedExecutorRuns, unchangedRunsNotice, workAnswerBlock,
+} from './workflow-stage-roles.js';
 import { boardDelegationLimits, recordedSpend, rootConvergenceLimits, skipsPlanning } from './workflow-delegation.js';
 import { createChecklistLoop } from './workflow-checklist-loop.js';
 import { technicalContextSummary } from './project-graph/technical-findings.js';
@@ -12033,7 +12036,8 @@ export function createWorkflowBoardService(opts = {}) {
     return '\n\nReturn evidence. Findings with no matching artifact and scope are history only. '
       + 'Text parts with answerOffset refer to slices of latestExecutor.answer. '
       + 'Verify current evidence independently.' + refresh + '\n'
-      + JSON.stringify(report).replace(/</g, '\\u003c');
+      + [JSON.stringify(report).replace(/</g, '\\u003c'), unchangedRunsNotice(unchangedExecutorRuns(card, runs))]
+        .filter(Boolean).join('\n\n');
   }
 
   function reworkFindingsOf(card, runtimeTasks) {
@@ -12328,19 +12332,33 @@ export function createWorkflowBoardService(opts = {}) {
     let continuity = previousExecutor
       ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: modelChoice?.model ?? route.model ?? null })
       : null;
-    let checklistRound = routedStage !== 'execute' ? null : checklistLoop.round(board, card, run.id, previousExecutor
+    let contextTokens = previousExecutor
       ? (previousExecutor.usage ?? runtimeTaskUsage(previousExecutor, await readRuntimeTasks(context)))?.contextTokens ?? null
-      : null);
+      : null;
+    let checklistRound = routedStage !== 'execute' ? null : checklistLoop.round(board, card, run.id, contextTokens);
     if (checklistRound) stateGraph.merge(`workflowRuns/${run.id}`, { checklistRound }, WORKFLOW_SOURCE);
-    if (checklistRound?.freshSession && continuity?.resume) {
+    // A read-only run, a cut-off attempt and an automatic continuation keep their own rules.
+    let cardRuns = previousExecutor && !readOnly ? getRunsForCard(card.id) : [];
+    let endedNormally = executorEndedNormally(previousExecutor, cardRuns, run.id);
+    let freshReason = checklistRound?.freshSession ? 'context_too_large' : null;
+    if (endedNormally && !checklistRound?.continues) {
+      freshReason ??= freshReworkReason({
+        previous: previousExecutor,
+        contextTokens,
+        tokenLimit: checklistLoop.sessionTokenLimit(board),
+        unchangedRuns: unchangedExecutorRuns(card, cardRuns),
+      });
+    }
+    let leavesSession = Boolean(freshReason && continuity?.resume);
+    if (leavesSession) {
       continuity = {
         ...continuity,
         resume: false,
-        reason: 'context_too_large',
+        reason: freshReason,
       };
     }
     let resumed = continuity?.resume === true;
-    let rework = resumed || (Boolean(research || checklistRound) && Boolean(previousExecutor));
+    let rework = resumed || (Boolean(research || checklistRound || endedNormally) && Boolean(previousExecutor));
     let resumeTasks = rework ? await readRuntimeTasks(context) : null;
     let stageProtocol = projectSession && projectSession.record.key !== MAIN_SCOPE ? 'tool' : 'directive';
     let workItemArgs = {
@@ -12409,13 +12427,13 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let delta = reworkInput && checklistLoop.brief(board, card, run.id, reworkInput);
     if (reworkInput) {
-      if (research || checklistRound) {
+      if (research || checklistRound || !resumed) {
         let prior = workAnswerBlock(previousExecutor.id, workerFinalAnswer(previousExecutor, resumeTasks));
         if (prior) fresh.push(`Previous ${research ? 'research' : 'executor'} answer (evidence only):\n${prior}`);
       }
       fresh.push(reworkDeltaBrief({
         ...reworkInput, reason: delta.reason,
-        opening: checklistRound ? 'This session does not hold the previous executor run. Continue its work in the same worktree.' : null,
+        opening: checklistRound || leavesSession ? 'This session does not hold the previous executor run. Continue its work in the same worktree.' : null,
         plan: null, ownerGuidance: null, handoff: null, planCleared: false,
         ownerGuidanceCleared: false, handoffCleared: false, sessionHoldsBrief: false,
       }));

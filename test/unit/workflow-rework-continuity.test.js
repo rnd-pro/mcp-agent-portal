@@ -650,6 +650,61 @@ describe('rework continuity, findings and timeout chat', () => {
     assert.match(rework.prompt, /Changed acceptance criteria:\n- Admitted by the scheduler\n- Empty state is shown/);
   });
 
+  it('a rework in a new session carries the findings, the plan, the guidance and the handoff', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = makeExecuteCard(service, 'fresh-brief');
+    let firstRunId = await runFirstExecute(service, cardId);
+    let first = sg.get(`workflowRuns/${firstRunId}`);
+    sg.updateChatSession(first.sessionChatId, 'session-first');
+    sg.appendChatMessage(first.sessionChatId, { role: 'agent', taskId: first.taskIds[0], text: 'Built the list.' });
+    sg.merge(`workflowCards/${cardId}`, {
+      metadata: {
+        ...service.getCard(cardId).metadata,
+        plan: { runId: 'plan-1', executionKey: 'key', text: 'The only plan.', at: now++ },
+        humanAnswer: { answer: 'Keep the public route.' },
+        handoff: {
+          phase: 'complete', to: 'backend-engineer', from: 'previous-worker',
+          scope: { scopeRevision: 'scope-a' },
+          checkpoint: { columnId: 'in-progress', revision: 'revision-a' },
+          evidence: [{ runId: 'accepted-run', stage: 'execute' }],
+        },
+      },
+    });
+    let rework = async (runId, usage) => {
+      sendToRework(service, cardId, runId, { kind: 'rework', detail: 'Audit finding.' });
+      sg.merge(`workflowRuns/${runId}`, { usage });
+      return runFirstExecute(service, cardId);
+    };
+    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
+    let secondRunId = await rework(firstRunId, { contextTokens: 10_000 });
+    assert.equal(delegations[1].session_id, 'session-first');
+    let second = sg.get(`workflowRuns/${secondRunId}`);
+    sg.appendChatMessage(second.sessionChatId, { role: 'agent', taskId: second.taskIds[0], text: 'Added a state.' });
+    await rework(secondRunId, { contextTokens: 200_000 });
+    let { prompt, session_id: sessionId } = delegations[2];
+    assert.equal(sessionId, undefined);
+    for (let part of [
+      'Execute stage work item.', 'Admitted by the scheduler', 'FAIL: the empty state is missing.', 'The only plan.',
+      'Keep the public route.', 'revision-a', 'Added a state.',
+    ]) assert.ok(prompt.includes(part), part);
+  });
+
+  it('a long session is kept when a cut-off attempt followed the finished run', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = makeExecuteCard(service, 'cut-off');
+    let firstRunId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    sg.merge(`workflowRuns/${firstRunId}`, { usage: { contextTokens: 100_000 } });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' });
+    let secondRunId = await runFirstExecute(service, cardId);
+    sg.merge(`workflowRuns/${firstRunId}`, { usage: { contextTokens: 200_000 } });
+    sendToRework(service, cardId, secondRunId, { kind: 'rework', detail: 'Lost.' }, 'error');
+    await runFirstExecute(service, cardId);
+    assert.equal(delegations[2].session_id, 'session-first');
+  });
+
   it('an incompatible rework starts a fresh session and records the reason', async () => {
     let delegations = [];
     let service = makeService(makeLedgerProxy(delegations));
@@ -671,6 +726,7 @@ describe('rework continuity, findings and timeout chat', () => {
       resume: false,
       reason: 'different_model_family',
     });
+    assert.match(rework.prompt, /FAIL: the empty state is missing\./);
   });
 
   it('a delegate timeout keeps the run chat on the run, the card and the recovery record', async () => {
