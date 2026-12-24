@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { recordCallerAction } from '../server/caller-audit.js';
 import { MAIN_RIGHT, RightRefusal, rightSpecOf, storedRecord } from './rights.js';
+import { prepareForOwner } from './prepare.js';
 import { restartRight } from './restart-right.js';
 import { rolesSkillsRight } from './roles-skills-right.js';
 import { settingsRight } from './settings-right.js';
@@ -135,6 +136,20 @@ export function previewRight(deps, args) {
       previewId,
       expiresAt: new Date(expiresAt).toISOString(),
     };
+  });
+}
+
+/**
+ * Store a change MAIN may not apply for the owner. Nothing is applied, now or later.
+ * @param {RightDeps} deps
+ * @param {{subject?: unknown, change?: unknown, reason?: unknown}} args
+ * @returns {Promise<object>}
+ */
+export function prepareChange(deps, args) {
+  return answered(deps, { action: 'prepare', target: 'owner_change' }, async () => {
+    let { target, answer } = await prepareForOwner(deps, args);
+    journalRight(deps.sg, deps.caller, { action: 'prepare', target, result: 'accepted' });
+    return { ok: true, applied: false, ...answer };
   });
 }
 

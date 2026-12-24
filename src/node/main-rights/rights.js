@@ -9,6 +9,7 @@ export const MAIN_RIGHT = Object.freeze({
 export const MAIN_RIGHT_ACTION = Object.freeze({
   LIST: 'list',
   PREVIEW: 'preview',
+  PREPARE: 'prepare',
   APPLY: 'apply',
   UNDO: 'undo',
 });
@@ -67,6 +68,7 @@ export const MAIN_SETTING_KEYS = Object.freeze({
 
 const ACTION_FIELDS = Object.freeze({
   [MAIN_RIGHT_ACTION.LIST]: Object.freeze([]),
+  [MAIN_RIGHT_ACTION.PREPARE]: Object.freeze(['subject', 'change', 'reason']),
   [MAIN_RIGHT_ACTION.APPLY]: Object.freeze(['previewId']),
   [MAIN_RIGHT_ACTION.UNDO]: Object.freeze(['recordId']),
 });

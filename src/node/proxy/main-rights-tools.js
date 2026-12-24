@@ -5,9 +5,11 @@ import {
   fieldsOf,
   rightsView,
 } from '../main-rights/rights.js';
+import { OWNER_SUBJECTS } from '../main-rights/prepare.js';
 import {
   applyPreview,
   journalRight,
+  prepareChange,
   previewRight,
   rightsHistory,
   undoRecord,
@@ -15,7 +17,7 @@ import {
 
 export const MAIN_RIGHTS_TOOL = {
   name: 'main_rights',
-  description: 'Named rights of the verified MAIN run: list the rights and their history, preview a change, apply the previewed change, or undo an applied change. Rights: restart, update, settings, roles_skills, workflow. Only the verified MAIN run may call it; every other caller is refused and recorded.',
+  description: 'Named rights of the verified MAIN run: list the rights and their history, preview a change, apply the previewed change, or undo an applied change. prepare stores a change only the owner may make as an improvement proposal. Rights: restart, update, settings, roles_skills, workflow. Only the verified MAIN run may call it; every other caller is refused and recorded.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -27,10 +29,12 @@ export const MAIN_RIGHTS_TOOL = {
       columnId: { type: 'string', description: 'roles_skills with items, and workflow: the stage column.' },
       items: { type: 'array', items: { type: 'string' }, description: 'roles_skills: the skills of the stage, each "name: reason"; an empty list clears them.' },
       agent: { type: 'string', description: 'roles_skills without columnId and items: the new executor role.' },
-      reason: { type: 'string', description: 'roles_skills: why this executor role.' },
+      reason: { type: 'string', description: 'roles_skills: why this executor role. prepare: why the change is needed.' },
       boardId: { type: 'string', description: 'workflow: the board; the default board when left out.' },
       title: { type: 'string', description: 'workflow: the new column title.' },
       description: { type: 'string', description: 'workflow: the new column description.' },
+      subject: { type: 'string', enum: Object.keys(OWNER_SUBJECTS), description: 'prepare: what the owner would change.' },
+      change: { type: 'string', description: 'prepare: the exact change, without secrets.' },
       previewId: { type: 'string', description: 'apply: the id a preview returned. It works once.' },
       recordId: { type: 'string', description: 'undo: the id an apply returned.' },
     },
@@ -41,6 +45,7 @@ export const MAIN_RIGHTS_TOOL = {
 const ACTION_HANDLERS = Object.freeze({
   [MAIN_RIGHT_ACTION.LIST]: async ({ sg }) => ({ ok: true, rights: rightsView(), history: rightsHistory(sg) }),
   [MAIN_RIGHT_ACTION.PREVIEW]: previewRight,
+  [MAIN_RIGHT_ACTION.PREPARE]: prepareChange,
   [MAIN_RIGHT_ACTION.APPLY]: applyPreview,
   [MAIN_RIGHT_ACTION.UNDO]: undoRecord,
 });

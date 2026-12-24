@@ -1191,7 +1191,8 @@ export async function handlePortalOrchestratorTool(
   }
 
   if (toolName === MAIN_RIGHTS_TOOL.name) {
-    return handleMainRightsTool(await getStateGraph(options), args, options.context, rightsRuntime(proxyManager, options));
+    let graph = await getStateGraph(options);
+    return handleMainRightsTool(graph, args, options.context, rightsRuntime(proxyManager, graph, options));
   }
 
   if (isConsultationTool(toolName)) {

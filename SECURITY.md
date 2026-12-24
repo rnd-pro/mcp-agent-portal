@@ -44,4 +44,6 @@ Named rights of MAIN (`main_rights` tool): five fixed rights live in a frozen ta
 - `roles_skills`: the skills of one planning or execute stage of an open project card, or its executor role when one is already chosen. The audit stage and role, cards with a model choice, cards with an active run and the cards of MAIN itself are refused. Undo restores the previous value.
 - `workflow`: the title and description of a board column. Automation, gates, transitions, limits and agents are refused. Undo restores the previous texts.
 
+For a change it may not apply (its own rights, the audit gate, the run guard, permission records, the resource policy, the model group, approvals), MAIN has only `prepare`. It stores the wish as an improvement proposal, through the same checks as `record_proposal` and only while the owner's recording switch is on. The proposal names no project and no acceptance criteria, so approving it starts no task and changes nothing; the owner makes the change on the owner's own path.
+
 The run guard of agent runs admits the tool only in the orchestrate stage. The same-macOS-user limits above apply.
