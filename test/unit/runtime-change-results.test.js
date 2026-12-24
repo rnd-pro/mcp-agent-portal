@@ -14,6 +14,7 @@ import { cancelAbandonedHandover, cancelInterruptedDrain } from '../../src/node/
 import { handoverFile, readHandover, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
 import { commitOnMain } from '../../src/node/runtime-continuity/development-releases.js';
 import { managedRestartFile } from '../../src/node/runtime-continuity/managed-restart.js';
+import { attachRuntimeContinuity, claimRuntimeGeneration } from '../../src/node/runtime-continuity/runtime-continuity.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 
 // MAIN learns the end of a restart or an update once, and its history entry gets the result.
@@ -90,6 +91,41 @@ describe('the result of a restart or an update', () => {
     results.report();
     assert.deepEqual([signals().length, wakes, entry().pending, entry().failed], [1, 1, false, false]);
     assert.match(runtimeSignalText(signals()[0]), /change-1: done after 2 s, 2 running tasks were suspended/);
+  });
+
+  it('keeps the result of a restart when the next one begins before the recheck', async () => {
+    let kept = Object.fromEntries(['PORTAL_STATE_DIR', 'PORTAL_DESKTOP_MANAGED', 'PORTAL_DESKTOP_RESTART', 'PORTAL_DESKTOP_AUTO_CHECK']
+      .map(name => [name, process.env[name]]));
+    Object.assign(process.env, {
+      PORTAL_STATE_DIR: stateDir,
+      PORTAL_DESKTOP_MANAGED: '1',
+      PORTAL_DESKTOP_RESTART: '1',
+      PORTAL_DESKTOP_AUTO_CHECK: '0',
+    });
+    let service;
+    try {
+      claimRuntimeGeneration();
+      graph.commit([{ op: 'set', path: 'tasks/busy', value: { status: 'running' } }], 'test');
+      service = attachRuntimeContinuity({
+        stateGraph: graph,
+        proxyManager: { requestFromChild: async () => ({ content: [{ type: 'text', text: '{}' }] }) },
+        projectRoot: stateDir,
+        getPort: () => 49139,
+      });
+      restart();
+      await new Promise((resolve, reject) => {
+        // The busy task misses the deadline, so nothing is restarted.
+        let answer = service.managedRestart.start({ actor: 'owner', deadlineMs: 20, onNotRestarted: resolve });
+        if (!answer.ok) reject(new Error(answer.reason));
+      });
+      assert.deepEqual([signals().length, signals()[0]?.outcome, entry().pending, entry().failed], [1, 'done', false, false]);
+    } finally {
+      service?.stop();
+      for (let [name, value] of Object.entries(kept)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
   });
 
   it('reports a cancelled restart as failed, and the restart of an owner not at all', () => {
