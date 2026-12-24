@@ -1,12 +1,12 @@
 // Which caller action each mutating HTTP route performs, for the caller rules and the journal. `settings.limits`,
-// `process.*` and `state.reset` are refused for identified agent runs (principal.js). `continuity.*` is recorded
-// only, not refused. The other actions are recorded only. Previews, reads, UI layout, chats, goals, project tabs,
+// `process.*`, `state.reset` and `continuity.drain` are refused for identified agent runs (principal.js; MAIN's own turn
+// may restart and drain). The other actions are recorded only. Previews, reads, UI layout, chats, goals, project tabs,
 // review and card commands are not listed: they change no persistent settings or limits, and the board tool path
 // records card changes itself. Settings-dependent routes (POST /api/settings, POST /api/state/commit,
 // POST /api/state/reset) decide their action from the request and call runCallerAction themselves. MCP_CALLER_ACTIONS
 // lists the board tool actions the MCP path records.
-// HTTP card control, card controls other than activate_runtime, and desktop/defer leave no caller row: they are
-// not journaled here and are listed as follow-ups in the route inventory test.
+// A stop of a task or of a card's run by an agent run is decided and journaled by task-stop-scope.js. Card controls
+// other than activate_runtime leave no other caller row and are listed as follow-ups in the route inventory test.
 
 function limits(target) {
   return { action: 'settings.limits', target };
@@ -35,6 +35,9 @@ export const CALLER_ACTIONS = {
   'POST /api/runtime/start-refused': { action: 'process.replace', target: 'portal.start' },
   'POST /api/runtime/continuity/drain': { action: 'continuity.drain', target: 'runtime' },
   'POST /api/runtime/continuity/release': { action: 'continuity.release', target: 'runtime' },
+  'POST /api/runtime/continuity/desktop/discover': replace('discover'),
+  'POST /api/runtime/continuity/desktop/plan': replace('plan'),
+  'POST /api/runtime/continuity/desktop/defer': replace('defer'),
   'POST /api/runtime/continuity/desktop/stage': replace('stage'),
   'POST /api/runtime/continuity/desktop/stage-development': replace('stage-development'),
   'POST /api/runtime/continuity/desktop/start': replace('start'),
