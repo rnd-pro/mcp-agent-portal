@@ -224,7 +224,7 @@ describe('large and binary tool results', () => {
       assert.deepEqual(read(files()[0]), bytes);
     }
     let hashes = (kind, encoding) => Array.from({ length: 20 }, (item, id) => crypto.createHash(kind).update(`${id}`).digest(encoding)).join('\n');
-    for (let text of ['name\n'.repeat(400), '-'.repeat(2000), 'A'.repeat(2000), 'a_long_name_'.repeat(200), 'a1b2c3d4'.repeat(200), 'SOME_LONG_NAME_v2_'.repeat(80),
+    for (let text of ['name\n'.repeat(400), '-'.repeat(2000), 'Q'.repeat(2000), 'a_long_name_'.repeat(200), 'a1b2c3d4'.repeat(200), 'SOME_LONG_NAME_v2_'.repeat(80),
       'src/node/File1/'.repeat(80), hashes('sha512', 'base64'), hashes('sha384', 'base64'), hashes('sha384', 'base64url')]) {
       for (let result of [text, JSON.stringify({ content: text }), JSON.stringify({ content: text, mimeType: 'text/plain' }), JSON.stringify([text])].map(textResult)) {
         assert.equal(await storedToolResult(result, 'files_get', folder), result, result.content[0].text.slice(0, 60));
