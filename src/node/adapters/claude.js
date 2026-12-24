@@ -89,6 +89,7 @@ export function createClaudeAdapter(config = {}) {
           if (effectiveModel) {
             args.push('--model', effectiveModel);
           }
+          let runDir = cwd || process.env.HOME;
           // Native sub-agents and helper calls follow the same policy as Agent Pool runs.
           let guard = claudeRunGuard({
             stage,
@@ -96,13 +97,14 @@ export function createClaudeAdapter(config = {}) {
           // A requested effort counts only under a standing one, which caps it (modelRouting.reasoningEffort).
           let controls = claudeRunControls(guard, {
             effort: guard.effort ? reasoningEffort : null,
+            cwd: runDir,
           });
           args.push(...controls.args);
 
           let timeoutMs = (timeout ?? DEFAULT_TIMEOUT_SEC) * 1000;
 
           let spawnOpts = {
-            cwd: cwd || process.env.HOME,
+            cwd: runDir,
             env: createClaudeDirectEnv({
               ...withoutRequestedPort(process.env),
               TERM: 'dumb',

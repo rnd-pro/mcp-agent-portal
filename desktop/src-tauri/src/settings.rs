@@ -75,6 +75,25 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// `path` followed by the user's `~/.local/bin`, where agent CLIs install themselves. Many shells add that folder
+/// only in the interactive profile, which the login shell does not read.
+fn with_user_bin(path: String, home: Option<&Path>) -> String {
+    let Some(dir) = home
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".local/bin"))
+    else {
+        return path;
+    };
+    let text = dir.display().to_string();
+    if text.contains(':') || path.split(':').any(|part| Path::new(part) == dir) {
+        return path;
+    }
+    if path.is_empty() {
+        return text;
+    }
+    format!("{path}:{text}")
+}
+
 impl Settings {
     pub fn resolve(app: &tauri::AppHandle) -> Result<Self, String> {
         let handover_state = desktop_handover::state_arg();
@@ -120,7 +139,7 @@ impl Settings {
             ));
         }
 
-        let mut path = shell_env::merged_path();
+        let mut path = with_user_bin(shell_env::merged_path(), home.as_deref());
         let bundled_node = handover
             .as_ref()
             .and_then(|_| desktop_handover::app_path())

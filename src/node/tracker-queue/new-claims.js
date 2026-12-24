@@ -16,8 +16,8 @@ import { findTask } from './tracker-rows.js';
 export function createNewClaims(context) {
   let {
     source, fields, writtenFields, guardFields, inputFields, owner, journal, history, alert, now, sleep, settleMs,
-    concurrency, readBudget, claimsHeld, startsHeld, skipStatuses, readTasks, writeClaim, dispatch,
-    assignedHere, takenHere, reopens, noteStatusLeft, continuationOf, journalIntent, restoreIntent,
+    concurrency, readBudget, claimsHeld, startsHeld, skipStatuses, readTasks, writeClaim, dispatch, conditional,
+    assignedHere, takenHere, reopens, noteStatusLeft, continuationOf, journalIntent, confirmIntent, withdrawUnproven, restoreIntent,
     writeRow, withWrittenStatus, claimedShown, claimStartPatch, release,
   } = context;
 
@@ -35,6 +35,7 @@ export function createNewClaims(context) {
   async function claimNew({ tasks, archive, problem }, result, { notOccupying, reserved }) {
     let running = journal.active().filter(entry => !notOccupying.has(entry.taskId)).length + reserved;
     let limit = concurrency;
+    await withdrawUnproven(tasks);
     for (let task of canonicalTasks({ tasks, assignedHere, journal, skipStatuses, result })) {
       noteStatusLeft(task, journal.get(task.taskId));
       let archived = archive?.holderOf(task);
@@ -66,7 +67,11 @@ export function createNewClaims(context) {
         continue;
       }
       // A claim intent from before a restart: the row may already hold this installation's claim.
-      let adopted = intent ? await adoptClaimIntent({ intent, readTasks, owner, settleMs, now, sleep }) : null;
+      let adopted = intent ? await adoptClaimIntent({ intent, readTasks, owner, conditional, settleMs, now, sleep }) : null;
+      if (intent && !adopted && !conditional && !intent.writtenAt) {
+        skip(result, task, 'claim_uncertain');
+        continue;
+      }
       if (intent && !adopted) restoreIntent(intent);
       if (claimsHeld() && !adopted) {
         skip(result, task, 'paused');
@@ -117,7 +122,7 @@ export function createNewClaims(context) {
         }
         // The claim intent is journaled before the write: a restart in the settle window finds its own claim.
         pending = journalIntent(fresh, entry);
-        let written = await writeClaim(fresh, observedAt, pending.token);
+        let written = await writeClaim(fresh, observedAt, pending.token, () => confirmIntent(pending));
         if (written.outcome !== 'won') {
           restoreIntent(pending);
           skip(result, fresh, `claim_${written.outcome}`);
@@ -150,6 +155,10 @@ export function createNewClaims(context) {
           foreignClaim: Boolean(task.claim && ![claim.token, entry?.token].includes(task.claim.token)),
         }),
         ...(entry ? { handled: entry.handled, statusEvents: entry.statusEvents, answeredKey: entry.answeredKey } : {}),
+        ...(entry?.state === 'released' && entry.fingerprint === snapshot.fingerprint
+          ? { answerText: entry.answerText, answerBeside: entry.answerBeside } : {}),
+        // The row still shows the note of the earlier claim: the first report replaces it.
+        ...(entry ? { reported: 'reclaimed' } : {}),
         ...(sessionId ? { sessionId } : {}),
         taskId: fresh.taskId,
         rowKey: fresh.rowKey,

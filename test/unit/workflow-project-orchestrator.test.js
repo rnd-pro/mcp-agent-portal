@@ -9,6 +9,7 @@ import { execFileSync as run } from 'node:child_process';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createProjectOrchestrators, projectOrchestratorKey } from '../../src/node/project-orchestrators.js';
+import { projectTabsFor } from '../../src/node/project-tabs.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { nextStageRequest } from '../../src/node/workflow-run-markers.js';
 import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
@@ -218,10 +219,151 @@ describe('project orchestrator sessions', () => {
       await anonymous.json();
       let denied = await invoke('workflow_board', args, anonymousSession);
       assert.equal(denied.reason, 'stage_authority_mismatch');
+      assert.equal(denied.failures[0].gate, 'caller_task');
       assert.equal(service.getCard('transport').columnId, 'ready');
     } finally {
       await new Promise(resolve => server.close(resolve));
     }
+  });
+
+  function registerProject(id, directory) {
+    sg.set(`projects/${id}`, {
+      name: id,
+      path: directory,
+    }, 'test');
+    return projectOrchestratorKey({
+      projectId: id,
+      cwd: directory,
+    });
+  }
+
+  function journalEvents(cardId, count) {
+    sg.commit(Array.from({ length: count }, (_, index) => ({
+      op: 'set',
+      path: `workflowTransitions/${cardId}-${index}`,
+      value: {
+        id: `${cardId}-${index}`,
+        eventType: 'card_update',
+        boardId: board.id,
+        cardId,
+        createdAt: clock++,
+        sideEffects: [],
+      },
+    })), 'test');
+  }
+
+  it('looks each card up once per checkpoint update and once per restore, and sees a later registration', () => {
+    let cardIds = ['first', 'second', 'third'];
+    let elsewhere = path.join(tmpDir, 'elsewhere');
+    let keys = ['site', 'docs'].map(projectId => projectOrchestratorKey({ projectId, cwd: elsewhere }));
+    for (let projectId of ['site', 'docs']) {
+      createProjectOrchestrators({ stateGraph: sg }).ensure({ projectId, cwd: elsewhere });
+    }
+    for (let cardId of cardIds) {
+      readyCard(cardId, {
+        projectId: null,
+        cwd: tmpDir,
+      });
+      journalEvents(cardId, 20);
+    }
+    let tabs = projectTabsFor(sg);
+    let resolve = tabs.resolveProjectIdentity;
+    let lookups = 0;
+    tabs.resolveProjectIdentity = (work) => {
+      lookups += 1;
+      return resolve(work);
+    };
+    let lookupsOf = (pass) => {
+      lookups = 0;
+      let result = pass();
+      return [lookups, result];
+    };
+    let { checkpoints } = service.orchestration;
+    assert.equal(lookupsOf(() => checkpoints.consolidate(keys[0]))[0], cardIds.length);
+    assert.equal(lookupsOf(() => checkpoints.restore(keys))[0], cardIds.length);
+    registerProject('site', tmpDir);
+    let [count, { replayed }] = lookupsOf(() => checkpoints.consolidate(keys[0]));
+    assert.equal(count, cardIds.length);
+    assert.ok(replayed >= 60, 'the events of the cards now belong to the registered project');
+  });
+
+  it('keeps a task card of MAIN out of the project of its repository', () => {
+    let key = registerProject('registered', tmpDir);
+    readyCard('ordinary', {
+      projectId: null,
+      cwd: tmpDir,
+    });
+    readyCard('global', {
+      projectId: null,
+      cwd: tmpDir,
+    });
+    sg.merge('workflowCards/global', { metadata: { mainRequest: true } }, 'test');
+    let { checkpoints } = service.orchestration;
+    checkpoints.consolidate(key);
+    journalEvents('global', 3);
+    assert.equal(checkpoints.consolidate(key).replayed, 0);
+    journalEvents('ordinary', 3);
+    assert.equal(checkpoints.consolidate(key).replayed, 3);
+  });
+
+  it('does not apply a recorded request when the run lost its authority before the turn ended', async () => {
+    readyCard('overtaken');
+    await service.orchestrateWorkItem({ cardId: 'overtaken', force: true });
+    assert.equal(requestStage('overtaken', 'execute').recorded, true);
+    sg.merge(`orchestratorInboxes/${runOf('overtaken').projectOrchestrator}`, { runId: 'another-run' }, 'test');
+    await settleTurn('overtaken');
+    assert.equal(service.getCard('overtaken').columnId, 'ready');
+  });
+
+  it('lets the project orchestrator request a stage for a card that names its project only by the repository', async () => {
+    let key = registerProject('registered', tmpDir);
+    readyCard('by-repository', {
+      projectId: null,
+      cwd: tmpDir,
+    });
+    await service.orchestrateWorkItem({ cardId: 'by-repository', force: true });
+    let run = runOf('by-repository');
+    assert.equal(service.getCard('by-repository').projectId, null);
+    assert.equal(run.projectOrchestrator, key);
+    assert.deepEqual(requestStage('by-repository', 'execute'), {
+      ok: true,
+      recorded: true,
+      replay: false,
+    });
+    await finish('by-repository', 'Plan.');
+    assert.equal(service.getCard('by-repository').metadata.plan.runId, run.id, 'the recorded request is applied');
+  });
+
+  it('names the check that denies a stage request and records nothing', async () => {
+    readyCard('denied');
+    await service.orchestrateWorkItem({ cardId: 'denied', force: true });
+    let run = runOf('denied');
+    let key = run.projectOrchestrator;
+    let changes = [
+      ['active_run', `workflowRuns/${run.id}`, { status: 'completed' }],
+      ['input_revision', `workflowRuns/${run.id}`, { inputRevision: 7 }],
+      ['card_scope', 'workflowCards/denied', { title: 'Another scope' }],
+      ['project_orchestrator', `workflowRuns/${run.id}`, { projectOrchestrator: 'another-project' }],
+      ['card_lease', 'workflowLeases/denied', { runId: 'another-run' }],
+      ['card_lease', 'workflowLeases/denied', { leaseExpiresAt: 1 }],
+      ['orchestrator_turn', `orchestratorInboxes/${key}`, { runId: 'another-run' }],
+    ];
+    for (let [gate, target, change] of changes) {
+      let before = structuredClone(sg.get(target));
+      sg.merge(target, change, 'test');
+      let denied = requestStage('denied', 'execute');
+      assert.equal(denied.reason, 'stage_authority_mismatch', gate);
+      assert.deepEqual(denied.failures.map(failure => failure.gate), [gate]);
+      assert.match(denied.message, new RegExp(`^${gate}: `));
+      assert.equal(sg.get(`workflowRuns/${run.id}`).stageIntent ?? null, null);
+      sg.set(target, before, 'test');
+    }
+    let leaseFile = path.join(tmpDir, 'project-orchestrators', `${key}.lease`);
+    let holder = fs.readFileSync(leaseFile, 'utf8');
+    fs.writeFileSync(leaseFile, JSON.stringify({ ...JSON.parse(holder), runId: 'another-run' }));
+    assert.equal(requestStage('denied', 'execute').failures[0].gate, 'orchestrator_lease');
+    fs.writeFileSync(leaseFile, holder);
+    assert.equal(requestStage('denied', 'execute').recorded, true);
   });
 
   async function finish(cardId, text) {
@@ -557,10 +699,10 @@ describe('project orchestrator sessions', () => {
     return { columnId, stage: execute.stage, agent: execute.agent_slug };
   }
 
-  it('an orchestrator execute request routes a ui-designer card from ready to Design and starts its run there', async () => {
+  it('an orchestrator execute request starts a ui-designer card in the execution target, not in the column that connects the role', async () => {
     addDesignStage();
     let routed = await routeExecute('designer', { execute: { agent: 'ui-designer', reason: 'Layout work' } });
-    assert.deepEqual(routed, { columnId: 'design', stage: 'execute', agent: 'ui-designer' });
+    assert.deepEqual(routed, { columnId: 'in-progress', stage: 'execute', agent: 'ui-designer' });
   });
 
   it('an orchestrator execute request with ui-engineer or no role choice starts in In Progress', async () => {
@@ -607,6 +749,174 @@ describe('project orchestrator sessions', () => {
     }], 'test:audit-result');
     assert.equal(requestStage('reworked-engineer', 'execute').ok, true);
   });
+
+  it('a card resting in another execute column without an edge to the target continues there', async () => {
+    addDesignStage();
+    await executedCardInReady('resting');
+    sg.merge('workflowCards/resting', { columnId: 'design' });
+    let requested = requestStage('resting', 'execute');
+    assert.equal(requested.ok, true, requested.message);
+    await settleTurn('resting');
+    assert.equal(service.getCard('resting').columnId, 'design');
+  });
+
+  function moveByTurn(cardId, toColumnId) {
+    let run = runOf(cardId);
+    return service.requestWorkflowTransition({ cardId, toColumnId, reason: 'A new round.' }, {
+      principal: agentPrincipal({ slug: run.roleRouting.agent }), verifiedTaskId: run.taskIds[0],
+    });
+  }
+
+  // Round 1 passed its audit, the card was parked for the owner, and the answer brought it back to ready.
+  async function answeredCard(cardId, metadata = {}) {
+    addDesignStage();
+    readyCard(cardId);
+    holdCommitAndPassAudit(cardId);
+    let card = service.getCard(cardId);
+    sg.merge(`workflowCards/${cardId}`, {
+      columnId: 'needs-decision',
+      metadata: { ...card.metadata, awaitingHuman: { stage: 'needs-decision', action: 'await_human', at: 1 }, ...metadata },
+    }, 'test:parked');
+    service.replyToCard({ cardId, message: 'Make a new design round.' });
+    await wake();
+    assert.equal(service.getCard(cardId).columnId, 'ready');
+    assert.equal(runOf(cardId).routing.stage, 'orchestrate');
+    assert.equal(runOf(cardId).status, 'running');
+  }
+
+  async function wake() {
+    await service.reconcileWorkflowEscalations({ boardId: board.id });
+    await service.drainWorkflowQueue(board.id, {});
+  }
+
+  it('keeps a stage request when the turn moves the card to a column of that stage, and starts the new round', async () => {
+    await answeredCard('round');
+    assert.equal(requestStage('round', 'execute').ok, true);
+    let moved = await moveByTurn('round', 'design');
+    assert.equal(moved.status, 'accepted');
+    assert.match(moved.detail, /execute request stays/);
+    assert.equal(requestStage('round', 'execute').replay, true, 'the request is still valid');
+    await settleTurn('round');
+
+    let card = service.getCard('round');
+    assert.equal(card.columnId, 'design');
+    assert.equal(card.metadata.commitDecisionPending, undefined, 'the new round replaces the old decision');
+    assert.equal(sg.get('workflowChecks/round').checks.audit.status, 'stale');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(runOf('round').routing.stage, 'execute');
+    assert.equal(runOf('round').status, 'running');
+    assert.equal(service.getCard('round').columnId, 'design');
+  });
+
+  it('refuses any other move after a stage request and keeps the request', async () => {
+    await answeredCard('refused');
+    assert.equal(requestStage('refused', 'execute').ok, true);
+    let refused = await moveByTurn('refused', 'backlog');
+    assert.deepEqual([refused.ok, refused.reason], [false, 'stage_request_recorded']);
+    assert.match(refused.detail, /would drop the request\. End the turn/);
+    assert.match(refused.detail, /needs_human or WORKFLOW_RESULT: rejected/);
+    await settleTurn('refused');
+    assert.equal(service.getCard('refused').columnId, 'in-progress');
+    assert.equal(service.getCard('refused').metadata.orchestratorBlock ?? null, null);
+  });
+
+  for (let [name, metadata] of Object.entries({
+    open: {},
+    recorded: { commitDecisionPending: null, commitDecision: { decision: 'no_commit', reason: 'a report', at: 1 } },
+  })) {
+    it(`asks again when a turn moves a card to an execute stage without a request while its commit decision is ${name}`, async () => {
+      await answeredCard('unasked', metadata);
+      assert.equal((await moveByTurn('unasked', 'design')).status, 'accepted');
+      let held = service.getCard('unasked').metadata;
+      let turns = () => service.getRunsForCard('unasked').length;
+      let before = turns();
+      await settleTurn('unasked');
+      await wake();
+      assert.equal(turns(), before + 1, 'the orchestrator is asked once more');
+      assert.equal(runOf('unasked').routing.stage, 'orchestrate');
+
+      await settleTurn('unasked');
+      await wake();
+      let card = service.getCard('unasked');
+      assert.equal(turns(), before + 1, 'and not without end');
+      assert.equal(card.metadata.orchestratorBlock.cause, 'undecided');
+      assert.deepEqual(card.metadata.commitDecisionPending, held.commitDecisionPending);
+      assert.deepEqual(card.metadata.commitDecision, held.commitDecision);
+      assert.equal(sg.get('workflowChecks/unasked').checks.audit.status, 'passed', 'the audit approval stays');
+      assert.equal(pool.calls.filter(call => call.stage === 'execute').length, 0);
+    });
+  }
+
+  function restartService() {
+    service = createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => clock++,
+      makeId: prefix => `${prefix}-${++idSeq}`,
+      projectRoot: tmpDir,
+      proxyManager: pool.proxy,
+      defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+    });
+  }
+
+  // Passes of the board loop, a minute apart. Every turn that runs ends without a stage request.
+  async function ticks(count) {
+    for (let tick = 0; tick < count; tick++) {
+      clock += 60_000;
+      let tasks = new Map(Object.values(sg.get('workflowRuns')).filter(run => run.status === 'running')
+        .flatMap(run => run.taskIds.map(id => [id, {
+          id,
+          status: 'completed',
+          completedAt: clock,
+          events: [{ text: 'WORKFLOW_RESULT: completed' }],
+        }])));
+      await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks, { drive: true });
+      await wake();
+    }
+  }
+
+  for (let [name, metadata, change, limit, cause] of [
+    ['open', {}, null, 0, 'undecided'],
+    ['open and the turn changed the card after its request', {}, { body: 'Changed scope.' }, 0, 'stage_request_outdated'],
+    ['recorded but does not close the card', {
+      commitDecisionPending: null,
+      commitDecision: {
+        decision: 'no_commit',
+        reason: 'a report',
+        at: 1,
+      },
+    }, null, 1, 'undecided'],
+  ]) {
+    it(`stops a card in the orchestrate column when its commit decision is ${name}`, async () => {
+      await answeredCard('looping', metadata);
+      service.updateWorkflowBoard({ patch: { mode: 'autonomous' }, actor: 'test', reason: 'test' });
+      if (change) {
+        assert.equal(requestStage('looping', 'execute').ok, true);
+        sg.merge('workflowCards/looping', change, 'test');
+      }
+      let held = service.getCard('looping').metadata;
+      let turns = () => service.getRunsForCard('looping').length;
+      let before = turns();
+      await ticks(30);
+      restartService();
+      await ticks(30);
+      let card = service.getCard('looping');
+      assert.ok(turns() - before <= limit, `${turns() - before} more turns`);
+      assert.equal(card.columnId, 'ready');
+      assert.equal(card.metadata.orchestratorBlock?.cause, cause);
+      assert.equal(service.cardWaiting('looping').reason, 'guard', 'the stop is visible');
+      assert.deepEqual(card.metadata.commitDecisionPending, held.commitDecisionPending);
+      assert.deepEqual(card.metadata.commitDecision, held.commitDecision);
+      assert.equal(sg.get('workflowChecks/looping').checks.audit.status, 'passed');
+
+      service.replyToCard({ cardId: 'looping', message: 'Make a new round.' });
+      await wake();
+      assert.ok(turns() - before <= limit + 1);
+      assert.equal(runOf('looping').status, 'running', 'an answer starts a turn');
+      assert.equal(requestStage('looping', 'execute').ok, true);
+      await settleTurn('looping');
+      assert.equal(service.getCard('looping').columnId, 'in-progress');
+    });
+  }
 
   it('a passed audit refuses rework to execute with rework_authorized', async () => {
     addDesignStage();

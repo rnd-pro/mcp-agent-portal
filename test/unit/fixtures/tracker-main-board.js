@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { createBoardHarness } from './orchestration-board.js';
 import { createBoardDispatcher } from '../../../src/node/tracker-queue/board-dispatcher.js';
+import { queueInputFields } from '../../../src/node/tracker-queue/input-revision.js';
 import { createJsonFileTaskSource } from '../../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../../src/node/tracker-queue/tracker-queue.js';
 import { trackerBudget } from './tracker-host.js';
@@ -77,6 +78,22 @@ export function createTrackerHarness({ rows, dir, contextFields = [], autoStatus
   let source = createJsonFileTaskSource({
     path: file,
   });
+  let fields = {
+    notification: 'notification',
+    output: 'output',
+    stage: stageField,
+  };
+  let patches = {
+    claimedPatch: {
+      status: 'In progress',
+    },
+    donePatch: {
+      status: 'Done',
+    },
+    waitingPatch: {
+      status: 'Waiting for user',
+    },
+  };
   let dispatcher = createBoardDispatcher({
     service: harness.service,
     sourceId: source.id,
@@ -85,6 +102,13 @@ export function createTrackerHarness({ rows, dir, contextFields = [], autoStatus
       statuses: autoStatuses,
     },
     contextFields,
+    inputFields: queueInputFields({
+      fields,
+      contextFields,
+      cardFields: CARD_FIELDS,
+      ...patches,
+      ...queueOptions,
+    }),
     stageField,
     cardFields: CARD_FIELDS,
   });
@@ -99,22 +123,10 @@ export function createTrackerHarness({ rows, dir, contextFields = [], autoStatus
     workerId: 'w1',
     installationId: 'inst-1',
     stateDir: path.join(harness.dir, 'queue'),
-    fields: {
-      notification: 'notification',
-      output: 'output',
-      stage: stageField,
-    },
+    fields,
     contextFields,
     cardFields: CARD_FIELDS,
-    claimedPatch: {
-      status: 'In progress',
-    },
-    donePatch: {
-      status: 'Done',
-    },
-    waitingPatch: {
-      status: 'Waiting for user',
-    },
+    ...patches,
     coalesceMs: COALESCE_MS,
     concurrency: 4,
     onAlert: alert => alerts.push(alert),

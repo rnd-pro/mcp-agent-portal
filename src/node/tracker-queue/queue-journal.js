@@ -23,7 +23,10 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {number} [fingerprintVersion] how the fingerprint was computed (input-revision.js FINGERPRINT_VERSION)
  * @property {string[]} [inputFields] the input fields the fingerprint covers
  * @property {{ entry: JournalEntry | null }} [previous] for a claim intent: the entry it replaces
- * @property {{ fingerprint: string, firstSeenAt: number }} [pending] an input edit that is still settling
+ * @property {number} [writtenAt] for a claim intent: when its claim write returned within `maxWriteLagMs`; without it
+ *   the claim on the row is not trusted after a restart
+ * @property {{ fingerprint: string, firstSeenAt: number, answer?: string|null }} [pending] an input edit that is still settling, and
+ *   the status the owner set with it to answer a question
  * @property {string} [lastStatus] the row status at the last poll
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
  * @property {boolean} [paused] paused by a status event
@@ -34,8 +37,14 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {boolean} [askedForCard] released because the card of an already started task was not recognised
  * @property {boolean} [statusLeft] the row of a finished task has left the status it had at the finish
  * @property {string} [answeredKey] the orchestrator's answer last written to the row
+ * @property {string} [answerText] that answer while the row still shows it, below any question or waiting note
+ * @property {Record<string, string>} [answerBeside] the cards whose open question the row showed beside the answer, each
+ *   with the owner's last reply at that time
  * @property {string} [reason]
- * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'
+ * @property {boolean} [reshow] the owner acted on the row but a question is still open: it is written again
+ * @property {string[]} [announced] keys of the questions the owner was last alerted about
+ * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>';
+ *   'reclaimed' while the row shows the note of an earlier claim
  * @property {{ progress?: number, stage?: string }} [shown] the progress and stage last written to the row
  * @property {string|null} [ownerStage] the stage text the owner had written before the claim; null: none
  * @property {string} [note] the waiting note last written to the notification field
@@ -56,12 +65,21 @@ export function createQueueJournal(filePath, fence = null) {
   let writes = {};
   /** @type {string[]} names of the history tabs this queue has read, in lower case */
   let historySheets = [];
+  /** @type {Record<string, string[]>} the texts of the artifacts column that are the queue's own, by task */
+  let artifactTexts = {};
+  /** @type {import('./artifact-column.js').OpenArtifactWrite|null} a write of that column whose outcome is not known */
+  let artifactWrite = null;
+  /** @type {string[]} tasks whose text in that column a person was told the queue cannot place */
+  let artifactDoubts = [];
 
   function save() {
     writeJsonAtomic(filePath, {
       tasks: entries,
       ...(Object.keys(writes).length ? { writes } : {}),
       ...(historySheets.length ? { historySheets } : {}),
+      ...(Object.keys(artifactTexts).length ? { artifactTexts } : {}),
+      ...(artifactWrite ? { artifactWrite } : {}),
+      ...(artifactDoubts.length ? { artifactDoubts } : {}),
     });
   }
 
@@ -79,6 +97,9 @@ export function createQueueJournal(filePath, fence = null) {
       entries = stored.tasks ?? {};
       writes = stored.writes ?? {};
       historySheets = stored.historySheets ?? [];
+      artifactTexts = stored.artifactTexts ?? {};
+      artifactWrite = stored.artifactWrite ?? null;
+      artifactDoubts = stored.artifactDoubts ?? [];
     },
     /**
      * @param {string} taskId
@@ -122,6 +143,31 @@ export function createQueueJournal(filePath, fence = null) {
       if (!writes[taskId]) return;
       fence?.assertCurrent('settle a tracker write');
       delete writes[taskId];
+      save();
+    },
+    /** @param {string} taskId */
+    artifactTexts: taskId => artifactTexts[taskId] ?? [],
+    /** @param {string} text */
+    isArtifactText: text => Object.values(artifactTexts).some(texts => texts.includes(text)),
+    artifactWrite: () => artifactWrite,
+    /**
+     * @param {string} taskId
+     * @param {string[]} texts
+     * @param {import('./artifact-column.js').OpenArtifactWrite|null} [write] the write that is still open after this
+     */
+    noteArtifacts(taskId, texts, write = null) {
+      fence?.assertCurrent('record a tracker artifacts text');
+      if (texts.length) artifactTexts[taskId] = texts;
+      else delete artifactTexts[taskId];
+      artifactWrite = write;
+      save();
+    },
+    /** @param {string} taskId */
+    doubtedArtifacts: taskId => artifactDoubts.includes(taskId),
+    /** @param {string[]} taskIds */
+    noteArtifactDoubts(taskIds) {
+      fence?.assertCurrent('record tracker artifacts texts of unknown origin');
+      artifactDoubts.push(...taskIds);
       save();
     },
     /** @param {string} name */

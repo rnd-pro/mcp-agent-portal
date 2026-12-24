@@ -3,7 +3,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { KEY_PREFIX_RE, LOCAL_ROOTS, TOKEN_SHAPE_RE } from '../chat-events/redaction.js';
 import { git } from '../git-command.js';
-import { changedFiles, contentRevision } from '../project-graph/technical-context.js';
+import { baseDrift } from '../project-graph/base-drift.js';
+import { changedFiles, changedSubmoduleDigests, contentRevision } from '../project-graph/technical-context.js';
 import { PUBLIC_CONTENT_PATTERNS } from '../public-content-patterns.js';
 import { isCommitForbiddenPath } from '../workflow-commit-policy.js';
 import { PreviewRefusal } from './preview-refusal.js';
@@ -15,13 +16,14 @@ const TITLE_MAX = 120;
 // The slug becomes a path, a commit trailer and a command argument.
 const SLUG = /^[a-z0-9][a-z0-9-]*$/;
 const CONTROL_BYTES = /[\x01-\x08\x0e-\x1f\x7f]/g;
-const HIDDEN = /(?:^|\/)\./;
+export const HIDDEN = /(?:^|\/)\./;
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})/g;
 // Reserved example domains, and image names such as `icon@2x.png`.
 const NOT_AN_ADDRESS = /(?:^|\.)example\.(?:com|net|org)$|\.(?:example|invalid|test)$|^\d+x\./i;
 
-const CONTENT_RULES = [
-  ...PUBLIC_CONTENT_PATTERNS,
+const HOME_PATH = 'local home path';
+const SECRET_RULES = [
+  ...PUBLIC_CONTENT_PATTERNS.filter(rule => rule.label !== HOME_PATH),
   {
     label: 'access key',
     pattern: KEY_PREFIX_RE,
@@ -30,6 +32,11 @@ const CONTENT_RULES = [
     label: 'access token',
     pattern: TOKEN_SHAPE_RE,
   },
+];
+
+const CONTENT_RULES = [
+  ...SECRET_RULES,
+  ...PUBLIC_CONTENT_PATTERNS.filter(rule => rule.label === HOME_PATH),
   {
     label: 'local absolute path',
     pattern: new RegExp(`(?<![\\w.-])/${LOCAL_ROOTS}/[^\\s/"'<>]+/|file:///?${LOCAL_ROOTS}/|(?<![\\w.-])/Volumes/\\w|\\b[A-Za-z]:\\\\{1,2}Users\\\\`),
@@ -55,14 +62,35 @@ const CONTENT_RULES = [
   },
 ];
 
+function firstHit(rules, text) {
+  return rules.find(({ pattern }) => text.search(pattern) !== -1)?.label ?? null;
+}
+
+/**
+ * The bytes as text for the rules. Without the NUL bytes UTF-16 text reads as plain text, and one such byte hides nothing.
+ * @param {Buffer} bytes
+ * @returns {string}
+ */
+export function searchableText(bytes) {
+  return bytes.toString('latin1').replaceAll('\0', '');
+}
+
+/**
+ * @param {string} text
+ * @returns {string|null} the kind of key or credential in the text, or null
+ */
+export function secretHit(text) {
+  return firstHit(SECRET_RULES, text);
+}
+
 /**
  * @param {string} text
  * @param {{ binary?: boolean }} [options] binary data is not searched for addresses: random bytes look like them
  * @returns {string|null} the kind of content that may not be published, or null
  */
 export function contentHit(text, { binary = false } = {}) {
-  let rule = CONTENT_RULES.find(({ pattern }) => text.search(pattern) !== -1);
-  if (rule) return rule.label;
+  let hit = firstHit(CONTENT_RULES, text);
+  if (hit) return hit;
   if (binary) return null;
   for (let [, domain] of text.matchAll(EMAIL)) {
     if (!NOT_AN_ADDRESS.test(domain)) return 'email address';
@@ -117,7 +145,7 @@ async function previewFolder(root, folder) {
 
 // The revision an audit records, with the copied bytes in place of the worktree's. A file the audit was not shown as
 // changed has to be the version of the base commit, and no index flag may hide that it is not.
-async function copiedRevision(root, baseSha, folder, copied, target) {
+async function copiedRevision(root, { baseSha, baseHead }, folder, copied, target) {
   let changed = await changedFiles(root, baseSha);
   let tracked = await listFiles(root, ['--cached', '-v'], [folder]);
   let gitDir = await git(['rev-parse', '--absolute-git-dir'], root);
@@ -127,7 +155,11 @@ async function copiedRevision(root, baseSha, folder, copied, target) {
   let differs = diff.stdout.split('\0');
   let unseen = copied.find(file => !changed.includes(file) && (differs.includes(file) || !tracked.includes(`H ${file}`)));
   if (unseen) throw new PreviewRefusal('not_audited', `the audit was not shown this version of the file: ${unseen}`);
-  return contentRevision(changed, file => path.join(file.startsWith(`${folder}/`) ? target : root, file));
+  let submodules = await changedSubmoduleDigests(root, baseSha);
+  if (!submodules) throw new PreviewRefusal('worktree_unreadable', 'the submodules cannot be compared with the audited revision');
+  let drift = await baseDrift(root, { baseSha, baseHead, files: changed });
+  if (!drift) throw new PreviewRefusal('worktree_unreadable', 'the card cannot be compared with its base branch');
+  return contentRevision(changed, file => path.join(file.startsWith(`${folder}/`) ? target : root, file), [...submodules, ...drift]);
 }
 
 /**
@@ -149,10 +181,10 @@ export async function copiedContentHash(dir, { slug, title }) {
 /**
  * Copies the preview folder into `target`, under the same path, and returns the hash its publication is bound to and the
  * revision an audit has to have passed.
- * @param {{ worktreePath: string, baseSha: string, request: ReturnType<typeof previewRequest>, target: string }} input
+ * @param {{ worktreePath: string, baseSha: string, baseHead?: string|null, request: ReturnType<typeof previewRequest>, target: string }} input
  * @returns {Promise<{ contentHash: string, revision: string, folder: string }>}
  */
-export async function snapshotPreview({ worktreePath, baseSha, request, target }) {
+export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, request, target }) {
   let root = await fs.realpath(worktreePath);
   let folder = await previewFolder(root, request.path);
   let [unaudited] = await ignoredFiles(root, [folder]);
@@ -168,8 +200,7 @@ export async function snapshotPreview({ worktreePath, baseSha, request, target }
     if (!stat.isFile()) throw new PreviewRefusal('outside_preview', `only regular files are published, not a link: ${file}`);
     if (isCommitForbiddenPath(file) || HIDDEN.test(file)) throw new PreviewRefusal('content_refused', `this file is never published: ${file}`);
     let body = await fs.readFile(source);
-    // Without the NUL bytes UTF-16 text reads as plain text, and one such byte hides nothing.
-    let text = body.toString('latin1').replaceAll('\0', '');
+    let text = searchableText(body);
     let binary = (text.match(CONTROL_BYTES)?.length ?? 0) > text.length / 50;
     let hit = contentHit(file) ?? contentHit(text, { binary });
     if (hit) throw new PreviewRefusal('content_refused', `${file} contains: ${hit}`);
@@ -180,7 +211,7 @@ export async function snapshotPreview({ worktreePath, baseSha, request, target }
   if (!copied.length) throw new PreviewRefusal('invalid_path', 'the preview folder is empty');
   return {
     contentHash: await copiedContentHash(path.join(target, folder), request),
-    revision: await copiedRevision(root, baseSha, folder, copied, target),
+    revision: await copiedRevision(root, { baseSha, baseHead }, folder, copied, target),
     folder,
   };
 }

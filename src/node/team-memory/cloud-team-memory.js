@@ -10,9 +10,13 @@ const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DOC_URL_RE = /https:\/\/docs\.google\.com\/document\/d\/([\w-]+)/;
 const LINK_RE = /\[([^\]]+)\]\((https:\/\/docs\.google\.com\/document\/d\/[\w-]+[^)]*)\)/g;
 const PATH_RE = /^[\w.@-]+(?:\/[\w.@-]+)*\.md$/;
+const NAMED_DOCUMENT_RE = /(?<![\w./-])(?:skills|workflows|workspace)\/[\w@-]+(?:[./][\w@-]+)*\.md\b/g;
 const CACHE_TTL_MS = 5 * 60_000;
 const EXPORT_RETRY_BACKOFF_MS = [1000, 3000];
 const EXPORT_REQUEST_TIMEOUT_MS = 60_000;
+// The Markdown export only adds headings, so a run waits for it briefly and a failed one is left alone for a while.
+const HEADINGS_WAIT_MS = 15_000;
+const HEADINGS_RETRY_AFTER_MS = 10 * 60_000;
 const METADATA_RETRY_BACKOFF_MS = [1000];
 const METADATA_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -42,15 +46,18 @@ export function documentId(value) {
 }
 
 /**
- * The entry point's catalog: Team Memory source paths (`agents/orchestrator.md`) to Google Docs ids, read from
- * the entry point's Markdown export. A path is either the text of a link to its document, or a line of its own
- * followed by the document URL.
+ * The entries of the entry point: Team Memory source paths (`agents/orchestrator.md`) with their Google Docs ids, read
+ * from its Markdown export. A path is either the text of a link to its document, or a line of its own followed by the
+ * document URL. A path that names several documents has an entry for each.
  * @param {string} markdown
- * @returns {Map<string, string>}
+ * @returns {Array<[string, string]>}
  */
-export function parseCatalog(markdown) {
-  /** @type {Map<string, string>} */
-  let catalog = new Map();
+function catalogEntries(markdown) {
+  /** @type {Array<[string, string]>} */
+  let entries = [];
+  let add = (path, id) => {
+    if (!entries.some(entry => entry[0] === path && entry[1] === id)) entries.push([path, id]);
+  };
   let pendingPath = null;
   for (let rawLine of String(markdown).split(/\r?\n/)) {
     let line = rawLine.replace(/\\(.)/g, '$1').trim();
@@ -58,7 +65,7 @@ export function parseCatalog(markdown) {
     for (let [, text, url] of line.matchAll(LINK_RE)) {
       linked = true;
       let path = text.trim();
-      if (PATH_RE.test(path) && !catalog.has(path)) catalog.set(path, url.match(DOC_URL_RE)[1]);
+      if (PATH_RE.test(path)) add(path, url.match(DOC_URL_RE)[1]);
     }
     if (linked) {
       pendingPath = null;
@@ -66,14 +73,37 @@ export function parseCatalog(markdown) {
     }
     let url = line.match(DOC_URL_RE);
     if (url && pendingPath) {
-      if (!catalog.has(pendingPath)) catalog.set(pendingPath, url[1]);
+      add(pendingPath, url[1]);
       pendingPath = null;
       continue;
     }
     if (PATH_RE.test(line)) pendingPath = line;
     else if (line) pendingPath = null;
   }
+  return entries;
+}
+
+/**
+ * The entry point's catalog, path to document id. The first document of a path counts; `catalogPaths` shows the others.
+ * @param {string} markdown
+ * @returns {Map<string, string>}
+ */
+export function parseCatalog(markdown) {
+  /** @type {Map<string, string>} */
+  let catalog = new Map();
+  for (let [path, id] of catalogEntries(markdown)) {
+    if (!catalog.has(path)) catalog.set(path, id);
+  }
   return catalog;
+}
+
+/**
+ * The paths of the entry point, repeated for each document they name.
+ * @param {string} markdown
+ * @returns {string[]}
+ */
+export function catalogPaths(markdown) {
+  return catalogEntries(markdown).map(([path]) => path);
 }
 
 /**
@@ -256,19 +286,22 @@ export function createWorkspaceRevisionReader(workspace, options) {
  * @param {string} [options.metadataCatalog] metadata catalog document URL or id (activation rules)
  * @param {() => number} [options.now]
  * @param {number} [options.ttlMs]
+ * @param {number} [options.headingsWaitMs] how long a preparation waits for an optional Markdown export
  * @returns {{ entryId: string, open: Function,
  *   resolveAgent: (slug: string, resolveOptions?: { stageSkills?: string[],
  *     budget?: import('./skill-delivery.js').BodyBudget }) => Promise<object>,
  *   listAgents: () => Promise<string[]>, agentCards: () => Promise<object[]> }}
  */
 export function createCloudTeamMemory(options) {
-  let { readDocument, readRevision = null, now = Date.now, ttlMs = CACHE_TTL_MS } = options;
+  let { readDocument, readRevision = null, now = Date.now, ttlMs = CACHE_TTL_MS, headingsWaitMs = HEADINGS_WAIT_MS } = options;
   let entryId = documentId(options.entryPoint);
   if (!entryId) throw new TeamMemoryError('not_configured', `The Team Memory entry point "${options.entryPoint}" is not a Google Docs URL or id.`);
   let metadataCatalogId = options.metadataCatalog ? documentId(options.metadataCatalog) : null;
   let scheduleRead = createReadLimiter();
   /** @type {Map<string, { at: number, revision: string|null, value: Promise<string> }>} */
   let cache = new Map();
+  /** @type {Map<string, { at: number, revision: string|null }>} documents whose Markdown export failed or was late */
+  let failedExports = new Map();
 
   function open() {
     /** @type {Map<string, Promise<string|null>>} */
@@ -329,22 +362,61 @@ export function createCloudTeamMemory(options) {
       return body;
     }
 
+    let entryValue = null;
     let catalogValue = null;
+    function entryPoint() {
+      entryValue ??= text(entryId, 'text/markdown', 'entry-point');
+      return entryValue;
+    }
     function catalog() {
-      catalogValue ??= text(entryId, 'text/markdown', 'entry-point').then(parseCatalog);
+      catalogValue ??= entryPoint().then(parseCatalog);
       return catalogValue;
     }
 
-    async function documentByPath(path) {
+    /** @param {string} path @param {'text/plain'|'text/markdown'} [mimeType] */
+    async function documentByPath(path, mimeType = 'text/plain') {
       let id = (await catalog()).get(path);
       if (!id) throw new TeamMemoryError(path.startsWith('agents/') ? 'agent_not_found' : 'skill_not_found', `Team Memory has no document for ${path}.`);
       return {
         path,
         id,
         link: documentLink(id),
-        text: await text(id, 'text/plain', path),
+        text: await text(id, mimeType, path),
         revision: (await revisionOf(id)),
       };
+    }
+
+    /**
+     * The Markdown export of a document, which keeps the headings of a formatted one. A late answer is still cached for
+     * the next preparation.
+     * @param {string} path
+     */
+    async function markdownByPath(path) {
+      let id = (await catalog()).get(path);
+      let revision = id ? await revisionOf(id) : null;
+      let failed = failedExports.get(id);
+      if (failed && failed.revision === revision && now() - failed.at < HEADINGS_RETRY_AFTER_MS) {
+        throw new TeamMemoryError('unavailable', 'its Markdown export failed recently.');
+      }
+      let timer;
+      let late = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new TeamMemoryError('unavailable', `no Markdown export within ${headingsWaitMs} ms.`)), headingsWaitMs);
+      });
+      let read = documentByPath(path, 'text/markdown').then((document) => {
+        failedExports.delete(id);
+        return document;
+      });
+      try {
+        return await Promise.race([read, late]);
+      } catch (error) {
+        failedExports.set(id, {
+          at: now(),
+          revision,
+        });
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     async function skillDocument(name) {
@@ -392,7 +464,9 @@ export function createCloudTeamMemory(options) {
 
     return {
       catalog,
+      paths: async () => catalogPaths(await entryPoint()),
       documentByPath,
+      markdownByPath,
       skillDocument,
 
       /**
@@ -437,7 +511,8 @@ export function createCloudTeamMemory(options) {
        * An agent with its assembled prompt. The prompt lists the role's own skills, then the work stage's skills, then
        * the agent body. The stage skills (the run's mandatory and selected skills) are delivered as full bodies outside
        * the body budget. The budget covers the role's own skills and the skills referenced from the body; a body that
-       * does not fit it is linked instead, and its name is returned in `linked`.
+       * does not fit it is linked instead, and its name is returned in `linked`. `named` holds the paths of the skills and
+       * workflows that the body names, Team Memory has and the prompt does not already carry or link.
        * @param {string} slug
        * @param {object} [options]
        * @param {string[]} [options.stageSkills]
@@ -468,10 +543,15 @@ export function createCloudTeamMemory(options) {
           let others = await agentCatalog(agent.slug);
           if (others) prompt += `\n\n${others}`;
         }
+        let documents = await catalog();
+        let carried = new Set([...bodies.keys()].map(name => skillPath(documents, name)));
+        let named = [...new Set(body.match(NAMED_DOCUMENT_RE) ?? [])]
+          .filter(path => documents.has(path) && !carried.has(path) && !/\/(?:context|focus)\.md$/.test(path));
         return {
           ...agent,
           prompt,
           linked,
+          named,
         };
       },
 

@@ -5,7 +5,7 @@ import {
   restoreArchivedRow,
   resumeOwnerIntake,
 } from '../../plugins/tracker-queue/index.js';
-import { isLocalRequest, localPageRefusal, localPageWriteRefusal } from '../network-auth.js';
+import { hasPageHeaders, isLocalRequest, localPageRefusal, localPageWriteRefusal } from '../network-auth.js';
 import { json, parseBody } from './http.js';
 
 function queueSnapshot() {
@@ -42,12 +42,12 @@ function ownerIntakeRoute(req, res, change) {
 }
 
 /**
- * Brings the row of `taskId` back from the history tab. Another site's page is refused; a program on this machine is not.
+ * Brings the row of `taskId` back from the history tab. Only a page of the portal on this machine may ask.
  * @param {import('node:http').IncomingMessage} req
  * @param {import('node:http').ServerResponse} res
  */
 async function restoreRoute(req, res) {
-  if (refused(res, localPageWriteRefusal(req))) return;
+  if (refused(res, localPageWriteRefusal(req) ?? (hasPageHeaders(req) ? null : 'portal page required'))) return;
   try {
     let { taskId } = await parseBody(req);
     let result = await restoreArchivedRow(String(taskId ?? ''));

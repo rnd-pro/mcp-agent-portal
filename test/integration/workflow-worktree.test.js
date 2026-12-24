@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { workingRevision } from '../../src/node/project-graph/technical-context.js';
+import { workingContentRevision, workingRevision } from '../../src/node/project-graph/technical-context.js';
 import { excludeLocalArtifacts } from '../../src/node/workflow-worktree-excludes.js';
 import {
+  baseHead,
   branchAheadOfBase,
   cardMergeMessage,
   cardWorktreeRoot,
@@ -139,6 +140,7 @@ describe('workflow worktree isolation (real git)', () => {
     let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-dirty' });
     let oldHead = git(['rev-parse', 'HEAD'], c.path);
     writeFile('scratch.txt', 'worker-draft\n', c.path);
+    let audited = await workingContentRevision(c.path, c.baseSha);
 
     writeFile('base-added.txt', 'from-main\n');
     git(['add', '-A']);
@@ -149,6 +151,51 @@ describe('workflow worktree isolation (real git)', () => {
     assert.equal(git(['rev-parse', 'HEAD'], c.path), oldHead, 'dirty worktree keeps its original branch head');
     assert.equal(fs.readFileSync(path.join(c.path, 'scratch.txt'), 'utf-8'), 'worker-draft\n');
     assert.equal(fs.existsSync(path.join(c.path, 'base-added.txt')), false, 'dirty worktree is not reset under the worker');
+    assert.equal(again.baseSha, oldHead, 'the recorded base is the one the content starts from');
+    assert.equal(await workingContentRevision(c.path, again.baseSha), audited, 'an audit of this content still matches');
+  });
+
+  it('keeps the base of an audited artifact while its commit decision is open', async () => {
+    let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-held' });
+    writeFile('held.txt', 'card-change\n', c.path);
+    let audited = await workingContentRevision(c.path, c.baseSha);
+    assert.equal((await commitCard(c, 'card work')).committed, true);
+    git(['merge', '-q', '--no-edit', c.branch]);
+    writeFile('base-added.txt', 'from-main\n');
+    git(['add', '-A']);
+    git(['commit', '-qm', 'advance base']);
+
+    let held = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-held', heldBaseSha: c.baseSha });
+    assert.equal(held.baseSha, c.baseSha);
+    assert.equal(await workingContentRevision(c.path, held.baseSha), audited, 'the merged commit is the audited content');
+
+    let next = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-held' });
+    assert.equal(next.baseSha, git(['rev-parse', 'HEAD']), 'without a decision the clean checkout follows the base');
+  });
+
+  it('changes the content revision when the base changes a file of the card, but not for its own merged commit', async () => {
+    let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-drift' });
+    let revision = async () => workingContentRevision(c.path, c.baseSha, await baseHead(repoRoot, c.baseRef));
+    let commitOnBase = (file, text) => {
+      writeFile(file, text);
+      git(['add', '-A']);
+      git(['commit', '-qm', `change ${file}`]);
+    };
+    writeFile('drift.txt', 'card-change\n', c.path);
+    let audited = await revision();
+    assert.equal(audited, await workingContentRevision(c.path, c.baseSha));
+    commitOnBase('elsewhere.txt', 'other work\n');
+    assert.equal(await revision(), audited, 'other work on the base');
+
+    assert.equal((await commitCard(c, 'card work')).committed, true);
+    git(['merge', '-q', '--no-edit', c.branch]);
+    assert.equal(await revision(), audited, 'the merged commit of the card');
+
+    commitOnBase('drift.txt', 'someone else\n');
+    let drifted = await revision();
+    assert.notEqual(drifted, audited, 'a base commit that changes only the audited file');
+    commitOnBase('elsewhere.txt', 'more\n');
+    assert.equal(await revision(), drifted, 'an audit of the changed base stays valid until the next change');
   });
 
   it('does not reset a reused branch that already contains card commits', async () => {
@@ -196,7 +243,7 @@ describe('workflow worktree isolation (real git)', () => {
     assert.equal(fs.readFileSync(path.join(repoRoot, 'b.txt'), 'utf-8'), 'beta-c2\n');
 
     // The reaper removes the worktrees whose card is no longer live and keeps their branches.
-    let removed = await reapOrphanWorktrees({ repoRoot, worktreeRoot, liveCardIds: new Set(['card-1']) });
+    let removed = await reapOrphanWorktrees({ repoRoot, worktreeRoot, isLive: cardId => cardId === 'card-1' });
     assert.deepEqual(removed.map(r => r.cardId), ['card-2']);
     let remaining = await listWorktrees(repoRoot);
     assert.ok(remaining.some(wt => wt.branch === 'agent-portal/card-1'));
@@ -223,7 +270,7 @@ describe('workflow worktree isolation (real git)', () => {
       let removed = await reapOrphanWorktrees({
         repoRoot: bareRepo,
         worktreeRoot: root,
-        liveCardIds: new Set(),
+        isLive: () => false,
         owner: 'install-a',
         reapUnmarked: false,
       });
@@ -278,7 +325,7 @@ describe('workflow worktree isolation (real git)', () => {
     assert.equal(git(['rev-parse', 'HEAD']), merge.sha, 'nothing is merged twice');
 
     await removeWorktree({ repoRoot, worktreePath: c.path, branch: c.branch });
-    await reapOrphanWorktrees({ repoRoot, worktreeRoot, liveCardIds: new Set() });
+    await reapOrphanWorktrees({ repoRoot, worktreeRoot, isLive: () => false });
     assert.equal(fs.existsSync(c.path), false, 'the worktree is removed');
     assert.equal(git(['rev-parse', c.branch]), commit.sha, 'the card branch is kept with its commit');
 
@@ -397,7 +444,7 @@ describe('workflow worktree isolation (real git)', () => {
       assert.equal((await remove()).code, 'uncommitted', 'the checkout moved beyond the gitlink');
       git(['switch', '-qc', 'user-work'], dependency);
       git(['checkout', '-q', '--detach', 'HEAD~'], dependency);
-      assert.equal((await remove()).code, 'submodules', 'never force-delete nested repositories');
+      assert.equal((await remove()).code, 'submodule_unpublished', 'a commit only this submodule has is kept');
       assert.equal(git(['show', 'user-work:notes.txt'], dependency), 'user work');
     } finally {
       fs.rmSync(subRepo, { recursive: true, force: true });

@@ -7,6 +7,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { projectTabSummary } from '../../src/node/project-tab-summary.js';
 import { createProjectTabs } from '../../src/node/project-tabs.js';
+import { updateConfig } from '../../src/node/config-store.js';
 import { workspaceView } from '../../src/node/workspace-view.js';
 
 function openGraph(root = mkdtempSync(join(homedir(), 'workspace-view-'))) {
@@ -61,6 +62,49 @@ test('a cold workspace read does not seed, migrate or allow commands and graph p
     assert.throws(() => observe(graph, params), /workspace/i);
   }
   assert.equal(graph.listenerCount('commit'), 0);
+});
+
+test('a workspace read of a MAIN card with an unread completed return writes nothing', () => {
+  let graph = openGraph();
+  let { board, first } = fixture(graph);
+  let returned = (fromCardId) => ({
+    eventId: `return-${fromCardId}`,
+    kind: 'completed',
+    actionable: true,
+    raisedAt: 150,
+    payload: {
+      fromCardId,
+    },
+  });
+  let card = (id, extra) => ({
+    ...graph.get('workflowCards/one'),
+    id,
+    projectId: null,
+    ...extra,
+  });
+  graph.commit([
+    { op: 'set', path: 'workflowCards/main', value: card('main', {
+      metadata: {
+        mainRequest: true,
+        returns: [returned('child')],
+      },
+    }) },
+    { op: 'set', path: 'workflowCards/child', value: card('child', { parentCardId: 'main' }) },
+    // A stored board of an older policy and a missing schema marker would both be written by a migration.
+    { op: 'merge', path: `workflowBoards/${board.id}`, value: { metadata: { defaultPolicyVersion: 0 } } },
+    { op: 'delete', path: 'workflowSchema' },
+  ], 'fixture');
+  let before = graph.getSnapshot();
+  let { snapshots, stop } = observe(graph, { board: true });
+  let shown = () => snapshots.at(-1).board.columns.flatMap(column => column.cards).find(item => item.id === 'main');
+  // The board drops a stage return of an earlier version with its next pass; a read shows it and changes nothing.
+  assert.equal(shown().waiting?.reason, 'return');
+  assert.deepEqual(graph.getSnapshot(), before);
+  let decision = board.columns.find(column => column.automation?.action === 'await_human').id;
+  assert.notEqual(decision, first);
+  graph.merge('workflowCards/child', { columnId: decision }, 'test');
+  assert.equal(shown().waiting?.reason, 'return', 'the child asks, so MAIN acts on the return');
+  stop();
 });
 
 test('a workspace transaction moves and removes cards without exposing the other project', () => {
@@ -153,4 +197,35 @@ test('a lost seen acknowledgement never consumes a later completion, including a
   assert.equal(after.snapshots.length, 2);
   after.stop();
   restored.flush();
+});
+
+test('an open board shows and ends the low disk warning without a commit', (t) => {
+  let warnBelow = lowDiskWarningMb => updateConfig((config) => {
+    config.agentPortal = {
+      ...config.agentPortal,
+      hostResources: {
+        lowDiskWarningMb,
+      },
+    };
+  });
+  warnBelow(0);
+  t.mock.timers.enable({
+    apis: [
+      'setInterval',
+      'Date',
+    ],
+    now: Date.now() + 120_000,
+  });
+  let graph = openGraph();
+  fixture(graph);
+  let { snapshots, stop } = observe(graph, { board: true });
+  assert.equal(snapshots.at(-1).board.lowDisk, null);
+  warnBelow(Number.MAX_SAFE_INTEGER);
+  t.mock.timers.tick(60_000);
+  assert.ok(Number.isInteger(snapshots.at(-1).board.lowDisk.freeGb));
+  warnBelow(0);
+  t.mock.timers.tick(60_000);
+  assert.equal(snapshots.at(-1).board.lowDisk, null);
+  assert.equal(snapshots.length, 3);
+  stop();
 });

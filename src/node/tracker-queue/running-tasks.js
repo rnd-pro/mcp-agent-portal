@@ -1,6 +1,6 @@
 // The tasks this installation runs: their events, reports and results at each poll.
 import { claimedRow } from './tracker-claim.js';
-import { inputSnapshot } from './input-revision.js';
+import { inputSnapshot, isDecision } from './input-revision.js';
 import { RETRY_CODES } from './tracker-checked-writes.js';
 import { rowReceipt } from './tracker-continuity.js';
 import { runReport, skip } from './tracker-reports.js';
@@ -13,7 +13,7 @@ export function createRunningTasks(context) {
   let {
     dispatcher, fields, guardFields, inputFields, owner, journal, history, archivedTasks, alert, now, startsHeld,
     assignedHere, takenHere, asksToRun, applyTaskEvents, revisionVerified, yieldToClaimHolder,
-    writeRow, claimStartPatch, release, finish, recoverDelivery, renewClaim, reportPause, reportProgress, reportAnswer,
+    writeRow, claimStartPatch, release, finish, recoverDelivery, renewClaim, reportPause, reportProgress,
   } = context;
 
   async function dispatch(entry, task, result) {
@@ -141,7 +141,10 @@ export function createRunningTasks(context) {
         else notOccupying.add(entry.taskId);
         return;
       }
-      let report = runReport(await dispatcher.status(entry.sessionId ?? ''));
+      let report = runReport(await dispatcher.status(entry.sessionId ?? '', task, {
+        settling: Boolean(entry.pending),
+        asked: isDecision(entry),
+      }));
       if (['done', 'failed'].includes(report.state) && !revisionVerified(entry, task, report)) {
         let reason = entry.pending ? 'edit pending' : `current revision ${entry.revision ?? 1}`;
         let detail = `Task ${entry.taskId} held revision ${report.revision ?? '?'} (${reason}).`;
@@ -150,15 +153,13 @@ export function createRunningTasks(context) {
       }
       if (report.state === 'running' || report.state === 'waiting') {
         let progressed = await reportProgress(entry, task, report);
-        let answered = await reportAnswer(progressed, task, report.answer ?? null);
-        if (await renewClaim(answered, task) === 'conflict') await yieldToClaimHolder(answered, task);
+        if (await renewClaim(progressed, task) === 'conflict') await yieldToClaimHolder(progressed, task);
         else if (report.state === 'waiting') notOccupying.add(entry.taskId);
         return;
       }
       let reason = report.state === 'unknown' ? 'session_missing' : undefined;
       if (reason) reserved++;
-      let answered = await reportAnswer(entry, task, report.answer ?? null);
-      await finish(answered, task, report.state === 'done' ? 'done' : 'failed', reason, result, report);
+      await finish(entry, task, report.state === 'done' ? 'done' : 'failed', reason, result, report);
     }
     // A task whose event was refused keeps its claim until the event is applied.
     async function reconcileOne(active, task) {

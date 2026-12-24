@@ -1,4 +1,5 @@
 import { tPortal } from '../../common/localization.js';
+import { missingCliText } from '../../services/board-notification-source.js';
 import { effortLabel, effortParts } from '../../common/effort-text.js';
 import { formatTokens, latestRun } from './workflow-card-telemetry.js';
 
@@ -83,7 +84,7 @@ export function waitingDetail(waiting) {
   let retry = RETRYING_WAITS.has(waiting.reason) ? formatClock(waiting.dueAt) : '';
   return [
     waitingLabel(waiting),
-    asText(waiting.message),
+    waiting.cause === 'cli_missing' ? missingCliText(waiting.provider) : asText(waiting.message),
     attempts > 0 ? tPortal('workflow.waiting.attempts', { count: attempts }) : '',
     retry ? tPortal('workflow.waiting.retryAt', { time: retry }) : '',
   ].filter(Boolean).join(' · ');

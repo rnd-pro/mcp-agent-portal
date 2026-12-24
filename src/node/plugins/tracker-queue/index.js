@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createBoardDispatcher } from '../../tracker-queue/board-dispatcher.js';
+import { queueInputFields } from '../../tracker-queue/input-revision.js';
 import { createTaskSource } from '../../tracker-queue/task-sources.js';
 import '../../tracker-queue/google-sheets-source.js';
 import { createTrackerQueue } from '../../tracker-queue/tracker-queue.js';
@@ -250,7 +251,7 @@ export function runsHere(config) {
  * `workerId`, `source` ({ type, ... }), optional `installationId`, `onlyInstallation`, `fields`, `skipStatuses`,
  * `eligibleStatuses`, `claimedPatch`, `donePatch`, `failedPatch`, `waitingPatch`, `dateFormat`, `notifications`, `concurrency`,
  * `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`, `boardId`, `columnId`, `autoRun`, `contextFields`, `cardFields`,
- * `allowedProjectRoots`, `inputFields`, `statusEvents`, `coalesceMs`.
+ * `allowedProjectRoots`, `inputFields`, `statusEvents`, `coalesceMs`, `artifacts` ({ column, documents }).
  * A Google Sheets source reaches Google through the google-workspace plugin's service.
  * @param {{ mcpProxy?: object, services?: { get: (name: string) => any } }} portalAPI
  * @param {object} config
@@ -289,6 +290,7 @@ export async function init(portalAPI, config, scope) {
     owner: config.workerId,
     autoRun: config.autoRun,
     contextFields: config.contextFields,
+    inputFields: queueInputFields(config),
     stageField: config.fields?.stage,
     cardFields: config.cardFields,
     allowedProjectRoots: config.allowedProjectRoots,

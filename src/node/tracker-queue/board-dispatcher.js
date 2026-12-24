@@ -1,9 +1,7 @@
-import fs from 'node:fs';
-import path from 'node:path';
-
+import { createTaskArtifacts } from '../artifacts/artifact-index.js';
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
-import { projectTabsFor } from '../project-tabs.js';
 import { cardReport, cardRests } from './board-progress.js';
+import { createRowProjects } from './row-project.js';
 import { trackerGroup } from '../resource-policy/execution-groups.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { TASK_NUMBER_COLUMN } from './tracker-rows.js';
@@ -57,6 +55,13 @@ const CARD_PRIORITIES = {
   low: 'low',
 };
 
+const ROW_CONTEXT = {
+  taskNumber: 'Tracker task number',
+  project: 'Project named in the tracker',
+  related: 'Related tasks',
+  ownerStage: 'Stage text the owner wrote before the claim',
+};
+
 function rowValue(task, field) {
   return field ? String(task.fields?.[field] ?? '').trim() : '';
 }
@@ -85,6 +90,8 @@ function orchestrateColumnId(board) {
  * @param {string} [options.owner] the tracker worker id of the queue
  * @param {TrackerAutoRun} [options.autoRun]
  * @param {string[]} [options.contextFields] row fields appended to the card description as `<name>: <value>`
+ * @param {string[]} [options.inputFields] the input fields of the queue (input-revision.js); a column the queue writes is
+ *   never an answer of the owner
  * @param {string} [options.stageField] the column the queue shows its progress in; never read as task context
  * @param {TrackerCardFields} [options.cardFields] row fields mapped onto card fields
  * @param {string[]} [options.allowedProjectRoots] administrator-approved existing project directories
@@ -99,6 +106,7 @@ export function createBoardDispatcher(options) {
     sourceId,
     autoRun,
     contextFields = [],
+    inputFields = null,
     stageField = '',
     cardFields = {},
     owner = null,
@@ -127,10 +135,10 @@ export function createBoardDispatcher(options) {
   // The card that holds a task, by the identifiers the queue stored: the task and source ids in the card's tracker
   // metadata, the card id made from the task id, and the session id on the row. A title is never evidence. The same
   // task id from another source is another task, unless the row names that card.
-  function heldCard(task, sessionId = null) {
+  function cardAmong(cards, task, sessionId = null) {
     let ownId = cardIdFor(task.taskId);
     let known = [sessionId, task.sessionId].filter(Boolean);
-    let own = Object.values(service.orchestration?.stateGraph?.get('workflowCards') ?? {}).filter(card => {
+    let own = cards.filter(card => {
       let tracker = card.metadata?.tracker ?? {};
       if (tracker.taskId) {
         return tracker.taskId === task.taskId
@@ -140,8 +148,18 @@ export function createBoardDispatcher(options) {
     });
     let named = known.map(id => own.find(card => card.id === id)).find(Boolean);
     let card = named ?? (own.length === 1 ? own[0] : null);
-    if (card) return { card: existingCard(card.id) ?? card, problem: null };
-    if (own.length) return { card: null, problem: `Several cards belong to this task: ${own.map(item => item.id).join(', ')}.` };
+    return {
+      card,
+      problem: !card && own.length ? `Several cards belong to this task: ${own.map(item => item.id).join(', ')}.` : null,
+    };
+  }
+
+  function heldCard(task, sessionId = null) {
+    let cards = Object.values(service.orchestration?.stateGraph?.get('workflowCards') ?? {});
+    let { card, problem } = cardAmong(cards, task, sessionId);
+    if (card) return { card: existingCard(card.id) ?? card, problem };
+    if (problem) return { card, problem };
+    let ownId = cardIdFor(task.taskId);
     let other = existingCard(ownId)?.metadata.tracker;
     return {
       card: null,
@@ -219,44 +237,11 @@ export function createBoardDispatcher(options) {
     })?.id ?? null;
   }
 
-  function approvedProjectRoot(task) {
-    let root = rowValue(task, cardFields.projectRoot);
-    if (!root) return null;
-    if (path.isAbsolute(root)) {
-      let resolved = path.resolve(root);
-      let approved = (options.allowedProjectRoots ?? []).some(candidate =>
-        typeof candidate === 'string' && path.isAbsolute(candidate) && path.resolve(candidate) === resolved);
-      if (approved) {
-        try {
-          if (fs.statSync(resolved).isDirectory()) return fs.realpathSync(resolved);
-        } catch {
-          // An unavailable approved directory is not safe to use.
-        }
-      }
-    }
-    throw new Error(`Unapproved or unavailable project root for task ${task.taskId}: ${root}`);
-  }
-
-  function assignment(task, projectId) {
-    let cwd = approvedProjectRoot(task);
-    let url = rowValue(task, cardFields.repository);
-    if (!url && !cwd) return {};
-    let tabs = projectTabsFor(service.orchestration.stateGraph);
-    if (url) {
-      let project = tabs.projectForRemote(url, options.allowedProjectRoots ?? []);
-      if (!project || (cwd && cwd !== fs.realpathSync(project.path))) {
-        throw new Error('Tracker repository must match one approved registered checkout for ' + task.taskId);
-      }
-      cwd = fs.realpathSync(project.path);
-    }
-    let directory = tabs.resolveProjectIdentity({ cwd });
-    let declared = projectId ? tabs.resolveProjectIdentity({ projectId }) : null;
-    if (directory.candidates.length || declared?.candidates.length
-      || (directory.projectId && projectId && directory.projectId !== declared.projectId)) {
-      throw new Error('Resolve conflicting tracker project and repository for ' + task.taskId);
-    }
-    return { cwd, ...(directory.projectId ? { projectId: directory.projectId } : {}) };
-  }
+  let projects = createRowProjects({
+    service,
+    allowedProjectRoots: options.allowedProjectRoots,
+    context,
+  });
 
   function rowResultDocument(task) {
     return rowValue(task, cardFields.resultDocument) || null;
@@ -319,22 +304,39 @@ export function createBoardDispatcher(options) {
 
   function cardDescription(task) {
     let rowContext = [
-      ['Tracker task number', rowTaskNumber(task)],
-      ['Project named in the tracker', rowValue(task, cardFields.project)],
-      ['Related tasks', relatedLine(task)],
-      ['Stage text the owner wrote before the claim', task.ownerStage],
+      [ROW_CONTEXT.taskNumber, rowTaskNumber(task)],
+      [ROW_CONTEXT.project, rowValue(task, cardFields.project)],
+      [ROW_CONTEXT.related, relatedLine(task)],
+      [ROW_CONTEXT.ownerStage, task.ownerStage],
     ];
-    let added = contextFields.filter(name => name !== stageField && name !== cardFields.related && name !== cardFields.project);
-    let context = [
-      ...added.map(name => [name, String(task.fields[name] ?? '').trim()]),
-      ...rowContext,
-    ]
-      .filter(([, value]) => value)
-      .map(([name, value]) => `${name}: ${value}`);
     return [
       task.description,
-      ...context,
+      ...ownerInput(task),
+      ...contextLines(rowContext),
     ].filter(Boolean).join('\n\n');
+  }
+
+  function contextLines(entries) {
+    return entries.filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`);
+  }
+
+  // The context the owner writes for the task, as the card description states it.
+  function ownerInput(task) {
+    let added = contextFields.filter(name => name !== stageField && name !== cardFields.related && name !== cardFields.project);
+    return contextLines(added.map(name => [name, String(task.fields[name] ?? '').trim()]));
+  }
+
+  // Whether the card description holds exactly these inputs: the row context or the end follows them.
+  function statesInput(card, input) {
+    let block = ['', ...input, ''].join('\n\n');
+    let [, ...rest] = `\n\n${card.body ?? ''}\n\n`.split(block);
+    return !input.length || rest.some(after => !after || Object.values(ROW_CONTEXT).some(label => after.startsWith(`${label}: `)));
+  }
+
+  // An open project question outlasts an edit of the row, unless the project is known now or the owner wrote new input.
+  function openProjectQuestion(card, task) {
+    let question = projects.stillOpen(card, rowValue(task, cardFields.project));
+    return question && statesInput(card, ownerInput(task)) ? question : null;
   }
 
   // The card content a row states, for a new input revision.
@@ -346,10 +348,23 @@ export function createBoardDispatcher(options) {
       ...(resourceGroup ? { resourceGroup } : {}),
       ...(priority ? { priority } : {}),
       ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
+      requestedProject: rowValue(task, cardFields.project) || null,
     };
   }
 
+  // The fields that state the task, for the answers of the owner. An answer is usually in a context field.
+  function rowInput(task) {
+    let names = new Set([...contextFields, ...Object.values(cardFields)]
+      .filter(name => name && name !== stageField && (!inputFields || inputFields.includes(name))));
+    return [
+      ...[...names].map(name => [name, String(task.fields?.[name] ?? '')]),
+      ['description', task.description ?? String(task.fields?.description ?? '')],
+      ['title', task.title ?? ''],
+    ];
+  }
+
   let main = createMainIntake({
+    rowInput,
     service,
     sourceId,
     owner,
@@ -357,6 +372,8 @@ export function createBoardDispatcher(options) {
     cardContent,
     contextFields,
     resultDocumentOf: rowResultDocument,
+    openQuestionOf: openProjectQuestion,
+    asksIntakeQuestion: projects.asksForProject,
   });
 
   function takeIntake(task, card) {
@@ -383,6 +400,23 @@ export function createBoardDispatcher(options) {
   }
 
   return {
+    artifactLookup() {
+      let { stateGraph } = service.orchestration;
+      let cards = stateGraph.get('workflowCards') ?? {};
+      let artifactsOf = createTaskArtifacts(cards, stateGraph.get('reviewSets'));
+      let byTaskId = new Map();
+      for (let card of Object.values(cards)) {
+        let taskId = card.metadata?.tracker?.taskId;
+        if (byTaskId.has(taskId)) byTaskId.get(taskId).push(card);
+        else byTaskId.set(taskId, [card]);
+      }
+      return task => {
+        let named = [cardIdFor(task.taskId), task.sessionId].map(id => cards[id]).filter(Boolean);
+        let { card, problem } = cardAmong([...new Set([...(byTaskId.get(task.taskId) ?? []), ...named])], task);
+        if (card) return artifactsOf(card.id);
+        return problem || named.length ? null : [];
+      };
+    },
     locate(task, sessionId) {
       let { card, problem } = heldCard(task, sessionId);
       return {
@@ -417,7 +451,13 @@ export function createBoardDispatcher(options) {
         };
       }
       let { deliverable, ...target } = placement(task);
-      let project = assignment(task, fromRow.projectId);
+      let project = projects.assignment(task.taskId, {
+        root: rowValue(task, cardFields.projectRoot),
+        repository: rowValue(task, cardFields.repository),
+        projectId: fromRow.projectId,
+      });
+      let column = service.ensureBoard(boardId).columns.find(item => item.id === target.columnId);
+      let question = project.cwd ? {} : projects.openQuestion(column, fromRow.projectId);
       let revision = task.revision ?? 1;
       // Named from the first delegation on, so that delegation records the document's baseline revision.
       let resultDocumentId = documentIdOf(rowResultDocument(task));
@@ -449,6 +489,7 @@ export function createBoardDispatcher(options) {
               relatedCardIds,
             } : {}),
           },
+          ...question,
           ...(deliverable ? { deliverable } : {}),
           ...(resultDocumentId ? {
             resultDocument: {
@@ -462,7 +503,7 @@ export function createBoardDispatcher(options) {
         throw new Error(`Workflow board refused task ${task.taskId}: ${reason}`);
       }
       takeIntake(task, existingCard(result.card.id) ?? result.card);
-      if (target.owner && result.orchestration?.ok === false) {
+      if (target.owner && !question.escalation && result.orchestration?.ok === false) {
         warnNotStarted(task, result.orchestration.reason);
       }
       return {
@@ -477,7 +518,7 @@ export function createBoardDispatcher(options) {
     delivered(delivery) {
       main.delivered(delivery);
     },
-    async status(sessionId) {
+    async status(sessionId, task, { settling = false, asked = false } = {}) {
       let card;
       try {
         card = service.getCard(sessionId);
@@ -491,7 +532,20 @@ export function createBoardDispatcher(options) {
         return 'running';
       }
       if (!card) return 'unknown';
-      return cardReport(service, card);
+      if (projects.answerWhenRegistered(card)) card = service.getCard(sessionId);
+      try {
+        if (task) main.followQuestions(card, task, {
+          settling,
+          asked,
+        });
+      } catch (error) {
+        onAlert({
+          type: 'tracker',
+          reason: 'owner_question',
+          message: `Could not follow the questions of workflow card ${sessionId}: ${error?.message ?? String(error)}. Retrying on the next poll.`,
+        });
+      }
+      return cardReport(service, service.getCard(sessionId));
     },
   };
 }

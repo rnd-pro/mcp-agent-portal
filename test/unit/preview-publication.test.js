@@ -7,6 +7,8 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
+import { cardArtifacts } from '../../src/node/artifacts/card-artifacts.js';
+import { cardEvidence } from '../../src/iso/workflow-card-facts.js';
 import { git } from '../../src/node/git-command.js';
 import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
 import { contentHit } from '../../src/node/preview-publication/preview-content.js';
@@ -193,6 +195,28 @@ describe('publication of an audited card preview', () => {
     assert.equal(site.history().includes(share.token), false, 'the token stays out of the commit messages');
     assert.equal(fs.readFileSync(path.join(site.checkout, 'unfinished.txt'), 'utf8'), 'left alone');
     assert.equal(gitIn(site.checkout, ['worktree', 'list']).split('\n').length, 1, 'no temporary checkout is left');
+  });
+
+  it('publishes the audited preview of a card that also changed a submodule, until that submodule moves on', async () => {
+    let library = path.join(root, 'library');
+    fs.mkdirSync(library);
+    gitIn(library, ['init', '-q', '-b', 'main']);
+    setIdentity(library);
+    fs.writeFileSync(path.join(library, 'x.js'), 'one');
+    gitIn(library, ['add', '-A']);
+    gitIn(library, ['commit', '-q', '-m', 'chore: start']);
+    gitIn(worktree, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', library, 'vendor/lib']);
+    commitAsBase();
+    put({ 'preview/one.webp': 'image three\0', 'vendor/lib/x.js': 'two' });
+    await passAudit();
+
+    put({ 'vendor/lib/x.js': 'three' });
+    assert.equal((await ask()).ok, false, 'the submodule changed after the audit');
+    put({ 'vendor/lib/x.js': 'two' });
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+    let { baseSha } = service.getCard('card').metadata.worktree;
+    assert.equal(previewOf().sourceRevision, await workingContentRevision(worktree, baseSha));
   });
 
   it('publishes an interactive build and keeps the link for the next audited revision', async () => {
@@ -449,7 +473,7 @@ describe('publication of an audited card preview', () => {
     let document = 'workspace/example-project/context.md';
     let memory = {
       open: () => ({
-        catalog: async () => new Map([[document, 'id']]),
+        paths: async () => [document],
         documentByPath: async name => ({ path: name, text: `\ufeff\\#\\# Agent Permissions\r\n\r\nAgent Permissions · Owner 2026-01-02 · ${permission}\r\n`, revision: '7' }),
       }),
     };
@@ -465,7 +489,7 @@ describe('publication of an audited card preview', () => {
     let text = `# Example\n\n## Agent Permissions\n\nAgent Permissions · Owner 2026-01-02 · ${permission}\n`;
     let cloud = keys => ({
       open: () => ({
-        catalog: async () => new Map(keys.map(key => [key, 'id'])),
+        paths: async () => keys,
         documentByPath: async name => ({ path: name, text, revision: '7' }),
       }),
     });
@@ -477,6 +501,38 @@ describe('publication of an audited card preview', () => {
     assert.deepEqual(await find({ name: 'Other Project' }, permission, cloud([document])), { missing: 'unknown' });
     let ambiguous = cloud([document, 'workspace/EXAMPLE-PROJECT/context.md']);
     assert.deepEqual(await find({ name: 'Example Project', path: '/work/example-project' }, permission, ambiguous), { missing: 'ambiguous' });
+    for (let project of [renamed, { name: 'Other', teamMemoryKey: 'example-project' }]) {
+      assert.deepEqual(await find(project, permission, cloud([document, document])), { missing: 'ambiguous' }, 'two documents of one path');
+    }
+  });
+
+  it('uses the stored workspace key of a project alone, whatever its name and folder are', async () => {
+    let projectIs = value => stateGraph.commit([{
+      op: 'set',
+      path: 'projects/example',
+      value: {
+        id: 'example',
+        ...value,
+      },
+    }], 'test:project');
+    projectIs({
+      name: 'Example Project',
+      path: '/work/example-project',
+      teamMemoryKey: 'gone-project',
+    });
+    let refused = await ask();
+    assert.equal(refused.error, 'project_context_not_found');
+    assert.match(refused.reason, /set for this card's project has no context/);
+    assert.equal(refused.next, undefined);
+
+    projectIs({
+      name: 'Another Name',
+      path: '/work/renamed-folder',
+      teamMemoryKey: 'example-project',
+    });
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+    assert.equal(published().length, 1);
   });
 
   it('refuses a card whose project matches no workspace, names the cause and does not ask the owner', async () => {
@@ -700,6 +756,91 @@ describe('publication of an audited card preview', () => {
     let renewed = await ask(album, {});
     assert.equal(renewed.ok, true, renewed.reason);
     assert.notEqual(renewed.preview.link, link);
+  });
+
+  // Every place that shows the link to a person: the artifact lists and column, the card page and the finish message.
+  function shownPreview(card) {
+    let ofPreview = ({ kind }) => kind === 'preview';
+    return {
+      artifacts: cardArtifacts(card).filter(ofPreview).map(entry => entry.link),
+      evidence: cardEvidence(card).filter(ofPreview).map(entry => entry.ref),
+      message: finishNotification(card, null).notification,
+    };
+  }
+
+  function shownAs(link = null) {
+    return {
+      artifacts: link ? [link] : [],
+      evidence: link ? [link] : [],
+      message: link ? `Preview: ${link}` : undefined,
+    };
+  }
+
+  it('remembers a requested removal that could not be confirmed, until the preview is published again', async () => {
+    let gone = true;
+    start({
+      serve: async address => (gone ? site.serve(address) : new Response('still here')),
+    });
+    let { link } = (await ask()).preview;
+    let shown = () => shownPreview(service.getCard('card'));
+    assert.deepEqual(shown(), shownAs(link));
+
+    gone = false;
+    assert.equal((await ask({ remove: true, permission })).error, 'not_confirmed');
+    assert.equal(previewOf().link, link);
+    assert.deepEqual(shown(), shownAs());
+
+    gone = true;
+    assert.equal((await ask({ remove: true, permission })).ok, true);
+    let renewed = await ask(album, {});
+    assert.deepEqual(shown(), shownAs(renewed.preview.link));
+  });
+
+  it('knows an unconfirmed removal of an earlier version by the reason it left, and no other failure', async () => {
+    let gone = true;
+    let page = new Response('still here');
+    start({
+      serve: async address => (gone ? site.serve(address) : page.clone()),
+    });
+    let { link } = (await ask()).preview;
+    gone = false;
+    await ask({ remove: true, permission });
+    let card = service.getCard('card');
+    let { removalRequestedAt, ...earlier } = card.metadata.publication.preview;
+    let cardWith = preview => ({
+      ...card,
+      metadata: {
+        ...card.metadata,
+        publication: {
+          ...card.metadata.publication,
+          preview,
+        },
+      },
+    });
+
+    assert.ok(removalRequestedAt);
+    assert.equal(earlier.state, 'not_confirmed');
+    assert.deepEqual(shownPreview(cardWith(earlier)), shownAs());
+    assert.deepEqual(shownPreview(cardWith({
+      ...earlier,
+      reason: 'the change is on the site branch, but the live check failed: the site could not be reached; ask again to repeat the check',
+    })), shownAs(link));
+
+    for (let state of ['not_confirmed', 'removing']) {
+      stateGraph.merge('workflowCards/card', cardWith({
+        ...earlier,
+        state,
+        removalRequestedAt: null,
+      }), 'test');
+      start({
+        serve: async () => new Response('', {
+          status: 503,
+        }),
+      });
+      assert.equal((await ask(album, {})).error, 'not_confirmed');
+      assert.equal(previewOf().reason.includes('removed link'), false);
+      assert.deepEqual(shownPreview(service.getCard('card')), shownAs());
+    }
   });
 
   it('reports a link that does not open yet, and settles it on the next request', async () => {

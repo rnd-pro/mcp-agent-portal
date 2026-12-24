@@ -69,7 +69,7 @@ export function runtimeRouteStop(run, runtimeTasks) {
 export function routeStopDetail(cardId, check) {
   let models = (check.unauthorized ?? []).join(', ') || 'an unknown model';
   return `Agent Pool stopped the run of ${cardId}: it used ${models} where its route requested ${check.requested ?? 'another model'}, and that model is not authorized. `
-    + 'The run is not retried. Decide: add a model authorization, change the route, or reject the card.';
+    + 'The run is not retried. Agents cannot authorize a model. Decide: change the route, or reject the card.';
 }
 
 /**

@@ -12,6 +12,7 @@ import { isPrivateEvidencePath } from '../../src/node/workflow-commit-policy.js'
 import {
   commitWorktree,
   mergeWorktree,
+  cardOutputsFolder,
   preserveCardEvidence,
   provisionWorktree,
   reviewCardCommit,
@@ -181,7 +182,7 @@ describe('/commit gate for card worktrees (real git fixtures)', () => {
     let reviewed = await review();
     let res = await commit(reviewed.approval);
     let kept = await preserveCardEvidence({
-      repoRoot, cardId: 'card-gate', worktreePath: card.path, paths: res.leftOutside,
+      dir: cardOutputsFolder(repoRoot, 'card-gate').dir, worktreePath: card.path, paths: res.leftOutside,
     });
     assert.equal(kept.ok, true);
     assert.equal(fs.readFileSync(path.join(kept.dir, '.pilot-evidence/test-run.log'), 'utf-8'), 'raw log');

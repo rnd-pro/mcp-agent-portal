@@ -269,8 +269,8 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     };
   }
 
-  async function readTable() {
-    return tableOf(await transport.readRange(tab));
+  async function readTable(range = tab) {
+    return tableOf(await transport.readRange(range));
   }
 
   async function lacksHistoryTab() {
@@ -283,13 +283,14 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
    * That row is reported and never written again.
    * @param {import('./row-check.js').WriteCheck} check
    * @param {ReturnType<typeof tableOf>['columns']} columns
+   * @param {string} range the written tab
    */
-  async function confirmWrite(check, columns) {
+  async function confirmWrite(check, columns, range) {
     let after;
     try {
-      let shown = await transport.readRange(`${tab}!${check.rowKey}:${check.rowKey}`);
+      let shown = await transport.readRange(`${range}!${check.rowKey}:${check.rowKey}`);
       if (holdsOwnRow(check, rowFields(columns, shown.values?.[0] ?? [], rangeStart(shown.range).column))) return;
-      after = (await readTable()).rows;
+      after = (await readTable(range)).rows;
     } catch (error) {
       throw new WriteUnconfirmedError(check, error);
     }
@@ -300,11 +301,12 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     throw new RowChangedError(check.rowKey, check.identity.id);
   }
 
-  async function updateRow(rowKey, patch, guard = {}, identity = undefined) {
+  async function writeRow(name, rowKey, patch, guard = {}, identity = undefined) {
+    let range = quoteSheet(name);
     let row = rowNumber(rowKey);
     // Read before the row, so nothing comes between the guard check and the write.
     let zone = await timeZoneFor(patch);
-    let { columns, rows } = await readTable();
+    let { columns, rows } = await readTable(range);
     assertRowGuard(rowKey, rows.find(item => item.rowKey === String(row))?.fields ?? {}, guard);
     let cells = Object.entries(patch).map(([name, value]) => {
       let column = columns.get(name);
@@ -324,7 +326,7 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
       rows,
     });
     try {
-      await transport.writeCells(sheet, cells);
+      await transport.writeCells(name, cells);
     } catch (error) {
       if (!check || isRefused(error)) throw error;
       throw new WriteUnconfirmedError({
@@ -332,7 +334,7 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
         unanswered: true,
       }, error);
     }
-    if (check) await confirmWrite(check, columns);
+    if (check) await confirmWrite(check, columns, range);
   }
 
   return {
@@ -346,6 +348,8 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     },
 
     ...(historySheet && historySheet !== sheet ? {
+      updateHistoryRow: (rowKey, patch, guard, identity) => writeRow(historySheet, rowKey, patch, guard, identity),
+
       async listWithHistory() {
         let history = {
           name: historySheet,
@@ -384,7 +388,7 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
       },
     } : {}),
 
-    updateRow,
+    updateRow: (rowKey, patch, guard, identity) => writeRow(sheet, rowKey, patch, guard, identity),
 
     archive: {
       by: config.archiveBy ?? null,

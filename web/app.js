@@ -20,6 +20,7 @@ import { followRoutes, markSelectionRestored, refreshActiveWorkspace, routeIniti
 import './panels/FileTree/FileTree.js';
 import './panels/CodeViewer/CodeViewer.js';
 import './panels/GitChanges/GitChanges.js';
+import './panels/Artifacts/ArtifactsPanel.js';
 import './panels/CtxPanel/CtxPanel.js';
 import './panels/dep-graph.js';
 import './panels/AgentProcessGraph/AgentProcessGraph.js';

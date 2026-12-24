@@ -1,5 +1,6 @@
 import { normalizeChecklistLoop, normalizeChecklistRound } from './workflow-checklist.js';
 import { newestCardRun, runPauseState } from './workflow-card-facts.js';
+import { isRecordId } from './safe-keys.js';
 
 export const WORKFLOW_BOARD_SCHEMA = 'workflow-board/v2';
 export const WORKFLOW_CARD_SCHEMA = 'workflow-card/v2';
@@ -208,6 +209,7 @@ export const WORKFLOW_WAITING_REASONS = [
   'run_error',
   'audit_hold',
   'commit_decision',
+  'acceptance',
 ];
 
 // A human reply return is minted by replyToCard with a stable `reply-<hash>` eventId — that prefix
@@ -243,7 +245,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
  * waiting. A capacity wait also carries Agent Pool's refusal `cause` (host_cpu, orchestrator_busy, ...),
  * its `attempts` and `message`. Pure and defensive — never throws on a partial card.
  * @param {object} card
- * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean }} [opts]
+ * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean, pendingResult?: {at: number}|null, childWait?: {at: number, titles: string[]}|null }} [opts]
  *   inHumanLane: the card rests in the board's await_human column (resolved by the caller, which sees
  *   the board). isTerminal / hasActiveRun: caller-supplied so a settled or actively-running card is
  *   never reported as waiting. maxBlockedAgeMs: the dependency escalation horizon, for `dueAt`.
@@ -251,11 +253,16 @@ const CAPACITY_WAIT_LIFECYCLES = [
  *   audit (or its waiver) passed, so its failed-work flags are not run errors, except an expired lease
  *   (leaseExpired) and a live recovery.
  *   inHoldColumn: the card rests in the board's publish column, a stage that waits for an explicit commit.
+ *   pendingResult: the delivered result of the card that the owner has not accepted yet.
+ *   childWait: the open child cards a resting MAIN card waits for; a `dependency` wait with cause `child_cards`.
  */
 // The wait class of a waiting record: what has to happen for the card to move again. Every class is a
 // wait, never a failure (a refused route is a failure and is listed apart).
 const CAPACITY_CAUSE_CLASSES = {
   context_unavailable: 'context',
+  prompt_failed: 'recovery',
+  start_failed: 'recovery',
+  cli_missing: 'owner',
   orchestrator_busy: 'orchestrator',
   cooldown: 'quota',
   quota: 'quota',
@@ -268,6 +275,7 @@ const WAIT_REASON_CLASSES = {
   return: 'recovery',
   run_error: 'recovery',
   commit_decision: 'orchestrator',
+  acceptance: 'approval',
   paused: 'owner',
 };
 
@@ -287,6 +295,18 @@ export function workflowWaitClass(waiting, card = {}) {
     return objectOrEmpty(card.metadata).routeRefusal?.kind === 'context' ? 'context' : 'approval';
   }
   return WAIT_REASON_CLASSES[waiting.reason] ?? 'recovery';
+}
+
+/**
+ * Whether a card waits for an answer or an approval of a person. A recorded commit decision and a reply the board has not
+ * taken yet need no person.
+ * @param {object|null} waiting
+ * @param {object} card
+ * @returns {boolean}
+ */
+export function waitsForPerson(waiting, card) {
+  if (!waiting || waiting.wake?.humanReply) return false;
+  return waiting.reason === 'human' || waiting.reason === 'hold' && !waiting.blockers && !card.metadata?.commitDecision;
 }
 
 export function deriveWorkflowWaiting(card = {}, opts = {}) {
@@ -353,6 +373,16 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   let capacityWait = objectOrEmpty(opts.capacityWait);
   if (capacityWait.reason && CAPACITY_WAIT_LIFECYCLES.includes(normalizeWorkflowLifecycle(card.lifecycle))) {
     let owner = capacityWait.reason === 'orchestrator_busy' ? 'orchestrator' : 'host';
+    let { missingCli } = capacityWait;
+    if (missingCli) {
+      return {
+        ...waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, owner, 'capacity', wake),
+        cause: 'cli_missing',
+        provider: missingCli.provider,
+        attempts: missingCli.attempts,
+        message: missingCli.message,
+      };
+    }
     return {
       ...waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, owner, 'capacity', wake),
       cause: capacityWait.reason,
@@ -418,6 +448,20 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     let wakeOn = reviewerTurn ? 'review' : 'return';
     return waitingRecord('audit_hold', audit.requestedAt, null, owner, wakeOn, wake);
   }
+
+  // 9. A delivered result: the card stays open until the owner accepts it or asks for changes.
+  if (opts.pendingResult) {
+    return waitingRecord('acceptance', opts.pendingResult.at, null, 'owner', 'owner_action', wake);
+  }
+
+  // 10. Open child cards: a child that closes, stops or asks wakes the card with a return.
+  if (opts.childWait) {
+    return {
+      ...waitingRecord('dependency', opts.childWait.at, null, 'upstream', 'return', wake),
+      cause: 'child_cards',
+      message: opts.childWait.titles.join(', '),
+    };
+  }
   return null;
 }
 
@@ -467,6 +511,15 @@ export function isTerminalReturn(kind) { return WORKFLOW_RETURN_TERMINAL_KINDS.i
 export function isWakeDrivingReturn(event) {
   if (!event || event.actionable !== true || event.consumedAt) return false;
   return event.terminal !== true || event.routed === true;
+}
+
+/**
+ * Whether a return is a reply written on its card, by a person or an agent.
+ * @param {any} event
+ * @returns {boolean}
+ */
+export function isCardReply(event) {
+  return Boolean(event?.payload?.commentId) && /^(agent-)?reply-/.test(event.eventId ?? '');
 }
 
 /**
@@ -533,11 +586,14 @@ export function returnEventSupersedes(incoming, prior) {
 // aged out an unconsumed needsResponse / hard-interrupt return when enough newer sibling returns arrived
 // (fan-in of up to 64 children), silently dropping a question that must be answered. Keep every unconsumed
 // two-way return, then fill the remaining budget with the most recent others, preserving order. If the
-// unanswered questions alone exceed the limit they are all kept — a question never auto-vanishes.
+// unanswered questions alone exceed the limit they are all kept — a question never auto-vanishes. Nor does a reply no
+// orchestrator turn has read, or whose reading turn (`readBy`) may still die.
 function capReturnInbox(list, limit) {
   if (!Array.isArray(list) || list.length <= limit) return Array.isArray(list) ? list.slice(-limit) : [];
-  let isProtected = (r) => Boolean(r && !r.consumedAt && (r.needsResponse || r.hardInterrupt));
-  let protectedCount = list.reduce((n, r) => (isProtected(r) ? n + 1 : n), 0);
+  let isProtected = (r) => Boolean(r && (isCardReply(r) ? !r.readAt || r.readBy
+    : !r.consumedAt && (r.needsResponse || r.hardInterrupt)));
+  // Replies stay in addition to the limit: they must not push out a result that no turn has read.
+  let protectedCount = list.filter(r => isProtected(r) && !isCardReply(r)).length;
   let budget = Math.max(0, limit - protectedCount);
   let keptOthers = new Set(list.filter(r => !isProtected(r)).slice(-budget));
   return list.filter(r => isProtected(r) || keptOthers.has(r));
@@ -940,12 +996,16 @@ const DEFAULT_WORKFLOW_COLUMNS = [
 // Per-root convergence cap (iterative re-decomposition). The optional board budget (Axis E) is opt-in
 // and defaults to uncapped, so a happy-path re-decompose loop — which accrues nothing in attemptCount
 // or reworkCycles — is otherwise UNBOUNDED. This cap is ALWAYS-ON (no configured:false escape): the
-// DEFAULT constants always apply, bounding a root's growth across three monotonic dimensions so every
-// re-decompose wave strictly advances toward a terminal. Sized generously so a genuinely large idea is
+// DEFAULT constants always apply, bounding a root's growth across three dimensions. Sized generously so a genuinely large idea is
 // not clipped prematurely; a board may raise (or lower) any dimension via automation.rootConvergence.
 export const DEFAULT_ROOT_MAX_DEPTH = 6;     // ancestor-chain length under a root (decompose nesting)
 export const DEFAULT_ROOT_MAX_FANOUT = 64;   // total descendants sharing the root
-export const DEFAULT_ROOT_MAX_RUNS = 128;    // cumulative runs charged across the root subtree
+export const DEFAULT_ROOT_MAX_RUNS = 128;    // runs of one card under the root since its last progress
+const DEFAULT_ROOT_LIMITS = {
+  depth: DEFAULT_ROOT_MAX_DEPTH,
+  fanout: DEFAULT_ROOT_MAX_FANOUT,
+  runCount: DEFAULT_ROOT_MAX_RUNS,
+};
 // Anti-loop safety cap of the orchestrator return channel: how many times the board may return one card
 // to the project orchestrator (audit FAIL rework, a refused route, an unreadable context, a failed result
 // delivery, a blocked dependency) without the card's audit passing. Past it the board raises ONE owner
@@ -976,14 +1036,6 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   // and real overlaps surface as merge conflicts the board escalates. Opt out per board to fall back to
   // the shared-working-tree model (a finished-but-uncommitted card reserves its files until merge).
   worktreeIsolation: true,
-  // Always-on per-root convergence cap for iterative re-decomposition. Unlike the optional `budget`,
-  // this has no uncapped state: a missing dimension falls back to its DEFAULT_ROOT_MAX_* constant, so
-  // the re-decompose loop is bounded even on an unauthored full-autonomy board. Independent of `budget`.
-  rootConvergence: {
-    depth: DEFAULT_ROOT_MAX_DEPTH,
-    fanout: DEFAULT_ROOT_MAX_FANOUT,
-    runCount: DEFAULT_ROOT_MAX_RUNS,
-  },
 };
 
 const DEFAULT_WORKFLOW_TRANSITIONS = [
@@ -1310,6 +1362,15 @@ export function normalizeWorkflowRouting(value) {
     let text = textOrNull(value[field]);
     if (text) routing[field] = text;
   }
+  let given = /** @type {{ authorization?: { source?: string } }} */ (value).authorization;
+  let authorization = normalizeModelAuthorization(given);
+  let approvalSource = textOrNull(given?.source);
+  if (authorization) {
+    routing.authorization = {
+      ...authorization,
+      ...(approvalSource ? { source: approvalSource } : {}),
+    };
+  }
   if (value.refused === true) routing.refused = true;
   if (value.deterministic === true) routing.deterministic = true;
   if (value.orchestrateOnly === true) routing.orchestrateOnly = true;
@@ -1342,16 +1403,18 @@ export function normalizeWorkflowRouting(value) {
 }
 
 /**
- * An owner's authorization for a model above the approved tier: who approved it and why. Null unless
- * both are present.
+ * An owner's authorization for a model above the approved tier: who approved it, why and, when given, the
+ * recorded decision. Null without an approver or a reason.
  * @param {unknown} value
- * @returns {{approvedBy: string, reason: string}|null}
+ * @returns {{approvedBy: string, reason: string, decision?: string}|null}
  */
 export function normalizeModelAuthorization(value) {
   if (!value || typeof value !== 'object') return null;
-  let approvedBy = textOrNull(value.approvedBy ?? value.approved_by);
-  let reason = textOrNull(value.reason);
-  return approvedBy && reason ? { approvedBy, reason } : null;
+  let record = /** @type {{ approvedBy?: string, approved_by?: string, reason?: string, decision?: string }} */ ({ ...value });
+  let approvedBy = textOrNull(record.approvedBy ?? record.approved_by);
+  let reason = textOrNull(record.reason);
+  let decision = textOrNull(record.decision);
+  return approvedBy && reason ? { approvedBy, reason, ...(decision ? { decision } : {}) } : null;
 }
 
 function normalizeKnownValue(value, supported, fallback) {
@@ -1494,7 +1557,15 @@ export function evaluateWorkflowBoardBudget(budget, spend = {}) {
   return { ok: breaches.length === 0, configured: true, budget: normalized, breaches };
 }
 
-// Normalize an optional board override for the per-root convergence cap. UNLIKE the budget there is no
+// The limits a board sets itself. Boards used to store the built-in defaults, so a value equal to its default is no
+// choice: the resource policy decides that dimension. Undefined when the board sets none.
+function boardRootConvergence(input) {
+  let limits = normalizeWorkflowRootConvergence(input);
+  let own = Object.entries(limits).filter(([dimension, limit]) => limit !== DEFAULT_ROOT_LIMITS[dimension]);
+  return own.length ? Object.fromEntries(own) : undefined;
+}
+
+// Normalize an optional override for the per-root convergence cap. UNLIKE the budget there is no
 // configured:false / uncapped state — a missing or non-positive dimension falls back to its DEFAULT
 // constant, so the bound is on even on an unauthored full-autonomy board.
 function normalizeWorkflowRootConvergence(input) {
@@ -1503,9 +1574,9 @@ function normalizeWorkflowRootConvergence(input) {
   let fanout = positiveIntegerOrUndefined(source.fanout ?? source.maxFanout ?? source.max_fanout);
   let runCount = positiveIntegerOrUndefined(source.runCount ?? source.run_count ?? source.maxRuns ?? source.max_runs);
   return {
-    depth: depth ?? DEFAULT_ROOT_MAX_DEPTH,
-    fanout: fanout ?? DEFAULT_ROOT_MAX_FANOUT,
-    runCount: runCount ?? DEFAULT_ROOT_MAX_RUNS,
+    depth: depth ?? DEFAULT_ROOT_LIMITS.depth,
+    fanout: fanout ?? DEFAULT_ROOT_LIMITS.fanout,
+    runCount: runCount ?? DEFAULT_ROOT_LIMITS.runCount,
   };
 }
 
@@ -1579,7 +1650,7 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     automation.daemonFloorSignWaiver ?? automation.daemon_floor_sign_waiver,
   );
   let budget = normalizeWorkflowBoardBudget(automation.budget ?? automation.costBudget ?? automation.cost_budget);
-  let rootConvergence = normalizeWorkflowRootConvergence(
+  let rootConvergence = boardRootConvergence(
     automation.rootConvergence ?? automation.root_convergence,
   );
   let checklistLoop = normalizeChecklistLoop(automation.checklistLoop);
@@ -1634,9 +1705,8 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     worktreeIsolation: (automation.worktreeIsolation ?? automation.worktree_isolation) === undefined
       ? DEFAULT_WORKFLOW_BOARD_AUTOMATION.worktreeIsolation
       : Boolean(automation.worktreeIsolation ?? automation.worktree_isolation),
-    // Always present (no configured:false escape): the per-root convergence cap that bounds the
-    // otherwise-unbounded re-decompose loop, independent of the optional `budget`.
-    rootConvergence,
+    // The board's own per-root convergence limits, independent of the optional `budget`. The cap itself is always on.
+    ...(rootConvergence ? { rootConvergence } : {}),
     // Opt-in cap on the runs of the board; absent, Agent Pool's host and provider admission decides.
     ...(globalParallelLimit ? { globalParallelLimit } : {}),
     ...(leaseTtlMs ? { leaseTtlMs } : {}),
@@ -1815,9 +1885,11 @@ export function normalizeWorkflowChecksInput(input = {}, opts = {}) {
 }
 
 export function normalizeWorkflowCardInput(input = {}, opts = {}) {
+  input = { ...input };
   let now = opts.now ?? Date.now();
   let id = textOrNull(opts.id ?? input.id);
   if (!id) throw new Error('Workflow card requires id.');
+  if (!isRecordId(id)) throw new Error(`Workflow card id "${id}" is invalid: it must name one card, without a slash.`);
   let title = textOrNull(input.title);
   if (!title) throw new Error('Workflow card requires title.');
   // Board-agnostic: the normalizer accepts any non-empty columnId (default `ideas`). It cannot know a
@@ -1968,6 +2040,13 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     id,
     boardId: textOrNull(input.boardId ?? input.board_id) ?? DEFAULT_WORKFLOW_BOARD_ID,
     cardId,
+    // The place of its card, stored when the card is deleted: the run and the card's progress still count there.
+    deletedCard: input.deletedCard ? {
+      rootCardId: textOrNull(input.deletedCard.rootCardId),
+      above: textArray(input.deletedCard.above),
+      doneAt: nonNegativeNumberOrNull(input.deletedCard.doneAt),
+      ownerInputAt: nonNegativeNumberOrNull(input.deletedCard.ownerInputAt),
+    } : null,
     /** @type {string|null} Admission identity supplied when the run was dispatched. */
     admissionId: textOrNull(input.admissionId ?? input.admission_id),
     transitionId: textOrNull(input.transitionId ?? input.transition_id),
@@ -1977,6 +2056,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     startedAt: input.startedAt ?? input.started_at ?? now,
     updatedAt: opts.updatedAt ?? input.updatedAt ?? input.updated_at ?? now,
     completedAt: input.completedAt ?? input.completed_at ?? null,
+    // Why the run failed or did not start; null for any other run.
+    error: textOrNull(input.error)?.slice(0, 400) ?? null,
     // Why the liveness watchdog ended the run: `exited` (worker process gone) or `quiet` (silent past the limit).
     lostReason: textOrNull(input.lostReason ?? input.lost_reason),
     // The named wait of a run whose worker process still runs after the delegate soft timeout (workflow-run-liveness.js).
@@ -1996,6 +2077,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // The task input revision the run was started for (card.metadata.tracker.revision); a result for an
     // older revision is fenced at settle instead of advancing the card.
     inputRevision: nonNegativeIntOrNull(input.inputRevision ?? input.input_revision),
+    // The outcomes of child cards an orchestrator turn could read when it started (child-outcomes.js); null when unknown.
+    childOutcomes: Array.isArray(input.childOutcomes) ? textArray(input.childOutcomes) : null,
     // The acceptance criteria the run started against; a rework reports the ones that changed since.
     acceptanceCriteria: textArray(input.acceptanceCriteria ?? input.acceptance_criteria),
     // How the run's context was prepared (team-memory/run-preparation.js): role, Team Memory revisions,

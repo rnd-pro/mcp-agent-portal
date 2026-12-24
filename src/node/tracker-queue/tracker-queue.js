@@ -8,8 +8,10 @@ import { reportDisplacedWrite } from './displaced-writes.js';
 import { createClaimWriter, ownerFields } from './tracker-claim.js';
 import { createArchiveRules } from './archive-rules.js';
 import { createArchivedTasks } from './archived-tasks.js';
+import { createArtifactColumn } from './artifact-column.js';
 import { createCheckedWrites } from './tracker-checked-writes.js';
 import { createTrackerHistory } from './tracker-history.js';
+import { createRowCheck } from './row-collisions.js';
 import { createRowWriter } from './tracker-row-writes.js';
 import { createContinuation } from './continuation.js';
 import { createNewClaims } from './new-claims.js';
@@ -54,9 +56,11 @@ import {
  * @property {(task: TrackerTask & {revision?: number, fingerprint?: string, cardId?: string|null, asksToRun?: boolean}) => Promise<{ sessionId: string }>} start
  * @property {(task: TrackerTask, sessionId?: string) => {card: import('./continuation.js').HeldCard|null, problem: string|null}} [locate]
  * @property {(sessionId: string) => boolean} [rests]
- * @property {(sessionId: string) => Promise<TrackerRunState | TrackerRunReport>} status
- * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string }>} [applyEvent]
+ * @property {(sessionId: string, task?: TrackerTask, state?: {settling: boolean, asked: boolean}) => Promise<TrackerRunState | TrackerRunReport>} status
+ * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string, stillOpen?: boolean }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
+ * @property {() => (task: TrackerTask) => import('../../../types/artifacts.d.ts').CardArtifact[]|null} [artifactLookup] reads
+ *   the cards once and answers the results of any task: none without a card, null when its card is not clear
  */
 
 /**
@@ -87,6 +91,8 @@ import {
  *   for the notification field; placeholders: {taskId} {owner} {sessionId} {reason}
  * @property {string[]} [contextFields] row fields that are part of the task input (as the dispatcher reads them)
  * @property {Record<string, string>} [cardFields] row fields mapped onto card fields, also part of the input
+ * @property {import('./artifact-column.js').ArtifactColumnSettings|null} [artifacts] the column that shows the remote
+ *   results of a task on both tabs; off without it
  * @property {string[]} [inputFields] the task input fields; default: title, description, contextFields, cardFields
  * @property {{ pause?: string[], cancel?: string[], done?: string[] }} [statusEvents] existing statuses that pause,
  *   cancel or complete a running task (case-insensitive); leaving a pause status resumes it
@@ -202,21 +208,30 @@ export function createTrackerQueue(options) {
     id: fields.id,
     number: options.cardFields?.taskNumber ?? TASK_NUMBER_COLUMN,
   };
+  function reportDisplaced(taskId, report) {
+    reportDisplacedWrite({
+      stateDir,
+      taskId,
+      report,
+      onAlert: sendAlert,
+      now,
+    });
+  }
   let checked = createCheckedWrites({
     source, fields, identity, journal, alert,
-    reportDisplaced(taskId, report) {
-      reportDisplacedWrite({
-        stateDir,
-        taskId,
-        report,
-        onAlert: sendAlert,
-        now,
-      });
-    },
+    reportDisplaced,
     onDelivered: delivery => dispatcher.delivered?.(delivery),
   });
   let history = createTrackerHistory({
     source, fields, identity, journal, alert,
+  });
+  let rowCheck = createRowCheck({
+    filePath: path.join(stateDir, `${sourceKey}.row-memory.json`),
+    identity,
+    fields,
+    alert,
+    now,
+    assertCurrent: reason => fence?.assertCurrent(reason),
   });
 
   async function readTasks() {
@@ -240,7 +255,7 @@ export function createTrackerQueue(options) {
 
   let {
     writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
-    renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery, complete,
+    renewClaim, acknowledge, release, snapshotPatch, finishedPatch, recoverDelivery, complete,
   } = createRowWriter({
     writeChecked: checked.write,
     source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now,
@@ -255,9 +270,18 @@ export function createTrackerQueue(options) {
   let { asksToRun, reopens, noteStatusLeft, continuationOf } = createContinuation({
     dispatcher, fields, journal, eligibleStatuses,
   });
+  let ownStatuses = new Set([claimedPatch, donePatch, failedPatch, waitingPatch]
+    .map(patch => String(patch[fields.status] ?? '').toLowerCase()));
+
+  // A status the queue writes itself is no request of the owner.
+  function ownerAsksToRun(status) {
+    return asksToRun(status) && !ownStatuses.has(status.toLowerCase());
+  }
+
   let { inputFields, statusEvents, applyOwnerStatus, applyAcceptance, applyTaskEvents, revisionVerified } = createTaskEvents({
-    dispatcher, fields, writtenFields, options, coalesceMs, owner, journal,
-    assignedHere, asksToRun, acknowledge, release, alert, now,
+    dispatcher, fields, options, coalesceMs, owner, journal,
+    assignedHere, acknowledge, release, alert, now,
+    asksToRun: ownerAsksToRun,
   });
 
   let archivedTasks = createArchivedTasks({
@@ -268,23 +292,40 @@ export function createTrackerQueue(options) {
     },
   });
 
+  function artifactColumnOf(settings) {
+    if (!settings?.column || !dispatcher.artifactLookup) return null;
+    if ([...writtenFields, ...inputFields, fields.assignee, fields.status, identity.number].includes(settings.column)) {
+      alert('artifacts_column_taken', `The "${settings.column}" column has another use in this queue, so no artifacts are written.`);
+      return null;
+    }
+    return createArtifactColumn({
+      settings, source, fields, identity, journal, alert, reportDisplaced,
+      lookup: () => dispatcher.artifactLookup(),
+      assignedHere,
+      held: startsHeld,
+    });
+  }
+  let artifactColumn = artifactColumnOf(options.artifacts);
+
   let writeClaim = createClaimWriter({
     source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs, now, sleep, readTasks, journal, checked,
   });
 
-  let { journalIntent, restoreIntent, yieldToClaimHolder } = createClaimIntents({
-    journal, dispatcher, leaseTtlMs, now,
+  let conditional = Boolean(source.compareAndSet);
+  let { journalIntent, confirmIntent, withdrawUnproven, restoreIntent, yieldToClaimHolder } = createClaimIntents({
+    journal, dispatcher, writeRow, readTasks, fields, owner, conditional, alert, leaseTtlMs, settleMs, now, sleep,
   });
 
   let { dispatch, reconcileActive } = createRunningTasks({
     dispatcher, fields, guardFields, inputFields, owner, journal, history, archivedTasks, alert, now, startsHeld,
-    assignedHere, takenHere, asksToRun, applyTaskEvents, revisionVerified, yieldToClaimHolder,
-    writeRow, claimStartPatch, release, finish, recoverDelivery, renewClaim, reportPause, reportProgress, reportAnswer,
+    assignedHere, takenHere, applyTaskEvents, revisionVerified, yieldToClaimHolder,
+    writeRow, claimStartPatch, release, finish, recoverDelivery, renewClaim, reportPause, reportProgress,
+    asksToRun: ownerAsksToRun,
   });
   let claimNew = createNewClaims({
     source, fields, writtenFields, guardFields, inputFields, owner, journal, history, alert, now, sleep, settleMs,
-    concurrency, readBudget, claimsHeld, startsHeld, skipStatuses, readTasks, writeClaim, dispatch,
-    assignedHere, takenHere, reopens, noteStatusLeft, continuationOf, journalIntent, restoreIntent,
+    concurrency, readBudget, claimsHeld, startsHeld, skipStatuses, readTasks, writeClaim, dispatch, conditional,
+    assignedHere, takenHere, reopens, noteStatusLeft, continuationOf, journalIntent, confirmIntent, withdrawUnproven, restoreIntent,
     writeRow, withWrittenStatus, claimedShown, claimStartPatch, release,
   });
 
@@ -335,7 +376,13 @@ export function createTrackerQueue(options) {
         let result = emptyResult();
         let listing = await history.read();
         if (await checked.settleAll(listing.tasks, listing.archive?.tasks ?? null)) listing = await history.read();
+        artifactColumn?.settle(listing);
         let { tasks, archive } = listing;
+        try {
+          rowCheck.check(listing);
+        } catch (error) {
+          console.error(`[tracker-queue] the row check was skipped this poll: ${error.message}`);
+        }
         // The owner may accept a result and move its row to the history before this poll sees the status.
         let listed = [...tasks, ...(archive?.tasks ?? [])];
         for (let task of listed) {
@@ -349,6 +396,7 @@ export function createTrackerQueue(options) {
         }
         let capacity = await reconcileActive(listing, result);
         await claimNew(listing, result, capacity);
+        await artifactColumn?.sync(listing);
         await rowArchive.run(listing);
         return result;
       } finally {

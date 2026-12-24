@@ -20,7 +20,7 @@ Why a supervised Node.js backend: the backend, Agent Pool, Project Graph and the
 - Runs the `agent-pool` and `project-graph` MCP servers from this checkout's `packages/` submodules instead of the commands in the shared portal config (usually `npx -y <package>`, the npm release), so the app uses the pinned versions (`AGENT_PORTAL_BUNDLED_SERVERS=1`).
 - Preselects Claude Code as the provider for new chats (`AGENT_PORTAL_DEFAULT_PROVIDER=claude`; the web portal keeps its own order when the variable is unset).
 - Adds no watcher or notification system of its own: board notifications appear in the portal UI's notification widget and alerts go through the portal's notification plugins. A plugin that watches something (the Telegram bot, the [tracker queue](../docs/tracker-queue.md)) runs in only one backend when the app and a terminal portal share the settings file; the other takes over when that backend stops. A tracker queue reading a Google Sheet should run in the app that holds the [Google Workspace](../docs/google-workspace.md) sign-in: set its `onlyInstallation` to the app's installation id.
-- Runs the Node.js and Agent Portal copy in the app bundle (`Contents/Resources/runtime/`). The agent CLIs are found through your login shell PATH, as a terminal would (a macOS app does not inherit it); the bundled Node.js is at the end of that PATH for CLIs that need one.
+- Runs the Node.js and Agent Portal copy in the app bundle (`Contents/Resources/runtime/`). The agent CLIs are found through your login shell PATH, as a terminal would (a macOS app does not inherit it), and in `~/.local/bin`; the bundled Node.js is at the end of that PATH for CLIs that need one.
 
 ## Build and run on macOS
 
@@ -60,7 +60,8 @@ The app checks the handover runtime, `HARNESS_PORTAL_DIR`, `portalDir`, then the
   identities and selection but leaves connection and CLI settings in that file.
 - `isolateCliHomes` / `HARNESS_ISOLATE_CLI_HOMES=0`: use your own CLI homes instead.
 
-The backend log is in `~/Library/Logs/com.rnd-pro.agent-portal/portal.log`.
+The backend log is in `~/Library/Logs/com.rnd-pro.agent-portal/portal.log`. The app adds lines with the time
+(UTC) and the reason when a backend ended or stopped answering, when a new start failed and when it gives up.
 
 ## Check a development build without launching it
 

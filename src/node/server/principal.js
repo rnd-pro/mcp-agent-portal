@@ -192,6 +192,7 @@ export const INTENT_CAPABILITY = {
   'card.transition': CAP.TRANSITION,
   'card.orchestrate': CAP.ORCHESTRATE,
   'card.control': CAP.CONTROL,
+  'card.answer': CAP.CONTROL,
   'checks.write.floor': CAP.AUDIT,
   'checks.write.basic': CAP.WRITE_CARD,
   'policy.define': CAP.DEFINE,

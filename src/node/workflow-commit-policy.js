@@ -12,10 +12,15 @@ export const PRIVATE_EVIDENCE_PATTERNS = [
   /(^|\/)screenshots?\//i,
 ];
 
-export const HYGIENE_OFFENDER_PATTERNS = [
+const SECRET_PATH_PATTERNS = [
   /(^|\/)\.env(\.|$)/i,
   /\.(pem|key|p12|pfx)$/i,
-  /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\.|$)/,
+  /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\.|$)/i,
+  /(^|\/)credentials(\.json)?$/i,
+];
+
+export const HYGIENE_OFFENDER_PATTERNS = [
+  ...SECRET_PATH_PATTERNS,
   /(^|\/)(tmp|scratch|sandbox|\.scratch|\.tmp)(\/|$)/i,
   /\.(log|tmp|bak|orig|rej|swp|swo)$/i,
   /(^|\/)[^/]+\.(tar|tar\.gz|tgz|zip)$/i,
@@ -28,6 +33,14 @@ export const HYGIENE_OFFENDER_PATTERNS = [
  */
 export function isPrivateEvidencePath(file) {
   return file.startsWith(PRIVATE_EVIDENCE_PREFIX) || PRIVATE_EVIDENCE_PATTERNS.some(re => re.test(file));
+}
+
+/**
+ * @param {string} file repo-relative path
+ * @returns {boolean} true for the names of key and credential files
+ */
+export function isSecretPath(file) {
+  return SECRET_PATH_PATTERNS.some(re => re.test(file));
 }
 
 /**

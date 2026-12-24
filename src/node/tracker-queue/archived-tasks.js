@@ -1,5 +1,5 @@
 // Tasks this installation still runs whose row a person moved to the history tab. What the row says there ends the
-// task; the queue never writes to that tab.
+// task; nothing here writes to that tab.
 import crypto from 'node:crypto';
 
 import { DONE_STAGE } from './owner-stage.js';
@@ -47,7 +47,8 @@ export function createArchivedTasks({ dispatcher, fields, patches, statusEvents,
     if (!delivered) {
       alert('write_dropped', `Task ${entry.taskId}: its result was not found on the row on the history tab. Nothing is written there; see the board for the result.`, entry.taskId);
     }
-    await complete(entry, delivery.state, result, {
+    let answeredKey = (delivered && delivery.answeredKey) || entry.answeredKey;
+    await complete({ ...entry, answeredKey }, delivery.state, result, {
       output: delivered && delivery.outputField ? task.fields[delivery.outputField] : null,
       delivered,
       shown: delivered && delivery.state === 'done' ? { progress: 100, stage: DONE_STAGE } : entry.shown,

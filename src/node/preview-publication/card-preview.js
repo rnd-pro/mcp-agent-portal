@@ -4,7 +4,9 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { readConfig } from '../config-store.js';
+import { removalRequested } from '../../iso/design-preview.js';
 import { cardAlias } from '../workflow-commit-gate.js';
+import { baseHead } from '../workflow-worktree.js';
 import { previewRequest, snapshotPreview } from './preview-content.js';
 import { PreviewRefusal } from './preview-refusal.js';
 import { createSiteRepository, settingsRefusal } from './site-repository.js';
@@ -15,7 +17,8 @@ import { createSiteRepository, settingsRefusal } from './site-repository.js';
 
 const PROJECT_CONTEXT_REASON = {
   unknown: 'no Team Memory workspace matches the registered name of this card\'s project, so its context was not found and the permission was not checked',
-  ambiguous: 'more than one Team Memory workspace matches the registered name of this card\'s project, so no context was used and the permission was not checked',
+  ambiguous: 'more than one Team Memory document matches this card\'s project, so no context was used and the permission was not checked',
+  key: 'the Team Memory workspace set for this card\'s project has no context, so the permission was not checked',
 };
 const WAIT_MS = 45_000;
 const LIVE_TIMEOUT_MS = 15 * 60_000;
@@ -157,6 +160,7 @@ export function createCardPreview(deps, {
         contentHash: request.contentHash,
         sourceRevision: request.sourceRevision,
         publishedAt: now(),
+        removalRequestedAt: null,
       });
       return {
         ok: true,
@@ -184,11 +188,16 @@ export function createCardPreview(deps, {
       return refused(card, new PreviewRefusal('publication_in_progress', 'another publication of this card is running; wait for it and ask again'));
     }
     if (!job) {
+      let previous = recorded(card) ?? {};
       record(card, {
         state: request.kind === 'remove' ? 'removing' : 'publishing',
         slug: request.slug,
         rule: request.rule,
         reason: null,
+        // Stays until a later publication is confirmed, however the removal ends. A record of an earlier version gets
+        // it here, because the reason that shows its removal is cleared.
+        ...(request.kind === 'remove' || removalRequested(previous)
+          ? { removalRequestedAt: previous.removalRequestedAt ?? now() } : {}),
       });
       let started = {
         key,
@@ -234,6 +243,7 @@ export function createCardPreview(deps, {
       let { contentHash, revision, folder } = await snapshotPreview({
         worktreePath: worktree.path,
         baseSha: worktree.baseSha,
+        baseHead: await baseHead(worktree.repoRoot, worktree.baseRef),
         request,
         target: holder,
       });

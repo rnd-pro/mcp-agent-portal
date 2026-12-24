@@ -111,6 +111,8 @@ export function browserToolRefusal(serverName, method, params) {
   let toolName = String(params?.name || '');
   let allowed = tools && Object.hasOwn(tools, toolName) ? tools[toolName] : null;
   if (!allowed) return `tool ${serverName}/${toolName} is not available to the browser`;
+  // Agent Pool trusts a route: it carries the approval of a model. Only the Portal resolves one.
+  if (serverName === 'agent-pool' && params.arguments?.route !== undefined) return `argument ${toolName}.route is not available to the browser`;
   if (allowed === ANY_ACTION) return null;
   let action = params?.arguments?.action;
   return allowed.includes(action) ? null : `action ${toolName}.${action} is not available to the browser`;

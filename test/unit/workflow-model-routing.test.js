@@ -26,17 +26,6 @@ describe('board model routing arguments', () => {
     });
   });
 
-  it('forwards an owner authorization record for the tier guard', () => {
-    let authorization = {
-      approvedBy: 'owner',
-      reason: 'high-risk migration',
-    };
-    let args = workItemRoutingArgs({
-      modelAuthorization: authorization,
-    }, 'audit');
-    assert.deepEqual(args.model_authorization, authorization);
-  });
-
   it('marks deterministic stages that run without an agent', () => {
     assert.equal(isDeterministicStage('close'), true);
     assert.equal(isDeterministicStage('merge'), true);

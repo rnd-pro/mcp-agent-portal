@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { instructionExcludes } from '../../packages/agent-pool-mcp/src/runner/instruction-files.js';
 import { createClaudeAdapter } from '../../src/node/adapters/claude.js';
 import { validatePolicyDocument } from '../../src/node/resource-policy/policy-editor.js';
 
@@ -62,6 +63,18 @@ describe('standing reasoning effort of the direct Claude adapter', () => {
     assert.deepEqual(await launch('high', {}), {
       efforts: [],
       env: null,
+    });
+  });
+
+  it('leaves out the instruction files above the run and all attribution', async () => {
+    await launch(undefined, {});
+    let { argv } = JSON.parse(fs.readFileSync(launchFile, 'utf8'));
+    let settings = JSON.parse(argv[argv.indexOf('--settings') + 1]);
+    assert.deepEqual(settings.claudeMdExcludes, instructionExcludes(dir));
+    assert.deepEqual(settings.attribution, {
+      commit: '',
+      pr: '',
+      sessionUrl: false,
     });
   });
 

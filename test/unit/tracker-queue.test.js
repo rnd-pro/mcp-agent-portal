@@ -9,6 +9,8 @@ import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.j
 import { trackerBudget } from './fixtures/tracker-host.js';
 import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
 import { createInstallationClock } from './fixtures/fake-google-sheets.js';
+import { createRowCheck } from '../../src/node/tracker-queue/row-collisions.js';
+import { createTrackerAlert } from '../../src/node/tracker-queue/tracker-alert.js';
 
 // Read and write delays run in the installation that reads or writes (see withInstallationDelays).
 function memorySource(records, timing = {}) {
@@ -593,5 +595,333 @@ describe('tracker queue', () => {
       false,
       true,
     ]);
+  });
+});
+
+describe('row check of each poll', () => {
+  const IDENTITY = {
+    id: 'Task ID',
+    number: 'Task #',
+  };
+  const FIELDS = {
+    title: 'Task',
+    status: 'Status',
+    description: 'Details',
+  };
+  const ROW_KEYS = {
+    'Task ID': '',
+    'Task #': '',
+    Status: '',
+    Task: '',
+    Details: '',
+  };
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'row-check-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, {
+      recursive: true,
+      force: true,
+    });
+  });
+
+  const task = (rowKey, values) => ({
+    rowKey,
+    fields: {
+      ...ROW_KEYS,
+      ...values,
+    },
+  });
+
+  const listing = (working, archived = []) => ({
+    tasks: working,
+    archive: {
+      tasks: archived,
+    },
+  });
+
+  function checkerAt(clock, events) {
+    let alert = createTrackerAlert(event => events.push(event));
+    return createRowCheck({
+      filePath: path.join(tmpDir, 'source.row-memory.json'),
+      identity: IDENTITY,
+      fields: FIELDS,
+      alert,
+      now: () => clock.at,
+    });
+  }
+
+  it('reports a Task ID whose row was replaced by hand once, names the replacing task and keeps the secrets column out', (t) => {
+    let logged = [];
+    t.mock.method(console, 'error', (...args) => logged.push(args.join(' ')));
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    let first = task('2', { 'Task ID': 'T-1', 'Task #': '39', Status: 'New', Task: 'First' });
+    let draft = task('39', {
+      'Task ID': 'T-9',
+      'Task #': '40',
+      Status: 'Draft',
+      Task: 'Example draft task',
+      Details: 'Draft text',
+      Secrets: 'sk-test-secret',
+    });
+    check.check(listing([first, draft]));
+    clock.at = 10_000;
+    let replaced = task('39', { 'Task ID': 'T-10', 'Task #': '40', Status: 'New', Task: 'Replacement' });
+    check.check(listing([first, replaced]));
+    clock.at = 20_000;
+    check.check(listing([first, replaced]));
+    assert.deepEqual(events, []);
+    clock.at = 41_000;
+    check.check(listing([first, replaced]));
+    clock.at = 70_000;
+    check.check(listing([first, replaced]));
+    clock.at = 200_000;
+    checkerAt(clock, events).check(listing([first, replaced]));
+    assert.equal(events.length, 1);
+    assert.equal(events[0].reason, 'row_task_lost');
+    for (let text of ['T-9', 'Example draft task', 'Draft', 'T-10', 'Replacement', 'New']) {
+      assert.match(events[0].message, new RegExp(text));
+    }
+    assert.equal(events[0].message.includes('sk-test-secret'), false);
+    assert.equal(logged.join('\n').includes('sk-test-secret'), false);
+    assert.match(logged.join('\n'), /Example draft task/);
+    let memoryFile = fs.readFileSync(path.join(tmpDir, 'source.row-memory.json'), 'utf8');
+    assert.equal(memoryFile.includes('sk-test-secret'), false);
+    assert.match(memoryFile, /Example draft task/);
+  });
+
+  it('keeps a reported finding through a poll that cannot judge the tabs, and reports it again only after it really ended', (t) => {
+    t.mock.method(console, 'error', () => {});
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    let first = task('2', { 'Task ID': 'T-1', 'Task #': '1', Task: 'First' });
+    let draft = task('3', { 'Task ID': 'T-9', 'Task #': '2', Status: 'Draft', Task: 'Draft' });
+    let history = [task('8', { 'Task ID': 'T-5', 'Task #': '5' })];
+    check.check(listing([first, draft], history));
+    let replaced = task('3', { 'Task ID': 'T-10', 'Task #': '2', Status: 'New', Task: 'Replacement' });
+    clock.at = 10_000;
+    check.check(listing([first, replaced], history));
+    clock.at = 41_000;
+    check.check(listing([first, replaced], history));
+    assert.equal(events.length, 1);
+    clock.at = 60_000;
+    check.check({ tasks: [first, replaced], archive: null });
+    let memoryFile = JSON.parse(fs.readFileSync(path.join(tmpDir, 'source.row-memory.json'), 'utf8'));
+    assert.ok(memoryFile.reported['lost:T-9']);
+    clock.at = 80_000;
+    check.check(listing([first, replaced], history));
+    assert.equal(events.length, 1);
+    let duplicate = task('4', { 'Task ID': 'T-7', 'Task #': '5', Task: 'Shared number' });
+    clock.at = 90_000;
+    check.check(listing([first, replaced, duplicate], history));
+    clock.at = 125_000;
+    check.check(listing([first, replaced, duplicate], history));
+    assert.equal(events.length, 2);
+    clock.at = 140_000;
+    check.check({ tasks: [first, replaced, duplicate], archive: null });
+    clock.at = 150_000;
+    check.check(listing([first, replaced, duplicate], history));
+    assert.equal(events.length, 2);
+    clock.at = 160_000;
+    check.check(listing([first, replaced], history));
+    clock.at = 170_000;
+    check.check(listing([first, replaced, duplicate], history));
+    clock.at = 205_000;
+    check.check(listing([first, replaced, duplicate], history));
+    assert.equal(events.length, 3);
+    assert.equal(events[2].reason, 'row_number_twice');
+  });
+
+  it('reports a Task # held by two rows once, after two polls about 30 s apart', (t) => {
+    t.mock.method(console, 'error', () => {});
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    let rows = [
+      task('2', { 'Task ID': 'T-2', 'Task #': '2' }),
+      task('3', { 'Task ID': 'T-3', 'Task #': '2' }),
+    ];
+    check.check(listing(rows));
+    clock.at = 29_000;
+    check.check(listing(rows));
+    assert.deepEqual(events, []);
+    clock.at = 31_000;
+    check.check(listing(rows));
+    clock.at = 90_000;
+    check.check(listing(rows));
+    assert.equal(events.length, 1);
+    assert.equal(events[0].reason, 'row_number_twice');
+  });
+
+  it('reports a Task ID held by two rows of the two tabs once', (t) => {
+    t.mock.method(console, 'error', () => {});
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    let working = [task('2', { 'Task ID': 'T-5', 'Task #': '5' })];
+    let archived = [task('9', { 'Task ID': 'T-5', 'Task #': '7' })];
+    check.check(listing(working, archived));
+    clock.at = 31_000;
+    check.check(listing(working, archived));
+    clock.at = 62_000;
+    check.check(listing(working, archived));
+    assert.equal(events.length, 1);
+    assert.equal(events[0].reason, 'row_id_twice');
+    assert.equal(events[0].taskId, 'T-5');
+  });
+
+  it('stays silent when rows are sorted, moved to the history tab or edited', (t) => {
+    t.mock.method(console, 'error', () => {});
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    check.check(listing([
+      task('2', { 'Task ID': 'T-1', 'Task #': '1', Task: 'First' }),
+      task('3', { 'Task ID': 'T-2', 'Task #': '2', Task: 'Second' }),
+      task('4', { 'Task ID': 'T-3', 'Task #': '3', Task: 'Third' }),
+      task('7', { 'Task #': '9', Status: 'Draft', Task: 'Typed draft' }),
+    ]));
+    clock.at = 10_000;
+    check.check(listing([
+      task('2', { 'Task ID': 'T-3', 'Task #': '3', Task: 'Third' }),
+      task('3', { 'Task ID': 'T-1', 'Task #': '1', Task: 'First, renamed' }),
+    ], [
+      task('8', { 'Task ID': 'T-2', 'Task #': '2', Task: 'Second' }),
+    ]));
+    clock.at = 80_000;
+    check.check(listing([
+      task('2', { 'Task ID': 'T-3', 'Task #': '3', Task: 'Third' }),
+      task('3', { 'Task ID': 'T-1', 'Task #': '1', Task: 'First, renamed' }),
+    ], [
+      task('8', { 'Task ID': 'T-2', 'Task #': '2', Task: 'Second' }),
+    ]));
+    assert.deepEqual(events, []);
+  });
+
+  it('names a task typed into a cleared row in a later poll, and reports the loss once', (t) => {
+    let logged = [];
+    t.mock.method(console, 'error', (...args) => logged.push(args.join(' ')));
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    let first = task('2', { 'Task ID': 'T-1', 'Task #': '1', Task: 'First' });
+    let typed = task('39', { 'Task ID': 'T-10', 'Task #': '40', Status: 'New', Task: 'Replacement' });
+    check.check(listing([first, task('39', { 'Task ID': 'T-9', 'Task #': '40', Status: 'Draft', Task: 'Example draft task' })]));
+    clock.at = 10_000;
+    check.check(listing([first]));
+    clock.at = 20_000;
+    check.check(listing([first, typed]));
+    clock.at = 41_000;
+    check.check(listing([first, typed]));
+    clock.at = 80_000;
+    check.check(listing([first, typed]));
+    assert.equal(events.length, 1);
+    assert.match(events[0].message, /T-9/);
+    assert.match(events[0].message, /T-10/);
+    assert.match(events[0].message, /Replacement/);
+    assert.match(logged.join('\n'), /Example draft task/);
+  });
+
+  it('keeps a candidate seen while a loss is open and names the replacement that appears later', (t) => {
+    t.mock.method(console, 'error', () => {});
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    let first = task('2', { 'Task ID': 'T-1', 'Task #': '1', Task: 'First' });
+    let draft = task('39', { 'Task ID': 'T-9', 'Task #': '40', Status: 'Draft', Task: 'Example draft task' });
+    let other = task('8', { 'Task ID': 'T-7', 'Task #': '7', Task: 'Other' });
+    let typed = task('39', { 'Task ID': 'T-10', 'Task #': '40', Status: 'New', Task: 'Replacement' });
+    check.check(listing([first, draft]));
+    clock.at = 10_000;
+    check.check(listing([first, other]));
+    clock.at = 20_000;
+    check.check(listing([first, other, typed]));
+    clock.at = 41_000;
+    check.check(listing([first, other, typed]));
+    assert.equal(events.length, 1);
+    assert.match(events[0].message, /T-10/);
+    assert.match(events[0].message, /Replacement/);
+  });
+
+  it('names a labelless row that takes the lost Task #', (t) => {
+    t.mock.method(console, 'error', () => {});
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    let first = task('2', { 'Task ID': 'T-1', 'Task #': '1', Task: 'First' });
+    let draft = task('39', { 'Task ID': 'T-9', 'Task #': '40', Status: 'Draft', Task: 'Example draft task' });
+    let typed = task('39', { 'Task #': '40', Status: 'Draft', Task: 'Typed by hand' });
+    check.check(listing([first, draft]));
+    clock.at = 10_000;
+    check.check(listing([first, typed]));
+    clock.at = 41_000;
+    check.check(listing([first, typed]));
+    assert.equal(events.length, 1);
+    assert.match(events[0].message, /no Task ID/);
+    assert.match(events[0].message, /T-9/);
+  });
+
+  it('names a replacement that appears while the history tab is unreadable, once the tab is readable again', (t) => {
+    t.mock.method(console, 'error', () => {});
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    let first = task('2', { 'Task ID': 'T-1', 'Task #': '1', Task: 'First' });
+    let draft = task('39', { 'Task ID': 'T-9', 'Task #': '40', Status: 'Draft', Task: 'Example draft task' });
+    let typed = task('39', { 'Task ID': 'T-10', 'Task #': '40', Status: 'New', Task: 'Replacement' });
+    check.check(listing([first, draft]));
+    clock.at = 10_000;
+    check.check({ tasks: [first, typed], archive: null });
+    clock.at = 20_000;
+    check.check(listing([first, typed]));
+    clock.at = 51_000;
+    check.check(listing([first, typed]));
+    assert.equal(events.length, 1);
+    assert.match(events[0].message, /T-10/);
+    assert.match(events[0].message, /Replacement/);
+  });
+
+  it('reports a Task # shared by a row without a Task ID and a task once', (t) => {
+    t.mock.method(console, 'error', () => {});
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    let first = task('2', { 'Task ID': 'T-1', 'Task #': '1', Task: 'First' });
+    let typedDraft = task('5', { 'Task #': '2', Status: 'Draft', Task: 'Typed draft' });
+    let second = task('6', { 'Task ID': 'T-2', 'Task #': '2', Task: 'Second' });
+    check.check(listing([first, typedDraft]));
+    clock.at = 10_000;
+    check.check(listing([first, typedDraft, second]));
+    clock.at = 41_000;
+    check.check(listing([first, typedDraft, second]));
+    clock.at = 80_000;
+    check.check(listing([first, typedDraft, second]));
+    assert.equal(events.length, 1);
+    assert.equal(events[0].reason, 'row_number_twice');
+    assert.match(events[0].message, /no Task ID/);
+    assert.match(events[0].message, /T-2/);
+  });
+
+  it('does not judge lost tasks while the history tab cannot be read', (t) => {
+    t.mock.method(console, 'error', () => {});
+    let clock = { at: 0 };
+    let events = [];
+    let check = checkerAt(clock, events);
+    check.check(listing([
+      task('2', { 'Task ID': 'T-1', 'Task #': '1' }),
+      task('3', { 'Task ID': 'T-2', 'Task #': '2' }),
+    ]));
+    clock.at = 60_000;
+    check.check({
+      tasks: [task('2', { 'Task ID': 'T-2', 'Task #': '2' })],
+      archive: null,
+    });
+    assert.deepEqual(events, []);
   });
 });

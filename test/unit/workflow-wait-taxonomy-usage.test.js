@@ -1,11 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { deriveWorkflowWaiting, WORKFLOW_WAIT_CLASSES } from '../../src/iso/workflow-board.js';
+import { deriveWorkflowWaiting, WORKFLOW_WAIT_CLASSES, WORKFLOW_WAITING_REASONS } from '../../src/iso/workflow-board.js';
 import { aggregateTreeUsage, cardEvidence, cardUsageShares, cardWorkMetrics, executionTree } from '../../src/iso/workflow-card-facts.js';
 import { summarizeCardUsage } from '../../src/iso/workflow-board-overview.js';
 import { runUsage } from '../../src/node/proxy/task-router.js';
 import { configurePortalLocalization } from '../../web/common/localization.js';
+import { PORTAL_LOCALE_MESSAGES } from '../../web/common/portal-locales.js';
 import { createInspectorFactRows } from '../../web/panels/WorkflowBoard/workflow-card-inspector-facts.js';
 
 function card(overrides = {}) {
@@ -49,9 +50,25 @@ describe('wait taxonomy', () => {
     let held = deriveWorkflowWaiting(card({ metadata: { independentAudit: { status: 'running' } } }));
     assert.deepEqual([held.reason, held.waitClass], ['audit_hold', 'approval']);
     assert.equal(deriveWorkflowWaiting(card({ metadata: { independentAudit: { status: 'approved' } } })), null, 'an approval holds nothing');
+    let delivered = { pendingResult: { at: 1 } };
+    let audited = card({ metadata: { independentAudit: { status: 'running' } } });
+    assert.equal(deriveWorkflowWaiting(audited, delivered).reason, 'audit_hold', 'an audit comes first');
+    assert.equal(deriveWorkflowWaiting(card(), delivered).reason, 'acceptance');
+    assert.equal(deriveWorkflowWaiting(card({ recoveryFlags: ['needs_resume'] }), delivered).reason, 'run_error', 'a fault comes first');
     assert.equal(deriveWorkflowWaiting(card({ recoveryFlags: ['needs_resume'] })).waitClass, 'recovery');
     for (let item of [queued('host_cpu'), held]) assert.ok(WORKFLOW_WAIT_CLASSES.includes(item.waitClass));
   });
+});
+
+describe('the texts of the waits of a delivered or split card', () => {
+  for (let locale of ['en', 'ru', 'es']) {
+    it(`has them in ${locale}`, () => {
+      for (let reason of ['acceptance', 'dependency']) {
+        assert.ok(WORKFLOW_WAITING_REASONS.includes(reason));
+        assert.ok(PORTAL_LOCALE_MESSAGES[locale][`portal.workflow.waiting.${reason}`], reason);
+      }
+    });
+  }
 });
 
 // 4F.12-4F.14: own and tree usage without double counting, subscription apart from the API cost.

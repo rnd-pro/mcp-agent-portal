@@ -3,6 +3,7 @@
 //! symbiote-desktop plugin from symbiote-ui; what is specific to Agent Portal is here. See ../README.md.
 
 mod desktop_handover;
+mod restart_log;
 mod settings;
 
 use settings::Settings;
@@ -147,7 +148,9 @@ fn start_backend(app: &tauri::AppHandle, settings: &Settings) -> Result<(), Stri
     app.services().add(Arc::clone(&supervisor));
     let shown = Mutex::new(None::<String>);
     let handle = app.clone();
+    let restart_log = restart_log::RestartLog::new(settings.log_file.clone());
     supervisor.on_change(move |status| {
+        restart_log.record(&status.state, status.restarts, status.last_error.as_deref());
         // Checked first: the app stops the service on the main thread, and reading the window URL needs it.
         if status.state != "running" {
             return;

@@ -17,7 +17,8 @@ export const REFUSAL_REASONS = Object.freeze({
   UNPUBLISHED_WORK: 'unpublished_work',
 });
 
-export const QUARANTINABLE_KINDS = Object.freeze(['preview', 'artifact']);
+// The artifacts folder holds the only copies of audited result files, so no cleanup takes anything from it.
+export const QUARANTINABLE_KINDS = Object.freeze(['preview']);
 
 /**
  * @typedef {{

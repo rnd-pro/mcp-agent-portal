@@ -4,10 +4,12 @@ import {
   DEFAULT_STATUS_EVENTS,
   detectTaskEvents,
   inputSnapshot,
+  isDecision,
   markHandled,
   rebaselineInput,
-  taskInputFields,
+  queueInputFields,
 } from './input-revision.js';
+import { PAUSED_STATUS } from './tracker-continuity.js';
 
 /** @typedef {import('./queue-journal.js').JournalEntry} JournalEntry */
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
@@ -16,29 +18,26 @@ import {
  * @param {object} context
  * @param {import('./tracker-queue.js').TrackerDispatcher} context.dispatcher
  * @param {import('./tracker-rows.js').TrackerFieldMap} context.fields
- * @param {string[]} context.writtenFields fields the queue writes
  * @param {import('./tracker-queue.js').TrackerQueueOptions} context.options
  * @param {number} context.coalesceMs
  * @param {string} context.owner
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {(task: TrackerTask) => boolean} context.assignedHere
- * @param {(status: string) => boolean} context.asksToRun whether a status starts or continues a task
- * @param {(entry: JournalEntry, task: TrackerTask, note: string) => Promise<JournalEntry>} context.acknowledge
+ * @param {(status: string) => boolean} context.asksToRun whether a status is the owner's request to start or continue a task
+ * @param {(entry: JournalEntry, task: TrackerTask, note: string, edited: boolean) => Promise<JournalEntry>} context.acknowledge
  * @param {(entry: JournalEntry, task: TrackerTask, state: 'released'|'cancelled'|'done', message: string) => Promise<JournalEntry>} context.release
  * @param {ReturnType<typeof import('./tracker-alert.js').createTrackerAlert>} context.alert
  * @param {() => number} context.now
  */
 export function createTaskEvents(context) {
-  let { dispatcher, fields, writtenFields, options, coalesceMs, owner, journal } = context;
+  let { dispatcher, fields, options, coalesceMs, owner, journal } = context;
   let { assignedHere, asksToRun, acknowledge, release, alert, now } = context;
-  let inputFields = options.inputFields ?? taskInputFields({
-    fields,
-    contextFields: options.contextFields,
-    cardFields: options.cardFields,
-    writtenFields,
-  });
+  let inputFields = queueInputFields(options);
   let statusEvents = {
-    pause: (options.statusEvents?.pause ?? DEFAULT_STATUS_EVENTS.pause).map(status => status.toLowerCase()),
+    pause: [
+      ...(options.statusEvents?.pause ?? DEFAULT_STATUS_EVENTS.pause).map(status => status.toLowerCase()),
+      PAUSED_STATUS,
+    ],
     cancel: (options.statusEvents?.cancel ?? DEFAULT_STATUS_EVENTS.cancel).map(status => status.toLowerCase()),
     done: (options.statusEvents?.done ?? DEFAULT_STATUS_EVENTS.done).map(status => status.toLowerCase()),
   };
@@ -102,7 +101,9 @@ export function createTaskEvents(context) {
             : 'released';
         return release(next, task, nextState, applied?.note ?? `${event.kind} acknowledged by ${owner}`);
       }
-      if (applied?.note) next = await acknowledge(next, task, applied.note);
+      // While a question is open the row shows it again instead of a receipt.
+      if (applied?.stillOpen && isDecision(next)) next = { ...next, reshow: true };
+      else if (applied?.note) next = await acknowledge(next, task, applied.note, Boolean(event.fingerprint));
     }
     if (next !== entry) journal.put(next);
     return next;

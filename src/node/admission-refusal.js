@@ -3,18 +3,37 @@
 // `structuredContent.admission`; the text patterns below read the messages of an Agent Pool without
 // that field. A refusal means the work waits: it is never a failed run.
 
+import { PROVIDER_CLI_NAMES, providerCliName } from '../iso/provider-clis.js';
+
 /**
  * @typedef {object} AdmissionRefusal
  * @property {string} reason cooldown | quota | concurrency | host_memory | host_cpu | host_processes | group_capacity |
  *   orchestrator_busy (the project orchestrator session is in another turn) |
  *   context_unavailable (the mandatory context failed transiently, e.g. a Google Drive 5xx; the card retries)
+ *   prompt_failed (the task text could not be built; the card retries a few times)
+ *   start_failed (the last orchestrator turns failed to start; the card retries over an hour)
+ *   server_not_running (Agent Pool has no process; every card waits for it)
+ *   cli_missing (the provider's CLI is not on PATH; the owner installs it and the card retries)
  *   (provider_disabled is terminal and never classified as a refusal to wait on)
  * @property {string} message
  * @property {number|null} until epoch ms when a known window ends (cooldown, quota)
  * @property {number|null} retryAfterMs
  * @property {object|null} load host snapshot at the refusal
+ * @property {string|null} [provider] set on a `cli_missing` refusal
  * @property {'stage'|'board'} [scope] set on a `concurrency` refusal by the board's own explicit limit
  */
+
+// The owner reads the same text for every card a missing CLI stops: it names one outage.
+function missingCliRefusal(provider) {
+  return {
+    reason: 'cli_missing',
+    message: `${providerCliName(provider)} CLI was not found. Install it, or restart the Portal if it is installed. Work resumes by itself.`,
+    provider,
+    until: null,
+    retryAfterMs: null,
+    load: null,
+  };
+}
 
 let textRules = [
   {
@@ -41,10 +60,20 @@ let textRules = [
     pattern: /at capacity|group_at_capacity|host_at_capacity|ledger_busy|ledger_error/i,
     reason: 'group_capacity',
   },
+  {
+    pattern: new RegExp(`^(?:❌ )?(${Object.values(PROVIDER_CLI_NAMES).join('|')}) CLI is not installed or not in PATH`),
+    reason: 'cli_missing',
+  },
 ];
 
+const CLI_RETRY_BASE_MS = 60_000;
+const CLI_RETRY_MAX_MS = 10 * 60_000;
+
 let scopedReasons = [
+  'cli_missing',
   'context_unavailable',
+  'prompt_failed',
+  'start_failed',
   'group_capacity',
   'cooldown',
   'quota',
@@ -62,6 +91,9 @@ function refusalFromText(message, now) {
   for (let { pattern, reason } of textRules) {
     let match = message.match(pattern);
     if (!match) continue;
+    if (reason === 'cli_missing') {
+      return missingCliRefusal(Object.keys(PROVIDER_CLI_NAMES).find(provider => PROVIDER_CLI_NAMES[provider] === match[1]));
+    }
     let until = reason === 'cooldown' ? Date.parse(match[1]) : NaN;
     return {
       reason,
@@ -88,6 +120,7 @@ export function classifyAdmissionRefusal(source, now = Date.now()) {
   // A terminal refusal (a provider that is not enabled) is a failure: waiting cannot admit it.
   if (structured?.terminal) return null;
   if (structured?.notStarted && typeof structured.reason === 'string') {
+    if (structured.reason === 'cli_missing') return missingCliRefusal(structured.provider);
     return {
       reason: structured.reason,
       message: String(structured.message ?? source.error ?? ''),
@@ -99,6 +132,23 @@ export function classifyAdmissionRefusal(source, now = Date.now()) {
     };
   }
   return typeof source.error === 'string' ? refusalFromText(source.error, now) : null;
+}
+
+/**
+ * The refusal with the time of the next try: a missing CLI ends with no event, so the wait doubles up to a limit.
+ * @param {AdmissionRefusal} refusal
+ * @param {{missingCli?: {attempts: number}}|null|undefined} previous the card's recorded wait
+ * @param {number} now
+ * @returns {AdmissionRefusal}
+ */
+export function withMissingCliRetry(refusal, previous, now) {
+  if (refusal.reason !== 'cli_missing') return refusal;
+  let retryAfterMs = Math.min(CLI_RETRY_BASE_MS * 2 ** (previous?.missingCli?.attempts ?? 0), CLI_RETRY_MAX_MS);
+  return {
+    ...refusal,
+    until: now + retryAfterMs,
+    retryAfterMs,
+  };
 }
 
 /**

@@ -1,33 +1,33 @@
 import { cloudTeamMemory } from '../team-memory/team-memory-agents.js';
 import { pluginServices } from '../plugins/plugin-services.js';
+import { projectWorkspace } from '../team-memory/project-workspace.js';
 import { markdownSection } from '../team-memory/markdown-sections.js';
 import { reflectionExcerpt } from './evidence.js';
 
-function projectSlug(project) {
-  let name = typeof project?.name === 'string' ? project.name.trim().toLowerCase() : '';
-  return name.replace(/\s+/g, '-');
+// Without a stored key a workspace that several projects match by name or folder belongs to none of them.
+function reflectionsPath(paths, projects, projectId) {
+  let { key } = projectWorkspace(paths, projects[projectId] ?? null, null);
+  let path = `workspace/${key}/reflections.md`;
+  if (!key || paths.filter(item => item === path).length > 1) return null;
+  let shared = !projects[projectId].teamMemoryKey && Object.entries(projects)
+    .some(([id, project]) => id !== projectId && projectWorkspace(paths, project, null).key === key);
+  return shared ? null : path;
 }
 
 /**
  * Resolve only the registered project's Observations section under its existing read scope.
  * @param {import('../state-graph.js').StateGraph} graph
  * @param {string} projectId
+ * @param {{ memory?: ReturnType<typeof cloudTeamMemory>, workspace?: any }} [options] default: the installation's
  * @returns {Promise<{path: string, id: string, revision: string, text: string}>}
  */
-export async function readReflection(graph, projectId) {
-  let project = graph.get('projects/' + projectId);
-  let slug = projectSlug(project);
-  let projects = Object.values(graph.get('projects') ?? {});
-  if (!project || !/^[a-z0-9][a-z0-9-]*$/.test(slug)
-    || projects.filter(item => projectSlug(item) === slug).length !== 1) {
-    throw new Error('The registered project has no unique Team Memory path.');
-  }
-  let memory = cloudTeamMemory();
-  let workspace = pluginServices.get('googleWorkspace');
+export async function readReflection(graph, projectId, { memory = cloudTeamMemory(), workspace = pluginServices.get('googleWorkspace') } = {}) {
   if (!memory || !workspace?.routeAccess) throw new Error('Scoped Team Memory access is unavailable.');
-  let path = `workspace/${slug}/reflections.md`;
+  let session = memory.open();
+  let path = reflectionsPath(await session.paths(), graph.get('projects') ?? {}, projectId);
+  if (!path) throw new Error('The registered project has no unique Team Memory path.');
   let reference = `tm:${path}#observations`;
-  let { sections } = await memory.open().resolveSections([reference], {
+  let { sections } = await session.resolveSections([reference], {
     authorize: async document => {
       if (document.path !== path) return false;
       let access = await workspace.routeAccess({

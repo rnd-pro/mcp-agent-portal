@@ -10,26 +10,32 @@ export const LAUNCH_PATHS = Object.freeze([
   {
     path: 'board_context',
     stage: 'context',
+    board: true,
   },
   {
     path: 'board_scope',
     stage: 'scope',
+    board: true,
   },
   {
     path: 'project_orchestrator_turn',
     stage: 'orchestrate',
+    board: true,
   },
   {
     path: 'board_execute',
     stage: 'execute',
+    board: true,
   },
   {
     path: 'board_audit',
     stage: 'audit',
+    board: true,
   },
   {
     path: 'board_publish',
     stage: 'publish',
+    board: true,
   },
   {
     path: 'chat_delegation',
@@ -52,6 +58,9 @@ export const LAUNCH_PATHS = Object.freeze([
     stage: 'pipeline',
   },
 ]);
+
+/** The stages the board starts, the only ones a standing approval of a role can apply to. */
+export const BOARD_STAGES = LAUNCH_PATHS.filter(item => item.board).map(item => item.stage);
 
 /**
  * @param {Array<{stage: string, softSeconds: number|null, hardSeconds: number|null, sources?: Record<string, string>, deterministic?: boolean}>} stageRows

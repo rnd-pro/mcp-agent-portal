@@ -1,3 +1,4 @@
+import { hasPageHeaders } from '../network-auth.js';
 import { json, parseBody } from './http.js';
 
 /**
@@ -14,8 +15,7 @@ export function createImprovementProposalRoutes({ resolveService, mutationContex
   // (a command line or an agent's script on this machine) is refused, although it has the local owner's address.
   let ownerDecision = decide => async (req, res) => {
     let context = mutationContext(req);
-    let fromPage = Boolean(req.headers.origin || req.headers['sec-fetch-site']);
-    if (context.principal.kind !== 'human' || !fromPage) {
+    if (context.principal.kind !== 'human' || !hasPageHeaders(req)) {
       return json(res, { ok: false, error: 'Owner session required.' }, 403);
     }
     try {

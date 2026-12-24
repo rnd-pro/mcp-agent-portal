@@ -68,6 +68,10 @@ export default html`
       <sn-section-header heading="${tPortal('review.card.label')}"></sn-section-header>
       <pg-card-review ref="review"></pg-card-review>
     </section>
+    <section class="wci-section">
+      <sn-section-header heading="${tPortal('artifacts.title')}"></sn-section-header>
+      <pg-card-artifacts ref="artifacts"></pg-card-artifacts>
+    </section>
     <sn-async-state ref="detailRegion" process-inner-html="false">
       <section class="wci-section" ref="runsSection" hidden>
         <sn-section-header heading="${tPortal('inspector.runs')}"></sn-section-header>

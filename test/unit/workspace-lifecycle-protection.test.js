@@ -28,6 +28,10 @@ function makeCandidate(overrides = {}) {
 describe('workspace lifecycle protection rules', () => {
   it('quarantines an owned, finished, clean candidate', () => {
     assert.deepEqual(decideCleanup(makeCandidate()), { decision: 'quarantine', reason: null });
+    assert.deepEqual(decideCleanup(makeCandidate({ kind: 'artifact' })), {
+      decision: 'keep',
+      reason: REFUSAL_REASONS.KIND_NOT_QUARANTINABLE,
+    });
   });
 
   it('refuses each protected condition with its reason', () => {

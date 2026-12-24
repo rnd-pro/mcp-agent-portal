@@ -18,6 +18,12 @@ eligible for shortened planning can use the original task as the plan.
   complete `plan` (up to 8000 characters). The call records an intent.
   The board rechecks authority and gates at successful settlement before
   applying the handoff once. A denied call cannot be replaced by a text directive.
+  After the request the turn may move the card only to a column of the requested
+  stage, which keeps the request. Any other move is refused; a turn that ends
+  with `needs_human` or `rejected` gives the request up.
+  In the orchestrate column an open commit decision does not hold the card: a
+  turn that ends without a stage stops it visibly until new input. A recorded
+  decision that cannot close the card gets one more turn, then stops the same way.
 - For a directive-protocol run, end the plan with a standalone
   `NEXT_STAGE: execute` or `NEXT_STAGE: audit`. A quoted example or an instruction
   followed by prose does not start work. An unresolved turn or repeated plan
@@ -97,12 +103,115 @@ An independent audit PASS returns the card to the orchestrator. Use
 that approval. Repeat for each additional commit. A changed worktree requires
 a fresh review. An implementer cannot approve or commit their own work.
 
+A manifest may list a submodule path. Every changed file of a dirty submodule
+is named as `<submodule>/<file>`; a submodule path alone is listed only for a
+clean submodule whose pin moves, or for its removal. Forbidden paths are checked
+against the pin the parent commits (HEAD), whether the new pin is staged or not;
+a newly added submodule is checked in full. Every commit between that pin and the
+new one is checked too, so a key that was added and deleted again is refused. The
+commits of a newly added submodule are not. When the check finds a forbidden path,
+commits that the submodule's remote already publishes on a branch or tag are
+exempt. The host reads that remote itself, at the https or ssh URL that the
+commit of the base checkout records in `.gitmodules`; refs, URLs and Git settings
+of the card are not used. Git asks for no password, credential helper or SSH
+prompt there, so a private https remote cannot be read. The Git reads behind the
+audited revision, the review, the commit and the delivery ignore replace refs and
+grafts, and they list submodules that the Git settings hide. When the remote cannot be read, every commit is checked
+and the refusal says why. A pin that drops commits of the current pin is reported
+as a rewind in `warnings`. Forbidden paths and nested submodule
+changes refuse the review. A submodule without a checkout is refused. A git
+repository that the index does not record as a submodule before the review is
+refused, staged or not; a gitlink already staged before the review is reviewed
+as a new submodule. A review reads the staged content on a scratch copy of the
+index, so it leaves the index of the card and of every submodule as it was.
+The commit step stages on the real index and restores the saved index when no
+commit lands. A new submodule added with `git submodule add`, and a staged
+removal made with `git rm`, are reviewed and committed like other changes.
+
+A commit holds the bytes on disk that the audit read. After every staging the
+board compares each committed file with the file on disk, in the parent and in
+submodules. Only two differences are allowed: CRLF stored as LF in a file
+without NUL bytes, and the Git LFS pointer of the file. Any other file is refused by name, and the owner of the
+project decides how it is committed. This covers a filter, an encoding or a
+keyword rule. The comparison does not stop the filter command itself: Git can
+still run it in the process of the Portal. A `core.worktree` that names another
+folder is refused.
+
+The finished commit must hold the staged tree. When a hook changed it, the
+branch goes back to the reviewed base and the files on disk are not touched. The
+reviewed content and the commit of the hook stay on branches named
+`<card branch>-refused-<commit>`. When a hook changed the checked-out branch,
+nothing is moved; the reviewed content is kept the same way.
+
+The commit writes the submodule commit first, in its own repository, and keeps
+it on a branch with the card's branch name; a branch that already holds other
+history refuses the commit before any commit is made. The parent commit records
+the new pin. Changing the submodule after the review or the approval refuses
+the commit. A retry after the submodule commit landed reuses that commit.
+
+A card that is provisioned again keeps its submodule commit only while that
+commit builds on the pin. Otherwise the submodule moves to the pin. Work that
+the pin does not contain, on the card branch or on a detached HEAD, is kept on
+`<card branch>-kept-<commit>` in the submodule, and the card records where it is.
+
+Integration of a card branch into its base is not part of the board. The
+local maintenance path is a session without a card: it runs under the
+project's own permissions, not under the card run guard. It reviews and
+commits the change in the card worktree, then fetches the card's submodule
+branch into the base checkout's submodule, merges the card branch into the base
+checkout and runs `git submodule update`.
+
 Use `complete_card` with `cardId` and `reason` after the audit. This records
 the decision with zero, one or several recorded commits for that review.
 A retry with the same reason returns the same decision. The action makes no
 commit. The board closes the card after result delivery, preserving a worktree
 that still holds work. The explicit `commit_card` decisions `finish` and
 `no_commit` remain supported.
+
+## Output files outside Git
+
+Git carries no file it ignores, so the board copies a result file of that kind only
+when the executor names it in the final answer, one per line:
+
+```text
+OUTPUT_FILE: tmp/report.md
+```
+
+- A line inside a code block declares nothing.
+- When an audit run starts, the host records the SHA-256 of each file on the run
+  and gives the auditor the list. The hashes of the audit that passed stay in force
+  when a later audit ends without a verdict.
+- After the PASS and the commit decision, before the worktree can be removed, the
+  host copies the files to `<projects root>/.agent-workspaces/artifacts/<repository folder>/<cardId>`
+  and records folder, hashes, runs and time in `metadata.outputs`. Only the bytes the passed
+  audit saw count: a copy gets its name after its hash was checked.
+- The projects root is the workspace root from the lifecycle settings that contains the
+  repository, else the first one, else the projects root of the Portal settings. With none
+  of them set, the files go to `.agent-portal-worktrees/evidence/<cardId>` in the base repo,
+  where earlier versions kept them. Those files stay where they are and stay readable.
+- Kept bytes are never written over: another content under the same name, or a file
+  where a folder is needed, goes to the folder `<cardId>-2`, and so on up to
+  100 folders. A folder that cannot be read keeps the worktree instead. No cleanup takes anything from either folder.
+- The Portal opens kept files only below the roots set now. After a change of the projects root, files kept
+  under the former one stay on disk and are listed as missing until the root is set again.
+- Any process on this computer can read the list of results and the listed files over the loopback address without
+  a login. Over the network only an authorized session can.
+- Later runs of the cards of the same task get the file list, and a read-only
+  permission for the folder where the provider supports one. The task is the tree of
+  cards that `decompose` created, as the board recorded it; an edited parent counts
+  for nothing.
+- Refused are paths that leave the worktree, links, folders, hidden files and
+  folders, files over 64 MB, names of credential files and content with a secret (the
+  check of the preview publication). The auditor sees the reason.
+- A refused, changed or uncopied file keeps the worktree. The reason is under
+  `metadata.worktree.retained` with the code `outputs`. The card still closes, and later runs of the task, also
+  of the parent card, read the file and the reason in place of the file list. The copy is tried again every
+  10 minutes. A failed try updates the reason; a successful one, also when the card closes again, clears it, and
+  the worktree can be removed.
+- Any other ignored file is not copied, also one the answer mentions. It keeps the worktree
+  ([rules](#reaping-each-drive-pass)).
+- A new declaration replaces the earlier one. What the card delivered before stays on disk and is listed under
+  `metadata.outputs.earlier`. A rejected card delivers no files.
 
 ## Publishing a design preview
 
@@ -118,7 +227,14 @@ paths changed, commits, pushes without force and opens the link. Implemented in
 
 The permission is an entry directly under the heading `## Agent Permissions` of
 `workspace/<project>/context.md` in Team Memory, for the card's project. Agents
-receive that document with the run. An entry the host accepts has this form:
+receive that document with the run. The folder is the Team Memory workspace set in the
+menu of the project tab. That key decides alone: if its context does not exist, the
+request fails with `project_context_not_found`. Without a key the host looks for the
+registered project name, then the folder name. A workspace that matches several
+documents is not used. The key is set on the Portal page of this machine; a plain
+local request without the headers of a browser page is refused, but a local process
+that forges them is not. The page warns when the key has no context or another
+project uses it. An entry the host accepts has this form:
 
 ```text
 Agent Permissions · Owner <date> · Design previews. Mode: allowed within stated scope. Publish design previews to example/site without approval per preview. Conditions: ... Exclusions: ...
@@ -228,7 +344,23 @@ orchestrator decides the next action: rework, another route or skill, a stronger
 model consultation, the next stage, a commit, reject, or an owner question
 (`WORKFLOW_RESULT: needs_human`). A capacity refusal waits in the admission queue,
 and so does a mandatory context that Google Drive fails to serve transiently, a few
-times with a growing delay, before it returns to the orchestrator.
+times with a growing delay, before it returns to the orchestrator. A task text
+that could not be built is retried the same way up to three times. Then MAIN asks
+the owner, and any other card stops with the reason.
+
+An orchestrator prompt lists every reply on the card that no started turn has
+read, however long the turn waited in the queue. A turn that died or was stopped
+has read none. Results of child cards that only such a turn got are listed again
+too. Long or many replies are cut with a note that names the comments. A recorded
+commit decision closes the card only after a turn has read the replies of a person.
+
+An orchestrator turn that fails to start for any other reason is tried again after 5,
+10 and then every 15 minutes. The card and the row show the last error and the next
+try. At the retry limit (6 failures in a row by default, about an hour) the card stops,
+and MAIN is woken with the error. MAIN itself asks the owner. A reply or a change of
+the card's work or route allows new attempts. A reply of an agent does so once, until
+a turn starts or the owner answers. While Agent Pool has no process, cards wait without
+a limit and no failure is counted.
 
 The board counts returns until the audit passes. At
 `automation.orchestratorReturnCap` (default 8), the next failed attempt stops
@@ -250,23 +382,66 @@ scope, start in a planning column and need existing prerequisites without a
 cycle. An agent adds dependencies but never changes the conditions of an
 existing one.
 
-A root convergence limit stops admission for the affected wave. Running work
-can settle. The board retains unstarted children and records one return for
-the root or a surviving child. A reply cannot override the limit. The wait
-clears when the revised budget permits admission.
+A root convergence limit stops admission: a depth, child or spend limit for the
+whole wave, the run limit for one card and the cards below it. Running work can
+settle, and the verdict of a finished audit is still recorded. Held cards keep
+their queued stage. The wait clears when the limits permit admission.
+
+The run limit counts the runs of each open card since its own last progress.
+Parts that work side by side do not use up each other's runs, and a looping part
+does not stop the parts beside it. Progress is:
+
+- an owner answer or a changed task input, for its card, the cards above it and
+  the cards below it;
+- the first audit PASS of a card after that, for the card and the cards above it;
+- the first close of a child as done after a completed run of its own or a PASS,
+  for the cards above it.
+
+So the turns of a coordinator count anew when its parts make progress. Provider
+limits are not counted. A card at its limit gets one orchestrator turn:
+
+- `CONTINUE_RUNS: <what changes now>` in the final answer counts its runs anew,
+  once until its next progress. The reason is kept on the card.
+- It can close the card, or ask the owner with `WORKFLOW_RESULT: needs_human`.
+- Otherwise, or when the limit is reached again, the card and the cards below it
+  stay held and the tracker row asks the owner.
+
+The bound without the owner, for a limit of L runs:
+
+- Between two steps of progress a card starts at most S = 2L + 1 runs: L, the
+  deciding turn, and L more.
+- A card with D cards below it sees at most 1 + 2D steps of progress, its own
+  PASS and a PASS and a close of each card below: (2 + 2D) * S runs.
+- Over N cards the D add up to the depths of all cards, each at most d = 5 below
+  the default depth limit of 6: at most 2N * (1 + d) * S runs, and
+  (4N - 2) * S when all cards hang directly on the root.
+
+It is linear in N, which stays below the child limit and includes deleted
+children that had runs. Runs already started and a retried deciding turn can add
+to this. It assumes that a card does not leave the done column, as on the default
+board.
+
+A card keeps its root and the cards above it for these counts when an agent moves
+it; a person moves it for good. The runs and the progress of a deleted card stay
+where they were. A new root card has its own limits.
+
+Depth, child and spend limits give no such turn. The resource policy sets the
+limits. A board can set lower ones in `automation.rootConvergence`; a value
+equal to the built-in default (6, 64, 128) is not a choice of the board.
 
 ## Reaping each drive pass
 
 `reconcileWorktreeCleanup` runs every drive pass (best-effort, idempotent) and
 reclaims worktrees that should no longer exist, from two sources:
 
-- A **terminal** card (done or rejected) still holding a worktree pointer — the
+- A **rejected** or **done** card still holding a worktree pointer: the
   worktree is removed (the branch is kept) and the pointer cleared, but only when it
-  holds no work. A worktree with uncommitted or untracked changes, branch commits
-  not merged into its base, or a state that cannot be read is never force-removed:
+  holds no work. A worktree with uncommitted or untracked changes, a changed file that
+  an index flag (`assume-unchanged`, `skip-worktree`) hides from `git status`, branch
+  commits not merged into its base, a commit made in it that no branch or tag has, or a
+  state that cannot be read in full is never force-removed:
   it is kept and recorded once under `metadata.worktree.retained` with a
-  `discovered` return. This covers the reject path and backstops a done card whose
-  publish-time cleanup did not run.
+  `discovered` return (a done card gets the record only, so no agent wakes).
 - A worktree whose card was **deleted** outright, leaving no metadata to drive
   the case above — swept by the `agent-portal/` branch prefix against the cards of
   every board that may still legitimately own a worktree, and only within the managed
@@ -276,4 +451,53 @@ reclaims worktrees that should no longer exist, from two sources:
   and there only worktrees carrying this installation's owner marker are removed.
   A worktree marked by another installation is never removed.
 
-A still-running terminal card is left alone until its run ends.
+A **done** card keeps its worktree until all of this holds as well:
+
+- its root card is in a terminal column. The card of a tracker task stays open until
+  the owner accepts the result, so work under review keeps its copy;
+- neither the card nor its root has an active run;
+- the branch the base branch follows, as last fetched, has its commits. A merge that
+  only the local base has does not count, nor does a squash merge. In a repository
+  without a remote the local base counts;
+- its declared result files were copied to the evidence folder.
+
+A pass checks at most five done cards. The folder of kept result files,
+`.agent-portal-worktrees/evidence`, is never treated as a worktree, nor is anything in
+it, and a checkout that holds a `.agent-portal-worktrees` folder is kept.
+
+A worktree with initialised submodules is removed only with an owner marker and
+when the submodules, at any depth, hold nothing of their own:
+
+- no change or untracked file, no stash, no other worktree on the submodule's store;
+- `HEAD`, every commit it was on, and every branch and tag are in a branch fetched
+  from the `https` or `ssh` remote. The board clones card submodules from the base
+  checkout, so the base checkout's submodule can prove it too. Nothing is fetched
+  for this check: a pushed commit counts after the next fetch in the base checkout;
+- no file in a submodule folder that has no repository, for example after a failed clone;
+- no ignored file besides the Project Graph cache, `.DS_Store` and `node_modules`. The last
+  counts only as the board's link to the base checkout, or as a folder that holds nothing but
+  links and packages its `.package-lock.json` lists; packages are not searched. Empty folders do not count, nor does a result file whose copy in the evidence folder
+  has the same bytes. This rule holds for every worktree, with or without submodules.
+
+Anything else, or a check that fails, keeps the worktree with the reason. The checks
+run again right before the removal. A finished card's worktree that was kept is
+checked again after 10 minutes at the earliest; unfinished cards are not checked.
+
+A still-running terminal card is left alone until its run ends, and a finished card while
+a pause or a question to the owner holds it or its root, or an open card depends
+on it or its root, also through other finished cards. The card is read again right
+before every removal, also for a worktree that looked like one of a deleted card.
+
+## Low disk space
+
+The board shows a banner, and an open page one notification, when the volume of
+the home folder runs low. The measurement is Agent Pool's own, taken at most once a
+minute. `agentPortal.hostResources.lowDiskWarningMb` in `agent-portal.json` sets the
+threshold in MB; without it the threshold is one and a half times
+`reserve.diskMb`, 15 GB by default and without a reserve. Only 0 turns the warning off;
+the settings refuse any other value that is not a positive number. The warning ends by
+itself at 20 percent above the threshold, so space that moves around it is told once.
+
+The board projections that agents read carry the same warning as `lowDisk`. It
+deletes nothing, asks no model and holds no agent start; the disk reserve alone
+makes operations wait.

@@ -1,11 +1,11 @@
 {
   "typescript": "5.9.3",
   "project": "jsconfig.json",
-  "total": 68,
+  "total": 65,
   "files": {
     "src/iso/workflow-board.js": {
       "TS2322": 1,
-      "TS2339": 17,
+      "TS2339": 14,
       "TS2365": 1
     },
     "web/common/request-scope.js": {

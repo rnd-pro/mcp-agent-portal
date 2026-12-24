@@ -1,8 +1,10 @@
+import { waitsForPerson } from '../../iso/workflow-board.js';
+import { cardPauses } from '../orchestration/card-pause.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 import {
   answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
 } from './board-report.js';
-import { childRunState, waitingRollupReport } from './tracker-reports.js';
+import { answerHint, childRunState, questionsWithNotice, waitingRollupReport, withChildQuestions } from './tracker-reports.js';
 import { formatTrackerDate } from './tracker-rows.js';
 
 function columnTitle(column) {
@@ -14,12 +16,15 @@ function upstreamName(card) {
   return number ? `#${String(number).replace(/^#/, '')}` : card.title ?? card.id;
 }
 
+// A turn that could not start, with the time of the next try.
+const START_WAITS = new Set(['start_failed', 'server_not_running']);
+
 // The open cards a waiting card depends on, by task number or title.
 function dependencyReason(service, card) {
   let upstream = (card.dependsOn ?? [])
     .map(dep => service.orchestration.stateGraph.get(`workflowCards/${dep.cardId}`))
     .filter(Boolean);
-  let open = upstream.filter(item => service.ensureBoard(item.boardId).columns
+  let open = upstream.filter(item => boardOf(service, item)?.columns
     .find(column => column.id === item.columnId)?.automation?.action !== 'close');
   let names = (open.length ? open : upstream).map(item => {
     let limit = limitReason(service.cardWaiting(item.id));
@@ -28,38 +33,64 @@ function dependencyReason(service, card) {
   return names.length ? `dependency on ${names.join(', ')}` : 'dependency';
 }
 
-// A wait for a provider limit: which provider, and when its window resets or the board tries again.
+function timeOf(dueAt) {
+  let [day, time] = formatTrackerDate(dueAt, 'datetime').split(' ');
+  return day === formatTrackerDate(Date.now(), 'date') ? time : `${day} ${time}`;
+}
+
+// A wait for a provider or a new start: the CLI is missing, the last start failed, or a limit, with the time the window
+// resets or the board tries again.
 function limitReason(waiting) {
+  if (waiting?.cause === 'cli_missing') return waiting.message;
+  if (START_WAITS.has(waiting?.cause)) return `${waiting.message}${waiting.dueAt ? ` Next try ${timeOf(waiting.dueAt)}` : ''}`;
   if (waiting?.reason !== 'capacity' || !['quota', 'cooldown'].includes(waiting.cause)) return null;
   let name = waiting.message?.match(/Provider "([\w-]+)"|([\w-]+) quota window/);
   let provider = (name && (name[1] ?? name[2])) || 'provider';
   let label = `${provider[0].toUpperCase()}${provider.slice(1)} limit`;
   if (!waiting.dueAt) return label;
-  let [day, time] = formatTrackerDate(waiting.dueAt, 'datetime').split(' ');
-  let today = day === formatTrackerDate(Date.now(), 'date');
-  return `${label}, ${waiting.cause === 'quota' ? 'resets' : 'next try'} ${today ? time : `${day} ${time}`}`;
+  return `${label}, ${waiting.cause === 'quota' ? 'resets' : 'next try'} ${timeOf(waiting.dueAt)}`;
 }
 
-function cardStatus(service, card, column) {
-  let active = service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
+/**
+ * What a card itself does or waits for, without the cards below it.
+ * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
+ * @param {object} card
+ * @param {object} column
+ * @returns {{active: boolean, report: import('./tracker-reports.js').TrackerRunReport}}
+ */
+export function cardStatus(service, card, column) {
+  let runs = service.getRunsForCard(card.id);
+  let active = runs.some(run => RUNNING_RUN_STATUSES.has(run.status));
   /** @type {import('./tracker-reports.js').TrackerRunReport} */
   let report = { state: 'running' };
   if (active) return { active, report };
   let waiting = service.cardWaiting(card.id, { hasActiveRun: active });
+  // The person answered: nothing is asked until the board takes the reply.
+  if (waiting?.wake?.humanReply) return { active, report };
+  // The row reports the child cards themselves.
+  if (waiting?.cause === 'child_cards') return { active, report };
   let needsDecision = waiting?.reason === 'run_error' && waiting.owner !== 'daemon';
-  if (column?.automation?.action === 'await_human' || waiting?.reason === 'human' || needsDecision) {
+  if (column?.automation?.action === 'await_human' || waitsForPerson(waiting, card) || needsDecision) {
     let escalation = card.metadata?.escalation;
-    let question = needsDecision ? waiting.detail ?? waiting.message : null;
+    let question = needsDecision ? waiting.detail ?? waiting.message
+      : waiting?.reason === 'hold' ? `Approve the finished work in "${columnTitle(column)}", or say what to change.` : null;
+    let reason = question ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? columnTitle(column);
     report = {
       state: 'waiting',
       kind: 'decision',
-      reason: question ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? columnTitle(column),
+      reason,
+      questions: [
+        {
+          key: `${card.id}:${runs.at(-1)?.id ?? ''}:${reason}`,
+          text: reason,
+        },
+      ],
     };
   } else if (waiting) {
     let cause = limitReason(waiting) ?? (waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason);
     report = {
       state: 'waiting',
-      kind: waiting.reason,
+      kind: waiting.cause === 'cli_missing' || START_WAITS.has(waiting.cause) ? waiting.cause : waiting.reason,
       reason: waiting.reason === 'guard' ? waiting.message ?? cause
         : waiting.reason === 'dependency' ? dependencyReason(service, card) : cause,
     };
@@ -91,7 +122,8 @@ function childStatus(service, { card, column }, ancestors) {
   let { active, report } = cardStatus(service, card, column);
   let queued = card.lifecycle === 'queued' || card.lifecycle === 'admitting';
   let passive = ancestors.has(card.id) && !active && !queued && report.state === 'running';
-  let state = passive ? 'blocked' : childRunState(report);
+  let paused = !active && report.kind !== 'decision' && cardPauses(card).length > 0;
+  let state = passive || paused ? 'blocked' : childRunState(report);
   return {
     id: card.id,
     title: card.title ?? card.id,
@@ -100,7 +132,11 @@ function childStatus(service, { card, column }, ancestors) {
     priority: stagePriority(active, queued, passive, state),
     column,
     question: report.reason,
+    questionKey: report.questions?.[0].key,
     guard: report.kind === 'guard' ? report : undefined,
+    startWait: START_WAITS.has(report.kind) ? ` (${report.reason})` : '',
+    missingCli: report.kind === 'cli_missing' ? report : undefined,
+    atLimit: report.kind === 'guard' && card.metadata?.orchestratorBlock?.cause === 'root_convergence',
     held: column?.automation?.action === 'await_human' && card.metadata?.rootConvergenceBreached,
   };
 }
@@ -108,7 +144,16 @@ function childStatus(service, { card, column }, ancestors) {
 function stageOf(report, column, child) {
   if (ORCHESTRATOR_WAITS.has(report.kind)) return `${columnTitle(column)}: waiting for the orchestrator`;
   if (report.state === 'waiting') return `Waiting: ${report.reason}`;
-  return child ? `${columnTitle(child.column)}: ${child.title}` : columnTitle(column);
+  return child ? `${columnTitle(child.column)}: ${child.title}${child.startWait}` : columnTitle(column);
+}
+
+// A card can outlive its board: it then counts as open, and the row still reports the others.
+function boardOf(service, card) {
+  try {
+    return service.ensureBoard(card.boardId);
+  } catch {
+    return null;
+  }
 }
 
 function descendantStatus(service, card, board) {
@@ -116,22 +161,36 @@ function descendantStatus(service, card, board) {
   let boards = new Map([[board.id, board]]);
   let open = [];
   let rejectedChild;
+  /** @type {Record<string, string>} */
+  let replies = {};
+  for (let child of [card, ...descendants]) {
+    let reply = child.metadata?.humanAnswer?.commentId;
+    if (reply) replies[child.id] = reply;
+  }
   for (let child of descendants) {
-    if (!boards.has(child.boardId)) boards.set(child.boardId, service.ensureBoard(child.boardId));
-    let lane = boards.get(child.boardId).columns.find(item => item.id === child.columnId);
+    if (!boards.has(child.boardId)) boards.set(child.boardId, boardOf(service, child));
+    let lane = boards.get(child.boardId)?.columns.find(item => item.id === child.columnId);
     if (lane?.automation?.action !== 'close') open.push({ card: child, column: lane });
     else if (lane.automation.closeKind === 'rejected') rejectedChild ??= child;
   }
   let ancestors = openAncestors(descendants, open);
   let children = open.map(item => childStatus(service, item, ancestors))
     .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
-  return { total: descendants.length, children, rejectedChild };
+  return { total: descendants.length, children, rejectedChild, replies };
 }
 
 function parentReport({ active, report }, children, closed) {
+  if (!active && report.kind === 'decision') return withChildQuestions(report, children);
+  // A card that waits for its stopped part cannot go on without the answer the part asks for.
+  let stopped = !active && report.kind === 'dependency' && !children.some(child => child.active || child.state === 'able')
+    && children.find(child => child.atLimit);
+  if (stopped) return stopped.guard;
+  if (!active && report.kind === 'cli_missing') return questionsWithNotice(report, children);
   if (active || (report.state === 'waiting' && report.kind !== 'guard')) return report;
   let rollup = waitingRollupReport(children);
   if (!rollup) {
+    let stopped = !children.some(child => child.active) && children.find(child => child.missingCli);
+    if (stopped) return questionsWithNotice(stopped.missingCli, children);
     if (report.kind === 'guard' && children.some(child => child.active)) return { state: 'running' };
     return report;
   }
@@ -147,15 +206,27 @@ function parentReport({ active, report }, children, closed) {
  * @returns {{report?: import('./tracker-reports.js').TrackerRunReport, rejectedChild?: object}}
  */
 export function boardProgress(service, card, board, column) {
-  let { total, children, rejectedChild } = descendantStatus(service, card, board);
+  let { total, children, rejectedChild, replies } = descendantStatus(service, card, board);
   let closed = column?.automation?.action === 'close';
   if (closed && !children.length) return { rejectedChild };
-  let report = parentReport(cardStatus(service, card, column), children, closed);
+  let own = cardStatus(service, card, column);
+  let report = parentReport(own, children, closed);
+  let askingChildren = children.filter(child => child.state === 'person').map(child => child.id).sort();
+  let asking = own.report.kind === 'decision' || askingChildren.length ? [card.id, ...askingChildren] : [];
+  // With several questions on the row, a new line that names no card goes to the card of the row.
+  let hint = report.kind === 'decision' && askingChildren.length + Number(own.report.kind === 'decision') > 1
+    ? { hint: answerHint(children.find(child => child.id === askingChildren[0]).title) } : {};
   let progress = total
     ? Math.min(99, Math.floor((total - children.length) * 100 / total))
     : singleCardProgress(board, column);
   let stage = oneLine(stageOf(report, column, children[0]));
-  return { report: { ...report, progress, stage } };
+  return { report: { ...report, ...hint, progress, stage, asking, replies } };
+}
+
+// The receipt for an input revision announces an answer; it is none itself, so a result does not repeat it.
+function resultAnswer(card) {
+  let answer = card.metadata?.ownerAnswer;
+  return answer && !answer.key.startsWith('receipt-') ? { answer: { key: answer.key, text: answer.text } } : {};
 }
 
 /**
@@ -186,6 +257,7 @@ export function cardReport(service, card) {
       state: 'done',
       revision: card.metadata?.tracker?.revision ?? null,
       output: `Board ${board.id}, card ${card.id} (${columnTitle(column)}), open until the owner accepts it\n\n${pending.summary}`,
+      ...resultAnswer(card),
     };
   }
   let { report, rejectedChild } = boardProgress(service, card, board, column);
@@ -210,5 +282,6 @@ export function cardReport(service, card) {
     output: excerpt ? `${header}\n\n${excerpt}` : header,
     ...(failureReason ? { reason: failureReason } : {}),
     ...finishNotification(card, failureNotice),
+    ...resultAnswer(card),
   };
 }

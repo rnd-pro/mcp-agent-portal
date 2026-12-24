@@ -35,6 +35,7 @@ import { withFileLock, writeJsonAtomic } from '../ops/file-lock.js';
  *   finished rows its owner moved to another tab
  * @property {(rowKey: string, patch: Record<string, import('./tracker-rows.js').TrackerCellValue>,
  *   guard?: Record<string, string>, identity?: import('./row-check.js').RowIdentity) => Promise<void>} updateRow
+ * @property {TrackerTaskSource['updateRow']} [updateHistoryRow] the same write on the history tab, for the artifacts column only
  * @property {(patch: Record<string, import('./tracker-rows.js').TrackerCellValue>, idField: string) =>
  *   Promise<{ rowKey: string, created: boolean }>} [appendRow] adds a row below the last one, unless a row already
  *   holds the patch's `idField` value; writes the patched fields only

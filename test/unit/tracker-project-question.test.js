@@ -1,0 +1,303 @@
+import { after, afterEach, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
+
+const CARD_ID = 'tracker-t-1';
+
+describe('project of a tracker row before MAIN starts', () => {
+  let configDir;
+  let previousConfigPath;
+  let harness;
+
+  before(() => {
+    configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-question-config-'));
+    previousConfigPath = process.env.PORTAL_CONFIG_PATH;
+    process.env.PORTAL_CONFIG_PATH = path.join(configDir, 'agent-portal.json');
+  });
+
+  after(() => {
+    if (previousConfigPath === undefined) delete process.env.PORTAL_CONFIG_PATH;
+    else process.env.PORTAL_CONFIG_PATH = previousConfigPath;
+    fs.rmSync(configDir, { recursive: true, force: true });
+  });
+
+  afterEach(async () => {
+    await harness.close();
+    harness.remove();
+  });
+
+  function start(project, options = {}) {
+    harness = createTrackerHarness({
+      ...options,
+      rows: [
+        {
+          id: 'T-1',
+          title: 'Fix the docs',
+          description: 'Typos.',
+          project,
+        },
+      ],
+    });
+    useMainCoordinator(harness, 'shop');
+  }
+
+  // One pass of the board loop, as the daemon runs it.
+  async function tick() {
+    let { service, board } = harness;
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
+    await service.reconcileWorkflowEscalations({ boardId: board.id });
+  }
+
+  function register(name, folder = name) {
+    harness.sg.addProject({
+      name,
+      path: path.join(harness.dir, folder),
+    });
+  }
+
+  function assertAsked(pattern) {
+    let row = harness.readRows()[0];
+    assert.equal(harness.pool.calls.length, 0, 'no run is spent on an unknown project');
+    assert.equal(harness.service.getRunsForCard(CARD_ID).length, 0);
+    assert.equal(row.status, 'Waiting for user');
+    assert.match(harness.service.getCard(CARD_ID).metadata.escalation.detail, pattern);
+  }
+
+  it('asks for the project the registry does not know, and starts the same card once it is registered', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    await tick();
+    await harness.poll();
+    assertAsked(/"docs" is not a registered/);
+    assert.equal(harness.service.getCard(CARD_ID).columnId, 'needs-decision');
+    assert.equal(harness.records('decision', CARD_ID).filter(record => record.kind === 'project_unresolved').length, 1);
+
+    register('docs');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    await tick();
+
+    assert.equal(harness.pool.calls.length, 1, 'MAIN starts once');
+    assert.equal(harness.runOf(CARD_ID).projectOrchestrator, 'main');
+    assert.equal(Object.keys(harness.sg.get('workflowCards')).filter(id => id.startsWith('tracker-')).length, 1);
+    assert.equal(Object.keys(harness.sg.get('projects')).length, 2, 'the board registers nothing itself');
+  });
+
+  it('names the candidates of an ambiguous project', async () => {
+    start('docs');
+    register('docs', 'docs-a');
+    register('Docs', 'docs-b');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    assertAsked(/matches several registered projects/);
+  });
+
+  it('starts MAIN once the owner corrects the project of the row', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    harness.editRow('T-1', { project: 'shop' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+    assert.match(harness.pool.calls[0].prompt, /Project named in the tracker: shop/);
+  });
+
+  it('keeps the question while the row changes and the project stays unknown', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    for (let patch of [{ title: 'Fix the guide' }, { priority: 'High' }, { status: 'Ready' }, { project: 'manual' }]) {
+      harness.editRow('T-1', patch);
+      await harness.settle();
+      await tick();
+      await harness.poll();
+      assertAsked(patch.project ? /"manual" is not a registered/ : /"docs" is not a registered/);
+    }
+    assert.equal(harness.service.getCard(CARD_ID).title, 'Fix the guide');
+    register('docs');
+    await harness.poll();
+    await tick();
+    assert.equal(harness.pool.calls.length, 0, 'the row no longer names this project');
+    register('manual');
+    await harness.poll();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+    assert.match(harness.pool.calls[0].prompt, /Project named in the tracker: manual/);
+  });
+
+  it('keeps the question when an edit arrives before the row shows it', async () => {
+    start('docs');
+    await harness.poll();
+    harness.editRow('T-1', { title: 'Fix the guide' });
+    await harness.settle();
+    await tick();
+    await harness.poll();
+    assertAsked(/"docs" is not a registered/);
+  });
+
+  it('starts MAIN when the owner writes new input for a project that stays unknown', async () => {
+    start('docs', { contextFields: ['input'] });
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    harness.editRow('T-1', { input: 'It belongs to shop.' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+    assert.match(harness.pool.calls[0].prompt, /It belongs to shop/);
+  });
+
+  it('takes a shortened input for new input', async () => {
+    start('docs', { contextFields: ['input'] });
+    harness.editRow('T-1', { input: 'shop\n\nor site?' });
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    assertAsked(/"docs" is not a registered/);
+    harness.editRow('T-1', { title: 'Fix the guide' });
+    await harness.settle();
+    await tick();
+    await harness.poll();
+    assertAsked(/"docs" is not a registered/);
+    harness.editRow('T-1', { input: 'shop' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+  });
+
+  for (let paused of [false, true]) {
+    it(`keeps the question when the owner sets New${paused ? ' after a pause' : ''}`, async () => {
+      start('docs');
+      await harness.poll();
+      await tick();
+      await harness.poll();
+      if (paused) {
+        harness.editRow('T-1', { status: 'Paused' });
+        await harness.poll();
+      }
+      harness.editRow('T-1', { status: 'New' });
+      await harness.settle();
+      await tick();
+      await harness.poll();
+      assertAsked(/"docs" is not a registered/);
+      assert.match(harness.readRows()[0].notification, /"docs" is not a registered/);
+    });
+  }
+
+  it('starts MAIN when the owner clears the project of the row', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    harness.editRow('T-1', { project: '' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+  });
+
+  for (let [name, before, edits] of [
+    ['written in the edit that pauses', '', [{ status: 'Paused', input: 'It is shop.' }]],
+    ['written after the pause', '', [{ status: 'Paused' }, { input: 'It is shop.' }]],
+    ['shortened after the pause', 'It is shop.\n\nOr site?', [{ status: 'Paused' }, { input: 'It is shop.' }]],
+  ]) {
+    it(`starts MAIN once after New with an input ${name}`, async () => {
+      start('docs', { contextFields: ['input'] });
+      harness.editRow('T-1', { input: before });
+      await harness.poll();
+      await tick();
+      await harness.poll();
+      assertAsked(/"docs" is not a registered/);
+      for (let edit of edits) {
+        harness.editRow('T-1', edit);
+        await harness.settle();
+        await tick();
+        await harness.poll();
+      }
+      assert.equal(harness.pool.calls.length, 0, 'nothing runs during the pause');
+      harness.editRow('T-1', { status: 'New' });
+      await harness.settle();
+      await tick();
+      await harness.poll();
+      await tick();
+      assert.equal(harness.pool.calls.length, 1);
+      assert.match(harness.pool.calls[0].prompt, /It is shop\./);
+      assert.doesNotMatch(harness.pool.calls[0].prompt, /Or site/);
+    });
+  }
+
+  it('keeps the question when the row is assigned back and claimed again with New', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    harness.editRow('T-1', { assignee: 'w2' });
+    await harness.poll();
+    harness.editRow('T-1', { assignee: 'w1', status: 'New' });
+    assert.deepEqual((await harness.poll()).claimed.map(item => item.taskId), ['T-1']);
+    await tick();
+    await harness.poll();
+    assertAsked(/"docs" is not a registered/);
+  });
+
+  it('starts MAIN when the owner clears the project before the row shows the question', async () => {
+    start('docs');
+    await harness.poll();
+    harness.editRow('T-1', { project: '' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+  });
+
+  it('starts MAIN when the owner clears the project during a pause and resumes', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    harness.editRow('T-1', { status: 'Paused' });
+    await harness.poll();
+    harness.editRow('T-1', { project: '' });
+    await harness.settle();
+    harness.editRow('T-1', { status: 'In progress' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+  });
+
+  it('starts MAIN on the owner answer', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    harness.service.replyToCard({
+      cardId: CARD_ID,
+      body: 'It belongs to shop.',
+    }, {});
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+    assert.match(harness.pool.calls[0].prompt, /It belongs to shop/);
+  });
+
+  for (let [title, project] of [
+    ['a registered name', 'Shop'],
+    ['several registered projects', 'shop, Site'],
+    ['the folder of a registered project', 'site-folder'],
+    ['no project', ''],
+  ]) {
+    it(`starts MAIN at once for a row that names ${title}`, async () => {
+      start(project);
+      register('Site', 'site-folder');
+      await harness.poll();
+      assert.equal(harness.pool.calls.length, 1);
+      assert.equal(harness.service.getCard(CARD_ID).metadata.escalation, undefined);
+    });
+  }
+});

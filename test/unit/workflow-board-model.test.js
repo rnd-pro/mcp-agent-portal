@@ -485,6 +485,7 @@ describe('workflow board model and service', () => {
       perGroupDepth: {},
       waiting: {},
       waitingCount: 0,
+      missingClis: [],
       blockedOnDependencyCount: 1,
     });
     assert.deepEqual(projection.telemetry, {
@@ -1406,6 +1407,29 @@ priority: high
     assert.equal(explicitImport.skipped.length, 1);
     assert.equal(explicitImport.skipped[0].reason, 'already_imported');
     assert.equal(service.getCard(seeded.id).columnId, 'backlog');
+  });
+
+  it('skips a markdown card file with an invalid id and imports the files after it', async () => {
+    let invalid = ['other-card/modelAuthorization', '__proto__'];
+    invalid.forEach((id, index) => writeWorkItemSeed(tmpDir, 'agent-portal', `a-bad-${index}.md`, `
+schema: workflow-markdown/v1
+id: ${id}
+title: Bad ${index}
+`, 'Bad.'));
+    writeWorkItemSeed(tmpDir, 'agent-portal', 'b-good.md', `
+schema: workflow-markdown/v1
+id: good-card
+title: Good
+`, 'Good.');
+
+    let view = await service.getBoardProjectionWithRuntime({ projectId: 'agent-portal', importMarkdown: true });
+    assert.ok(view.cards.some(card => card.id === 'good-card'));
+
+    let { skipped } = await service.importWorkflowWorkItems({ projectId: 'agent-portal' });
+    let refused = skipped.filter(item => item.reason === 'invalid_card_id');
+    assert.deepEqual(refused.map(item => item.cardId).toSorted(), invalid.toSorted());
+    assert.ok(refused.every(item => /a-bad-\d\.md$/.test(item.markdownPath)));
+    assert.deepEqual(Object.keys(sg.get('workflowCards')), ['good-card']);
   });
 
   it('keeps runtime tasks off the board: no cards for unlinked workflow tasks or chat runs', () => {
@@ -3104,7 +3128,7 @@ priority: high
     }
   });
 
-  it('tells a parent about a failed child, not about one that waits for a provider limit', () => {
+  it('tells a parent about a failed run of a child only when nothing restarts the child', () => {
     let returnsAfter = (id, providerLimit, automation = {}, column = {}) => {
       service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', pickup: 'auto', ...automation } }, actor: 'test', reason: 'test' });
       service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: column }, actor: 'test', reason: 'test' });
@@ -3127,13 +3151,16 @@ priority: high
     };
     let limit = { until: now + 3_600_000 };
     assert.deepEqual(returnsAfter('limited', limit), []);
-    assert.deepEqual(returnsAfter('failed', null), ['failed']);
+    assert.deepEqual(returnsAfter('failed', null), [], 'its own orchestrator takes the failure');
     for (let [id, ...rules] of [
       ['recovery', { recovery: 'manual' }],
       ['pickup', { pickup: 'manual' }],
       ['advance', {}, { autoAdvance: false }],
       ['disabled', {}, { autoAdvance: true, enabled: false }],
-    ]) assert.deepEqual(returnsAfter(id, limit, ...rules), ['failed'], `nothing restarts the child: ${id}`);
+    ]) {
+      assert.deepEqual(returnsAfter(id, limit, ...rules), ['failed'], `nothing restarts the child: ${id}`);
+      assert.deepEqual(returnsAfter(`${id}-error`, null, ...rules), ['failed'], `nothing restarts the child: ${id}`);
+    }
   });
 
   it('stores a typed escalation from a terminal blocked run and emits an escalation event', () => {

@@ -1,4 +1,4 @@
-import { decidingTurn } from './run-answer-turns.js';
+import { CONTINUE_RUNS_PATTERN, decidingTurn } from './run-answer-turns.js';
 
 const RESULT_LINE_PATTERN = /^[ \t]*WORKFLOW_RESULT:[ \t]*([a-z_]+)/gim;
 const PROOF_LINE_PATTERN = /^[ \t]*(?:COMPLETION_PROOF|RELEASE_AUTH_PACKET)[ \t]*:[ \t]*(PASS|FAIL)\b/gim;
@@ -40,6 +40,18 @@ export function proofLineVerdicts(text) {
 }
 
 /**
+ * Why the orchestrator goes on past the run limit: the text of its CONTINUE_RUNS line, without the Markdown around it.
+ * @param {string|null|undefined} text
+ * @returns {string|null}
+ */
+export function continueRunsReason(text) {
+  let [, marks, line] = decidingTurn(text).match(CONTINUE_RUNS_PATTERN) ?? [];
+  let reason = line?.trim();
+  if (marks && reason?.endsWith(marks)) reason = reason.slice(0, -marks.length).trim();
+  return reason || null;
+}
+
+/**
  * Only an explicit final directive authorizes the stage. Examples in a plan or a fenced block do not.
  * @param {string|null|undefined} text
  * @returns {string|null}
@@ -48,12 +60,26 @@ export function nextStageRequest(text) {
   let lines = decidingTurn(text).trimEnd().split(/\r?\n/);
   let match = NEXT_STAGE_LINE_PATTERN.exec(lines.pop().trimStart());
   if (!match) return null;
+  return outsideFences(lines).open ? null : match[1].toLowerCase();
+}
+
+/**
+ * The lines of a text that are in no fenced block. A block that is never closed holds the rest of the text.
+ * @param {string[]} lines
+ * @returns {{lines: string[], open: boolean}} `open`: the text ends inside a block
+ */
+export function outsideFences(lines) {
   let fence = null;
+  let outside = [];
   for (let line of lines) {
     let marker = line.trimStart().match(/^(`{3,}|~{3,})/)?.[1];
-    if (!marker) continue;
-    if (!fence) fence = marker;
+    if (!marker) {
+      if (!fence) outside.push(line);
+    } else if (!fence) fence = marker;
     else if (line.trim() === marker && marker.startsWith(fence)) fence = null;
   }
-  return fence ? null : match[1].toLowerCase();
+  return {
+    lines: outside,
+    open: Boolean(fence),
+  };
 }

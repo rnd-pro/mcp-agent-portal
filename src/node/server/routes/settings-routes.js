@@ -14,6 +14,7 @@ import {
 } from '../../config-store.js';
 import { copyGroup, BUILTIN_GROUP_IDS } from '../../../../packages/agent-pool-mcp/src/tools/groups.js';
 import { hostGroups, trackerGroup } from '../../resource-policy/execution-groups.js';
+import { lowDiskSettingError } from '../../low-disk.js';
 import { getStateGraph } from '../../state-graph.js';
 import {
   discoverAntigravityModels,
@@ -330,6 +331,8 @@ export function createSettingsRoutes(ctx = {}) {
         if (Object.prototype.hasOwnProperty.call(settings, 'projectsRoot')) {
           settings.projectsRoot = validateProjectsRoot(settings.projectsRoot);
         }
+        let diskError = lowDiskSettingError(settings.agentPortal?.hostResources);
+        if (diskError) throw new Error(diskError);
         let sg = getStateGraph();
         sg.setSettings(settings, 'http');
         if (Object.prototype.hasOwnProperty.call(settings, 'anthropicGateway')) {

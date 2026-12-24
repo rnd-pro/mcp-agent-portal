@@ -54,7 +54,7 @@ function makeWorktreeStub(overrides = {}) {
       calls.push({ op: 'remove', ...args });
       return { ok: true };
     },
-    reapOrphanWorktrees: async ({ liveCardIds }) => { calls.push({ op: 'reap', liveCardIds: [...liveCardIds] }); return []; },
+    reapOrphanWorktrees: async () => { calls.push({ op: 'reap' }); return []; },
   };
   return { stub: { ...base, ...overrides }, calls };
 }
@@ -198,6 +198,19 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.deepEqual(delegateArgs.files, ['/wt/exec-1/src/x.js'], 'file hints point at the worktree copy');
     assert.equal(delegateArgs.prompt.includes(`- /wt/exec-1/src/x.js`), true, 'prompt ownership scope points at the worktree copy');
     assert.equal(delegateArgs.prompt.includes(baseFile), false, 'prompt does not hand the worker a base-tree edit target');
+  });
+
+  it('records submodule work that provisioning set aside on the card', async () => {
+    autonomous();
+    let provisionWorktree = stub.provisionWorktree;
+    stub.provisionWorktree = async input => ({
+      ...await provisionWorktree(input),
+      submoduleNotices: ['submodule vendor/lib: earlier work is on branch kept'],
+    });
+    createCard('exec-kept', 'in-progress', { files: ['src/x.js'] });
+    await service.orchestrateWorkItem({ cardId: 'exec-kept', force: true });
+    let returns = service.getCard('exec-kept').metadata.returns;
+    assert.equal(returns.filter(event => event.detail.includes('vendor/lib: earlier work is on branch kept')).length, 1);
   });
 
   it('uses stable neutral branches for provider-bearing tracker IDs and preserves neutral names', () => {
@@ -576,7 +589,7 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(projectRepoReap.reapUnmarked, false, 'outside the project root only marked worktrees are reaped');
     assert.equal(projectRepoReap.owner, projectRootReap.owner);
     assert.ok(projectRootReap.owner, 'the reaper knows this installation');
-    assert.ok(projectRootReap.liveCardIds.has('other-board-card'), 'a live card of another board keeps its worktree');
+    assert.ok(projectRootReap.isLive('other-board-card'), 'a live card of another board keeps its worktree');
   });
 
   it('lets two same-file cards run in parallel under isolation (no file-scope block)', async () => {
