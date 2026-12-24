@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { openSync, unlinkSync } from 'node:fs';
+import { mkdirSync, openSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,23 +50,25 @@ export function scheduleBackendRestart({
 }
 
 function restart({ removePortFile, proxyManager, projectRoot, port, system }) {
+  let gwDir = process.env.PORTAL_LOCAL_GATEWAY_DIR || path.join(homedir(), '.local-gateway');
+  mkdirSync(gwDir, { recursive: true });
+  let logFd = openSync(path.join(gwDir, 'restart.log'), 'a');
   proxyManager.stopAll();
   removePortFile(projectRoot);
-  let gwDir = process.env.PORTAL_LOCAL_GATEWAY_DIR || path.join(homedir(), '.local-gateway');
   try { unlinkSync(path.join(gwDir, 'gateway.pid')); } catch {}
-  let logFile = path.join(gwDir, 'restart.log');
-  let logFd = openSync(logFile, 'a');
   let restartCommand = [
     'sleep 2 && exec',
     JSON.stringify(process.execPath),
     JSON.stringify(BACKEND_SCRIPT),
     JSON.stringify(path.resolve(projectRoot)),
   ].join(' ');
+  // An activator started this process as one certain generation. The successor claims the next one.
+  let { PORTAL_RUNTIME_GENERATION: _generation, PORTAL_RUNTIME_ACTIVATION: _activation, ...env } = process.env;
   system.spawn('/bin/sh', ['-c', restartCommand], {
     detached: true,
     stdio: ['ignore', logFd, logFd],
     env: {
-      ...process.env,
+      ...env,
       PORTAL_BACKEND: '1',
       ...(port ? { AGENT_PORTAL_PORT: String(port) } : {}),
     },

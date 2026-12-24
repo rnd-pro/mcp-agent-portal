@@ -115,7 +115,9 @@ describe('the restart of the owner route', () => {
   it('starts the backend script on the same port and then exits', async () => {
     let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'restart-backend-'));
     let previous = process.env.PORTAL_LOCAL_GATEWAY_DIR;
-    process.env.PORTAL_LOCAL_GATEWAY_DIR = dir;
+    process.env.PORTAL_LOCAL_GATEWAY_DIR = path.join(dir, 'gateway');
+    process.env.PORTAL_RUNTIME_GENERATION = '7';
+    process.env.PORTAL_RUNTIME_ACTIVATION = 'activation-7';
     try {
       let calls = [];
       let code = await new Promise((resolve, reject) => scheduleBackendRestart({
@@ -125,7 +127,7 @@ describe('the restart of the owner route', () => {
         onError: reject,
         system: {
           spawn: (_command, args, options) => {
-            calls.push({ script: args[1], port: options.env.AGENT_PORTAL_PORT, backend: options.env.PORTAL_BACKEND });
+            calls.push({ script: args[1], port: options.env.AGENT_PORTAL_PORT, backend: options.env.PORTAL_BACKEND, env: options.env });
             return { unref() {} };
           },
           exit: resolve,
@@ -134,10 +136,14 @@ describe('the restart of the owner route', () => {
       assert.equal(code, 0);
       assert.equal(calls[0], 'stopAll');
       assert.deepEqual([calls[1].port, calls[1].backend], ['4321', '1']);
+      assert.equal(calls[1].env.PORTAL_RUNTIME_GENERATION, undefined, 'the successor claims the next generation');
+      assert.equal(calls[1].env.PORTAL_RUNTIME_ACTIVATION, undefined);
       let backend = JSON.parse(calls[1].script.split(' ').find(part => part.includes('backend.js')));
       assert.equal(backend, path.resolve('src/node/server/backend.js'));
       assert.ok(fs.existsSync(backend));
     } finally {
+      delete process.env.PORTAL_RUNTIME_GENERATION;
+      delete process.env.PORTAL_RUNTIME_ACTIVATION;
       if (previous === undefined) delete process.env.PORTAL_LOCAL_GATEWAY_DIR;
       else process.env.PORTAL_LOCAL_GATEWAY_DIR = previous;
       fs.rmSync(dir, { recursive: true, force: true });
