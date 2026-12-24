@@ -162,7 +162,7 @@ import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution
 import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
 import { readDirRefusal } from '../../packages/agent-pool-mcp/src/runner/read-dirs.js';
 import {
-  currentHandedFolders, folderCheckText, handedFolderRecord, mayHandOver, pinHandedFolders, projectArtifactsFolder, settleHandedFolders,
+  checkedFolders, currentHandedFolders, folderCheckText, mayHandOver, pinHandedFolders, projectArtifactsFolder, settleHandedFolders,
 } from './workflow-read-folders.js';
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { stageProtocolForRoutes } from './resource-policy/executor-capabilities.js';
@@ -2023,7 +2023,7 @@ export function createWorkflowBoardService(opts = {}) {
       delete scrubbedInput.modelAuthorization;
     }
     let handsFolders = input.readFolders !== undefined;
-    if (handsFolders && !mayHandOver(write.caller)) {
+    if (handsFolders && !write.handedFolders) {
       deniedRights = [...deniedRights, 'readFolders'];
       handsFolders = false;
     }
@@ -2062,10 +2062,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
     }
     if (handsFolders) {
-      merged.metadata.readFolders = handedFolderRecord(input.readFolders, cardArtifactsFolder(merged), {
-        by: write.caller.name ?? null,
-        at: ts,
-      });
+      merged.metadata.readFolders = write.handedFolders.map(folder => ({ path: folder, by: write.caller.name ?? null, at: ts }));
     }
     if (write.stamp) {
       let approvalDenied = deniedRights.includes('modelAuthorization');
@@ -10817,10 +10814,13 @@ export function createWorkflowBoardService(opts = {}) {
     // A new work item without a project (a tracker task, an intake without one) belongs to the
     // registered project of the repository it runs in, the board's project root when it names none.
     let cardId = textOrNull(args.id ?? args.cardId ?? args.card_id);
-    if (!(cardId && stateGraph.get(`workflowCards/${cardId}`))) args = withRegistryProject(args, projectRoot);
+    let stored = cardId ? stateGraph.get(`workflowCards/${cardId}`) : null;
+    if (!stored) args = withRegistryProject(args, projectRoot);
+    let caller = stampCaller(principal, context);
     let result = createOrUpdateCard(args, principal, {
       stamp: true,
-      caller: stampCaller(principal, context),
+      caller,
+      handedFolders: handsFolders(args, caller) ? await checkedFolders(args.readFolders, cardArtifactsFolder({ ...stored, ...args })) : null,
       textSource: context.textSource,
       input: args,
       rolePatch: args.metadata?.roleChoice,
@@ -10910,7 +10910,17 @@ export function createWorkflowBoardService(opts = {}) {
     }
   }
 
-  function updateWorkItem(args = {}, context = {}) {
+  function handsFolders(input, caller) {
+    return input.readFolders !== undefined && mayHandOver(caller);
+  }
+
+  /**
+   * @param {object} args
+   * @param {object} context
+   * @param {string[]|null} [handedFolders] the checked `readFolders` of the patch
+   * @returns {any} the result, or a promise of it when the patch hands folders over: their check waits for the file system
+   */
+  function updateWorkItem(args = {}, context = {}, handedFolders = null) {
     let principal = resolvePrincipal(context);
     args = withoutPrototypeKeys(args);
     let cardId = normalizeCardId(args);
@@ -10936,6 +10946,11 @@ export function createWorkflowBoardService(opts = {}) {
     let { skillSelections: skillPatch, skill_selections: skillPatchSnake, ...fieldPatch } = withCanonicalRights(patch);
     delete fieldPatch.columnId;
     delete fieldPatch.column_id;
+    let caller = stampCaller(principal, context);
+    if (!handedFolders && handsFolders(patch, caller)) {
+      return checkedFolders(patch.readFolders, cardArtifactsFolder({ ...current, ...fieldPatch }))
+        .then(folders => updateWorkItem(args, context, folders));
+    }
     let patchesExecuteRole = Boolean(fieldPatch.metadata?.roleChoice?.execute);
     if (fieldPatch.metadata?.roleChoice !== undefined) {
       fieldPatch.metadata = {
@@ -10985,7 +11000,8 @@ export function createWorkflowBoardService(opts = {}) {
       checks: args.checks,
     }, principal, {
       stamp: true,
-      caller: stampCaller(principal, context),
+      caller,
+      handedFolders,
       textSource: context.textSource,
       input: patch,
       rolePatch: patch.metadata?.roleChoice,

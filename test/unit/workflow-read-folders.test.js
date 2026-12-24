@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { agentPrincipal, CALLER_TYPE } from '../../src/node/server/principal.js';
 import {
-  currentHandedFolders, folderCheckText, pinHandedFolders, settleHandedFolders,
+  checkedFolders, currentHandedFolders, folderCheckText, pinHandedFolders, settleHandedFolders,
 } from '../../src/node/workflow-read-folders.js';
 import { cardOutputsFolder } from '../../src/node/workflow-worktree.js';
 import { closeBoards, HUMAN, openBoard } from './fixtures/card-ordering-board.js';
@@ -69,7 +69,7 @@ describe('folders handed over to a card', () => {
 
   it('are recorded with who gave them, passed for reading and marked in the scope of the run', async () => {
     let real = fs.realpathSync.native(folder);
-    assert.equal(handOver([folder]).ok, true);
+    assert.equal((await handOver([folder])).ok, true);
     assert.deepEqual(paths(harness.card('a')), [real]);
     assert.equal(harness.card('a').metadata.readFolders[0].by, 'owner');
     let call = await start();
@@ -80,17 +80,20 @@ describe('folders handed over to a card', () => {
     }]);
   });
 
-  it('are refused outside the managed artifacts of the card\'s own project', () => {
+  it('are refused outside the managed artifacts of the card\'s own project, without opening a path that is not in them', async (t) => {
     let other = path.join(projectArtifacts('docs'), 'research');
     fs.mkdirSync(other, {
       recursive: true,
     });
     fs.symlinkSync(other, path.join(artifacts, 'link'));
     for (let dir of [other, path.join(artifacts, 'link'), artifacts, path.join(harness.dir, 'shop'), path.join(folder, '..', '..', 'docs', 'research')]) {
-      assert.throws(() => handOver([dir]), /not inside the managed artifacts/, dir);
+      await assert.rejects(handOver([dir]), /not inside the managed artifacts/, dir);
     }
-    for (let dir of [path.join(artifacts, 'missing'), 'research', `${artifacts}/*`]) assert.throws(() => handOver([dir]), /readFolders refuses/, dir);
-    assert.throws(() => handOver(folder), /must be a list/);
+    for (let dir of [path.join(artifacts, 'missing'), 'research', `${artifacts}/*`]) await assert.rejects(handOver([dir]), /readFolders refuses/, dir);
+    await assert.rejects(handOver(folder), /must be a list/);
+    let opened = t.mock.method(fs.promises, 'realpath');
+    await assert.rejects(handOver([other]), /not inside the managed artifacts/);
+    assert.deepEqual(opened.mock.calls.map(call => call.arguments[0]), [artifacts]);
     assert.equal(harness.card('a').metadata.readFolders, undefined);
   });
 
@@ -126,7 +129,7 @@ describe('folders handed over to a card', () => {
   });
 
   it('are checked again at the start: a folder replaced by a link is dropped and reported', async () => {
-    handOver([folder]);
+    await handOver([folder]);
     fs.rmdirSync(folder);
     fs.symlinkSync(path.join(harness.dir, 'docs'), folder);
     let call = await start();
@@ -139,7 +142,7 @@ describe('folders handed over to a card', () => {
       projectId: 'shop',
       columnId: 'backlog',
     });
-    harness.service.updateWorkItem({
+    await harness.service.updateWorkItem({
       cardId: 'top',
       patch: {
         readFolders: [folder],
@@ -161,7 +164,7 @@ describe('folders handed over to a card', () => {
   });
 
   it('written under an older version without a record of who handed them over are not passed, and reported', async () => {
-    handOver([folder]);
+    await handOver([folder]);
     let { callerStamps, ...metadata } = harness.card('a').metadata;
     assert.equal(callerStamps.readFolders.type, CALLER_TYPE.OWNER_PAGE);
     for (let readFolders of [undefined, { type: CALLER_TYPE.AGENT_RUN }]) {
@@ -189,7 +192,7 @@ describe('folders handed over to a card', () => {
     fs.mkdirSync(path.join(folder, 'notes'));
     let file = path.join(folder, 'notes', 'plan.txt');
     fs.writeFileSync(file, 'one');
-    handOver([folder]);
+    await handOver([folder]);
     let reasons = () => Object.values(harness.sg.get('workflowTransitions')).filter(event => event.cardId === 'a').map(event => event.reason).join('\n');
     await start();
     assert.equal(harness.runOf('a').folderCheck.changed, null);
@@ -263,29 +266,84 @@ describe('folders handed over to a card', () => {
       assert.deepEqual((await settle(check)).changed, [folder]);
     });
 
-    it('hold neither a start nor the end of a run when the file system does not answer', async (t) => {
-      let check = await pinHandedFolders([folder]);
-      let answer;
-      let silence = new Promise((resolve) => {
-        answer = resolve;
-      });
-      t.mock.method(fs.promises, 'lstat', () => silence);
-      t.mock.method(fs.promises, 'stat', () => silence);
-      try {
-        assert.deepEqual(await settle(check, 20), {
-          changed: [],
-          unchecked: [folder],
-        });
-        handOver([folder]);
-        let { paths: usable, refused } = await currentHandedFolders(harness.card('a').metadata, artifacts, 20);
-        assert.deepEqual([usable, refused], [[], [fs.realpathSync.native(folder)]]);
-        fs.promises.lstat.mock.resetCalls();
-        assert.equal((await pinHandedFolders([folder], 20)).folders[0].before, null);
-        assert.equal(fs.promises.lstat.mock.callCount(), 0, 'no third call beside two that hang');
-      } finally {
-        answer(fs.statSync(folder));
-        t.mock.restoreAll();
+    describe('because the file system does not answer', () => {
+      let answers;
+      let calls;
+
+      // Every call on one of the folders waits until the test ends.
+      function silence(t, dirs) {
+        answers = [];
+        calls = [];
+        for (let method of ['realpath', 'stat', 'lstat']) {
+          let original = fs.promises[method];
+          t.mock.method(fs.promises, method, (target, ...rest) => {
+            if (!dirs.includes(target)) return original.call(fs.promises, target, ...rest);
+            calls.push(target);
+            return new Promise((resolve, reject) => {
+              answers.push(() => reject(new Error('late')));
+            });
+          });
+        }
       }
+
+      async function answer(t) {
+        t.mock.restoreAll();
+        for (let end of answers) end();
+        await new Promise(resolve => setImmediate(resolve));
+      }
+
+      it('hold neither a start, the end of a run nor a hand-over', async (t) => {
+        let real = fs.realpathSync.native(folder);
+        await handOver([folder]);
+        let check = await pinHandedFolders([real]);
+        silence(t, [real]);
+        try {
+          assert.deepEqual(await settle(check, 20), {
+            changed: [],
+            unchecked: [real],
+          });
+          let { paths: usable, refused } = await currentHandedFolders(harness.card('a').metadata, artifacts, 20);
+          assert.deepEqual([usable, refused], [[], [real]]);
+          assert.equal((await pinHandedFolders([real], 20)).folders[0].before, null);
+          assert.equal(calls.length, 1, 'one call for all of them while it hangs');
+          await assert.rejects(checkedFolders([real], artifacts, 20), /does not answer/);
+        } finally {
+          await answer(t);
+        }
+        assert.ok((await pinHandedFolders([real])).folders[0].before, 'the place is free again');
+      });
+
+      it('keep only two calls open when many runs start at once, and leave the other folders of a card usable', async (t) => {
+        let dirs = ['one', 'two', 'three', 'four', 'five'].map(name => path.join(fs.realpathSync.native(artifacts), name));
+        for (let dir of dirs) fs.mkdirSync(dir);
+        let [silent, ...healthy] = dirs;
+        silence(t, [silent]);
+        try {
+          let { folders } = await pinHandedFolders(dirs, 300);
+          assert.deepEqual(folders.filter(item => !item.before).map(item => item.path), [silent]);
+          await handOver(healthy);
+          let started = Date.now();
+          await pinHandedFolders([silent], 2000);
+          assert.ok(Date.now() - started < 500, 'a folder known to be silent holds nobody up again');
+        } finally {
+          await answer(t);
+        }
+        silence(t, [silent]);
+        try {
+          let [, , other] = await Promise.all([[silent], [silent], [healthy[0]]].map(item => pinHandedFolders(item, 300)));
+          assert.ok(other.folders[0].before);
+          assert.equal(calls.length, 1, 'two starts on one silent folder open one call');
+        } finally {
+          await answer(t);
+        }
+        silence(t, dirs);
+        try {
+          await Promise.all(dirs.map(dir => pinHandedFolders([dir], 20)));
+          assert.equal(calls.length, 2);
+        } finally {
+          await answer(t);
+        }
+      });
     });
 
     it('are named in the history of the card', () => {

@@ -24,12 +24,17 @@ const HAND_OVER_CALLERS = ['owner_page', 'daemon'];
 const FINGERPRINT_ENTRIES = 5000;
 // One start or one reconcile pass waits this long for all its folders together.
 const CHECK_TIMEOUT_MS = 5000;
-// A file system call that never returns keeps a thread of this process, so no new one starts beside this many.
-const MAX_HANGING = 2;
+// A file system call that never returns keeps a thread of this process, so only this many folders are read at a time.
+const MAX_READS = 2;
 const GONE = ['ENOENT', 'ENOTDIR', 'EACCES'];
 const LATE = 'ETIMEDOUT';
 
-let hanging = 0;
+/** @type {Set<string>} folders that are read now */
+let reading = new Set();
+/** @type {Set<string>} folders of `reading` that did not answer in time */
+let silent = new Set();
+/** @type {Set<() => void>} */
+let waiting = new Set();
 
 /**
  * @param {{type?: string}|null|undefined} caller
@@ -49,88 +54,121 @@ export function projectArtifactsFolder(stateGraph, repoRoot) {
   return projectsRoot ? path.dirname(cardOutputsFolder(repoRoot, 'card', projectsRoot).dir) : null;
 }
 
-function realDirectory(dir) {
+/**
+ * The real path of a folder, or null.
+ * @param {string} dir
+ * @param {AbortSignal} signal
+ * @returns {Promise<string|null>}
+ */
+async function realDirectory(dir, signal) {
   try {
-    let real = fs.realpathSync.native(dir);
-    return fs.statSync(real).isDirectory() ? real : null;
+    let real = await fs.promises.realpath(dir);
+    signal.throwIfAborted();
+    return (await fs.promises.stat(real)).isDirectory() ? real : null;
   } catch {
     return null;
   }
 }
 
 /**
- * @param {unknown} dir
- * @param {string|null} artifacts the managed artifacts folder of the card's project
- * @returns {{path: string}|{refusal: string}} the real path of the folder, or why it is refused
- */
-export function handedFolder(dir, artifacts) {
-  let refusal = readDirRefusal(dir);
-  if (refusal) return { refusal };
-  let folder = path.resolve(String(dir));
-  let root = artifacts && realDirectory(artifacts);
-  if (!root) return { refusal: 'the project has no managed artifacts folder' };
-  let real = realDirectory(folder);
-  if (!real) return { refusal: 'it is not an existing folder' };
-  let inside = [artifacts, root].some(base => folder !== base && isInside(base, folder));
-  if (!inside || real === root || !isInside(root, real)) {
-    return { refusal: 'it is not inside the managed artifacts of the card\'s project' };
-  }
-  return readDirRefusal(real) ? { refusal: readDirRefusal(real) } : { path: real };
-}
-
-/**
- * The record of a hand-over. One refused folder refuses the whole call.
- * @param {unknown} dirs
- * @param {string|null} artifacts
- * @param {{by: string|null, at: number}} stamp
- * @returns {HandedFolder[]}
- */
-export function handedFolderRecord(dirs, artifacts, stamp) {
-  if (!Array.isArray(dirs)) throw new Error('readFolders must be a list of absolute folder paths.');
-  let folders = dirs.map((dir) => {
-    let checked = handedFolder(dir, artifacts);
-    if ('refusal' in checked) throw new Error(`readFolders refuses "${dir}": ${checked.refusal}. Nothing was saved.`);
-    return checked.path;
-  });
-  return [...new Set(folders)].map(folder => ({
-    path: folder,
-    ...stamp,
-  }));
-}
-
-/**
- * File system work that is given up at a deadline.
+ * Work on one folder that is given up at a deadline. It counts from its start, and a folder that does not answer holds one
+ * place whatever number of runs asks for it.
  * @template T
+ * @param {string} dir
  * @param {(signal: AbortSignal) => Promise<T>} work
  * @param {number} deadline
  * @returns {Promise<{value: T}|{code: string}>}
  */
-async function withinTime(work, deadline) {
-  let left = deadline - Date.now();
-  if (hanging >= MAX_HANGING || left <= 0) return { code: LATE };
+async function withinTime(dir, work, deadline) {
+  if (silent.has(dir)) return { code: LATE };
   let abort = new AbortController();
+  let { signal } = abort;
+  let started = false;
+  async function run() {
+    while (reading.size >= MAX_READS || reading.has(dir)) {
+      await new Promise((resolve) => {
+        waiting.add(resolve);
+        signal.addEventListener('abort', () => {
+          waiting.delete(resolve);
+          resolve();
+        }, {
+          once: true,
+        });
+      });
+      signal.throwIfAborted();
+    }
+    started = true;
+    reading.add(dir);
+    try {
+      return await work(signal);
+    } finally {
+      reading.delete(dir);
+      silent.delete(dir);
+      let next = [...waiting];
+      waiting.clear();
+      for (let wake of next) wake();
+    }
+  }
   let timer;
-  let result = work(abort.signal).then(value => ({ value }), error => ({ code: error.code ?? 'EIO' }));
   let late = new Promise((resolve) => {
     timer = setTimeout(() => {
-      hanging += 1;
-      result.then(() => {
-        hanging -= 1;
-      });
+      if (started) silent.add(dir);
       abort.abort();
       resolve({ code: LATE });
-    }, left);
+    }, Math.max(0, deadline - Date.now()));
   });
   try {
-    return await Promise.race([result, late]);
+    return await Promise.race([run().then(value => ({ value }), error => ({ code: error.code ?? 'EIO' })), late]);
   } finally {
     clearTimeout(timer);
   }
 }
 
 /**
- * The handed-over folders of a card that still pass the check, and those that no longer do. A folder that does not answer
- * in time is refused before the blocking check of its path.
+ * @param {unknown} dir
+ * @param {string|null} artifacts the managed artifacts folder of the card's project
+ * @param {number} deadline
+ * @returns {Promise<{path: string}|{refusal: string}>} the real path of the folder, or why it is refused
+ */
+async function handedFolder(dir, artifacts, deadline) {
+  let refusal = readDirRefusal(dir);
+  if (refusal) return { refusal };
+  if (!artifacts) return { refusal: 'the project has no managed artifacts folder' };
+  let folder = path.resolve(String(dir));
+  let outside = { refusal: 'it is not inside the managed artifacts of the card\'s project' };
+  let checked = await withinTime(folder, async (signal) => {
+    let root = await realDirectory(artifacts, signal);
+    if (!root) return { refusal: 'the project has no managed artifacts folder' };
+    // The path is judged by its text first: nothing outside the artifacts is opened.
+    if (![artifacts, root].some(base => folder !== base && isInside(base, folder))) return outside;
+    let real = await realDirectory(folder, signal);
+    if (!real) return { refusal: 'it is not an existing folder' };
+    if (real === root || !isInside(root, real)) return outside;
+    return readDirRefusal(real) ? { refusal: readDirRefusal(real) } : { path: real };
+  }, deadline);
+  return 'value' in checked ? checked.value : { refusal: 'its file system does not answer' };
+}
+
+/**
+ * The real paths of folders to hand over. One refused folder refuses the whole call.
+ * @param {unknown} dirs
+ * @param {string|null} artifacts
+ * @param {number} [timeoutMs]
+ * @returns {Promise<string[]>}
+ */
+export async function checkedFolders(dirs, artifacts, timeoutMs = CHECK_TIMEOUT_MS) {
+  if (!Array.isArray(dirs)) throw new Error('readFolders must be a list of absolute folder paths.');
+  let deadline = Date.now() + timeoutMs;
+  let folders = await Promise.all(dirs.map(async (dir) => {
+    let checked = await handedFolder(dir, artifacts, deadline);
+    if ('refusal' in checked) throw new Error(`readFolders refuses "${dir}": ${checked.refusal}. Nothing was saved.`);
+    return checked.path;
+  }));
+  return [...new Set(folders)];
+}
+
+/**
+ * The handed-over folders of a card that still pass the check, and those that no longer do.
  * @param {any} metadata the card's
  * @param {string|null} artifacts
  * @param {number} [timeoutMs]
@@ -138,19 +176,16 @@ async function withinTime(work, deadline) {
  */
 export async function currentHandedFolders(metadata, artifacts, timeoutMs = CHECK_TIMEOUT_MS) {
   let deadline = Date.now() + timeoutMs;
-  let paths = [];
-  let refused = [];
   let stamped = mayHandOver(metadata?.callerStamps?.readFolders);
   let record = Array.isArray(metadata?.readFolders) ? metadata.readFolders : [];
-  for (let dir of record.map(folder => folder?.path).filter(item => typeof item === 'string')) {
-    let answers = stamped && 'value' in await withinTime(() => fs.promises.stat(dir), deadline);
-    let checked = answers ? handedFolder(dir, artifacts) : null;
-    if (checked && 'path' in checked && checked.path === dir) paths.push(dir);
-    else refused.push(dir);
-  }
+  let dirs = record.map(folder => folder?.path).filter(item => typeof item === 'string');
+  let usable = await Promise.all(dirs.map(async (dir) => {
+    let checked = stamped ? await handedFolder(dir, artifacts, deadline) : null;
+    return Boolean(checked && 'path' in checked && checked.path === dir);
+  }));
   return {
-    paths,
-    refused,
+    paths: dirs.filter((dir, index) => usable[index]),
+    refused: dirs.filter((dir, index) => !usable[index]),
   };
 }
 
@@ -196,15 +231,14 @@ async function folderFingerprint(dir, signal) {
 export async function pinHandedFolders(dirs, timeoutMs = CHECK_TIMEOUT_MS) {
   if (!dirs.length) return null;
   let deadline = Date.now() + timeoutMs;
-  let folders = [];
-  for (let dir of dirs) {
-    let read = await withinTime(signal => folderFingerprint(dir, signal), deadline);
-    folders.push({
+  let folders = await Promise.all(dirs.map(async (dir) => {
+    let read = await withinTime(dir, signal => folderFingerprint(dir, signal), deadline);
+    return {
       path: dir,
       before: 'value' in read ? read.value.hash : null,
       complete: 'value' in read && read.value.complete,
-    });
-  }
+    };
+  }));
   return {
     folders,
     changed: null,
@@ -219,7 +253,7 @@ export async function pinHandedFolders(dirs, timeoutMs = CHECK_TIMEOUT_MS) {
  */
 async function compareFolder(folder, deadline) {
   if (!folder.before) return 'unchecked';
-  let read = await withinTime(signal => folderFingerprint(folder.path, signal), deadline);
+  let read = await withinTime(folder.path, signal => folderFingerprint(folder.path, signal), deadline);
   if ('code' in read) return GONE.includes(read.code) ? 'changed' : 'unchecked';
   if (read.value.hash !== folder.before) return 'changed';
   return folder.complete && read.value.complete ? 'same' : 'unchecked';
@@ -233,24 +267,19 @@ async function compareFolder(folder, deadline) {
  * @returns {Promise<Map<string, FolderCheck>>} by run id
  */
 export async function settleHandedFolders(runs, ending, timeoutMs = CHECK_TIMEOUT_MS) {
-  let results = new Map();
   let deadline = Date.now() + timeoutMs;
-  for (let run of runs) {
-    let check = run.folderCheck;
-    if (!check?.folders.length || check.changed || !ending(run)) continue;
-    let found = {
-      changed: [],
-      unchecked: [],
-      same: [],
-    };
-    for (let folder of check.folders) found[await compareFolder(folder, deadline)].push(folder.path);
-    results.set(run.id, {
-      folders: check.folders,
-      changed: found.changed,
-      unchecked: found.unchecked,
-    });
-  }
-  return results;
+  let settled = await Promise.all(runs
+    .filter(run => run.folderCheck?.folders.length && !run.folderCheck.changed && ending(run))
+    .map(async ({ id, folderCheck: { folders } }) => {
+      let states = await Promise.all(folders.map(folder => compareFolder(folder, deadline)));
+      let pathsOf = state => folders.filter((folder, index) => states[index] === state).map(folder => folder.path);
+      return [id, {
+        folders,
+        changed: pathsOf('changed'),
+        unchecked: pathsOf('unchecked'),
+      }];
+    }));
+  return new Map(settled);
 }
 
 /**
