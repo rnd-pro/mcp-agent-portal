@@ -170,14 +170,16 @@ export function ownerGuidanceText(card, readEvents) {
   let earlier = relays.slice(0, Math.max(0, relays.indexOf(current)));
   let applying = known.filter(reply => ['owner', 'relay'].includes(reply.origin) && !earlier.includes(reply));
   let shown = applying.filter((reply, index) => !applying.slice(index + 1).some(later => later.text === reply.text));
+  let mixed = new Set(shown.map(reply => reply.origin)).size > 1;
   let where = `workflow_board list_events with cardId "${card.id}", eventTypes ["comment"] and limit 200`;
   let lines = [
     ...(shown.length ? [
-      `Replies of the owner (${shown.length}), oldest first. All of them apply; where they disagree, the newer one counts:`,
+      `Replies of the owner (${shown.length}), oldest first. All of them apply; where they disagree, the newer one counts${mixed
+        ? '. A version of the tracker row repeats older lines: a direct reply counts over a row line that already stood there before that reply' : ''}:`,
       ...replyEntries(shown, where),
     ] : []),
     ...(earlier.length ? [
-      `Earlier versions of the tracker row (${earlier.length}), without their text. They do not apply: text that is missing from the newest version, comment ${current.id}, was withdrawn or replaced.`
+      `Earlier versions of the tracker row (${earlier.length}), without their text. They are not the current text. Text that is missing from the newest version, comment ${current.id}, may have been withdrawn, or it answered an earlier question. Read it before you rely on it or undo work that is based on it.`
         + `${current.relayedFrom ? '' : ' That version may hold only the fields that had changed; the task above holds the others.'} Read them with ${where}:`,
       ...idList(earlier),
     ] : []),

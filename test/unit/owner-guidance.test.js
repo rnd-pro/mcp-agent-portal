@@ -86,7 +86,19 @@ describe('owner guidance of a card', () => {
     ]);
     assert.match(text, /^Replies of the owner \(2\)[^]*Keep the route\.[^]*Use the blue theme\./);
     assert.doesNotMatch(text, /Drop the old table/);
-    assert.match(text, /Earlier versions of the tracker row \(1\)[^]*comment c3, was withdrawn or replaced[^]*list_events[^]*\n- 2026-01-01T00:00:01\.000Z, revision 2, comment c1$/);
+    assert.match(text, /Earlier versions of the tracker row \(1\)[^]*comment c3, may have been withdrawn, or it answered an earlier question\. Read it before you rely on it or undo work[^]*list_events[^]*\n- 2026-01-01T00:00:01\.000Z, revision 2, comment c1$/);
+  });
+
+  test('a direct reply counts over a line that a newer row version only repeats', () => {
+    let rule = /a direct reply counts over a row line that already stood there before that reply/;
+    let row = relay('c1', 5, 2, '\nInput: Use blue');
+    let direct = reply('c2', 'local-human', 'Use red instead', { now: 'human' });
+    let newer = relay('c3', 5, 3, '\nInput: Use blue\nNotes: Add a title');
+    let text = guidance([row, direct, newer]);
+    assert.match(text.split('\n')[0], rule);
+    assert.match(text, /Use red instead[^]*Use blue\nNotes: Add a title/);
+    assert.doesNotMatch(guidance([row, newer]), rule);
+    assert.doesNotMatch(guidance([direct]), rule);
   });
 
   test('an overwritten answer is named, and an emptied row leaves no older text', () => {
