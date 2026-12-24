@@ -16,7 +16,7 @@ import { agentStartRefusal } from '../server/agent-start-guard.js';
 import { readReleaseManifest, readBuildIdentity } from './build-identity.js';
 import { continuityDir, readGeneration } from './generation.js';
 import { advanceActivation, createActivation, listActivations, readActivation } from './activation-record.js';
-import { healthGate, processState, startRelease, stopProcess } from './release-launch.js';
+import { ENDED_STATES, healthGate, processState, startRelease, stopProcess } from './release-launch.js';
 
 /**
  * @param {string} stateDir
@@ -121,10 +121,12 @@ export async function runActivation(stateDir, id) {
   let handoverStart = Date.now();
   advanceActivation(stateDir, id, 'stopping', handoverStart);
   let stopped = await stopProcess(record.fromProcess, { graceMs: 10_000 });
-  if (stopped !== 'stopped' && stopped !== 'gone') {
+  if (!ENDED_STATES.has(stopped)) {
     advanceActivation(stateDir, id, 'failed', Date.now(), {
       detail: {
-        reason: `generation ${record.fromGeneration} did not stop (${stopped})`,
+        reason: stopped === 'unproven'
+          ? `generation ${record.fromGeneration} was told to stop, but its end is not proven; no other release was started`
+          : `generation ${record.fromGeneration} did not stop (${stopped})`,
       },
     });
     return 1;

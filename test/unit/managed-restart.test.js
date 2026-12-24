@@ -235,6 +235,10 @@ describe('managed restart', () => {
         snapshotId: activation.plan(candidate, null).snapshotId,
       });
       while (!intake.includes('resume')) await new Promise(resolve => setTimeout(resolve, 5));
+      assert.equal(activation.refusal(candidate), null, 'the candidate can be activated again');
+      let again = runtimeDrain();
+      assert.equal((await again.drain({ drainId: 'next', reason: 'test', deadlineMs: 100 })).outcome, 'drained');
+      await again.release();
       return readActivation(stateDir, activationId);
     }
 

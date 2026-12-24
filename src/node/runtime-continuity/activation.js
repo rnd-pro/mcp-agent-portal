@@ -132,7 +132,8 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
     if ((manifest.stateSchema ?? 0) < stateSchema) return { reason: 'schema_newer', detail: `${stateSchema} > ${manifest.stateSchema ?? 0}` };
     let running = inProgress();
     if (running) return { reason: 'activation_in_progress', detail: running.id };
-    let repeated = listActivations(stateDir).find(record => record.candidate.commit === candidate.commit && record.fromGeneration === current.generation && record.phase !== 'cancelled');
+    // An activation this generation survived did not take place: the candidate may be tried again.
+    let repeated = listActivations(stateDir).find(record => record.candidate.commit === candidate.commit && record.fromGeneration === current.generation && !['cancelled', 'failed'].includes(record.phase));
     if (repeated) return { reason: 'already_requested', detail: repeated.id };
     return null;
   }

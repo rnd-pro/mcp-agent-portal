@@ -143,35 +143,53 @@ export function processState(identity) {
   }
 }
 
+/** The answers of stopProcess that prove the end of the process. */
+export const ENDED_STATES = new Set([
+  'stopped',
+  'gone',
+  'reused',
+]);
+
+/** Wait until `read` gives a state other than `pending`, at most until the deadline. */
+async function settledState(read, pending, deadline) {
+  let state = read();
+  while (pending.includes(state) && Date.now() < deadline) {
+    await sleep(100);
+    state = read();
+  }
+  return state;
+}
+
 /**
  * Stop the process with this identity: SIGTERM, then SIGKILL after the grace time. A PID that now belongs to
- * another process is left alone. Only a process that is proven gone counts as stopped: `unknown` means it may still run.
+ * another process is left alone, and an unreadable process table is read again within the grace time. Only a process
+ * that is proven gone counts as stopped.
  * @param {{pid: number, startedAt: number, name: string}|null} identity
- * @param {{graceMs?: number}} [options]
- * @returns {Promise<'stopped'|'gone'|'reused'|'unknown'|'survived'>}
+ * @param {{graceMs?: number, proofMs?: number}} [options] `proofMs`: how long the end of a signalled process may stay unproven
+ * @returns {Promise<'stopped'|'gone'|'reused'|'unknown'|'unproven'|'survived'>} `unknown`: no signal was sent, the
+ *   process may still run; `unproven`: SIGTERM was sent, the process may still run or may end later
  */
-export async function stopProcess(identity, { graceMs = 5000 } = {}) {
-  let state = processState(identity);
+export async function stopProcess(identity, { graceMs = 5000, proofMs = 30_000 } = {}) {
+  if (!identity) return 'unknown';
+  let read = () => processState(identity);
+  let state = await settledState(read, ['unknown'], Date.now() + graceMs);
   if (state !== 'alive') return state;
   try {
     process.kill(identity.pid, 'SIGTERM');
   } catch {
     return 'gone';
   }
-  let deadline = Date.now() + graceMs;
-  while (Date.now() < deadline) {
-    await sleep(100);
-    state = processState(identity);
-    if (state === 'gone' || state === 'reused') return 'stopped';
-  }
-  if (state === 'unknown') return state;
+  state = await settledState(read, ['alive', 'unknown'], Date.now() + graceMs);
+  // Without the process table its end still shows by the free PID; a kill needs the proof that it is the same process.
+  if (state === 'unknown') state = await settledState(read, ['unknown'], Date.now() + proofMs);
+  if (state === 'unknown') return 'unproven';
+  if (state !== 'alive') return 'stopped';
   try {
     process.kill(identity.pid, 'SIGKILL');
   } catch {
     return 'stopped';
   }
-  await sleep(200);
-  state = processState(identity);
-  if (state === 'unknown') return state;
+  state = await settledState(read, ['alive', 'unknown'], Date.now() + 1000);
+  if (state === 'unknown') return 'unproven';
   return state === 'alive' ? 'survived' : 'stopped';
 }

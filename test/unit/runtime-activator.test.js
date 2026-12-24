@@ -130,16 +130,29 @@ describe('one-shot runtime activator', () => {
     });
   });
 
-  // A `ps` that answers `reads` more times and then fails, as it does on a host where it hangs until its timeout.
-  async function withFailingPs(reads, work) {
+  // A `ps` that answers `reads` more times and then fails, as it does on a host where it hangs until its timeout. It
+  // answers again after `failures`.
+  async function withFailingPs(reads, work, failures = Infinity) {
     let binDir = path.join(tmpDir, 'bin');
     let left = path.join(binDir, 'left');
-    fs.mkdirSync(binDir);
+    let failuresLeft = path.join(binDir, 'failures');
+    fs.mkdirSync(binDir, { recursive: true });
     fs.writeFileSync(left, 'x'.repeat(reads));
+    fs.rmSync(failuresLeft, { force: true });
+    if (Number.isFinite(failures)) fs.writeFileSync(failuresLeft, 'x'.repeat(failures));
     fs.writeFileSync(path.join(binDir, 'ps'), `#!/bin/sh
 left=$(cat '${left}')
-[ -n "$left" ] || exit 1
-printf %s "\${left#x}" > '${left}'
+if [ -n "$left" ]; then
+  printf %s "\${left#x}" > '${left}'
+elif [ ! -e '${failuresLeft}' ]; then
+  exit 1
+else
+  failures=$(cat '${failuresLeft}')
+  if [ -n "$failures" ]; then
+    printf %s "\${failures#x}" > '${failuresLeft}'
+    exit 1
+  fi
+fi
 exec /bin/ps "$@"
 `, { mode: 0o755 });
     let previousPath = process.env.PATH;
@@ -163,6 +176,29 @@ exec /bin/ps "$@"
     let result = await withFailingPs(1, () => stopProcess(identity, { graceMs: 5_000 }));
     assert.equal(processExists(child.pid), false, 'the process is still running');
     assert.equal(result, 'stopped');
+  });
+
+  it('reads the process table again before it gives up, and tells an unproven end from no signal', async () => {
+    let start = async (onTerm) => {
+      let child = spawn(process.execPath, ['-e', `
+        process.on('SIGTERM', () => ${onTerm});
+        setInterval(() => {}, 1000);
+        process.stdout.write('ready');
+      `], { stdio: ['ignore', 'pipe', 'ignore'] });
+      await once(child.stdout, 'data');
+      let identity = readProcessIdentity(child.pid);
+      started.push(identity);
+      return identity;
+    };
+    let options = { graceMs: 600, proofMs: 400 };
+    let ending = await start('process.exit(0)');
+    assert.equal(await withFailingPs(0, () => stopProcess(ending, options), 2), 'stopped');
+    let staying = await start('{}');
+    assert.equal(await withFailingPs(0, () => stopProcess(staying, options)), 'unknown');
+    assert.equal(await withFailingPs(1, () => stopProcess(staying, options)), 'unproven');
+    assert.equal(processExists(staying.pid), true, 'a process that is not proven the same is not killed');
+    let late = await start('setTimeout(() => process.exit(0), 900)');
+    assert.equal(await withFailingPs(1, () => stopProcess(late, { graceMs: 300, proofMs: 5_000 })), 'stopped');
   });
 
   it('starts no candidate beside a generation it cannot prove stopped', async () => {
