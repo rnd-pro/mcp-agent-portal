@@ -76,7 +76,8 @@ export function resolveTaskScope({ config = {}, role = null, stage = null, proje
         ...(projectGrant?.files ?? []),
         ...taskFiles,
       ]),
-      // A linked id may be a folder: the task's own folder grants what lies under it.
+      // A linked id may be a folder. For a working role the scope check (agent-scope.js) takes only the files directly inside it,
+      // and only when `releasedFiles` names it; an audit, a consultation and MAIN reach what lies under it.
       folders: unique([
         ...setting.allow.folders,
         ...(roleGrant?.folders ?? []),

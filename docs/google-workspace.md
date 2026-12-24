@@ -96,16 +96,17 @@ Each consumer has a level per product: `none`, `read` or `write`. Read allows on
 
 A caller without a valid per-task secret, such as another client on this computer, is unverified. With `enabled` it reads what the common `allow` lists and never writes. With `enabled` set to `false` only the permission levels limit it. The rules below for linked files and working roles do not reach it.
 
-Metadata and download: in every verified run and chat except MAIN, audits and consultations, `google_drive_get_file_metadata` and `google_drive_download_file_content` reach only files linked in the task by a trusted source (see below), whatever `allow` lists and also while `enabled` is `false`. Links in a chat or its goal have no such source, so both are refused there. To offer them, add both names with the prefix `mcp__agent-portal__` to `allowed_tools` of the role in the resource group.
+Metadata and download: in every verified run and chat except MAIN, audits and consultations, `google_drive_get_file_metadata` and `google_drive_download_file_content` reach only files linked in the task by a trusted source and the files directly inside a folder linked that way (see below), whatever `allow` lists and also while `enabled` is `false`. `google_drive_list_folder`, a tool of the Portal, lists those files. Links in a chat or its goal have no such source, so all three are refused there. To offer them, add the names with the prefix `mcp__agent-portal__` to `allowed_tools` of the role in the resource group.
 
 Working roles (every stage run except MAIN, audits and consultations, read-only runs included, and the chats that such a run creates) are held tighter:
 
 - Files in `deny`, the task trackers included, stay denied while `enabled` is `false`.
 - With `enabled` and nothing in the lists that apply, every file, search and list is refused.
+- With `enabled`, a folder linked in the task counts for reading only as described under [Linked folders](#linked-folders). Folders in `allow` keep reaching everything below them, up to 12 levels.
 
 ### Trusted links for metadata and download
 
-Every linked file can be read. Agents can edit a card, so metadata and download are released only for a link for which the Portal recorded a trusted source at the moment the text was written:
+Every file that is linked itself can be read. Agents can edit a card, so metadata and download are released only for a link for which the Portal recorded a trusted source at the moment the text was written:
 
 - the owner's page, for links the save adds. A link that an agent wrote before stays unreleased until the owner removes it and adds it again;
 - the tracker row, as the Portal reads it;
@@ -113,6 +114,15 @@ Every linked file can be read. Agents can edit a card, so metadata and download 
 - the parent card, for a new child card whose text repeats a link that is released there.
 
 A link that a run, an approved proposal, a chat goal or another local client brings in stays readable, but its metadata and download are not released. The run context says so. Cards written before this record existed are judged by origin: cards of tracker rows and cards created on the owner's page have their links released, and so do their child cards. Edits that agents made to those cards earlier were not recorded, so such a link is still released. Records of the first version, which could take a goal link for the owner's, only narrow what the origin gives; to release a file the owner added to an agent's card then, remove the link and add it again. MAIN, audits and consultations have no such limit.
+
+### Linked folders
+
+A link to a folder counts when it has a trusted source as above. It then releases the files directly inside the folder:
+
+- `google_drive_list_folder` (`folderId`, `pageToken`) lists their id, name, type and size. The Portal builds the query from the folder id; there is no search text. A file search shows a working role nothing of such a folder. Only runs and chats held to their linked files can call this tool; MAIN, audits and consultations have the search.
+- Reading, metadata and download take the id of such a file. The Portal reads where the file lies again at every call, so a file that was moved out is refused at the next one.
+
+Subfolders and their files, shortcuts and their targets, and files that a document inside links to are not released; a subfolder counts when it is linked itself. A file in `deny` stays denied. When the parents of a file cannot be read, the call is refused (`parents_unreadable`). Working roles get no write from a linked folder, whatever `write` lists: no new or changed file in it, no change of its sharing. A refusal says what would release the file. Audits, consultations, MAIN and the owner's chats read below a linked folder as before.
 
 ### Tools of a run
 

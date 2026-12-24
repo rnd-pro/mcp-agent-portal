@@ -152,6 +152,10 @@ function scopeFor(service, config) {
       }),
     }),
     parentsOf: async id => PARENTS[id] ?? [],
+    fileOf: async id => ({
+      parents: PARENTS[id],
+      mimeType: 'application/pdf',
+    }),
     revisionOf: async id => service.revisions[id] ?? null,
   });
 }

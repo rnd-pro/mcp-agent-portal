@@ -1,10 +1,34 @@
-import { EXPECTED_REVISION_ARGUMENT, fileIdsOf, isLinkedOnlyRoute, isWorkingRoute } from './agent-scope.js';
+import { EXPECTED_REVISION_ARGUMENT, fileIdsOf, isFolderListing, isLinkedOnlyRoute, isWorkingRoute, LINKED_FOLDER_TOOL } from './agent-scope.js';
 import { toolResultValue } from './mcp-client.js';
 import { sizeRefusal } from './size-refusals.js';
 import { agentToolName } from './workspace-service.js';
 
 /** `_meta` key under which the hub passes the calling agent's route to an in-process server. */
 export const AGENT_ROUTE_META = 'agent-portal/route';
+
+const SEARCH_TOOL = 'search_files';
+const LISTING_PAGE = 100;
+const FOLDER_LISTING = Object.freeze({
+  name: LINKED_FOLDER_TOOL,
+  description: 'Lists the files directly inside a Google Drive folder that the owner or the tracker row linked in the task of this run: id, name, type and size. Subfolders and shortcuts are left out. It takes no search text.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      folderId: {
+        type: 'string',
+        description: 'Id of the linked folder.',
+      },
+      pageToken: {
+        type: 'string',
+        description: 'nextPageToken of the page before.',
+      },
+    },
+    required: ['folderId'],
+  },
+  annotations: {
+    readOnlyHint: true,
+  },
+});
 
 function errorResult(text, reason = null) {
   return {
@@ -99,6 +123,33 @@ export function createAgentServer(service, product, { scope = null, readBack = n
   let client = service.client('agents', product);
   let prefix = agentToolName(product, '');
 
+  // The query comes from the folder id alone, which the scope found among the task's links.
+  async function listFolder({ folderId, pageToken }, route) {
+    let result = await client.callToolRaw(SEARCH_TOOL, {
+      query: `parentId = '${folderId}'`,
+      pageSize: LISTING_PAGE,
+      excludeContentSnippets: true,
+      ...(pageToken ? { pageToken } : {}),
+    });
+    if (result?.isError) return result;
+    let value = toolResultValue(result);
+    if (!value || typeof value !== 'object') return errorResult(`Google Drive gave no readable list of folder ${folderId}.`, 'listing_unreadable');
+    let listing = {
+      folderId,
+      ...scope.filesInside(value.files, folderId, route),
+      nextPageToken: value.nextPageToken || null,
+    };
+    return {
+      structuredContent: listing,
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(listing),
+        },
+      ],
+    };
+  }
+
   async function scopedCall(toolName, params) {
     let route = params?._meta?.[AGENT_ROUTE_META] ?? null;
     let args = {
@@ -106,7 +157,7 @@ export function createAgentServer(service, product, { scope = null, readBack = n
     };
     let expected = args[EXPECTED_REVISION_ARGUMENT];
     delete args[EXPECTED_REVISION_ARGUMENT];
-    let tool = (await client.listTools()).find(item => item.name === toolName);
+    let tool = isFolderListing(product, toolName) ? FOLDER_LISTING : (await client.listTools()).find(item => item.name === toolName);
     if (!tool) return client.callToolRaw(toolName, args);
     let readOnly = tool.annotations?.readOnlyHint === true;
     let refusal = await scope.authorize({
@@ -116,6 +167,7 @@ export function createAgentServer(service, product, { scope = null, readBack = n
       readOnly,
     }, route);
     if (refusal) return errorResult(`[Portal scope] ${refusal.message}`, refusal.reason);
+    if (tool === FOLDER_LISTING) return listFolder(args, route);
     if (readOnly) return scopedListing(await client.callToolRaw(toolName, args), scope, route);
 
     let target = fileIdsOf(args)[0] ?? null;
@@ -171,6 +223,7 @@ export function createAgentServer(service, product, { scope = null, readBack = n
         };
       }
       let tools = await client.listTools().catch(() => []);
+      if (scope && product === 'drive' && tools.some(tool => tool.name === SEARCH_TOOL)) tools = [...tools, FOLDER_LISTING];
       let guarded = scope?.enabled && scope.revisionGuard;
       return {
         tools: tools.map(tool => ({
@@ -185,7 +238,7 @@ export function createAgentServer(service, product, { scope = null, readBack = n
       let toolName = name.slice(prefix.length);
       try {
         let route = params._meta?.[AGENT_ROUTE_META];
-        let scoped = scope && (scope.enabled || isWorkingRoute(route) || isLinkedOnlyRoute(route));
+        let scoped = scope && (scope.enabled || isFolderListing(product, toolName) || isWorkingRoute(route) || isLinkedOnlyRoute(route));
         let result = scoped ? await scopedCall(toolName, params) : await client.callToolRaw(toolName, params.arguments ?? {});
         return withSizeRefusal(result, params.arguments ?? {});
       } catch (error) {

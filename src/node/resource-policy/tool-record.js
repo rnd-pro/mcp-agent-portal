@@ -7,7 +7,7 @@ import { loadConfig } from '../../../packages/agent-pool-mcp/src/runner/config.j
 import { groupToolList, runApprovalMode } from '../../../packages/agent-pool-mcp/src/runner/run-profile.js';
 import { listEntryNames, toolEntries, TOOL_LAYERS } from '../../../packages/agent-pool-mcp/src/runner/tool-record.js';
 import { resolveRunGroup } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
-import { googleToolRefusal, isRestricted, LINKED_FILE_TOOLS } from '../google-workspace/agent-scope.js';
+import { googleToolRefusal, isRestricted, LINKED_FILE_TOOLS, LINKED_FOLDER_TOOL } from '../google-workspace/agent-scope.js';
 import { PRODUCTS } from '../google-workspace/permissions.js';
 import { agentToolName } from '../google-workspace/workspace-service.js';
 
@@ -55,7 +55,7 @@ export async function readCatalog(connectedTools, timeoutMs = CATALOG_TIMEOUT_MS
  */
 export function accessNotes(scope) {
   let unreleased = scope.linkedOnly ? scope.taskFiles.filter(id => !scope.releasedFiles.includes(id)) : [];
-  let withheld = unreleased.length ? [`Google files linked in the task whose metadata and download are not released to this run: ${unreleased.join(', ')}. The links did not come from the owner, the tracker row or the parent card. The tools that read a file's content may open them; do not try the metadata or download tool on them.`] : [];
+  let withheld = unreleased.length ? [`Google files linked in the task whose metadata and download are not released to this run: ${unreleased.join(', ')}. The links did not come from the owner, the tracker row or the parent card. The tools that read a file's content may open them, but nothing inside a folder among them; do not try the metadata or download tool on them.`] : [];
   if (!scope.working) return withheld;
   let entries = toolEntries(scope.tools);
   let unlisted = (scope.tools?.warnings ?? []).filter(warning => warning.code === TOOL_WARNINGS.NOT_LISTED).map(warning => warning.name);
@@ -73,7 +73,9 @@ export function accessNotes(scope) {
   }
   let linkedOnly = LINKED_FILE_TOOLS.map(tool => agentToolName('drive', tool))
     .filter(name => entries.some(entry => entry.name === name && entry.callable));
-  if (linkedOnly.length) notes.push(`${linkedOnly.join(', ')}: only for the files linked in this task${unreleased.length ? ', without those named below as not released' : ''}.`);
+  if (linkedOnly.length) notes.push(`${linkedOnly.join(', ')}: only for the files linked in this task and the files directly inside a folder linked in it${unreleased.length ? ', without the links named below as not released' : ''}.`);
+  let listing = agentToolName('drive', LINKED_FOLDER_TOOL);
+  if (entries.some(entry => entry.name === listing && entry.callable)) notes.push(`${listing}: lists the files directly inside a folder linked in this task. Subfolders and shortcuts release nothing.`);
   let folders = (scope.folders ?? []).filter(folder => folder.handedOver).map(folder => folder.path);
   if (folders.length) notes.push(`Folders handed over to this card, for reading only: ${folders.join(', ')}.`);
   return [...notes, ...withheld];

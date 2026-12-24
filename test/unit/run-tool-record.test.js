@@ -452,6 +452,10 @@ describe('tool record of a run', () => {
           trackerIds: [TRACKER],
         }),
         parentsOf: async id => (id === TEAM_DOC ? [TEAM_FOLDER] : []),
+        fileOf: async () => ({
+          parents: [TEAM_FOLDER],
+          mimeType: 'application/pdf',
+        }),
         revisionOf: async () => '1',
       }),
     });

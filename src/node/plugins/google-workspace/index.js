@@ -56,6 +56,7 @@ export async function init(portalAPI, config, scope) {
       trackerIds: trackerSpreadsheetIds(readConfig()),
     }),
     parentsOf,
+    fileOf: id => metadata(id, 'parents,mimeType'),
     revisionOf: createWorkspaceRevisionReader(service),
   });
   let readBack = async (id) => {

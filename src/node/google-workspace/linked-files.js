@@ -1,10 +1,32 @@
 // Google files a card's text links to, and which of them its runs may also see the metadata of and download. Every linked
-// file can be read; anyone who edits a card can put a link into it, so for those two a link counts only from a trusted
+// file can be read; anyone who edits a card can put a link into it, so for those two, and for what a linked folder releases
+// (the files directly inside it, agent-scope.js), a link counts only from a trusted
 // source: the owner's page, the tracker row as the Portal reads it, what the owner typed in the chat where the owner started
 // the run that creates the card, or the parent card when it already counted there. The ids are
 // recorded when the text is written, from the caller the Portal verified, in the service-owned `callerStamps.releasedFiles`.
 import { CALLER_TYPE } from '../server/principal.js';
 import { googleIdsIn } from './google-links.js';
+
+// The arguments of the Drive tools a run may use on the released files of its task and on no others. Another argument could
+// name a second file, so it refuses the call.
+export const LINKED_FILE_ARGUMENTS = Object.freeze({
+  get_file_metadata: ['fileId', 'excludeContentSnippets'],
+  download_file_content: ['fileId', 'exportMimeType'],
+});
+export const LINKED_FILE_TOOLS = Object.freeze(Object.keys(LINKED_FILE_ARGUMENTS));
+/** The Portal's own Drive tool (agent-servers.js): the files directly inside a folder linked in the task. */
+export const LINKED_FOLDER_TOOL = 'list_folder';
+export const LINKED_FOLDER_ARGUMENTS = Object.freeze([
+  'folderId',
+  'pageToken',
+]);
+const PARENT_ARGUMENTS = [
+  'folderId',
+  'parentId',
+];
+const FOLDER_TYPE = 'application/vnd.google-apps.folder';
+const SHORTCUT_TYPE = 'application/vnd.google-apps.shortcut';
+const WHAT_ALLOWS = 'The owner or the tracker row must link the file itself or the folder it lies directly in';
 
 /** The source of a tracker row's text, set by the tracker queue in its board context. */
 export const TRACKER_ROW = 'tracker_row';
@@ -12,6 +34,14 @@ export const TRACKER_ROW = 'tracker_row';
 export const PROPOSAL = 'proposal';
 
 const MAX_PARENTS = 12;
+
+/**
+ * @param {any} value
+ * @returns {string[]}
+ */
+export function idList(value) {
+  return Array.isArray(value) ? value.map(item => String(item ?? '').trim()).filter(Boolean) : [];
+}
 
 function list(value) {
   return Array.isArray(value) ? value : [value];
@@ -109,5 +139,90 @@ export function withLinkedFiles(stamps, { caller, textSource = null, input = nul
   return {
     ...rest,
     releasedFiles: ids.filter(id => counted.includes(id)),
+  };
+}
+
+/**
+ * @param {string} product
+ * @param {string} tool
+ * @returns {boolean}
+ */
+export function isFolderListing(product, tool) {
+  return product === 'drive' && tool === LINKED_FOLDER_TOOL;
+}
+
+/**
+ * @param {string} product
+ * @param {string} tool
+ * @returns {boolean}
+ */
+export function isLinkedFileTool(product, tool) {
+  return product === 'drive' && LINKED_FILE_TOOLS.includes(tool);
+}
+
+/** @typedef {(fileId: string) => Promise<{parents?: string[], mimeType?: string}>} FileReader where a file lies now and its type */
+
+/**
+ * Why no linked folder releases a file, or null when it lies directly inside one. The place is never taken from a cache.
+ * @param {string} id
+ * @param {string[]} folders released links
+ * @param {FileReader} fileOf
+ * @returns {Promise<'elsewhere'|'parents_unreadable'|'not_a_file'|null>}
+ */
+export async function insideRefusal(id, folders, fileOf) {
+  if (!folders.length) return 'elsewhere';
+  let file = await fileOf(id).catch(() => null);
+  let parents = idList(file?.parents);
+  if (!parents.length || !file?.mimeType) return 'parents_unreadable';
+  if (!parents.some(parent => folders.includes(parent))) return 'elsewhere';
+  return [FOLDER_TYPE, SHORTCUT_TYPE].includes(file.mimeType) ? 'not_a_file' : null;
+}
+
+/**
+ * @param {string} reason of `insideRefusal`
+ * @returns {string}
+ */
+export function insideMessage(reason) {
+  return reason === 'parents_unreadable'
+    ? `the folder it lies in could not be read, so no linked folder releases it. ${WHAT_ALLOWS}, and the Portal's Google account must be able to read that folder`
+    : `a linked folder releases only the files directly inside it, no subfolders and no targets of shortcuts. ${WHAT_ALLOWS}`;
+}
+
+/**
+ * Whether a write names a linked folder: to put something into it, or to change the folder itself.
+ * @param {string} id an id that the task links to
+ * @param {string} product
+ * @param {Record<string, any>} args
+ * @param {FileReader} fileOf
+ * @returns {Promise<boolean>}
+ */
+export async function linkedFolderWrite(id, product, args, fileOf) {
+  if (PARENT_ARGUMENTS.some(name => args[name] === id)) return true;
+  if (product !== 'drive') return false;
+  let file = await fileOf(id).catch(() => null);
+  return !file?.mimeType || file.mimeType === FOLDER_TYPE;
+}
+
+/**
+ * The files directly inside a linked folder, from a Drive search for it: name, type and size. Subfolders, shortcuts,
+ * denied files and items that do not say that they lie in the folder are only counted.
+ * @param {any} items
+ * @param {string} folderId
+ * @param {(id: string) => boolean} isDenied
+ * @returns {{files: Array<{id: string, name: string|null, type: string, size: string|null}>, leftOut: number}}
+ */
+export function filesInside(items, folderId, isDenied) {
+  let all = Array.isArray(items) ? items : [];
+  let files = all.filter(item => typeof item?.id === 'string' && !isDenied(item.id)
+    && [...idList(item.parents), ...idList([item.parentId])].includes(folderId)
+    && item.mimeType && ![FOLDER_TYPE, SHORTCUT_TYPE].includes(item.mimeType));
+  return {
+    files: files.map(item => ({
+      id: item.id,
+      name: item.title ?? item.name ?? null,
+      type: item.mimeType,
+      size: item.fileSize ?? item.size ?? null,
+    })),
+    leftOut: all.length - files.length,
   };
 }
