@@ -19,6 +19,7 @@ import { finishNotification } from '../../src/node/tracker-queue/board-report.js
 import { quotedProjectRule } from '../../src/node/team-memory/project-rule.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createSiteFixture, gitIn, setIdentity } from './support/preview-site-fixture.js';
+import './support/skip-disk-barrier.js';
 
 // The restricted publication of a card's audited preview: the host pushes one preview to the site repository, once,
 // and refuses everything the audit did not pass or that is not a preview.

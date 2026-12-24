@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import './support/direct-git.js';
 import { previewRequest, snapshotPreview } from '../../src/node/preview-publication/preview-content.js';
 import { verifyStoredCommitApproval } from '../../src/node/workflow-commit-gate.js';
 import { pinnedCommitRefusal } from '../../src/node/workflow-commit-submodules.js';
