@@ -8930,6 +8930,7 @@ export function createWorkflowBoardService(opts = {}) {
                 signedBy: auditor,
                 reason: 'audit run reported COMPLETION_PROOF: FAIL',
                 runId: latestFinished.id,
+                artifactRevision: reviewed?.artifactRevision ?? null,
                 at: runtimeNow,
               },
             };
@@ -10986,7 +10987,7 @@ export function createWorkflowBoardService(opts = {}) {
       manifest,
       message: review.message ?? null,
       title: card.title,
-      audit: commitAuditOf(card, getChecks(card.id), revision),
+      audit: commitAuditOf(card, getChecks(card.id), getRunsForCard(card.id), revision),
       revision,
       reviewChecks,
     });

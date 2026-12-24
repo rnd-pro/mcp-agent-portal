@@ -214,6 +214,7 @@ describe('owner controls', () => {
       await controls().reconcile({}, {});
       let stale = harness.service.getCard('a1').metadata.independentAudit;
       assert.deepEqual([stale.status, stale.staleBecause, stale.attempts], ['stale', 'artifacts', 1]);
+      assert.ok(stale.staleAt >= audit.requestedAt, 'the time it went stale is stored');
       assert.equal(stale.artifactRevision, audit.artifactRevision, 'the stale record keeps the reviewed revision');
       assert.match(harness.service.getCard('a1').metadata.comments.at(-1).body, /is stale: the artifacts changed/);
       assert.equal(harness.pool.calls.length, calls, 'no review starts by itself');

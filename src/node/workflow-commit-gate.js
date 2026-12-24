@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { checkPassed, textArray } from '../iso/workflow-board.js';
+import { decidingAudit } from './card-audits.js';
 import { plainGit } from './git-command.js';
+import { independentAuditOf } from './owner-controls/independent-audit.js';
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 import {
   changedPaths, commitStaged, sameFileSet, scratchTreeOf, splitChangedPaths, stagedPaths, stageManifest, withIndexRollback, withScratchIndex,
@@ -75,7 +77,8 @@ export async function checkTargetBranch({ repoRoot, targetBranch }) {
  * @returns {string|null} why the review must wait for a fresh audit, or null
  */
 export function auditRefusal(audit, revision) {
-  if (!audit || audit.status !== 'approved') return 'no approved independent audit of this card';
+  if (!audit) return 'no approved independent audit of this card';
+  if (audit.status !== 'approved') return `no approved independent audit of this card (the newest one: ${audit.status})`;
   if (!revision) return 'the card worktree revision cannot be read';
   if (revision !== audit.artifactRevision) {
     return `the artifacts changed after the audit (${audit.artifactRevision ?? 'unknown'} -> ${revision})`;
@@ -84,25 +87,24 @@ export function auditRefusal(audit, revision) {
 }
 
 /**
- * The audit the /commit gate reads for a card: the newest approved independent audit (the owner's request_audit or
- * the board's own PASS) that covers the given revision. Without an approved one for that revision, the owner's
- * audit or the board PASS is returned so the gate can say why it refuses.
+ * The audit the /commit gate reads for a card: the newest one on the given revision, the owner's request_audit or the
+ * board's own (card-audits.js). Without any on that revision, the owner's audit or the board PASS is returned so the gate
+ * can say why it refuses.
  * @param {{ metadata?: object }} card
- * @param {Record<string, unknown>|null|undefined} checks the card's checks record
+ * @param {Record<string, any>|null|undefined} checks the card's checks record
+ * @param {object[]} runs the card's runs
  * @param {string|null} [revision] the card worktree revision the commit would ship
- * @returns {{ id?: string, status: string, artifactRevision?: string|null, commit?: string|null, signedBy?: string, source?: string, at?: number|null }|null}
+ * @returns {{ id?: string, status: string, artifactRevision?: string|null, scopeRevision?: string, commit?: string|null, signedBy?: string, source?: string, at?: number|null }|null}
  */
-export function commitAuditOf(card, checks, revision = null) {
-  let owner = card?.metadata?.independentAudit ?? null;
+export function commitAuditOf(card, checks, runs, revision = null) {
+  let owner = independentAuditOf(card);
   let board = boardPassOf(card, checks);
-  let approved = [owner, board].filter(audit => audit?.status === 'approved');
-  let forRevision = approved.filter(audit => revision === null || audit.artifactRevision === revision);
-  if (!forRevision.length) return owner ?? board;
-  return forRevision.reduce((newest, audit) => (auditTime(audit) > auditTime(newest) ? audit : newest));
-}
-
-function auditTime(audit) {
-  return Number(audit.completedAt ?? audit.at ?? 0);
+  let approvals = [
+    owner?.status === 'approved' ? { ...owner, source: 'owner', at: Number(owner.completedAt ?? 0) } : null,
+    board,
+  ];
+  let deciding = decidingAudit({ card, check: checks?.audit, runs, approvals, revision });
+  return deciding && deciding.source !== 'owner' ? deciding : owner ?? board;
 }
 
 /**
@@ -110,7 +112,7 @@ function auditTime(audit) {
  * the worktree revision it passed; a daemon self-sign never counts.
  * @param {{ metadata?: object }} card
  * @param {Record<string, unknown>|null|undefined} checks the card's checks record
- * @returns {{ status: string, artifactRevision: string|null, commit: string|null, signedBy: string, source: string, at: number|null }|null}
+ * @returns {(import('./card-audits.js').CardAudit & { commit: string|null, signedBy: string })|null}
  */
 function boardPassOf(card, checks) {
   let entry = checks?.audit;
@@ -129,7 +131,7 @@ function boardPassOf(card, checks) {
     commit: typeof entry.commit === 'string' ? entry.commit : null,
     signedBy: auditor,
     source: 'board',
-    at: typeof entry.at === 'number' ? entry.at : null,
+    at: typeof entry.at === 'number' ? entry.at : 0,
   };
 }
 

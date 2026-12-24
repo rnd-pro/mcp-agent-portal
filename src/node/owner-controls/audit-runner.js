@@ -169,6 +169,7 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
       ...fields,
       status: 'stale',
       staleBecause: changed,
+      staleAt: now(),
     };
     deps.writeCard(card.id, {
       metadata: {

@@ -1,8 +1,8 @@
 import { commandRunOn } from '../../../packages/agent-pool-mcp/src/operations/checkout-commit.js';
 import { checkPassed } from '../../iso/workflow-board.js';
+import { decidingAudit } from '../card-audits.js';
 import { auditHolds, independentAuditOf } from '../owner-controls/independent-audit.js';
 import { isSuccessfulClose } from '../workflow-card-delivery.js';
-import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 import { RightRefusal, storedRecord } from './rights.js';
 
 /** The commands that must have succeeded for the commit, started through `agent-pool op run` at the top of a clean checkout. */
@@ -40,6 +40,9 @@ function boardAuditOf(check, runs) {
     by: run.leaseOwner,
     at: check.at,
     commit: run.auditRevision.commit ?? null,
+    status: 'approved',
+    source: 'board',
+    artifactRevision: run.auditRevision.artifactRevision ?? null,
   } : null;
 }
 
@@ -51,12 +54,15 @@ function ownerAuditOf(card) {
     by: audit.reviewer ?? null,
     at: Number(audit.completedAt) || 0,
     commit: audit.commit ?? null,
+    status: 'approved',
+    source: 'owner',
+    artifactRevision: audit.artifactRevision ?? null,
   } : null;
 }
 
 /**
- * The newest audit of the card decides: a later one that failed, went stale, has no verdict or still runs ends an
- * earlier pass. A signature somebody wrote on the card without an audit run is no audit.
+ * The newest audit of the card decides (card-audits.js), whatever revision it looked at. A signature somebody wrote on the
+ * card without an audit run is no audit. Stricter than the commit gate: a later run without a verdict also refuses.
  * @param {any} sg
  * @param {any} card
  * @param {string} commit
@@ -66,13 +72,11 @@ function auditOf(sg, card, commit) {
   let runs = Object.values(sg.get('workflowRuns') ?? {})
     .filter(run => run.cardId === card.id && (run.roleRouting?.stage ?? run.routing?.stage) === 'audit');
   let check = sg.get(`workflowChecks/${card.id}`)?.checks?.audit;
-  let audit = [ownerAuditOf(card), boardAuditOf(check, runs)].filter(item => item !== null)
-    .sort((a, b) => b.at - a.at)[0];
-  if (!audit || auditHolds(card)) throw new RightRefusal('audit_missing', 'The card has no passed independent audit');
-  let withdrawn = check && !checkPassed(check) && !(Number(check.at) < audit.at);
-  let later = runs.some(run => !run.auditRevision?.passedAt
-    && (RUNNING_RUN_STATUSES.has(run.status) || Number(run.completedAt ?? run.updatedAt) > audit.at));
-  if (withdrawn || later) {
+  let approvals = [ownerAuditOf(card), boardAuditOf(check, runs)].filter(item => item !== null);
+  if (!approvals.length || auditHolds(card)) throw new RightRefusal('audit_missing', 'The card has no passed independent audit');
+  let deciding = decidingAudit({ card, check, runs, approvals });
+  let audit = approvals.find(item => item === deciding);
+  if (!audit || runs.some(run => !run.auditRevision?.passedAt && Number(run.completedAt ?? run.updatedAt) > audit.at)) {
     throw new RightRefusal('audit_superseded', 'A later audit of the card did not pass');
   }
   if (audit.commit !== commit) {
