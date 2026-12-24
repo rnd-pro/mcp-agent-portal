@@ -43,15 +43,19 @@ export function createPortalWorkspaceLifecycle(options = {}) {
 
 /**
  * Creates the managed layout of every configured root (and override root) before a reconcile pass acts on it.
- * With no roots configured this touches nothing.
+ * With no roots configured this touches nothing. A root that cannot be used does not stop the others.
  *
  * @param {ReturnType<typeof normalizeLifecycleSettings>} settings
- * @returns {Promise<{ root: string, exclusion: string }[]>}
+ * @returns {Promise<{ root: string, exclusion?: string, error?: string }[]>}
  */
 export function prepareConfiguredRoots(settings) {
   return Promise.all(allManagedRoots(settings).map(async root => {
-    let { exclusion } = await prepareManagedLayout(root);
-    return { root, exclusion };
+    try {
+      let { exclusion } = await prepareManagedLayout(root);
+      return { root, exclusion };
+    } catch (error) {
+      return { root, error: error.message };
+    }
   }));
 }
 
@@ -77,7 +81,9 @@ export function startWorkspaceReconciler(lifecycle, getSettings, stateGraph, { c
   let chain = Promise.resolve();
   let runPass = async () => {
     try {
-      await prepareConfiguredRoots(getSettings());
+      for (let { error } of await prepareConfiguredRoots(getSettings())) {
+        if (error) console.error(`[workspace-lifecycle] ${error}. The other roots are not affected.`);
+      }
       await lifecycle.reconcile();
     } catch (error) {
       console.error(`[workspace-lifecycle] reconcile failed: ${error.message}. The next pass retries; inventory shows the current state.`);

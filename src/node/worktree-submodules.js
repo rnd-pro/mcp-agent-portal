@@ -3,6 +3,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { escapeShellArg } from '../../packages/agent-pool-mcp/src/runner/ssh.js';
 import { plainGit } from './git-command.js';
 import { PROJECT_GRAPH_CACHE_FILE } from './project-graph/technical-context.js';
 import { fileSha256 } from './runtime-continuity/desktop-candidate-manifest.js';
@@ -17,6 +18,10 @@ const DISPOSABLE_FILES = new Set([
 
 function parts(result, separator = '\0') {
   return result.stdout.split(separator).filter(Boolean);
+}
+
+function gitIn(dir) {
+  return (args, options) => plainGit(args, dir, options);
 }
 
 async function exists(file) {
@@ -165,8 +170,8 @@ async function checkoutWork(checkout, place, base) {
 
 // The remote-tracking refs that say what a real remote holds. The refs of a clone from another checkout do not, also when
 // its url was changed afterwards: they may still be the branches of that checkout.
-async function publishedRefs(dir) {
-  let config = await plainGit(['config', '-z', '--get-regexp', '^remote\\..*\\.(url|fetch)$'], dir);
+async function publishedRefs(run) {
+  let config = await run(['config', '-z', '--get-regexp', '^remote\\..*\\.(url|fetch)$']);
   let remotes = new Map();
   for (let entry of parts(config)) {
     let [key, value = ''] = entry.split('\n');
@@ -179,8 +184,8 @@ async function publishedRefs(dir) {
   if (![...remotes].every(ownRefs) || names.some(name => names.some(other => other.startsWith(`${name}/`)))) return [];
   let published = [];
   for (let name of names) {
-    let urls = await plainGit(['remote', 'get-url', '--all', name], dir);
-    let log = await plainGit(['reflog', 'show', '--format=%gs', `refs/remotes/${name}/HEAD`, '--'], dir);
+    let urls = await run(['remote', 'get-url', '--all', name]);
+    let log = await run(['reflog', 'show', '--format=%gs', `refs/remotes/${name}/HEAD`, '--']);
     let sources = [
       ...parts(urls, '\n'),
       ...parts(log, '\n').filter(line => line.startsWith('clone: from ')).map(line => line.slice('clone: from '.length)),
@@ -192,7 +197,7 @@ async function publishedRefs(dir) {
 
 // The first of the commits that no real remote is known to hold: null when there is none, undefined when Git cannot tell.
 async function unpublishedCommit(dir, commits) {
-  let published = await publishedRefs(dir);
+  let published = await publishedRefs(gitIn(dir));
   if (!published.length) return undefined;
   let left = await plainGit(['rev-list', '--max-count=1', ...commits, '--not', ...published], dir, {
     timeout: 30_000, keepShallow: true,
@@ -200,9 +205,9 @@ async function unpublishedCommit(dir, commits) {
   return left.ok ? left.stdout.trim() || null : undefined;
 }
 
-async function refsOf(dir, ...patterns) {
-  let listed = await plainGit(['for-each-ref', '--format=%(refname) %(objectname)', ...patterns], dir);
-  if (!listed.ok) throw new Error(`cannot read the refs of ${dir}`);
+async function refsOf(run, ...patterns) {
+  let listed = await run(['for-each-ref', '--format=%(refname) %(objectname)', ...patterns]);
+  if (!listed.ok) throw new Error(`cannot read the refs of a repository: ${listed.stderr.trim()}`);
   return parts(listed, '\n');
 }
 
@@ -213,9 +218,9 @@ async function refsOf(dir, ...patterns) {
 async function heldCommitsOf({ checkout, name }, repoRoot) {
   let base = path.join(repoRoot, name);
   let hasBase = await exists(path.join(base, '.git'));
-  let refs = (await refsOf(checkout)).filter(line => !line.startsWith('refs/remotes/'));
+  let refs = (await refsOf(gitIn(checkout))).filter(line => !line.startsWith('refs/remotes/'));
   if (refs.some(line => line.startsWith('refs/stash '))) return { code: 'submodule_stash', detail: `submodule ${name} has a stash` };
-  let knownTags = new Set(hasBase ? await refsOf(base, 'refs/tags') : []);
+  let knownTags = new Set(hasBase ? await refsOf(gitIn(base), 'refs/tags') : []);
   let commits = [...new Set([
     ...await headCommits(checkout),
     ...refs.filter(line => !knownTags.has(line)).map(line => line.split(' ')[1]),
@@ -281,4 +286,62 @@ export async function submoduleWork({ worktreePath, adminDir, repoRoot, keptOutp
   } catch (error) {
     return { initialized: true, held: { code: 'submodules', detail: `the submodules cannot be checked: ${error.message}` } };
   }
+}
+
+// Other repositories on this computer that may have the commits: the base checkout, where a saved commit may be as well,
+// its submodule, and those the submodule was fetched from.
+async function localSources(run, base, repoRoot) {
+  let urls = parts(await run(['config', '-z', '--get-regexp', '^remote\\..*\\.url$'])).map(entry => entry.slice(entry.indexOf('\n') + 1));
+  let dirs = [repoRoot, ...urls.filter(url => path.isAbsolute(url))];
+  return await exists(path.join(base, '.git')) ? [base, ...dirs] : dirs;
+}
+
+async function hasCommit(dir, commit) {
+  let left = await plainGit(['rev-list', '--max-count=1', commit, '--not', '--all'], dir, { timeout: 30_000, keepShallow: true });
+  return left.ok && !left.stdout.trim();
+}
+
+// The submodule of the base checkout takes the commit as a branch. Without one the base repository itself keeps it, under
+// a ref that is neither a branch nor pushed by default: that needs no network. Git refuses a push from a shallow clone to
+// a repository without its history, so that is fetched first.
+async function rescueCommand({ store, base, repoRoot, commit }) {
+  let hasBase = await exists(path.join(base, '.git'));
+  let ref = `${hasBase ? 'refs/heads/rescued-' : 'refs/rescued/'}${commit.slice(0, 12)}`;
+  let command = (...args) => `git ${[`--git-dir=${store}`, `--work-tree=${store}`, ...args].map(escapeShellArg).join(' ')}`;
+  let push = command('push', hasBase ? base : repoRoot, `${commit}:${ref}`);
+  return await exists(path.join(store, 'shallow')) ? `${command('fetch', '--unshallow')}; ${push}` : push;
+}
+
+/**
+ * What the submodule repositories in the Git record of a worktree hold that is not known to be anywhere else, when the
+ * folder of the worktree is gone.
+ * @param {{ worktreePath: string, adminDir: string, repoRoot: string }} input
+ * @returns {Promise<string|null>} for a commit, with the command that saves it as the last line
+ */
+export async function storedSubmoduleWork({ worktreePath, adminDir, repoRoot }) {
+  let modulesDir = path.join(adminDir, 'modules');
+  let isAbsent = await fs.lstat(modulesDir).then(() => false, error => error.code === 'ENOENT');
+  if (isAbsent) return null;
+  for (let store of await repositoriesIn(modulesDir)) {
+    // Its setting names the lost checkout as the work tree, where Git cannot start.
+    let run = (args, options) => plainGit([`--git-dir=${store}`, `--work-tree=${store}`, ...args], store, options);
+    let setting = await run(['config', '--get', 'core.worktree']);
+    let name = path.relative(worktreePath, path.resolve(store, setting.stdout.trim()));
+    let users = await fs.readdir(path.join(store, 'worktrees')).catch(() => []);
+    if (users.length) return `submodule ${name} has other worktrees, its repository is ${store}`;
+    let refs = (await refsOf(run)).filter(line => !line.startsWith('refs/remotes/'));
+    if (refs.some(line => line.startsWith('refs/stash '))) return `submodule ${name} has a stash, its repository is ${store}`;
+    let base = path.join(repoRoot, name);
+    let sources = await localSources(run, base, repoRoot);
+    let published = await publishedRefs(run);
+    for (let commit of new Set([...await headCommits(store, run), ...refs.map(line => line.split(' ')[1])])) {
+      let left = await run(['rev-list', '--max-count=1', commit, '--not', ...published], { timeout: 30_000, keepShallow: true });
+      if (left.ok && !left.stdout.trim()) continue;
+      let found = await Promise.all(sources.map(dir => hasCommit(dir, commit)));
+      if (found.includes(true)) continue;
+      return `submodule ${name} has commit ${commit}, which was found nowhere else. To save it, run this command, then retry:\n${
+        await rescueCommand({ store, base, repoRoot, commit })}`;
+    }
+  }
+  return null;
 }

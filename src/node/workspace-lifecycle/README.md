@@ -4,7 +4,9 @@ Managed, disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`workt
 
 - `layout.js`: the managed folder, identifier validation, per-host and per-executor root overrides, nested-root refusal.
 - `settings.js`: the `workspaceLifecycle` Portal setting (paths and numbers only; unknown keys are refused so a credential cannot be stored).
-- `exclusion.js`: the one predicate that project open, Project Graph path resolution and any watcher use to skip managed paths.
+- `worktree.js`: the checked path for a new worktree, for those made here and for [card copies](../../../docs/autonomous-board-worktrees.md#one-worktree--branch-per-card).
+- `managed-folders.js`: the folders of an existing root. A missing root is reported and never created; a pass goes on with the others.
+- `exclusion.js`: the one predicate that project open, Project Graph calls and any watcher use to skip managed paths, the card copies a repository holds, and links into either.
 - `registry.js`: the record of environments the Portal created. Only registered entries can ever be acted on; a path alone never proves ownership.
 - `inventory.js`: read-only facts for a git copy (branch, unique commits, dirty, untracked, ignored, size, owner marker) with an `uncertainty` list.
 - `protection.js`: the ordered rules that keep an entry (original, shared cache, pinned, lease, process, dependents, unclear owner, status not Done, reproducible review preview, unverified outcome, unpublished work).
@@ -15,4 +17,4 @@ Managed, disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`workt
 
 HTTP: `GET /api/workspaces`, `GET /api/workspaces/dry-run`, `GET|POST /api/workspaces/settings`, `POST /api/workspaces/{pin,quarantine,restore,reconcile}`. UI: Runtime Control, Workspaces.
 
-Git worktrees are inventoried and protected but never moved by this module; removing one stays with the existing worktree reaper ([rules](../../../docs/autonomous-board-worktrees.md#reaping-each-drive-pass)). Branches are never deleted.
+Git worktrees made through this module are inventoried and protected but never moved by it, and card copies are not in its record; removing one stays with the existing worktree reaper ([rules](../../../docs/autonomous-board-worktrees.md#reaping-each-drive-pass)). Branches are never deleted.

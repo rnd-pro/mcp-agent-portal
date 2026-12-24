@@ -211,7 +211,9 @@ import {
 import {
   auditOutputLines, declaredOutputs, freeOutputsDir, keepOutputs, keptOutputsBlock, pinOutputs, redeclaredOutputs,
 } from './workflow-card-outputs.js';
+import { holdsRepository, isCardFolder } from './card-worktree-location.js';
 import { deliverablesRoot } from './workspace-lifecycle/deliverables.js';
+import { readScanSettings, workspaceRootFor } from './workspace-lifecycle/settings.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { cardStopRefusal, guardStop, refuseStop, stoppableTasks } from './server/task-stop-scope.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
@@ -1298,8 +1300,8 @@ export function createWorkflowBoardService(opts = {}) {
   // Provision (or reuse) a worktree for a card about to run a file-mutating stage. Returns the worktree
   // record, or null when isolation does not apply (non-autonomous, non-git, or a non-mutating stage).
   // A provision failure is recorded on the card and prevents dispatch into the shared tree.
-  // Where a card's worktrees live for a given base repo: the injectable service root for the project
-  // repo (so the unit harness can redirect it), else that repo's own .git-local root.
+  // Where a card's worktrees live for a given base repo when no workspace root is configured: the injectable
+  // service root for the project repo (so the unit harness can redirect it), else that repo's own folder.
   function worktreeRootFor(repoRoot) {
     return repoRoot === projectRoot ? worktreeRoot : cardWorktreeRoot(repoRoot);
   }
@@ -1319,6 +1321,8 @@ export function createWorkflowBoardService(opts = {}) {
     let prov = await worktreeOps.provisionWorktree({
       repoRoot,
       worktreeRoot: worktreeRootFor(repoRoot),
+      projectsRoot: workspaceRootFor(stateGraph, repoRoot),
+      recordedPath: existing?.path ?? null,
       cardId: card.id,
       owner: worktreeOwner,
       existingBranch: existing?.branch ?? null,
@@ -1328,7 +1332,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!prov.ok) {
       persistCardMetadata(card, (m) => { m.worktreeError = { reason: prov.error, at: now() }; });
       onReconcileTickError(new Error(`worktree provision failed for ${card.id}: ${prov.error}`), board?.id);
-      throw new Error(`Cannot start workflow card ${card.id} without its required Git worktree: ${prov.error}. Check Git hooks and worktree permissions, then retry.`);
+      throw new Error(`Cannot start workflow card ${card.id} without its required Git worktree. Check the reason, Git hooks and worktree permissions, then retry. Reason: ${prov.error}`);
     }
     let record = {
       path: prov.path,
@@ -1394,10 +1398,19 @@ export function createWorkflowBoardService(opts = {}) {
     return false;
   }
 
-  // Whether an open dependent card, or a pause or a question to the owner on the card or its root, holds a finished card.
+  // The copies of other cards link to their base repository, which may itself be the worktree of a card.
+  function isBaseOfCards(worktreePath) {
+    if (!worktreePath) return false;
+    let bases = Object.values(getCollection(stateGraph, 'workflowCards')).map(card => cardWorktree(card)?.repoRoot);
+    return holdsRepository(worktreePath, new Set(bases.filter(Boolean)));
+  }
+
+  // Whether an open dependent card, a copy cut from its worktree, or a pause or a question to the owner on the card or
+  // its root, holds a finished card.
   function finishedCardIsHeld(card) {
     let rootId = rootIdOf(card);
-    return hasOpenDependent(card.id, rootId) || [...new Set([card.id, rootId])].some((id) => {
+    let copy = cardWorktree(card);
+    return (copy && isBaseOfCards(copy.path)) || hasOpenDependent(card.id, rootId) || [...new Set([card.id, rootId])].some((id) => {
       let escalation = stateGraph.get(`workflowCards/${id}`)?.metadata?.escalation;
       return heldByPause(id) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human');
     });
@@ -1479,12 +1492,19 @@ export function createWorkflowBoardService(opts = {}) {
       });
       removed.push({ cardId: card.id, branch: wt.branch });
     }
-    let isLive = cardId => hasOpenDependent(cardId) || mayOwnWorktree(stateGraph.get(`workflowCards/${cardId}`), isRunning);
+    // A name that had to be shortened does not give the card id back.
+    let isLive = (cardId, worktreePath) => {
+      let card = stateGraph.get(`workflowCards/${cardId}`)
+        ?? Object.values(getCollection(stateGraph, 'workflowCards')).find(item => isCardFolder(item.id, worktreePath));
+      return isBaseOfCards(worktreePath) || hasOpenDependent(card?.id ?? cardId) || mayOwnWorktree(card, isRunning);
+    };
+    let projectsRoots = readScanSettings(stateGraph).roots;
     let reaped = [];
     if (await repoIsGit(projectRoot)) {
       reaped = await worktreeOps.reapOrphanWorktrees({
         repoRoot: projectRoot,
         worktreeRoot,
+        projectsRoots,
         isLive,
         owner: worktreeOwner,
         reapUnmarked: false,
@@ -1500,6 +1520,7 @@ export function createWorkflowBoardService(opts = {}) {
         reaped.push(...await worktreeOps.reapOrphanWorktrees({
           repoRoot,
           worktreeRoot: cardWorktreeRoot(repoRoot),
+          projectsRoots,
           isLive,
           owner: worktreeOwner,
           reapUnmarked: false,

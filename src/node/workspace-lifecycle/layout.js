@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 export const MANAGED_DIR_NAME = '.agent-workspaces';
+/** The folder in a repository for its card copies while no managed root is configured. */
+export const REPOSITORY_COPIES_DIR_NAME = '.agent-portal-worktrees';
 
 export const MANAGED_BUCKETS = Object.freeze({
   worktrees: 'worktrees',
@@ -36,6 +39,19 @@ export function assertIdentifier(identifier) {
     throw new Error(`Invalid workspace identifier "${identifier}": use letters, digits, dots, dashes or underscores`);
   }
   return identifier;
+}
+
+/**
+ * An identifier for any name. A name that is one already stays as it is; any other gets a hash of the full name, so two
+ * names never share a folder.
+ *
+ * @param {string} name
+ * @returns {string}
+ */
+export function toIdentifier(name) {
+  if (IDENTIFIER_PATTERN.test(name)) return name;
+  let readable = name.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[^A-Za-z0-9]+/, '').slice(0, 100);
+  return `${readable || 'item'}-${createHash('sha256').update(name).digest('hex').slice(0, 16)}`;
 }
 
 /**
