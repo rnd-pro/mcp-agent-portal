@@ -21,10 +21,10 @@ The portal server listens on this machine (and on the LAN only when enabled). Br
 
 Every state-changing request is attributed to one of four caller types, from the server's own verification and never from a field in the request body:
 
-- **owner page**: the portal's own page on this machine, or a network browser whose session the server approved and whose page headers are same-origin.
+- **owner page**: the portal's own page on this machine, or a network browser whose session the server approved and whose page headers are same-origin. On this machine the page is recognized by its request headers, which a local program can forge (see the limits at the end of this section).
 - **agent run**: a request carrying a per-task secret that the Agent Pool runner minted for a live task. An expired, unknown or malformed secret is not an agent run.
 - **local tool**: a request carrying the local tool token file (`local-tool-token`, mode 0600) created by the server. A presented token that does not match is unidentified.
-- **unidentified**: anything else. Unknown or unverifiable callers are never treated as the owner.
+- **unidentified**: anything else. Such a caller is never recorded as the owner page. Known gap: the board still stores a card reply or comment from any local caller that is not a verified agent run, with or without the tool token, as written by a person, shows such a reply to the executor as a reply of the owner, and journals no caller for it.
 
 Each decision is journaled once in the existing orchestration journal with the caller type, a name, the task and run ids, the action, the target and the result. Journal rows never hold a secret, a request body or a free-text field: targets come from fixed names and validated record ids, and anything else is written as `invalid`. A card id in a limit refusal follows the same rule, so free text in `cardId` becomes `card:invalid`.
 
