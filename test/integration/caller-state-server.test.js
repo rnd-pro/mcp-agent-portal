@@ -36,6 +36,8 @@ const PARITY_PATHS = [
   ['workflowTransitions/parity-journal', { eventType: 'forged' }],
   ['orchestrationMain/parity', { main: true }],
   ['workflowCards/parity-card/approvalMode', 'yolo'],
+  ['mainRights', { forged: { action: 'apply', right: 'settings' } }],
+  ['mainRights/forged', { action: 'apply', right: 'settings' }],
 ];
 
 let stateDir;
