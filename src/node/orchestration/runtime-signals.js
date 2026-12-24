@@ -121,7 +121,7 @@ export function signalDesktopHandover(stateGraph, handover) {
     reason: 'The desktop handover has ended. MAIN should review interrupted work.',
     facts: {
       ...appliedFacts(stateGraph, handover.id),
-      ...(handover.phase === 'cancelled' && handover.reason ? { detail: handover.reason } : {}),
+      ...(handover.phase !== 'committed' && handover.reason ? { detail: handover.reason } : {}),
     },
   });
 }

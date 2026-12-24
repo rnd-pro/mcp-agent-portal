@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { processState, waitStopped } from '../../src/node/runtime-continuity/desktop-process.js';
-import { handoverFile, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
+import { handoverFile, readHandover, runDesktopRecovery, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
 import { HELPER_FILES } from '../../src/node/runtime-continuity/desktop-handover.js';
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 
@@ -104,5 +104,28 @@ describe('process check of the desktop update helper', () => {
     let [went, left] = recover({ ...identity, startedAt: identity.startedAt - 60_000 });
     assert.match(went, /Removed the lock of an ended helper[^]*No complete snapshot/);
     assert.equal(left, false);
+  });
+
+  it('keeps the reason of a rollback in the record', async () => {
+    let stateDir = path.join(tmpDir, 'state');
+    let workDir = path.join(tmpDir, 'work');
+    fs.mkdirSync(path.join(stateDir, 'runtime-continuity'), { recursive: true });
+    fs.mkdirSync(workDir);
+    fs.writeFileSync(path.join(workDir, 'snapshot.json'), '{}');
+    let gone = spawnSync(process.execPath, ['-e', '']).pid;
+    fs.writeFileSync(path.join(stateDir, 'runtime-continuity', 'desktop-supervisor.lock'), String(gone));
+    fs.writeFileSync(path.join(stateDir, 'runtime-continuity', 'generation.json'), JSON.stringify({ generation: 5, process: null }));
+    let reasonAfter = async (recover, change) => {
+      writeDurable(handoverFile(stateDir), {
+        id: 'change-1', stateDir, workDir, fromGeneration: 4, desktopProcess: { ...identity, pid: gone }, ...change,
+      });
+      await assert.rejects(runDesktopRecovery(stateDir, recover));
+      let record = readHandover(stateDir);
+      assert.notEqual(record.phase, change.phase, 'the rollback has begun');
+      return record.reason;
+    };
+    assert.equal(await reasonAfter(false, { phase: 'stop_desktop' }), 'The runtime restarted during the drain.');
+    assert.equal(await reasonAfter(true, { phase: 'replacing' }), 'The update was interrupted in the phase replacing.');
+    assert.equal(await reasonAfter(true, { phase: 'restoring', reason: 'Desktop health gate failed.' }), 'Desktop health gate failed.');
   });
 });

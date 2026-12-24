@@ -384,6 +384,7 @@ export async function runDesktopRecovery(stateDir, recover) {
     record = current;
     fs.writeFileSync(path.join(record.workDir, 'helper-ready'), String(process.pid), { mode: 0o600 });
     if (recover) {
+      record.reason ??= `The update was interrupted in the phase ${record.phase}.`;
       if (fs.existsSync(path.join(record.workDir, 'snapshot.json'))) {
         await restore(record);
       } else if (['draining', 'stop_desktop', 'snapshotting'].includes(record.phase)
@@ -441,6 +442,7 @@ export async function runDesktopRecovery(stateDir, recover) {
       if (record.phase === 'committed') {
         throw new Error('Commit durability is uncertain; automatic rollback was skipped.', { cause: error });
       }
+      record.reason = error.message;
       if (fs.existsSync(path.join(record.workDir, 'snapshot.json'))) {
         await restore(record);
       } else if (!fs.existsSync(record.previousBundle) && treeDigest(record.bundle) === record.previousDigest) {
