@@ -142,7 +142,7 @@ import {
   projectOrchestratorKey,
 } from './project-orchestrators.js';
 import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORKFLOW_PAUSE_REASON } from './orchestration/card-pause.js';
-import { journalEventId } from './orchestration/orchestration-journal.js';
+import { journalEventId, journalEvents } from './orchestration/orchestration-journal.js';
 import { createChildOutcomes, lostResultsBlock } from './orchestration/child-outcomes.js';
 import { createMainResults } from './orchestration/main-results.js';
 import { isPersonReply, ownerGuidanceText, repliesBlock, unreadReplies, withRepliesRead } from './orchestration/card-replies.js';
@@ -6860,6 +6860,7 @@ export function createWorkflowBoardService(opts = {}) {
     let rest = rests ? mainResults.childRest(card) : null;
     let waiting = deriveWorkflowWaiting(card, {
       now: opts.now ?? now(),
+      pausedAbove: Boolean(pauseOver(card)),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
       inHoldColumn: Boolean(publishColumnId) && card.columnId === publishColumnId,
       isTerminal,
@@ -6883,7 +6884,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   function waitingDrivesReengagement(waiting) {
     if (waiting?.reason === 'guard') return false;
-    return waiting?.wake?.actionableReturn === true || waiting?.reason === 'backoff';
+    return waiting?.wake?.actionableReturn === true || waiting?.reason === 'backoff' || waiting?.covers === 'backoff';
   }
 
   function cardHasReengagementSignal(board, card, opts = {}) {
@@ -9367,6 +9368,10 @@ export function createWorkflowBoardService(opts = {}) {
               sessionId: reached.sessionId,
             },
           }, { id: run.id, now: currentNow, updatedAt: currentNow }) });
+          let checkpointLease = stateGraph.get(`workflowLeases/${run.cardId}`);
+          if (checkpointLease && (!checkpointLease.runId || checkpointLease.runId === run.id)) {
+            ops.push({ op: 'delete', path: `workflowLeases/${run.cardId}` });
+          }
           continue;
         }
         // The recovery record lists the tasks of the card's runs; their usage belongs to those runs.
@@ -9581,6 +9586,28 @@ export function createWorkflowBoardService(opts = {}) {
             createdAt: latestCard.createdAt,
             updatedAt: currentNow,
           });
+          let suspendedLease = stateGraph.get(`workflowLeases/${latestCard.id}`);
+          if (suspendedLease && (!suspendedLease.runId || suspendedLease.runId === run.id)) {
+            ops.push({ op: 'delete', path: `workflowLeases/${latestCard.id}` });
+          }
+          let suspendedEventId = nextId(makeId, 'runtime');
+          ops.push({ op: 'set', path: `workflowTransitions/${suspendedEventId}`, value: normalizeWorkflowTransitionEvent({
+            id: suspendedEventId,
+            eventType: 'runtime',
+            boardId: latestCard.boardId,
+            cardId: latestCard.id,
+            fromColumnId: latestCard.columnId,
+            toColumnId: latestCard.columnId,
+            actor: principal.label,
+            reason: `Run ${run.id} reached its checkpoint and stopped as suspended.`,
+            status: 'accepted',
+            sideEffects: [{
+              type: 'runtime_reconcile',
+              runId: run.id,
+              taskIds: uniqueArray(run.taskIds),
+              status: 'stopped',
+            }],
+          }, { id: suspendedEventId, now: currentNow }) });
           suspendedResumes.push(latestCard.id);
           cardChanged = true;
           continue;
@@ -10427,6 +10454,15 @@ export function createWorkflowBoardService(opts = {}) {
     let runs = getRunsForCard(card.id);
     let lease = clone(stateGraph.get(`workflowLeases/${card.id}`) ?? null);
     let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
+    if (pausedRecoveryFlags(card, flags, runs)) {
+      return {
+        ...card,
+        checks: getChecks(card.id),
+        runs,
+        lease,
+        recoveryFlags: [...flags].filter(flag => normalizeRecoveryFlags([flag]).length > 0),
+      };
+    }
     if (card.blockers.length > 0) flags.add('blocked');
     if (lease?.leaseExpiresAt && Number(lease.leaseExpiresAt) < currentNow) {
       flags.add('needs_resume');
@@ -13646,6 +13682,19 @@ export function createWorkflowBoardService(opts = {}) {
     }
   }
 
+  // The newest pause or resume the journal recorded for a card. A pause no lift has answered still holds it,
+  // whichever of its pauses and parents was lifted first.
+  function lastControlWasPause(cardId) {
+    let last = null;
+    for (let event of journalEvents(stateGraph)) {
+      if (event.cardId !== cardId) continue;
+      for (let effect of event.sideEffects ?? []) {
+        if (['pause', 'resume', 'stop', 'cancel'].includes(effect?.control)) last = effect.control;
+      }
+    }
+    return last === 'pause';
+  }
+
   function resumeWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
@@ -13678,6 +13727,13 @@ export function createWorkflowBoardService(opts = {}) {
         status: item.taskIds.length ? 'running' : 'requested',
       }, { id: item.id, now: ts, updatedAt: ts }),
     }));
+    let heldLease = stateGraph.get(`workflowLeases/${card.id}`);
+    let leaseRunIds = pausedRuns.filter(item => item.suspension && !item.suspension.reachedAt).map(item => item.id);
+    let leaseRenewOps = heldLease && leaseRunIds.includes(heldLease.runId) ? [{
+      op: 'set',
+      path: `workflowLeases/${card.id}`,
+      value: { ...heldLease, leaseExpiresAt: ts + DEFAULT_LEASE_TTL_MS },
+    }] : [];
     let taskId = textOrNull(args.taskId ?? args.task_id);
     let run = null;
     if (taskId && !pausedRuns.some(item => item.taskIds.includes(taskId))) {
@@ -13709,9 +13765,38 @@ export function createWorkflowBoardService(opts = {}) {
       createdAt: card.createdAt,
       updatedAt: ts,
     });
+    let pauseLifted = !stillPaused
+      && (pausedRuns.length > 0 || cardPauses(card).some(reason => !keptPauses.includes(reason)) || lastControlWasPause(card.id));
+    let resumeEventId = pauseLifted ? nextId(makeId, 'runtime') : null;
+    let resumeEventOps = resumeEventId ? [{
+      op: 'set',
+      path: `workflowTransitions/${resumeEventId}`,
+      value: normalizeWorkflowTransitionEvent({
+        id: resumeEventId,
+        eventType: 'runtime',
+        boardId: card.boardId,
+        cardId: card.id,
+        fromColumnId: card.columnId,
+        toColumnId: card.columnId,
+        actor,
+        reason: pausedRuns.length
+          ? `Workflow control resume: ${pausedRuns.map(item => item.id).join(', ')} running.`
+          : 'Workflow control resume: the card has no run running.',
+        status: 'accepted',
+        sideEffects: pausedRuns.length ? pausedRuns.map(item => ({
+          type: 'runtime_reconcile',
+          runId: item.id,
+          taskIds: uniqueArray(item.taskIds),
+          status: item.taskIds.length ? 'running' : 'requested',
+          control: 'resume',
+        })) : [{ type: 'runtime_reconcile', runId: null, taskIds: [], status: 'running', control: 'resume' }],
+      }, { id: resumeEventId, now: ts }),
+    }] : [];
     stateGraph.commit([
       ...resumedRunOps,
+      ...leaseRenewOps,
       ...(run ? [{ op: 'set', path: `workflowRuns/${run.id}`, value: run }] : []),
+      ...resumeEventOps,
       { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
     ], sourceForPrincipal(principal));
     let pm = context.proxyManager ?? proxyManager;
@@ -13726,7 +13811,9 @@ export function createWorkflowBoardService(opts = {}) {
     // A card below may have been resumed first: its runs waited for this pause.
     if (!stillPaused) {
       for (let below of allCardsBelow(card.id, { open: true })) {
-        if (hasPausedRun(below.id) && !pauseOver(below)) resumeWorkItem({ cardId: below.id, reason: liftedReason }, context);
+        if ((hasPausedRun(below.id) || lastControlWasPause(below.id)) && !pauseOver(below)) {
+          resumeWorkItem({ cardId: below.id, reason: liftedReason }, context);
+        }
       }
     }
     return { ok: true, card: nextCard, run, resumedRunIds: pausedRuns.map(item => item.id) };
@@ -14117,7 +14204,7 @@ export function createWorkflowBoardService(opts = {}) {
       }, { id: run.id, now: ts, updatedAt: ts }),
     }));
     // The journal records the runs control ended, so no checkpoint keeps waiting for their callbacks.
-    let controlEventId = runs.length ? nextId(makeId, 'runtime') : null;
+    let controlEventId = runs.length || action === 'pause' ? nextId(makeId, 'runtime') : null;
     let controlEventOps = controlEventId ? [{
       op: 'set',
       path: `workflowTransitions/${controlEventId}`,
@@ -14129,15 +14216,17 @@ export function createWorkflowBoardService(opts = {}) {
         fromColumnId: card.columnId,
         toColumnId: card.columnId,
         actor,
-        reason: `Workflow control ${action}: ${runs.map(run => run.id).join(', ')} ${runStatus}.`,
+        reason: runs.length
+          ? `Workflow control ${action}: ${runs.map(run => run.id).join(', ')} ${runStatus}.`
+          : `Workflow control ${action}: the card has no run in progress.`,
         status: 'accepted',
-        sideEffects: runs.map(run => ({
+        sideEffects: runs.length ? runs.map(run => ({
           type: 'runtime_reconcile',
           runId: run.id,
           taskIds: uniqueArray(run.taskIds),
           status: runStatus,
           control: action,
-        })),
+        })) : [{ type: 'runtime_reconcile', runId: null, taskIds: [], status: runStatus, control: action }],
       }, { id: controlEventId, now: ts }),
     }] : [];
     let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
@@ -14281,6 +14370,11 @@ export function createWorkflowBoardService(opts = {}) {
     return runtimeState.tasks;
   }
 
+  function pausedRecoveryFlags(card, flags, runs) {
+    if (card.blockers.length > 0) flags.add('blocked');
+    return hasPausedRun(card.id, runs) ? flags : null;
+  }
+
   function derivePersistentRecoveryFlags(board, card, runtimeTasks, currentNow) {
     let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
     let lease = clone(stateGraph.get(`workflowLeases/${card.id}`) ?? null);
@@ -14290,6 +14384,8 @@ export function createWorkflowBoardService(opts = {}) {
       ...runs.flatMap(run => run.taskIds),
     ]);
 
+    let pausedFlags = pausedRecoveryFlags(card, flags, runs);
+    if (pausedFlags) return [...pausedFlags].filter(flag => normalizeRecoveryFlags([flag]).length > 0);
     if (card.blockers.length > 0) flags.add('blocked');
     let leaseExpired = Boolean(lease?.leaseExpiresAt) && Number(lease.leaseExpiresAt) < currentNow;
     if (leaseExpired) flags.add('needs_resume');

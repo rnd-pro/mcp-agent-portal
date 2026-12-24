@@ -1,5 +1,5 @@
 import { tPortal } from '../../common/localization.js';
-import { newestCardRun, runPauseState } from '../../../src/iso/workflow-card-facts.js';
+import { cardPauses, newestCardRun, runPauseState } from '../../../src/iso/workflow-card-facts.js';
 
 function asText(value, fallback = '') {
   let out = String(value ?? '').trim();
@@ -30,11 +30,12 @@ function leaseIsLive(card = null) {
 // A card is active when its newest run reports an active status, OR it holds an unexpired lease (a run
 // is in flight regardless of the status token), OR its lifecycle is mid-execution. `queued` is excluded:
 // a queued card is waiting in line, not working, so it gets a status label but no spinner.
-// A paused run that reached its safe checkpoint is not working, whatever its card's lease and lifecycle say;
-// one still running to its checkpoint is.
+// A paused card is not working, whatever its lease and lifecycle say, unless its own run is still running
+// to its safe checkpoint ('suspending').
 export function isCardActive(card = null) {
   let pause = runPauseState(latestRun(card));
   if (pause) return pause === 'suspending';
+  if (cardPauses(card).length) return false;
   if (ACTIVE_RUN_STATUSES.has(asText(latestRun(card)?.status).toLowerCase())) return true;
   if (leaseIsLive(card)) return true;
   let lifecycle = cardLifecycle(card);
@@ -49,6 +50,7 @@ export function isCardActive(card = null) {
 export function effectiveStatus(card = null) {
   let pause = runPauseState(latestRun(card));
   if (pause) return pause;
+  if (cardPauses(card).length) return 'paused';
   if (isCardActive(card)) return 'running';
   return cardLifecycle(card) === 'queued' ? 'queued' : '';
 }

@@ -545,6 +545,67 @@ export function newestCardRun(card = {}) {
   return runs.reduce((latest, run) => (!latest || runRecency(run) > runRecency(latest) ? run : latest), null);
 }
 
+// Who paused a card. A pause is a blocker whose text names its source, listed in the service-owned
+// `metadata.pauseReasons`; several pauses can hold one card, and each is lifted only by its own source.
+// A paused card holds its whole tree: no card below it starts work.
+export const WORKFLOW_PAUSE_REASON = 'Paused by workflow control.';
+export const OWNER_PAUSE_REASON = 'Paused by the owner.';
+export const TRACKER_PAUSE_REASON = 'Paused in the tracker.';
+export const REASSIGNED_PAUSE_REASON = 'Reassigned in the tracker; it continues only after a fresh claim.';
+
+// The owner's own pauses: a card edit or a board resume never lifts them.
+const OWNER_REASONS = new Set([
+  OWNER_PAUSE_REASON,
+  TRACKER_PAUSE_REASON,
+  REASSIGNED_PAUSE_REASON,
+]);
+
+// Cards paused before `pauseReasons` existed are known by these texts.
+const KNOWN_REASONS = new Set([
+  ...OWNER_REASONS,
+  WORKFLOW_PAUSE_REASON,
+]);
+
+/**
+ * The pauses that hold a card itself.
+ * @param {object|null|undefined} card
+ * @returns {string[]}
+ */
+export function cardPauses(card) {
+  let marked = card?.metadata?.pauseReasons ?? [];
+  return (card?.blockers ?? []).filter(blocker => marked.includes(blocker) || KNOWN_REASONS.has(blocker));
+}
+
+/**
+ * The pauses only the owner's side lifts.
+ * @param {object|null|undefined} card
+ * @returns {string[]}
+ */
+export function ownerPauses(card) {
+  return cardPauses(card).filter(reason => OWNER_REASONS.has(reason));
+}
+
+/**
+ * The pauses a resume leaves on a card. A workflow or board resume lifts every pause but the owner's.
+ * @param {object} card
+ * @param {string} reason the pause being lifted
+ * @returns {string[]}
+ */
+export function pausesAfterResume(card, reason) {
+  return reason === WORKFLOW_PAUSE_REASON ? ownerPauses(card) : cardPauses(card).filter(item => item !== reason);
+}
+
+/**
+ * The status a task shows. Agent Pool records a paused task that reached its safe checkpoint as done, with the
+ * `suspended` record beside it; that task shows as suspended. Error, cancelled and lost keep their own status.
+ * @param {{status?: string, suspended?: object|null}|null|undefined} task
+ * @returns {string}
+ */
+export function taskDisplayStatus(task) {
+  let status = text(task?.status);
+  return status === 'done' && task?.suspended ? 'suspended' : status;
+}
+
 /**
  * Where a paused run stands: 'suspending' while it runs to its next safe checkpoint, 'suspended' once it
  * reached one, 'paused' for a pause without a suspension record; null for a run that is not paused.

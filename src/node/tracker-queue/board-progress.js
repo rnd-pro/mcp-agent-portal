@@ -125,6 +125,7 @@ function childStatus(service, { card, column }, ancestors) {
   let paused = !active && report.kind !== 'decision' && cardPauses(card).length > 0;
   let state = passive || paused ? 'blocked' : childRunState(report);
   return {
+    paused,
     id: card.id,
     title: card.title ?? card.id,
     active,
@@ -144,7 +145,9 @@ function childStatus(service, { card, column }, ancestors) {
 function stageOf(report, column, child) {
   if (ORCHESTRATOR_WAITS.has(report.kind)) return `${columnTitle(column)}: waiting for the orchestrator`;
   if (report.state === 'waiting') return `Waiting: ${report.reason}`;
-  return child ? `${columnTitle(child.column)}: ${child.title}${child.startWait}` : columnTitle(column);
+  if (!child) return columnTitle(column);
+  let suffix = child.paused ? ' (paused)' : child.startWait;
+  return `${columnTitle(child.column)}: ${child.title}${suffix}`;
 }
 
 // A card can outlive its board: it then counts as open, and the row still reports the others.

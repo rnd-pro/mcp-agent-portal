@@ -1,6 +1,7 @@
 import { tPortal } from '../../common/localization.js';
 import { approvalPending } from '../../common/workflow-approval.js';
 import { isInternalOperationCard } from '../../../src/iso/workflow-board-overview.js';
+import { taskDisplayStatus } from '../../../src/iso/workflow-card-facts.js';
 import { subscriptionRows } from './subscription-rows.js';
 import { latestRun } from '../WorkflowBoard/workflow-card-telemetry.js';
 import { formatBytes } from '../RuntimeControl/workspaces-view.js';
@@ -101,9 +102,10 @@ function agentRows({ tasks, chats }, host) {
         href: orchestrationLink('task', id),
       });
     }
-    if (!model || !['done', 'error', 'failed'].includes(task.status)) continue;
+    let status = taskDisplayStatus(task);
+    if (!model || !['done', 'error', 'failed'].includes(status)) continue;
     let counts = outcomes.get(model) || { done: 0, errors: 0 };
-    counts[task.status === 'done' ? 'done' : 'errors']++;
+    counts[status === 'done' ? 'done' : 'errors']++;
     outcomes.set(model, counts);
   }
   for (let [model, counts] of outcomes) {
