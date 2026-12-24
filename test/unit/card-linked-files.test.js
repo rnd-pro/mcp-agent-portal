@@ -139,6 +139,19 @@ describe('linked Google files of a card', () => {
     }]), true);
   });
 
+  it('record the source of a folder link, which a run can neither claim nor turn a file link into', async () => {
+    let folder = id => `https://drive.google.com/drive/folders/${id}`;
+    let sourced = () => harness.card('card').metadata.callerStamps.sourcedFolders;
+    await create('card', `Read ${folder(EXTRA)} and ${link(BRIEF)}`, OWNER);
+    assert.deepEqual(sourced(), [EXTRA]);
+    let run = agent({ cardId: 'card' });
+    update('card', { metadata: { callerStamps: { sourcedFolders: [EXTRA, FOREIGN] } } }, run);
+    update('card', { body: `Read ${folder(EXTRA)}, ${folder(BRIEF)} and ${folder(FOREIGN)}` }, run);
+    assert.deepEqual(sourced(), [EXTRA]);
+    await create('child', `Read ${folder(EXTRA)}`, run, { parentCardId: 'card' });
+    assert.deepEqual(harness.card('child').metadata.callerStamps.sourcedFolders, [EXTRA]);
+  });
+
   it('end with the text: a link a run removes and writes again does not count', async () => {
     await create('card', `Read ${link(BRIEF)}`, OWNER);
     let run = agent({ cardId: 'card' });

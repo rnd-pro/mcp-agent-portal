@@ -8,6 +8,7 @@ import { readConfig } from '../config-store.js';
 import { pluginServices } from '../plugins/plugin-services.js';
 import { PRODUCTS } from '../google-workspace/permissions.js';
 import { agentToolName } from '../google-workspace/workspace-service.js';
+import { sourcedFolders } from '../google-workspace/linked-files.js';
 import { resolveTaskScope, taskScopeSummary, withRunAccess } from '../google-workspace/task-scope.js';
 import { delegatingGrant, intakeCapabilityGrant } from '../resource-policy/capability-grant.js';
 import { accessNotes, deriveToolRecord, readCatalog } from '../resource-policy/tool-record.js';
@@ -62,8 +63,9 @@ function appliesReadDirs({ route, resource_group_routes: routes }) {
  * @param {import('../google-workspace/task-scope.js').TaskScope} scope
  * @param {object} args
  * @param {object} options
+ * @param {string[]} releasedFolders
  */
-async function scopeWithAccess(scope, args, { connectedTools = null, toolMode = null, handedFolders = null, resultsFolder = null }) {
+async function scopeWithAccess(scope, args, { connectedTools = null, toolMode = null, handedFolders = null, resultsFolder = null }, releasedFolders) {
   // An orchestrator only reads, so the files of its card are held like handed-over ones.
   let handed = new Set([...handedFolders?.paths ?? [], ...scope.stage === 'orchestrate' ? resultsFolder?.reports ?? [] : []]);
   if (resultsFolder && scope.working && appliesReadDirs(args) && !readDirRefusal(resultsFolder.dir)) {
@@ -75,6 +77,7 @@ async function scopeWithAccess(scope, args, { connectedTools = null, toolMode = 
       scope,
       catalog: await readCatalog(connectedTools),
       toolMode,
+      releasedFolders,
       refusedFolders: handedFolders?.refused,
     }),
     folders: (Array.isArray(args.read_dirs) ? args.read_dirs : []).map(dir => ({
@@ -171,7 +174,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
     readOnly: guard.readOnly,
     ...runLimits(stateGraph, args, options),
     capabilities: capabilityGrant,
-  }), args, options);
+  }), args, options, options.source === BOARD_SOURCE && workItem?.id ? sourcedFolders(stateGraph.get(`workflowCards/${workItem.id}`)) : []);
   let result = await prepareRunContext({
     route: {
       ...scope,

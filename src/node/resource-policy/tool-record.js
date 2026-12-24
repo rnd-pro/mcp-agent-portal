@@ -7,7 +7,9 @@ import { loadConfig } from '../../../packages/agent-pool-mcp/src/runner/config.j
 import { groupToolList, runApprovalMode } from '../../../packages/agent-pool-mcp/src/runner/run-profile.js';
 import { listEntryNames, toolEntries, TOOL_LAYERS } from '../../../packages/agent-pool-mcp/src/runner/tool-record.js';
 import { resolveRunGroup } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
-import { googleToolRefusal, isRestricted, LINKED_FILE_TOOLS, LINKED_FOLDER_TOOL } from '../google-workspace/agent-scope.js';
+import { googleToolRefusal, isRestricted } from '../google-workspace/agent-scope.js';
+import { LINKED_FILE_TOOLS } from '../google-workspace/linked-files.js';
+import { LINKED_FOLDER_TOOL } from '../google-workspace/linked-folders.js';
 import { PRODUCTS } from '../google-workspace/permissions.js';
 import { agentToolName } from '../google-workspace/workspace-service.js';
 
@@ -73,9 +75,9 @@ export function accessNotes(scope) {
   }
   let linkedOnly = LINKED_FILE_TOOLS.map(tool => agentToolName('drive', tool))
     .filter(name => entries.some(entry => entry.name === name && entry.callable));
-  if (linkedOnly.length) notes.push(`${linkedOnly.join(', ')}: only for the files linked in this task and the files directly inside a folder linked in it${unreleased.length ? ', without the links named below as not released' : ''}.`);
+  if (linkedOnly.length) notes.push(`${linkedOnly.join(', ')}: only for the files linked in this task and the files directly inside a folder that ${agentToolName('drive', LINKED_FOLDER_TOOL)} may list${unreleased.length ? ', without the links named below as not released' : ''}.`);
   let listing = agentToolName('drive', LINKED_FOLDER_TOOL);
-  if (entries.some(entry => entry.name === listing && entry.callable)) notes.push(`${listing}: lists the files directly inside a folder linked in this task. Subfolders and shortcuts release nothing.`);
+  if (entries.some(entry => entry.name === listing && entry.callable)) notes.push(`${listing}: lists the files directly inside a folder linked in this task. They can be read, their metadata read and downloaded, nothing else; subfolders and shortcuts release nothing.`);
   let folders = (scope.folders ?? []).filter(folder => folder.handedOver).map(folder => folder.path);
   if (folders.length) notes.push(`Folders handed over to this card, for reading only: ${folders.join(', ')}.`);
   return [...notes, ...withheld];
@@ -110,10 +112,10 @@ function guardRefuses(tool, guard, workItemId) {
 /**
  * The decision for one tool: the run guard first, as it answers first in a run, then the role list, then the Google scope.
  * @param {CatalogTool} tool
- * @param {{guard: object, roleList: string[]|null, scope: import('../google-workspace/task-scope.js').TaskScope}} run
+ * @param {{guard: object, roleList: string[]|null, scope: import('../google-workspace/task-scope.js').TaskScope, releasedFolders: string[]}} run
  * @returns {{callable: boolean, layer: string|null, reason: string|null, code?: string}}
  */
-function decideTool(tool, { guard, roleList, scope }) {
+function decideTool(tool, { guard, roleList, scope, releasedFolders }) {
   let refused = (layer, reason, code) => ({
     callable: false,
     layer,
@@ -137,6 +139,7 @@ function decideTool(tool, { guard, roleList, scope }) {
       working: scope.working,
       linkedOnly: scope.linkedOnly,
       releasedFiles: scope.releasedFiles,
+      releasedFolders,
       restricted: isRestricted(scope),
       write: new Set(scope.write),
     });
@@ -149,7 +152,7 @@ function decideTool(tool, { guard, roleList, scope }) {
   };
 }
 
-function listWarnings(roleList, { tools, failed }, decisions, scope) {
+function listWarnings(roleList, { tools, failed }, decisions, scope, releasedFolders) {
   let warnings = [];
   for (let entry of roleList.filter(item => item.startsWith('mcp__'))) {
     let named = tools.filter(tool => listEntryNames(entry, tool.name));
@@ -173,7 +176,8 @@ function listWarnings(roleList, { tools, failed }, decisions, scope) {
     }
   }
   if (!scope.working || !scope.releasedFiles.length) return warnings;
-  for (let name of LINKED_FILE_TOOLS.map(tool => agentToolName('drive', tool))) {
+  let needed = releasedFolders.length ? [...LINKED_FILE_TOOLS, LINKED_FOLDER_TOOL] : LINKED_FILE_TOOLS;
+  for (let name of needed.map(tool => agentToolName('drive', tool))) {
     if (decisions.get(name)?.code !== 'not_listed') continue;
     warnings.push({
       code: TOOL_WARNINGS.LINKED_UNREACHABLE,
@@ -209,10 +213,11 @@ function groupsOf(provider, decisions) {
  * @param {import('../google-workspace/task-scope.js').TaskScope} run.scope the task scope, without the record
  * @param {Catalog|null} run.catalog
  * @param {string|null} [run.toolMode] `plan` when the read-only delegate tool was called
+ * @param {string[]} [run.releasedFolders] the folders linked in the card whose trusted source is recorded
  * @param {string[]} [run.refusedFolders] handed-over folders that no longer pass their check
  * @returns {import('../../../packages/agent-pool-mcp/src/runner/tool-record.js').ToolRecord|null}
  */
-export function deriveToolRecord(args, { scope, catalog, toolMode = null, refusedFolders = [] }) {
+export function deriveToolRecord(args, { scope, catalog, toolMode = null, releasedFolders = [], refusedFolders = [] }) {
   let routes = args.route ? [args.route] : (args.resource_group_routes ?? []).map(entry => entry.route);
   let providers = [...new Set(routes.filter(route => route && !route.refused).map(route => route.provider).filter(Boolean))];
   let warnings = refusedFolders.map(name => ({
@@ -269,9 +274,10 @@ export function deriveToolRecord(args, { scope, catalog, toolMode = null, refuse
       guard,
       roleList: applies ? list : null,
       scope,
+      releasedFolders,
     })]));
     groups.push(...groupsOf(provider, decisions));
-    if (applies) warnings.push(...listWarnings(list, catalog, decisions, scope));
+    if (applies) warnings.push(...listWarnings(list, catalog, decisions, scope, releasedFolders));
   }
   return {
     groups,

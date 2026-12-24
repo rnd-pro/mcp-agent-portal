@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 
 import { AGENT_ROUTE_META, createAgentServer } from '../../src/node/google-workspace/agent-servers.js';
 import { callerRoute, createAgentScope, normalizeAgentScope } from '../../src/node/google-workspace/agent-scope.js';
-import { trustedLinks } from '../../src/node/google-workspace/linked-files.js';
+import { sourcedFolders, trustedLinks, withLinkedFiles } from '../../src/node/google-workspace/linked-files.js';
+import { WorkspaceMcpError } from '../../src/node/google-workspace/mcp-client.js';
 import { resolveTaskScope } from '../../src/node/google-workspace/task-scope.js';
 import { deriveToolRecord } from '../../src/node/resource-policy/tool-record.js';
 import { consultationScope, taskScopeOf } from '../../packages/agent-pool-mcp/src/runner/agent-access.js';
+import { GOOGLE_TOOLS } from './fixtures/google-workspace-tools.js';
 
 const FOLDER = 'linked-folder-0000000001';
 const SUBFOLDER = 'linked-subfolder-00000001';
@@ -28,20 +30,6 @@ const READS = [
   'get_file_metadata',
   'download_file_content',
 ];
-const REMOTE_TOOLS = [
-  ...[...READS, 'search_files'].map(name => ({
-    name,
-    annotations: {
-      readOnlyHint: true,
-    },
-  })),
-  ...['update_file', 'create_file', 'share_file'].map(name => ({
-    name,
-    annotations: {
-      readOnlyHint: false,
-    },
-  })),
-];
 const AGENT_SCOPE = {
   enabled: true,
   revisionGuard: false,
@@ -61,6 +49,10 @@ const AGENT_SCOPE = {
 let drive;
 let calls;
 let unreadable;
+let requested;
+let cards;
+let searchFails;
+let toolsOf;
 
 function fileAt(parent, mimeType = PDF) {
   return {
@@ -75,13 +67,14 @@ const service = {
       signedIn: true,
     }),
   },
-  client: () => ({
-    listTools: async () => REMOTE_TOOLS,
+  client: (consumer, product) => ({
+    listTools: async () => toolsOf(product),
     async callToolRaw(name, args) {
       calls.push({
         name,
         args,
       });
+      if (name === 'search_files' && searchFails) throw searchFails;
       if (name !== 'search_files') {
         return {
           content: [
@@ -110,8 +103,9 @@ const service = {
   }),
 };
 
-function hub(config = AGENT_SCOPE) {
+function hub(config = AGENT_SCOPE, product = 'drive') {
   let fileOf = async (id) => {
+    requested.push(id);
     if (unreadable.has(id)) throw new Error(`404 ${id}`);
     return drive[id] ?? {};
   };
@@ -121,7 +115,7 @@ function hub(config = AGENT_SCOPE) {
     fileOf,
     revisionOf: async () => '1',
   });
-  return createAgentServer(service, 'drive', {
+  return createAgentServer(service, product, {
     scope,
   });
 }
@@ -130,17 +124,22 @@ function folderLink(id) {
   return `https://drive.google.com/drive/folders/${id}`;
 }
 
-function scopeOf({ links = [FOLDER], trusted = links, config = AGENT_SCOPE, ...run } = {}) {
+// `recorded: false` is a card whose links have a trusted source by its origin alone.
+function scopeOf({ links = [FOLDER], trusted = links, recorded = true, config = AGENT_SCOPE, ...run } = {}) {
   let card = {
-    id: 'card-1',
+    id: `card-${cards.size + 1}`,
     title: 'Summarize the material',
     body: links.map(folderLink).join('\n'),
     metadata: {
       callerStamps: {
         releasedFiles: trusted,
+        ...(recorded ? {
+          sourcedFolders: trusted,
+        } : {}),
       },
     },
   };
+  cards.set(`workflowCards/${card.id}`, card);
   return resolveTaskScope({
     config: {
       plugins: {
@@ -165,12 +164,12 @@ function routeOf(scope) {
     verifiedSlug: 'developer',
     verifiedTaskId: 'task-1',
     verifiedScope: scope,
-  });
+  }, cards);
 }
 
-async function call(server, tool, args, route) {
+async function call(server, tool, args, route, product = 'drive') {
   let result = await server.request('tools/call', {
-    name: `google_drive_${tool}`,
+    name: `google_${product}_${tool}`,
     arguments: args,
     _meta: {
       [AGENT_ROUTE_META]: route,
@@ -193,6 +192,10 @@ describe('Google folders linked in a task', () => {
   beforeEach(() => {
     calls = [];
     unreadable = new Set();
+    requested = [];
+    cards = new Map();
+    searchFails = null;
+    toolsOf = product => GOOGLE_TOOLS[product];
     drive = {
       [FILE]: fileAt(FOLDER),
       [DENIED]: fileAt(FOLDER),
@@ -223,7 +226,7 @@ describe('Google folders linked in a task', () => {
     assert.deepEqual(await reads(server, SUBFOLDER, route), ['not_a_file', 'not_a_file', 'not_a_file']);
     assert.deepEqual(await reads(server, SHORTCUT, route), ['not_a_file', 'not_a_file', 'not_a_file']);
     for (let tool of READS) {
-      assert.match((await call(server, tool, { fileId: DEEP_FILE }, route)).text, /must link the file itself or the folder it lies directly in/);
+      assert.match((await call(server, tool, { fileId: DEEP_FILE }, route)).text, /must link the file itself or the folder it lies directly in.*remove it and add it again/);
     }
     assert.equal(calls.length, 0);
   });
@@ -238,11 +241,14 @@ describe('Google folders linked in a task', () => {
     assert.deepEqual(await reads(server, FILE, route), [null, null, null]);
   });
 
-  it('refuses a file whose parents cannot be read', async () => {
+  it('refuses a file whose parents or type cannot be read', async () => {
     let server = hub();
     let route = routeOf(scopeOf());
     unreadable.add(FILE);
-    for (let id of [FILE, ORPHAN]) {
+    drive[TARGET] = {
+      parents: [FOLDER],
+    };
+    for (let id of [FILE, ORPHAN, TARGET]) {
       assert.deepEqual(await reads(server, id, route), ['parents_unreadable', 'parents_unreadable', 'parents_unreadable']);
     }
     assert.equal(calls.length, 0);
@@ -325,22 +331,33 @@ describe('Google folders linked in a task', () => {
     let refusal = async (tool, args) => (await call(server, tool, args, route)).refused;
     assert.equal(await refusal('update_file', { fileId: FILE }), 'outside_scope');
     assert.equal(await refusal('share_file', { fileId: FILE }), 'outside_scope');
-    assert.equal(await refusal('share_file', { fileId: FOLDER }), 'linked_folder_write');
-    assert.equal(await refusal('create_file', { parentId: FOLDER }), 'linked_folder_write');
+    assert.equal(await refusal('share_file', { fileId: FOLDER, role: 'reader' }), 'linked_folder_write');
     unreadable.add(FOLDER);
-    assert.equal(await refusal('update_file', { fileId: FOLDER }), 'linked_folder_write');
+    assert.equal(await refusal('create_file', { parentId: FOLDER }), 'linked_folder_write');
+    let unknown = await call(server, 'update_file', { fileId: FOLDER }, route);
+    assert.equal(unknown.refused, 'type_unreadable');
+    assert.match(unknown.text, /did not say whether it is a folder/);
     assert.equal(calls.length, 0);
     assert.equal(await refusal('update_file', { fileId: TARGET }), null, 'a file that is linked itself');
     assert.equal(await refusal('create_file', { parentId: CONFIGURED }), null);
   });
 
-  it('leaves folders the owner configured as they were, also when the task links to one', async () => {
+  it('leaves folders the owner configured as they were, also when the task links to one or to a subfolder', async () => {
     let server = hub();
-    for (let links of [[], [CONFIGURED]]) {
+    for (let links of [[], [CONFIGURED], [CONFIGURED_SUB]]) {
       let route = routeOf(scopeOf({ links, trusted: [] }));
       assert.equal((await call(server, 'read_file_content', { fileId: CONFIGURED_DEEP }, route)).refused, null);
-      assert.equal((await call(server, 'update_file', { fileId: CONFIGURED_DEEP }, route)).refused, null);
+      for (let [tool, args] of [
+        ['update_file', { fileId: CONFIGURED_DEEP }],
+        ['update_file', { fileId: CONFIGURED_SUB }],
+        ['create_file', { parentId: CONFIGURED_SUB }],
+        ['get_file_permissions', { fileId: CONFIGURED_SUB }],
+      ]) {
+        assert.equal((await call(server, tool, args, route)).refused, null, `${tool} ${links}`);
+      }
     }
+    let found = await call(server, 'search_files', {}, routeOf(scopeOf({ links: [CONFIGURED_SUB] })));
+    assert.deepEqual(found.value.files.map(file => file.id), [CONFIGURED_SUB, CONFIGURED_DEEP]);
   });
 
   it('leaves audits, consultations and MAIN as they were', async () => {
@@ -361,10 +378,89 @@ describe('Google folders linked in a task', () => {
     }
   });
 
+  it('releases nothing for a folder whose source is not recorded, and keeps the link of a file', async () => {
+    let route = routeOf(scopeOf({ links: [FOLDER, TARGET], recorded: false }));
+    let server = hub();
+    assert.deepEqual(await reads(server, FILE, route), ['outside_scope', 'not_linked', 'not_linked']);
+    assert.deepEqual(await reads(server, TARGET, route), [null, null, null]);
+    let listing = await call(server, 'list_folder', { folderId: FOLDER }, route);
+    assert.equal(listing.refused, 'nothing_linked');
+    assert.match(listing.text, /older card has no recorded source: remove it and add it again/);
+
+    let card = {
+      body: folderLink(FOLDER),
+      metadata: {
+        tracker: {
+          taskId: 'row-1',
+        },
+      },
+    };
+    let write = (fields) => {
+      let stamps = withLinkedFiles(card.metadata.callerStamps, { current: card, card, ...fields }, cards);
+      return { ...card, metadata: { ...card.metadata, callerStamps: stamps } };
+    };
+    let edited = write({ caller: { type: 'agent_run' } });
+    assert.deepEqual(edited.metadata.callerStamps, { releasedFiles: [FOLDER] }, 'an edit of an older card proves no source');
+    assert.deepEqual(sourcedFolders(edited), []);
+    let row = write({ caller: { type: 'daemon' }, textSource: 'tracker_row', input: { body: card.body } });
+    assert.deepEqual(sourcedFolders(row), [FOLDER]);
+    assert.deepEqual(sourcedFolders({ ...row, body: 'The link is gone.' }), []);
+    let file = { body: `https://drive.google.com/file/d/${FILE}/view` };
+    assert.deepEqual(withLinkedFiles({}, { textSource: 'tracker_row', input: file, card: file }, cards), { releasedFiles: [FILE] }, 'a file is no folder');
+    let child = parent => withLinkedFiles({}, { caller: { type: 'daemon' }, card: { body: card.body }, parent }, cards);
+    assert.deepEqual(child(row).sourcedFolders, [FOLDER]);
+    assert.equal(child(edited).sourcedFolders, undefined, 'a child card gets no more than its parent has');
+  });
+
+  it('releases a file of a linked folder for listing, reading, metadata and download only', async () => {
+    let server = hub();
+    let route = routeOf(scopeOf({ links: [FOLDER, TARGET] }));
+    for (let tool of ['get_file_permissions', 'list_file_revisions']) {
+      let answer = await call(server, tool, { fileId: FILE }, route);
+      assert.equal(answer.refused, 'outside_scope', tool);
+      assert.match(answer.text, /only for listing, reading, metadata and download/);
+      assert.equal((await call(server, tool, { fileId: FOLDER }, route)).refused, 'linked_folder_operation');
+      assert.equal((await call(server, tool, { fileId: TARGET }, route)).refused, null, 'a file that is linked itself');
+    }
+    toolsOf = () => [
+      {
+        name: 'get_folder_tree',
+        inputSchema: {
+          properties: {
+            folderId: {},
+          },
+        },
+        annotations: {
+          readOnlyHint: true,
+        },
+      },
+    ];
+    assert.equal((await call(server, 'get_folder_tree', { folderId: FOLDER }, route)).refused, 'linked_folder_operation');
+    toolsOf = product => GOOGLE_TOOLS[product];
+    assert.equal((await call(hub(AGENT_SCOPE, 'docs'), 'read_doc', { documentId: FILE }, route, 'docs')).refused, null);
+    for (let tool of ['get_values', 'get_spreadsheet']) {
+      assert.equal((await call(hub(AGENT_SCOPE, 'sheets'), tool, { spreadsheetId: FILE }, route, 'sheets')).refused, null);
+    }
+  });
+
+  it('asks for the direct folder of a file before the configured ones', async () => {
+    assert.equal((await call(hub(), 'read_file_content', { fileId: FILE }, routeOf(scopeOf()))).refused, null);
+    assert.deepEqual(requested, [FILE]);
+  });
+
+  it('names the listing and the setting when Google wants a confirmation', async () => {
+    searchFails = new WorkspaceMcpError('confirmation_required', 'Google requires a person to confirm search_files.');
+    let answer = await call(hub(), 'list_folder', { folderId: FOLDER }, routeOf(scopeOf()));
+    assert.equal(answer.refused, 'confirmation_required');
+    assert.match(answer.text, /^google_drive_list_folder: .*"google-workspace"\]\.approvals: \{ "drive": \{ "search_files": "ALLOW_TOOL_ALWAYS"/);
+    searchFails = new Error('quota');
+    assert.equal((await call(hub(), 'list_folder', { folderId: FOLDER }, routeOf(scopeOf()))).text, 'quota');
+  });
+
   it('offers the listing in the catalog, and the tool record follows the links', async () => {
     let { tools } = await hub().request('tools/list');
     assert.equal(tools.filter(tool => tool.name === 'google_drive_list_folder' && tool.annotations.readOnlyHint).length, 1);
-    let decisionOf = (scope) => {
+    let decisionOf = (scope, releasedFolders) => {
       let record = deriveToolRecord({
         stage: scope.stage,
         approval_mode: 'yolo',
@@ -373,6 +469,7 @@ describe('Google folders linked in a task', () => {
         },
       }, {
         scope,
+        releasedFolders,
         catalog: {
           tools,
           failed: [],
@@ -380,7 +477,7 @@ describe('Google folders linked in a task', () => {
       });
       return record.groups.find(group => group.names.includes('google_drive_list_folder')).callable;
     };
-    assert.equal(decisionOf(scopeOf()), true);
-    assert.equal(decisionOf(scopeOf({ trusted: [] })), false);
+    assert.equal(decisionOf(scopeOf(), [FOLDER]), true);
+    assert.equal(decisionOf(scopeOf(), []), false);
   });
 });

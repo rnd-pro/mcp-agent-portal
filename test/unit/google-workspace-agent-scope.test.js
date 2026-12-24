@@ -2,59 +2,16 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { AGENT_ROUTE_META, createAgentServer } from '../../src/node/google-workspace/agent-servers.js';
-import { callerRoute, createAgentScope, LINKED_FILE_TOOLS, normalizeAgentScope, trackerSpreadsheetIds } from '../../src/node/google-workspace/agent-scope.js';
+import { callerRoute, createAgentScope, normalizeAgentScope, trackerSpreadsheetIds } from '../../src/node/google-workspace/agent-scope.js';
+import { LINKED_FILE_TOOLS } from '../../src/node/google-workspace/linked-files.js';
 import { createRouteAccessCheck } from '../../src/node/google-workspace/route-access.js';
+import { GOOGLE_TOOLS } from './fixtures/google-workspace-tools.js';
 
 const TRACKER = 'tracker-sheet-0000000001';
 const TEAM_FOLDER = 'team-memory-folder-0001';
 const CORE_DOC = 'core-context-doc-000001';
 const PROJECT_DOC = 'project-notes-doc-000001';
 const OTHER_DOC = 'private-notes-doc-000001';
-
-const TOOLS = {
-  docs: [
-    {
-      name: 'read_doc',
-      annotations: {
-        readOnlyHint: true,
-      },
-    },
-    {
-      name: 'update_doc',
-      annotations: {
-        readOnlyHint: false,
-      },
-    },
-  ],
-  drive: [
-    {
-      name: 'search_files',
-      annotations: {
-        readOnlyHint: true,
-      },
-    },
-    {
-      name: 'read_file_content',
-      annotations: {
-        readOnlyHint: true,
-      },
-    },
-    ...LINKED_FILE_TOOLS.map(name => ({
-      name,
-      annotations: {
-        readOnlyHint: true,
-      },
-    })),
-  ],
-  sheets: [
-    {
-      name: 'get_values',
-      annotations: {
-        readOnlyHint: true,
-      },
-    },
-  ],
-};
 
 const PARENTS = {
   [CORE_DOC]: [TEAM_FOLDER],
@@ -86,7 +43,7 @@ function stubService({ levels = { docs: 'write', drive: 'read', sheets: 'read' }
       }),
     },
     client(consumer, product) {
-      let allowed = () => TOOLS[product].filter(tool => levels[product] === 'write' || (levels[product] === 'read' && tool.annotations.readOnlyHint));
+      let allowed = () => GOOGLE_TOOLS[product].filter(tool => levels[product] === 'write' || (levels[product] === 'read' && tool.annotations.readOnlyHint));
       return {
         async listTools() {
           return allowed();
@@ -294,7 +251,7 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
     let written = await call(server, 'google_docs_update_doc', {
       documentId: PROJECT_DOC,
       expectedRevision: '3',
-      text: 'new paragraph',
+      requests: [],
     }, route('docs-writer'));
     assert.equal(written.isError, undefined);
     assert.deepEqual(written.structuredContent.writeGuard, {
@@ -376,7 +333,7 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
     let listed = (await createAgentServer(service, 'docs', {
       scope,
     }).request('tools/list')).tools.find(tool => tool.name === 'google_docs_update_doc');
-    assert.equal(listed.inputSchema, undefined);
+    assert.equal(listed.inputSchema.properties.expectedRevision, undefined);
   });
 
   it('refuses every file, search and list of a working role while an enabled scope has nothing in it', async () => {
@@ -471,6 +428,7 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
       projectId: 'project-a',
       taskFiles: [],
       releasedFiles: [],
+      releasedFolders: [],
     });
     assert.equal(callerRoute({}, stateGraph).verified, false);
   });

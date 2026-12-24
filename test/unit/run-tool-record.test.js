@@ -8,7 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { preparationEvent } from '../../src/node/chat-events/config-events.js';
-import { callerRoute, createAgentScope, LINKED_FILE_TOOLS, normalizeAgentScope } from '../../src/node/google-workspace/agent-scope.js';
+import { callerRoute, createAgentScope, normalizeAgentScope } from '../../src/node/google-workspace/agent-scope.js';
+import { LINKED_FILE_TOOLS } from '../../src/node/google-workspace/linked-files.js';
 import { AGENT_ROUTE_META, createAgentServer } from '../../src/node/google-workspace/agent-servers.js';
 import { recordCreatedChat } from '../../src/node/orchestration/chat-access.js';
 import { META_TOOLS } from '../../src/node/proxy/mcp-multiplexer.js';
@@ -47,7 +48,7 @@ const ROLE_LISTS = {
 };
 const GOOGLE_TOOLS = {
   docs: ['read_doc'],
-  drive: ['read_file_content', 'search_files', ...LINKED_FILE_TOOLS],
+  drive: ['read_file_content', 'search_files', 'list_folder', ...LINKED_FILE_TOOLS],
 };
 const MEMORY = {
   open: () => ({
@@ -331,6 +332,58 @@ describe('tool record of a run', () => {
     assert.deepEqual((await prepare()).scope.tools.warnings, []);
   });
 
+  it('reports a folder with a recorded source that the role cannot list, and offers the listing when it can', async () => {
+    let folder = 'linked-folder-0000000001';
+    let body = `https://drive.google.com/drive/folders/${folder}`;
+    let lists = async (sourcedFolders, tools) => {
+      sg.commit([{
+        op: 'set',
+        path: 'workflowCards/card-1',
+        value: {
+          body,
+          metadata: {
+            callerStamps: {
+              releasedFiles: [folder],
+              ...(sourcedFolders ? { sourcedFolders } : {}),
+            },
+          },
+        },
+      }], 'test');
+      writeGroup({
+        execute: tools,
+      });
+      let { scope, call } = await prepare({
+        args: {
+          work_item: {
+            id: 'card-1',
+            body,
+            linkedFiles: [folder],
+          },
+        },
+      });
+      return {
+        warnings: scope.tools.warnings.map(({ code, name }) => [code, name]),
+        callable: toolEntries(scope.tools).find(entry => entry.name === 'google_drive_list_folder').callable,
+        named: call.run_context.includes('google_drive_list_folder: lists'),
+      };
+    };
+    assert.deepEqual(await lists([folder], LINKED_TOOLS), {
+      warnings: [['linked_files_unreachable', `${HUB}google_drive_list_folder`]],
+      callable: false,
+      named: false,
+    });
+    assert.deepEqual(await lists([folder], [...LINKED_TOOLS, 'google_drive_list_folder']), {
+      warnings: [],
+      callable: true,
+      named: true,
+    });
+    assert.deepEqual(await lists(null, [...LINKED_TOOLS, 'google_drive_list_folder']), {
+      warnings: [],
+      callable: false,
+      named: false,
+    });
+  });
+
   it('cannot be changed by an agent: not by the arguments of a call, the state or a role list it names', async () => {
     let forged = {
       schema: 'task-scope/v1',
@@ -432,6 +485,12 @@ describe('tool record of a run', () => {
       client: () => ({
         listTools: async () => GOOGLE_TOOLS.drive.map(name => ({
           name,
+          inputSchema: {
+            type: 'object',
+            properties: {
+              fileId: {},
+            },
+          },
           annotations: {
             readOnlyHint: true,
           },

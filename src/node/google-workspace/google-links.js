@@ -9,3 +9,14 @@ const GOOGLE_LINK = /https:\/\/(?:docs|drive|sheets)\.google\.com\/[^\s)"'<>]*?(
 export function googleIdsIn(text) {
   return [...new Set([...String(text ?? '').matchAll(GOOGLE_LINK)].map(match => match[1]))];
 }
+
+const FOLDER_LINK = /https:\/\/drive\.google\.com\/[^\s)"'<>]*?\/folders\/([A-Za-z0-9_-]{20,})/g;
+
+/**
+ * Google folder ids linked in a text. Only an address with `/folders/` says that it is a folder.
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function folderIdsIn(text) {
+  return [...new Set([...String(text ?? '').matchAll(FOLDER_LINK)].map(match => match[1]))];
+}

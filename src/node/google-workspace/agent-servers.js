@@ -1,6 +1,8 @@
-import { EXPECTED_REVISION_ARGUMENT, fileIdsOf, isFolderListing, isLinkedOnlyRoute, isWorkingRoute, LINKED_FOLDER_TOOL } from './agent-scope.js';
+import { EXPECTED_REVISION_ARGUMENT, isLinkedOnlyRoute, isWorkingRoute } from './agent-scope.js';
+import { isFolderListing, LINKED_FOLDER_TOOL } from './linked-folders.js';
 import { toolResultValue } from './mcp-client.js';
 import { sizeRefusal } from './size-refusals.js';
+import { fileIdsOf } from './tool-arguments.js';
 import { agentToolName } from './workspace-service.js';
 
 /** `_meta` key under which the hub passes the calling agent's route to an in-process server. */
@@ -82,10 +84,10 @@ function withSizeRefusal(result, args) {
  * @param {ReturnType<import('./agent-scope.js').createAgentScope>} scope
  * @param {object|null} route
  */
-function scopedListing(result, scope, route) {
+async function scopedListing(result, scope, route) {
   let value = toolResultValue(result);
   if (!value || typeof value !== 'object') return result;
-  let { value: kept, removed } = scope.filterListing(value, route);
+  let { value: kept, removed } = await scope.filterListing(value, route);
   if (!removed) return result;
   return {
     ...result,
@@ -130,6 +132,9 @@ export function createAgentServer(service, product, { scope = null, readBack = n
       pageSize: LISTING_PAGE,
       excludeContentSnippets: true,
       ...(pageToken ? { pageToken } : {}),
+    }).catch((error) => {
+      if (error.code !== 'confirmation_required') throw error;
+      return errorResult(`${prefix}${LINKED_FOLDER_TOOL}: Google wants a person to confirm this listing, and no saved answer covers it. With a service account the owner allows it in the setting plugins["google-workspace"].approvals: { "drive": { "${SEARCH_TOOL}": "ALLOW_TOOL_ALWAYS" } }, because the Portal lists the folder with that Google tool.`, error.code);
     });
     if (result?.isError) return result;
     let value = toolResultValue(result);
@@ -165,6 +170,11 @@ export function createAgentServer(service, product, { scope = null, readBack = n
       tool: toolName,
       args,
       readOnly,
+    }, route) ?? scope.argumentRefusal({
+      product,
+      tool: toolName,
+      args,
+      schema: tool.inputSchema,
     }, route);
     if (refusal) return errorResult(`[Portal scope] ${refusal.message}`, refusal.reason);
     if (tool === FOLDER_LISTING) return listFolder(args, route);
