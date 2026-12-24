@@ -5788,6 +5788,17 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // Why the last start of a queue entry was refused. The entry's own record ends with its start, and the card then
+  // shows no trace of the wait: the log keeps one line for each reason.
+  let startRefusals = new Map();
+  function logStartRefusal(entry, refusal, error) {
+    let reason = refusal?.reason ?? 'not_started';
+    if (startRefusals.get(entry.admissionId) === reason) return;
+    startRefusals.set(entry.admissionId, reason);
+    let next = refusal?.until ? new Date(refusal.until).toISOString() : 'the next board tick';
+    console.warn(`[workflow-board] start of card ${entry.cardId} refused (${reason}), next try at ${next}: ${refusal?.message ?? error ?? 'no slot granted'}`);
+  }
+
   // Admit one queue entry. (1) commitCAS-fenced admission write (D1.3, inv 36): in one durable frame
   // write the admission record carrying admissionId + set lifecycle=admitting. (2) Reserve the slot
   // by delegating with admission_id (D1.1/D1.2): agent-pool acquires the ledger slot keyed by
@@ -6096,6 +6107,7 @@ export function createWorkflowBoardService(opts = {}) {
       // provider cooldown also defers the entry to the end of its window.
       let refusal = orchestrateResult?.refusal ?? null;
       let liveEntry = stateGraph.get(`workflowQueueEntries/${entry.admissionId}`) ?? entry;
+      logStartRefusal(entry, refusal, orchestrateResult?.error);
       let entryOps = [];
       if (refusal) {
         let capacityWait = capacityWaitRecord(liveEntry.capacityWait, refusal);
@@ -6130,6 +6142,7 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
 
+    startRefusals.delete(entry.admissionId);
     // (3b) Granted: the run is durable (running) and the per-card lease is held. Promote
     // lifecycle→running and REMOVE the queue entry + admission record now that running is durable
     // (AD-2: the overlap ends only here). Advance the round-robin cursor to this group.
