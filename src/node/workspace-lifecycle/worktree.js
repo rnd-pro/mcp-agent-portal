@@ -3,6 +3,39 @@ import path from 'node:path';
 
 import { git } from '../git-command.js';
 import { resolveManagedLayout, resolveWorktreePath } from './layout.js';
+import { prepareManagedLayout } from './managed-folders.js';
+
+// A link on the way would put the copy, and everything written to it, outside the managed folder.
+async function linkBelow(projectsRoot, dir) {
+  let current = path.resolve(projectsRoot);
+  for (let part of path.relative(current, dir).split(path.sep)) {
+    current = path.join(current, part);
+    if ((await fs.lstat(current).catch(() => null))?.isSymbolicLink()) return current;
+  }
+  return null;
+}
+
+/**
+ * The free path `<projectsRoot>/.agent-workspaces/worktrees/<projectId>/<taskId>` for a new worktree, with the folders
+ * above it. The projects root itself has to exist: a missing volume is not replaced by an empty folder.
+ *
+ * @param {{ projectsRoot: string, projectId: string, taskId: string }} input
+ * @returns {Promise<string>}
+ */
+export async function prepareWorktreePath({ projectsRoot, projectId, taskId }) {
+  let worktreePath = resolveWorktreePath(resolveManagedLayout(projectsRoot), projectId, taskId);
+  if (!(await fs.stat(projectsRoot).catch(() => null))?.isDirectory()) {
+    throw new Error(`Projects root "${projectsRoot}" is not a folder. Check the workspace settings`);
+  }
+  let link = await linkBelow(projectsRoot, path.dirname(worktreePath));
+  if (link) throw new Error(`Managed folder "${link}" is a link. Replace it with a folder, or set the other place as the root`);
+  if (await fs.lstat(worktreePath).catch(() => null)) {
+    throw new Error(`Managed worktree already exists at "${worktreePath}". Choose another task id or inspect it first`);
+  }
+  await prepareManagedLayout(projectsRoot);
+  await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+  return worktreePath;
+}
 
 /**
  * Creates a disposable git worktree at `<projectsRoot>/.agent-workspaces/worktrees/<projectId>/<taskId>`
@@ -17,11 +50,7 @@ export async function createManagedWorktree({ repoRoot, projectsRoot, projectId,
   for (let [label, value] of [['Branch', branch], ['Base ref', baseRef]]) {
     if (!value || value.startsWith('-')) throw new Error(`${label} "${value}" is not a valid git ref`);
   }
-  let worktreePath = resolveWorktreePath(resolveManagedLayout(projectsRoot), projectId, taskId);
-  if (await fs.lstat(worktreePath).catch(() => null)) {
-    throw new Error(`Managed worktree already exists at "${worktreePath}". Choose another task id or inspect it first`);
-  }
-  await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+  let worktreePath = await prepareWorktreePath({ projectsRoot, projectId, taskId });
   let res = await git(['worktree', 'add', '-b', branch, worktreePath, baseRef], repoRoot, { timeout: 120_000 });
   if (!res.ok) {
     throw new Error(`git worktree add failed for branch "${branch}" from "${baseRef}": ${res.stderr.trim() || res.error?.message}`);
