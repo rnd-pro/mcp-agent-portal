@@ -11,6 +11,7 @@ import { runtimeStatusView } from '../runtime-snapshot/status-view.js';
 import { answerTurns, boundedAnswer } from '../run-answer-turns.js';
 import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
+import { guardTaskStop } from './chat-task-scope.js';
 import { rightsRuntime } from '../main-rights/rights-runtime.js';
 import { MAIN_RIGHTS_TOOL, handleMainRightsTool } from './main-rights-tools.js';
 import { guardChatLimits, requestedChatLimits } from '../server/chat-limit-guard.js';
@@ -1158,7 +1159,12 @@ async function readInternalTaskState(proxyManager) {
   }
 }
 
-async function stopTask(proxyManager, sg, chatId, taskId, action, args = {}) {
+async function stopTask(proxyManager, sg, chatId, taskId, action, args = {}, context = null) {
+  let { refusal, result } = await guardTaskStop({ sg, context, taskId }, () => stopTaskNow(proxyManager, sg, chatId, taskId, action, args));
+  return refusal ? errorResult(refusal) : result;
+}
+
+async function stopTaskNow(proxyManager, sg, chatId, taskId, action, args) {
   let toolName = action === 'finish' ? 'finish_task' : 'cancel_task';
   let toolArgs = action === 'finish'
     ? {
@@ -1292,7 +1298,7 @@ export async function handlePortalOrchestratorTool(
     if (!chat) return errorResult(`Chat not found: ${chatId}`);
     let taskId = chat.pendingTaskId;
     if (args.cancel_task && taskId) {
-      let cancelResult = await stopTask(proxyManager, sg, chatId, taskId, 'cancel', args);
+      let cancelResult = await stopTask(proxyManager, sg, chatId, taskId, 'cancel', args, options.context);
       if (cancelResult?.isError) return cancelResult;
     }
     sg.deleteChat(chatId, source);
@@ -1419,6 +1425,7 @@ export async function handlePortalOrchestratorTool(
       taskId,
       toolName === 'finish_chat_task' ? 'finish' : 'cancel',
       args,
+      options.context,
     );
     return result;
   }

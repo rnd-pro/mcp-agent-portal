@@ -70,6 +70,7 @@ before(async () => {
     run('run-main-worker', 'card-main', 'task-main-worker', null),
     run('run-project', 'card-site', 'task-project', 'site-key'),
     run('run-worker', 'card-site', 'task-worker', null),
+    set('tasks/task-foreign', { projectId: 'other', status: 'running' }),
   ], 'test');
 });
 
@@ -95,11 +96,11 @@ function payloadOf(message) {
   return text.startsWith('{') ? JSON.parse(text) : { ok: false, error: text };
 }
 
-function overSocket(secret, args) {
+function overSocket(secret, args, name = 'main_rights') {
   return new Promise((resolve, reject) => {
     let socket = new WebSocket(`ws://127.0.0.1:${port}/mcp-ws`, { headers: secret ? { [SECRET_HEADER]: secret } : {} });
     socket.on('error', reject);
-    socket.on('open', () => socket.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'main_rights', arguments: args } })));
+    socket.on('open', () => socket.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })));
     socket.on('message', (raw) => {
       let message = JSON.parse(raw.toString());
       if (message.id !== 1) return;
@@ -109,7 +110,7 @@ function overSocket(secret, args) {
   });
 }
 
-async function overHttp(secret, args) {
+async function overHttp(secret, args, name = 'main_rights') {
   let headers = {
     'content-type': 'application/json',
     accept: 'application/json, text/event-stream',
@@ -125,7 +126,7 @@ async function overHttp(secret, args) {
     method: 'initialize',
     params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'MAIN', version: '1' } },
   });
-  let { text } = await post({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'main_rights', arguments: args } }, session ? { 'mcp-session-id': session } : {});
+  let { text } = await post({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }, session ? { 'mcp-session-id': session } : {});
   return payloadOf(JSON.parse(text.startsWith('{') ? text : text.split('data: ').at(-1)));
 }
 
@@ -137,7 +138,7 @@ function rows() {
   return Object.values(graph.get('workflowTransitions') ?? {})
     .filter(event => event.eventType === 'caller.action')
     .map(event => event.sideEffects[0])
-    .filter(row => row.action.startsWith('main_right.'));
+    .filter(row => row.action.startsWith('main_right.') || row.action === 'task.stop');
 }
 
 for (let [transport, call] of [['the MCP WebSocket', overSocket], ['HTTP', overHttp]]) {
@@ -167,6 +168,15 @@ for (let [transport, call] of [['the MCP WebSocket', overSocket], ['HTTP', overH
         assert.deepEqual(rows().slice(start).map(row => [row.result, row.reason]), [['refused', 'not_main']]);
       });
     }
+
+    it('refuses a run that stops a task of another project', async () => {
+      let start = rows().length;
+      for (let who of ['workerOfMainCard', 'projectOrchestrator']) {
+        assert.match((await call(secrets[who], { taskId: 'task-foreign' }, 'cancel_chat_task')).error, /own project/);
+      }
+      assert.deepEqual(rows().slice(start).map(row => [row.action, row.target, row.result, row.reason]), Array(2)
+        .fill(['task.stop', 'task:task-foreign', 'refused', 'other_project']));
+    });
   });
 }
 

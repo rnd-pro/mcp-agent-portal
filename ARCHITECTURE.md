@@ -125,7 +125,7 @@ The portal does **not** expose all child tools directly. Instead, it presents a 
 | `list_chats`, `get_chat`, `get_chat_messages` | Inspect portal-owned chat state |
 | `update_chat`, `delete_chat`, `set_chat_session` | Manage chat routing and session metadata |
 | `get_chat_task_result` | Read a chat task result with final-agent-message projection, safe runtime summary, and development map |
-| `cancel_chat_task`, `finish_chat_task` | Control a chat's active task through Agent Portal |
+| `cancel_chat_task`, `finish_chat_task` | Control a chat's active task through Agent Portal; an agent run only for tasks of its own project or its own delegates |
 | `create_goal`, `list_goals`, `select_goal`, `complete_goal`, ... | Manage orchestrator goal lifecycle |
 | `get_orchestrator_status` | Orchestrator state, public MCP surface, internal runtime health, and development map |
 | `get_development_map` | Return the safe orchestration map: subagents, tasks, latest tools, usage, liveness, and prompt hints |
