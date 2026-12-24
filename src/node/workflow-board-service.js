@@ -3417,6 +3417,47 @@ export function createWorkflowBoardService(opts = {}) {
     return pending ? 'pending' : results.length ? 'ended' : null;
   }
 
+  // Whether the board itself starts an orchestrator turn on the card where it rests, once the change it started has ended.
+  function startsForOwnChange(board, card) {
+    let columnId = columnIdByAction(board, 'orchestrate');
+    if (!columnId || classifyWorkflowGraph(board).isTerminal(card.columnId)) return false;
+    if (board.mode !== 'autonomous' && (board.mode !== 'armed' || card.columnId !== columnId)) return false;
+    let automation = cardAutomation(board, { ...card, columnId });
+    return normalizeWorkflowBoardAutomation(board.automation).pickup === 'auto' && automation.enabled !== false
+      && automation.autoAdvance !== false && automation.trigger === 'on_enter' && automation.mode !== 'manual';
+  }
+
+  // A column that waits for an owner action holds its stage, not the turn that reads the result of the card's own change.
+  function holdsOnlyStage(card, waiting) {
+    return waiting?.reason === 'hold' && !card.blockers?.length && !heldByPause(card.id) && ownChangeState(card) === 'ended';
+  }
+
+  // The card after its own change has ended: the turn that reads the result is due where the card rests, and a stop that
+  // came only from the missing decision or from the wait is over. Any other hold stays as it is.
+  function withOwnResultDue(board, card, principal) {
+    if (ownChangeState(card) !== 'ended' || !startsForOwnChange(board, card)) return card;
+    if (activeRunForCard(card.id) || hasRuntimeAdvanceOwner(card) || liveQueueEntryForCard(board.id, card.id)
+      || heldByPause(card.id) || card.blockers?.length || card.lifecycle === 'blocked'
+      || !allDependenciesSatisfied(card, board, classifyWorkflowGraph(board), releasedEdgesFor(card))) return card;
+    if (deriveCardWaiting(board, card, { now: now() })?.reason === 'human') return card;
+    let metadata = { ...asObject(card.metadata) };
+    let rested = isRestEscalation(card);
+    let block = metadata.orchestratorBlock;
+    if (block) {
+      if (block.cause !== 'undecided' && !(block.cause === 'reengagement_cap' && rested && !stoppedAtStart(metadata))) return card;
+      delete metadata.orchestratorBlock;
+      metadata.returns = (metadata.returns ?? []).filter(item => item.consumedAt || !item.eventId?.startsWith(`guard-${card.id}-`));
+    }
+    if (rested) delete metadata.escalation;
+    let ts = now();
+    if (card.columnId !== columnIdByAction(board, 'orchestrate') && !metadata.orchestratorTurn) {
+      metadata = withOrchestratorTurn(metadata, null, ts);
+    } else if (!block && !rested) return card;
+    let next = cardWithMetadata(card, { metadata }, ts, principal);
+    stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: next }], sourceForPrincipal(principal));
+    return next;
+  }
+
   function autoOrchestrationCandidate(board, card, args = {}) {
     let automation = cardStageAutomation(board, card);
     // An answer of a person does not wait for it.
@@ -3468,7 +3509,8 @@ export function createWorkflowBoardService(opts = {}) {
     let hasWakeCarveOut = wake.humanReply === true
       || wake.hardInterrupt === true
       || args.humanReplyWake === true
-      || args.hardInterruptWake === true;
+      || args.hardInterruptWake === true
+      || holdsOnlyStage(card, waiting);
     if ((waiting?.reason === 'human' || waiting?.reason === 'hold') && !hasWakeCarveOut) {
       return { ok: false, reason: 'card awaits a human answer; no stage auto-starts', automation };
     }
@@ -4535,12 +4577,23 @@ export function createWorkflowBoardService(opts = {}) {
         board,
         card,
         principal,
-        `Card ${card.id} has rested in column "${card.columnId}" for over ${label} since its last run ended, without being advanced.`,
+        `${restDetailStart(card)}"${card.columnId}" for over ${label} since its last run ended, without being advanced.`,
         'Advance, re-run, or cancel the stalled card.',
       );
       escalated.push({ cardId: card.id, columnId: card.columnId, ageMs: age });
     }
     return { ok: true, boardId: board.id, escalated };
+  }
+
+  function restDetailStart(card) {
+    return `Card ${card.id} has rested in column `;
+  }
+
+  // Whether the live escalation only says that the card rested too long.
+  function isRestEscalation(card) {
+    if (!hasActiveEscalation(card)) return false;
+    let state = normalizeWorkflowEscalationState(card.metadata.escalation);
+    return state.kind === 'needs_decision' && Boolean(state.detail?.startsWith(restDetailStart(card)));
   }
 
   // An error flag on MAIN names no driver: a turn that will be tried again is queued. It must not hide a stall.
@@ -10359,7 +10412,7 @@ export function createWorkflowBoardService(opts = {}) {
         // A wait leaves the turn undecided unless it names a card this one can wait for or a task that still runs.
         let waitsForWork = waiting && (waitTargets(latestCard, run, waiting.waitingFor).length > 0
           || (!isMainCard(latestCard) && waiting.waitingFor.some(id => RUNNING_RUN_STATUSES.has(runtimeStatusForTaskId(runtimeTasks, id)))));
-        if (isOrchestrateRun && !waitsForWork && !ownChangeState(latestCard) && terminal && nextStatus === 'completed' && cardStays && !handoffColumnId && !auditRequested && !rejectReason
+        if (isOrchestrateRun && !waitsForWork && !(ownChangeState(latestCard) && startsForOwnChange(board, latestCard)) && terminal && nextStatus === 'completed' && cardStays && !handoffColumnId && !auditRequested && !rejectReason
           && !humanAsk && !routeStop && !revisionHold && !resumableInterruption && !followUpHeld && !commitWaitHeld
           && escalationDelta?.status !== 'raised'
           && turnLeftUndecided(board, { ...latestCard, metadata: nextMetadata })) {
@@ -10660,6 +10713,9 @@ export function createWorkflowBoardService(opts = {}) {
       if (orchestrateColumnId) {
         for (let card of workCards()) {
           if (card.boardId !== board.id) continue;
+          if (ownChangeState(card) === 'ended' && !(await closesByDecision(board, card, getRunsForCard(card.id)))) {
+            card = withOwnResultDue(board, getCard(card.id), principal);
+          }
           // The re-engagement driver owns returns, including their backoff, even in the ready column.
           if (hasActiveEscalation(card) || hasQueuedActionableReturn(card) || card.metadata?.orchestratorBlock) continue;
           if (mainResults.childRest(card) || mainResults.pendingResult(card)) continue;
@@ -15286,7 +15342,7 @@ export function createWorkflowBoardService(opts = {}) {
       // cannot self-clear, S9c/D4) wakes the card regardless of the park.
       let laneId = decisionColumnId(board);
       let humanParked = waiting?.reason === 'human'
-        || waiting?.reason === 'hold'
+        || (waiting?.reason === 'hold' && !holdsOnlyStage(card, waiting))
         || (laneId && card.columnId === laneId)
         || state.kind === 'needs_human';
       if (humanParked && !humanReplyWake && !hardInterruptWake) continue;

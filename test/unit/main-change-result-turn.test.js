@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { normalizeWorkflowReturnEvent } from '../../src/iso/workflow-board.js';
 import { MAIN_RIGHTS_STATE_PATH, saveRecord } from '../../src/node/main-rights/right-record.js';
 import { noticeRuntimeChange } from '../../src/node/orchestration/runtime-signals.js';
 import { createChangeResults } from '../../src/node/runtime-continuity/change-results.js';
@@ -12,6 +13,10 @@ import { HUMAN, UNDECIDED, closeBoards, item, openBoard, split, stopBoard } from
 const COMMIT = 'a'.repeat(40);
 const CHANGE = 'change-1';
 const TARGET = 'release-card';
+
+let waitingReturn = (eventId, detail) => normalizeWorkflowReturnEvent({ kind: 'discovered', detail }, {
+  now: 1, correlationId: 'task', raisedBy: 'daemon', routed: true, eventId,
+});
 
 describe('the turn that follows a restart or an update MAIN started', () => {
   let harness;
@@ -82,6 +87,156 @@ describe('the turn that follows a restart or an update MAIN started', () => {
       report(right, phase);
       await harness.tick();
       assert.deepEqual([turns(), block()], [2, 'undecided'], 'no further turn, and undecided as any other');
+    });
+  }
+
+  // The columns a task passes on its way, by real transitions; a reply of the owner starts MAIN's turn where the card rests.
+  let ROUTE = ['in-progress', 'quality-audit', 'commit-publish'];
+
+  async function restIn(columnId) {
+    let asks = columnId === 'needs-decision';
+    await harness.finish('task', asks ? 'ESCALATION_DETAIL: Now?\nWORKFLOW_RESULT: needs_human' : UNDECIDED);
+    await harness.tick();
+    if (asks) assert.equal(harness.card('task').columnId, columnId);
+    let columns = ROUTE.slice(0, ROUTE.indexOf(columnId) + 1);
+    for (let toColumnId of columns) {
+      if (toColumnId === 'commit-publish') {
+        let audited = harness.service.updateWorkItem({ cardId: 'task', patch: {}, checks: { audit: { status: 'passed' } } }, HUMAN);
+        assert.equal(audited.ok, true, audited.failures?.[0].reason);
+      }
+      let moved = await harness.service.requestWorkflowTransition({ cardId: 'task', toColumnId, reason: 'next', force: true }, HUMAN);
+      assert.equal(harness.card('task').columnId, toColumnId, JSON.stringify(moved));
+      if (harness.runOf('task').status === 'running') await harness.finish('task', 'Checked.\nCOMPLETION_PROOF: PASS\nWORKFLOW_RESULT: completed');
+    }
+    harness.service.replyToCard({ cardId: 'task', body: 'Update the app now.' }, HUMAN);
+    await harness.tick();
+    assert.equal(harness.runOf('task').status, 'running', 'the reply starts a turn');
+    assert.equal(harness.runOf('task').roleRouting.stage, 'orchestrate');
+    assert.equal(harness.card('task').columnId, asks ? 'ready' : columnId);
+  }
+
+  for (let columnId of ['ready', ...ROUTE, 'needs-decision']) {
+    for (let [right, phase] of [['restart', 'done'], ['update', 'committed']]) {
+      it(`starts one turn with the result of the ${right} after a reply in ${columnId}`, async () => {
+        await restIn(columnId);
+        let before = turns();
+        let rests = harness.card('task').columnId;
+        apply(right);
+        await harness.finish('task', UNDECIDED);
+        await harness.tick();
+        assert.deepEqual([turns(), block()], [before, undefined], 'it waits for the result');
+        report(right, phase);
+        await harness.tick();
+        assert.equal(turns(), before + 1);
+        assert.equal(prompt().split('\n').filter(text => text.includes(CHANGE)).length, 1);
+        assert.equal(harness.card('task').columnId, rests, 'the board moves no card');
+        await harness.finish('task', UNDECIDED);
+        report(right, phase);
+        await harness.tick();
+        assert.equal(turns(), before + 1, 'no further turn');
+      });
+    }
+  }
+
+  for (let columnId of ['ready', 'in-progress', 'commit-publish']) {
+    it(`starts the turn in ${columnId} also when the result comes after days`, async () => {
+      await restIn(columnId);
+      let before = turns();
+      apply('update');
+      await harness.finish('task', UNDECIDED);
+      for (let hour = 0; hour < 60; hour++) {
+        harness.clock.value += 3_600_000;
+        await harness.tick();
+      }
+      assert.equal(turns(), before, 'nothing starts before the result');
+      let late = harness.clock.value;
+      report('update', 'committed');
+      harness.clock.value = late + 1000;
+      await harness.tick();
+      assert.deepEqual([turns(), block()], [before + 1, undefined]);
+      await harness.finish('task', UNDECIDED);
+      await harness.tick();
+      assert.equal(turns(), before + 1);
+    });
+  }
+
+  it('keeps the undecided mark where the board starts no turn by itself', async () => {
+    await restIn('in-progress');
+    apply();
+    harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'test' });
+    await harness.finish('task', UNDECIDED);
+    assert.equal(block(), 'undecided');
+  });
+
+  for (let [name, hold] of [
+    ['a stop at the start', { orchestratorBlock: { cause: 'reengagement_cap', detail: 'Stopped.', at: 1 }, routeRefusal: { kind: 'start' } }],
+    ['a stop at the start after a long rest', {
+      orchestratorBlock: { cause: 'reengagement_cap', detail: 'Stopped.', at: 1 },
+      routeRefusal: { kind: 'start' },
+      escalation: { kind: 'needs_decision', detail: 'Card task has rested in column "ready" for over 1h.', firstAt: 1, lastAt: 1 },
+    }],
+    ['a stop of other attempts', { orchestratorBlock: { cause: 'reengagement_cap', detail: 'Stopped.', at: 1 } }],
+    ['a limit of returns', { orchestratorBlock: { cause: 'return_cap', detail: 'Stopped.', at: 1 } }],
+  ]) {
+    it(`does not lift ${name}`, async () => {
+      apply();
+      await harness.finish('task', UNDECIDED);
+      harness.patchCard('task', {}, hold);
+      report('restart', 'done');
+      await harness.tick();
+      assert.deepEqual([turns(), block()], [1, hold.orchestratorBlock.cause]);
+    });
+  }
+
+  let UNDECIDED_STOP = {
+    orchestratorBlock: { cause: 'undecided', detail: 'No decision.', at: 1 },
+    returns: [waitingReturn('guard-task-1-undecided', 'No decision.')],
+  };
+
+  it('lifts a stop that came only from the missing decision', async () => {
+    apply();
+    await harness.finish('task', UNDECIDED);
+    harness.patchCard('task', {}, UNDECIDED_STOP);
+    report('restart', 'done');
+    await harness.tick();
+    assert.deepEqual([turns(), block()], [2, undefined]);
+    assert.doesNotMatch(prompt(), /No decision\./);
+    await harness.finish('task', UNDECIDED);
+    await harness.tick();
+    assert.equal(turns(), 2);
+  });
+
+  it('leaves the stop of a paused card as it is', async () => {
+    apply();
+    await harness.finish('task', UNDECIDED);
+    harness.patchCard('task', { recoveryFlags: ['blocked'] }, UNDECIDED_STOP);
+    report('restart', 'done');
+    await harness.tick();
+    assert.deepEqual([turns(), block()], [1, 'undecided']);
+  });
+
+  for (let [name, columnId, patch, more] of [
+    ['', 'in-progress', {}, 1],
+    ['', 'commit-publish', {}, 1],
+    [', but not past a blocker', 'commit-publish', { blockers: ['needs access'] }, 0],
+    [', but not past a pause', 'commit-publish', { recoveryFlags: ['blocked'] }, 0],
+  ]) {
+    it(`takes a waiting return in ${columnId} into the same turn${name}`, async () => {
+      await restIn(columnId);
+      let before = turns();
+      apply();
+      await harness.finish('task', UNDECIDED);
+      harness.patchCard('task', patch, {
+        returns: [waitingReturn('found-1', 'A child found something.')],
+      });
+      report('restart', 'done');
+      await harness.tick();
+      assert.equal(turns(), before + more);
+      if (!more) return;
+      assert.match(prompt(), /A child found something/);
+      await harness.finish('task', UNDECIDED);
+      await harness.tick();
+      assert.equal(turns(), before + 1);
     });
   }
 
@@ -179,6 +334,7 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     report('restart', 'done');
     await harness.tick();
     assert.equal(turns(), 1);
+    assert.equal(harness.card('task').metadata.orchestratorTurn, undefined);
     assert.equal(harness.service.orchestration.inboxes.pending('main').length, 1);
   });
 
