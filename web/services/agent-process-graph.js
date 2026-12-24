@@ -1,6 +1,7 @@
 import { graphModelToCanvasGraphModel } from 'symbiote-ui/graph';
 import { effortParts } from '../common/effort-text.js';
 import { portalRoleLabel } from '../common/localization.js';
+import { taskDisplayStatus } from '../../src/iso/workflow-card-facts.js';
 
 const NODE_COLORS = {
   goal: '#7E57C2',
@@ -745,20 +746,21 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
       taskNodeIds.set(task.id, taskNodeId);
       let elapsed = formatDurationMs(task.elapsedMs);
       let toolUsage = formatDurationMs(task.toolUsageMs);
+      let taskStatus = taskDisplayStatus(task) || 'unknown';
       addNode(makeNode({
         id: taskNodeId,
         kind: 'agent.process.task',
-        label: compactLabel(`${String(task.id).slice(0, 8)} ${task.status || ''}`, 'task'),
+        label: compactLabel(`${String(task.id).slice(0, 8)} ${taskStatus}`, 'task'),
         type: 'task',
         color: NODE_COLORS.task,
         icon: 'timer',
         width: 156,
         height: 38,
-        state: { status: task.status || 'unknown' },
+        state: { status: taskStatus },
         params: {
           taskId: task.id,
           chatId: task.chatId || null,
-          status: task.status || 'unknown',
+          status: taskStatus,
           elapsedMs: task.elapsedMs ?? null,
           toolCount: task.toolCount || 0,
           toolUsageMs: task.toolUsageMs || 0,

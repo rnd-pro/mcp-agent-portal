@@ -1,5 +1,5 @@
 import { normalizeChecklistLoop, normalizeChecklistRound } from './workflow-checklist.js';
-import { newestCardRun, runPauseState } from './workflow-card-facts.js';
+import { cardPauses, newestCardRun, runPauseState } from './workflow-card-facts.js';
 import { isRecordId } from './safe-keys.js';
 
 export const WORKFLOW_BOARD_SCHEMA = 'workflow-board/v2';
@@ -317,6 +317,17 @@ export function deriveWorkflowWaiting(card = {}, opts = {}) {
   } : null;
 }
 
+function isBlockedLifecycle(card) {
+  return normalizeWorkflowLifecycle(card.lifecycle) === 'blocked';
+}
+
+function capacityWaitFor(card, opts) {
+  let capacityWait = objectOrEmpty(opts.capacityWait);
+  return capacityWait.reason && CAPACITY_WAIT_LIFECYCLES.includes(normalizeWorkflowLifecycle(card.lifecycle))
+    ? capacityWait
+    : null;
+}
+
 function deriveWaitingRecord(card = {}, opts = {}) {
   if (isDiscussionCard(card)) return null;
   if (opts.isTerminal === true || opts.hasActiveRun === true) return null;
@@ -360,8 +371,17 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     return waitingRecord('hold', awaitingHuman.at ?? metadata.enteredColumnAt ?? null, null, 'human', 'owner_action', wake);
   }
 
+  // 1c. A pause, the owner's or the workflow's, holds the card before any machine wait: it starts nothing, and its own
+  //     run, if any, is still running to its checkpoint or already suspended there. Its block flag is not a run error.
+  let pausedRun = newestCardRun(card);
+  if (opts.pausedAbove === true || cardPauses(card).length || runPauseState(pausedRun)) {
+    let paused = waitingRecord('paused', pausedRun?.suspension?.requestedAt ?? pausedRun?.updatedAt ?? null, null, 'owner', 'resume', wake);
+    let covers = active && !isBlockedLifecycle(card) && !capacityWaitFor(card, opts) ? 'backoff' : null;
+    return covers ? { ...paused, covers } : paused;
+  }
+
   // 2. Upstream dependency — lifecycle blocked with the durable block clock.
-  if (normalizeWorkflowLifecycle(card.lifecycle) === 'blocked') {
+  if (isBlockedLifecycle(card)) {
     let block = objectOrEmpty(metadata.dependencyBlock);
     let since = Number(block.blockedAt);
     let horizon = Number(opts.maxBlockedAgeMs);
@@ -370,8 +390,8 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   }
 
   // 3. Host capacity — queued, and Agent Pool has not admitted it yet; the admission drain retries.
-  let capacityWait = objectOrEmpty(opts.capacityWait);
-  if (capacityWait.reason && CAPACITY_WAIT_LIFECYCLES.includes(normalizeWorkflowLifecycle(card.lifecycle))) {
+  let capacityWait = capacityWaitFor(card, opts);
+  if (capacityWait) {
     let owner = capacityWait.reason === 'orchestrator_busy' ? 'orchestrator' : 'host';
     let { missingCli } = capacityWait;
     if (missingCli) {
@@ -417,13 +437,6 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   let pending = returns.find(event => isWakeDrivingReturn(event));
   if (pending) {
     return waitingRecord('return', pending.raisedAt ?? null, null, 'orchestrator', 'return', wake);
-  }
-
-  // 6. A paused run: it waits for a resume, whether it is still running to its safe checkpoint or already
-  //    suspended there. Its pause keeps the card's block flag, which is not a run error.
-  let pausedRun = newestCardRun(card);
-  if (runPauseState(pausedRun)) {
-    return waitingRecord('paused', pausedRun.suspension?.requestedAt ?? pausedRun.updatedAt ?? null, null, 'owner', 'resume', wake);
   }
 
   // 7. Run-error resume — recovery flags mark interrupted/failed work the daemon reconcile re-drives. A passed

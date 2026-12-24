@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 
 import { eventRecords } from './orchestration-journal.js';
 
-export const CHECKPOINT_SCHEMA = 'orchestration-checkpoint/v1';
+export const CHECKPOINT_SCHEMA = 'orchestration-checkpoint/v2';
 export const MAIN_SCOPE = 'main';
 
 const INACTIVE_DECISIONS_KEPT = 20;
@@ -14,8 +14,6 @@ const CLOSED_CHAINS_KEPT = 30;
 const ARTIFACTS_KEPT = 20;
 const TERMINAL_RUN_STATUSES = new Set(['completed', 'error', 'failed', 'cancelled', 'stopped']);
 const CHAIN_STATUS_BY_INTAKE = {
-  pause: 'paused',
-  resume: 'open',
   cancellation: 'cancelled',
   completion: 'completed',
   reassignment: 'released',
@@ -193,7 +191,10 @@ function foldIntake(checkpoint, event, record, context) {
     chain.taskId = record.taskId;
     chain.revision = record.revision;
     chain.title = record.title ?? chain.title;
-    if (CHAIN_STATUS_BY_INTAKE[record.kind]) chain.status = CHAIN_STATUS_BY_INTAKE[record.kind];
+    if (record.kind === 'resume') resumeChain(chain);
+    else if (record.kind === 'pause') {
+      if (chain.status !== 'done' && chain.status !== 'rejected') chain.status = 'paused';
+    } else if (CHAIN_STATUS_BY_INTAKE[record.kind]) chain.status = CHAIN_STATUS_BY_INTAKE[record.kind];
   }
   if (record.kind === 'ready' || record.kind === 'requirement_change') {
     checkpoint.currentGoal = `${record.taskId} revision ${record.revision}: ${record.title ?? event.cardId}`;
@@ -283,6 +284,13 @@ function closeChain(checkpoint, chain, kind, event) {
   }
 }
 
+// A pause ends for a card when a run starts that is not the paused one, or when a run ends with no control action
+// (for example a suspended run the reconcile stopped). Journals written before resume events existed rely on this.
+function resumeChain(chain) {
+  if (chain.status === 'paused') chain.status = 'open';
+  chain.pausedRunIds = [];
+}
+
 function foldBoardEvent(checkpoint, event, context) {
   let chain = chainOf(checkpoint, event, context);
   if (!chain) {
@@ -293,6 +301,8 @@ function foldBoardEvent(checkpoint, event, context) {
   if (event.toColumnId) chain.column = event.toColumnId;
   for (let effect of eventRecords(event, 'delegate_task')) {
     if (effect.status !== 'started' || !effect.runId) continue;
+    if ((chain.pausedRunIds ?? []).includes(effect.runId)) continue;
+    resumeChain(chain);
     checkpoint.pendingCallbacks = checkpoint.pendingCallbacks.filter(item => item.runId !== effect.runId);
     checkpoint.pendingCallbacks.push({
       runId: effect.runId,
@@ -304,7 +314,28 @@ function foldBoardEvent(checkpoint, event, context) {
     clearBlockers(checkpoint, event.cardId);
   }
   for (let effect of eventRecords(event, 'runtime_reconcile')) {
+    if (effect.control === 'pause') {
+      checkpoint.pendingCallbacks = checkpoint.pendingCallbacks.filter(item => item.runId !== effect.runId);
+      if (effect.runId) chain.pausedRunIds = [...new Set([...(chain.pausedRunIds ?? []), effect.runId])];
+      if (chain.status !== 'done' && chain.status !== 'rejected') chain.status = 'paused';
+      continue;
+    }
+    if (effect.control === 'resume') {
+      resumeChain(chain);
+      if (effect.runId && effect.status === 'running') {
+        checkpoint.pendingCallbacks = checkpoint.pendingCallbacks.filter(item => item.runId !== effect.runId);
+        checkpoint.pendingCallbacks.push({
+          runId: effect.runId,
+          cardId: event.cardId,
+          taskId: effect.taskIds?.[0] ?? null,
+          since: event.createdAt,
+          source: `journal:${event.id}`,
+        });
+      }
+      continue;
+    }
     if (!TERMINAL_RUN_STATUSES.has(effect.status)) continue;
+    if (!effect.control) resumeChain(chain);
     checkpoint.pendingCallbacks = checkpoint.pendingCallbacks.filter(item => item.runId !== effect.runId);
     chain.lastResult = {
       runId: effect.runId,
@@ -421,6 +452,14 @@ export function nextSafeAction(checkpoint) {
       kind: 'verify_chain',
       cardId: open.cardId,
       text: `Check card ${open.cardId} on the board (column ${open.column ?? '?'}, revision ${open.revision ?? '-'}) before acting`,
+    };
+  }
+  let paused = Object.values(checkpoint.chains).find(chain => chain.status === 'paused');
+  if (paused) {
+    return {
+      kind: 'paused',
+      cardId: paused.cardId,
+      text: `Card ${paused.cardId} is paused; it continues after the pause is lifted; do not start it`,
     };
   }
   let commitment = checkpoint.commitments.find(item => item.status === 'open');

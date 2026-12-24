@@ -1,6 +1,7 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import { mcpCall } from '../../common/mcp-call.js';
 import { tPortal } from '../../common/localization.js';
+import { taskDisplayStatus } from '../../../src/iso/workflow-card-facts.js';
 import template from './PeerReview.tpl.js';
 import { sharedUiStyles as css } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
@@ -128,17 +129,18 @@ export class PeerReview extends Symbiote {
         return;
       }
 
-      this.$.status = task.status;
+      let status = taskDisplayStatus(task);
+      this.$.status = status;
 
-      if (task.status === 'running') {
+      if (status === 'running') {
         this.updateBanner('running', tPortal('text.peerReviewRunning'));
-      } else if (task.status === 'done') {
+      } else if (status === 'done') {
         this.updateBanner('success', tPortal('text.reviewComplete'));
         this.renderResult(task);
-      } else if (task.status === 'error') {
+      } else if (status === 'error') {
         this.updateBanner('error', tPortal('text.taskFailed', { message: task.error }));
       } else {
-        this.updateBanner('error', tPortal('text.taskStatus', { status: task.status }));
+        this.updateBanner('error', tPortal('text.taskStatus', { status }));
       }
     } catch (err) {
       this.updateBanner('error', tPortal('peerReview.statusFailed', { message: err.message }), {

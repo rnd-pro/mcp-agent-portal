@@ -6,6 +6,7 @@ import { state as dashState, events as dashEvents } from '../../dashboard-state.
 import { byId, recordProjectId } from '../../common/project-scope.js';
 import { projectName } from '../../common/project-name.js';
 import { mcpCall } from '../../common/mcp-call.js';
+import { taskDisplayStatus } from '../../../src/iso/workflow-card-facts.js';
 import { createLatest } from '../../common/request-scope.js';
 import { portalCycle } from '../../services/portal-client.js';
 import { isFinishedTaskStatus } from '../AgentChat/delegation-poller.js';
@@ -184,6 +185,7 @@ export class ActiveTasks extends Symbiote {
             merged[t.id] = {
               ...(merged[t.id] || {}),
               status: t.status,
+              suspended: t.suspended ?? merged[t.id]?.suspended ?? null,
               prompt: t.prompt,
               pid: t.pid,
               startedAt: t.startedAt,
@@ -294,16 +296,18 @@ export class ActiveTasks extends Symbiote {
     });
 
     this.$.tasks = entries.map(([taskId, task, projectId]) => {
-      let isRunning = task.status === 'running';
+      let status = taskDisplayStatus(task);
+      let isRunning = status === 'running';
       let elapsed = task.startedAt ? Math.max(0, Math.floor(((task.completedAt || Date.now()) - task.startedAt) / 1000)) : 0;
       let timeStr = elapsed > 60 ? `${Math.floor(elapsed / 60)}m ${elapsed % 60}s` : `${elapsed}s`;
 
       let badgeVariant = 'info';
-      if (task.status === 'running') badgeVariant = 'success';
-      else if (['error', 'failed', 'lost'].includes(task.status)) badgeVariant = 'error';
-      else if (task.status === 'cancelled') badgeVariant = 'warning';
-      else if (task.status === 'stale') badgeVariant = 'warning';
-      else if (task.status === 'done') badgeVariant = 'info';
+      if (status === 'running') badgeVariant = 'success';
+      else if (['error', 'failed', 'lost'].includes(status)) badgeVariant = 'error';
+      else if (status === 'cancelled') badgeVariant = 'warning';
+      else if (status === 'stale') badgeVariant = 'warning';
+      else if (status === 'suspended') badgeVariant = 'warning';
+      else if (status === 'done') badgeVariant = 'info';
 
       let promptText = (task.prompt || '').substring(0, 120);
       if ((task.prompt || '').length > 120) promptText += '…';
@@ -311,7 +315,7 @@ export class ActiveTasks extends Symbiote {
       return {
         id: taskId,
         shortId: taskId.substring(0, 8),
-        status: task.status,
+        status,
         badgeVariant,
         slug: task.slug || '',
         description: promptText,

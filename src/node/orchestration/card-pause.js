@@ -1,52 +1,13 @@
-// Who paused a card. A pause is a blocker whose text names its source, listed in the service-owned
-// `metadata.pauseReasons`; several pauses can hold one card, and each is lifted only by its own source.
-// A paused card holds its whole tree: no card below it starts work.
-export const WORKFLOW_PAUSE_REASON = 'Paused by workflow control.';
-export const OWNER_PAUSE_REASON = 'Paused by the owner.';
-export const TRACKER_PAUSE_REASON = 'Paused in the tracker.';
-export const REASSIGNED_PAUSE_REASON = 'Reassigned in the tracker; it continues only after a fresh claim.';
-
-// The owner's own pauses: a card edit or a board resume never lifts them.
-const OWNER_REASONS = new Set([
+import { cardPauses } from '../../iso/workflow-card-facts.js';
+export {
+  cardPauses,
   OWNER_PAUSE_REASON,
-  TRACKER_PAUSE_REASON,
+  ownerPauses,
+  pausesAfterResume,
   REASSIGNED_PAUSE_REASON,
-]);
-
-// Cards paused before `pauseReasons` existed are known by these texts.
-const KNOWN_REASONS = new Set([
-  ...OWNER_REASONS,
+  TRACKER_PAUSE_REASON,
   WORKFLOW_PAUSE_REASON,
-]);
-
-/**
- * The pauses that hold a card itself.
- * @param {object|null|undefined} card
- * @returns {string[]}
- */
-export function cardPauses(card) {
-  let marked = card?.metadata?.pauseReasons ?? [];
-  return (card?.blockers ?? []).filter(blocker => marked.includes(blocker) || KNOWN_REASONS.has(blocker));
-}
-
-/**
- * The pauses only the owner's side lifts.
- * @param {object|null|undefined} card
- * @returns {string[]}
- */
-export function ownerPauses(card) {
-  return cardPauses(card).filter(reason => OWNER_REASONS.has(reason));
-}
-
-/**
- * The pauses a resume leaves on a card. A workflow or board resume lifts every pause but the owner's.
- * @param {object} card
- * @param {string} reason the pause being lifted
- * @returns {string[]}
- */
-export function pausesAfterResume(card, reason) {
-  return reason === WORKFLOW_PAUSE_REASON ? ownerPauses(card) : cardPauses(card).filter(item => item !== reason);
-}
+} from '../../iso/workflow-card-facts.js';
 
 function parentIdsOf(card) {
   return [
