@@ -11,6 +11,7 @@ import {
   checklistStateBlock,
   checklistWorkBlock,
   decideChecklistRound,
+  normalizeChecklistLoop,
   normalizeChecklistRound,
   reopenChecklist,
 } from '../iso/workflow-checklist.js';
@@ -78,6 +79,11 @@ export function createChecklistLoop({
       else delete metadata.checklist;
     },
 
+    /** The context size from which an executor rework starts a new session, also while the loop is off or never set. */
+    sessionTokenLimit(board) {
+      return (settingsOf(board) ?? normalizeChecklistLoop({})).freshSessionTokens;
+    },
+
     /**
      * How the executor run `runId` starts, or null without a checklist. The previous run's context size decides
      * about its session; an unknown size keeps the session.
@@ -85,7 +91,7 @@ export function createChecklistLoop({
     round(board, card, runId, contextTokens) {
       let checklist = current(board, card, runId);
       if (!checklist) return null;
-      let limit = settingsOf(board).freshSessionTokens;
+      let limit = this.sessionTokenLimit(board);
       return {
         continues: continuationDue(card, checklist, runId) ? checklist.continueAfter : null,
         freshSession: limit !== null && contextTokens >= limit,

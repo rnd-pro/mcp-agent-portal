@@ -8,6 +8,8 @@ import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { validatePolicyDocument } from '../../src/node/resource-policy/policy-editor.js';
 import { resolveContextBudget } from '../../src/node/resource-policy/context-budget.js';
 import { prepareOrchestratorTurn } from '../../src/node/orchestration/turn-context.js';
+import { runtimeSnapshot } from '../../src/node/runtime-snapshot/index.js';
+import { taskBinding } from '../../src/node/runtime-snapshot/task-binding.js';
 
 // The context of a project orchestrator turn: the budget from the resource policy, the checkpoint restore
 // of a new session, the replacement of a resumed session that outgrew the budget, and the park when the
@@ -55,6 +57,41 @@ describe('orchestrator turn context and budget', () => {
     assert.ok(errors.some(error => /contextBudget/.test(error)), JSON.stringify(errors));
   });
 
+  it('starts the turn with an unknown runtime state when the snapshot cannot be built', (t) => {
+    writePolicy({});
+    harness = createBoardHarness();
+    let { orchestration } = harness.service;
+    let main = orchestration.ensureMain();
+    t.mock.method(runtimeSnapshot, 'current', () => {
+      throw new Error('damaged record');
+    });
+    let args = {
+      prompt: 'What is open?',
+    };
+    let { refusal } = prepareOrchestratorTurn({
+      stateGraph: harness.sg,
+      orchestration,
+      args,
+      chatId: main.chatId,
+    });
+    assert.equal(refusal, null);
+    assert.match(args.prompt, /^Runtime snapshot at .* is unknown \(snapshot could not be built \(Error\)\)/);
+    assert.match(args.prompt, /What is open\?$/);
+  });
+
+  it('records the agent of a started run, which the runtime snapshot shows', async () => {
+    writePolicy({});
+    harness = createBoardHarness();
+    harness.readyCard('named');
+    await harness.service.orchestrateWorkItem({ cardId: 'named', force: true });
+    let [taskId] = harness.runOf('named').taskIds;
+    assert.deepEqual(taskBinding(harness.sg)(taskId), {
+      projectId: 'site',
+      cardId: 'named',
+      agent: 'orchestrator',
+    });
+  });
+
   it('starts a MAIN chat turn from the MAIN checkpoint', () => {
     writePolicy({});
     harness = createBoardHarness();
@@ -77,7 +114,8 @@ describe('orchestrator turn context and budget', () => {
     assert.equal(refusal, null);
     assert.equal(turnContext.scope, 'main');
     assert.equal(turnContext.restored, true);
-    assert.match(args.prompt, /^Orchestration checkpoint \(MAIN, all projects\)/);
+    assert.match(args.prompt, /^Runtime snapshot at /);
+    assert.match(args.prompt, /\nOrchestration checkpoint \(MAIN, all projects\)/);
     assert.match(args.prompt, /\[route:T-9\] T-9 runs as card routed; reason: ready \(sources: tracker:fixture#row9@rev1/);
     assert.match(args.prompt, /What is open\?$/);
   });
@@ -124,7 +162,8 @@ describe('orchestrator turn context and budget', () => {
     await service.orchestrateWorkItem({ cardId: 'third', force: true });
     let compacted = pool.calls.at(-1);
     assert.equal(compacted.session_id, undefined);
-    assert.match(compacted.prompt, /^Orchestration checkpoint \(project site\)/);
+    assert.match(compacted.prompt, /^Runtime snapshot at .*project site/);
+    assert.match(compacted.prompt, /\nOrchestration checkpoint \(project site\)/);
     record = service.projectOrchestrators()[0];
     assert.equal(record.lastTurn.context.compacted.replacedSessionId, 'session-1');
     assert.equal(record.lastTurn.context.restored, true);

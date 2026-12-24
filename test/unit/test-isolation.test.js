@@ -1,7 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { portalConfigPath, portalStateDir, refuseRealHomeUnderTest, sharedPortalDir } from '../../src/node/ops/portal-paths.js';
 
@@ -31,5 +33,37 @@ describe('test isolation from the real ~/.agent-portal', () => {
     // A test file is in isolation mode by its entry point too, so an environment without the runner's
     // variables does not lift the refusal.
     assert.throws(() => refuseRealHomeUnderTest(path.join(realPortalHome, 'projects'), {}), { code: 'real-profile' });
+  });
+
+  it('drops the variables a running Portal passes to an agent', () => {
+    let inherited = {
+      AGENT_POOL_DEPTH: '1',
+      AGENT_PORTAL_TASK_SECRET: 'dummy',
+      PORTAL_CONFIG_REQUIRED: '1',
+      PORTAL_DESKTOP_BUNDLE: '/nonexistent/Fixture.app',
+      PORTAL_DESKTOP_MANAGED: '1',
+      PORTAL_DESKTOP_PID: '1',
+      PORTAL_DESKTOP_TRIAL: 'dummy',
+      PORTAL_MCP_URL: 'http://127.0.0.1:9/mcp',
+      PORTAL_MODE: 'standalone',
+      PORTAL_RUNTIME_ACTIVATION: 'dummy',
+      PORTAL_RUNTIME_GENERATION: '7',
+    };
+    let preload = fileURLToPath(new URL('../setup/isolated-home.js', import.meta.url));
+    let script = `console.log(JSON.stringify(${JSON.stringify(Object.keys(inherited))}.filter(name => name in process.env)))`;
+    let kept = execFileSync(process.execPath, [
+      '--import',
+      preload,
+      '--input-type=module',
+      '--eval',
+      script,
+    ], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        ...inherited,
+      },
+    });
+    assert.deepEqual(JSON.parse(kept), []);
   });
 });

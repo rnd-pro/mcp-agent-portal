@@ -14,6 +14,9 @@ export function sha256(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
+// The workingContentRevision of a checkout that changed nothing since its fork point.
+export const NO_CONTENT_REVISION = sha256('').slice(0, 12);
+
 /**
  * The revision the findings belong to: HEAD, plus a digest of the uncommitted changes when the tree is
  * dirty (tracked diff and untracked file contents).

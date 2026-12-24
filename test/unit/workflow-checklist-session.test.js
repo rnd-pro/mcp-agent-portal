@@ -11,6 +11,7 @@ describe('checklist loop sessions, counters and switch', () => {
   let {
     assigned,
     card,
+    changeWork,
     pass,
     runs,
     settle,
@@ -117,6 +118,89 @@ describe('checklist loop sessions, counters and switch', () => {
     assert.equal(runs('execute').length, 1);
     assert.equal(board.harness.runOf(CARD).roleRouting.stage, 'orchestrate', 'every stop goes to the orchestrator');
     assert.equal(runs('execute')[0].checklistRound, null);
+  });
+
+  /** The orchestrator, on a board without the loop, returns the card with a new plan. */
+  async function rework(plan) {
+    await pass();
+    assert.equal(board.harness.runOf(CARD).roleRouting.stage, 'orchestrate');
+    let turn = board.harness.pool.calls.at(-1).prompt;
+    await stop(`${plan}\nNEXT_STAGE: execute`);
+    assert.equal(board.harness.runOf(CARD).roleRouting.stage, 'execute');
+    return turn;
+  }
+
+  it('starts a rework in a new session when the last context is too long and the loop was never set', async () => {
+    await assigned(['one'], null);
+    changeWork('first');
+    await stop(`First part.\n${DONE}`, { usage: { contextTokens: 149_999 } });
+    await rework('Plan two.');
+    assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
+    changeWork('second');
+    await stop(`Second part.\n${DONE}`, { usage: { contextTokens: 150_000 } });
+    await rework('Plan three.');
+    let call = board.harness.pool.calls.at(-1);
+    assert.equal(call.session_id, undefined);
+    assert.equal(board.harness.runOf(CARD).sessionContinuity.reason, 'context_too_large');
+    for (let part of [
+      'Work item.',
+      'Acceptance criteria:',
+      'Plan three.',
+      'This session does not hold the previous executor run.',
+      'Second part.',
+      'Safety rules of every execute run:',
+    ]) assert.ok(call.prompt.includes(part), part);
+  });
+
+  it('starts a new session after a run without a change and tells the orchestrator after the second one', async () => {
+    let notice = /The last (\d+) completed executor runs changed nothing/;
+    await assigned(['one'], null);
+    changeWork('first');
+    await stop(`First part.\n${DONE}`);
+    assert.doesNotMatch(await rework('Plan two.'), notice);
+    assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
+    await stop(`Not starting this round.\n${DONE}`);
+    assert.doesNotMatch(await rework('Plan three.'), notice);
+    let call = board.harness.pool.calls.at(-1);
+    assert.equal(call.session_id, undefined);
+    assert.equal(board.harness.runOf(CARD).sessionContinuity.reason, 'no_change');
+    for (let part of ['Work item.', 'Plan three.', 'Not starting this round.']) assert.ok(call.prompt.includes(part), part);
+    board.harness.sg.updateChatSession(card().entityRefs.chatId, 'session-fresh');
+    await stop(`Not starting either.\n${DONE}`);
+    assert.equal((await rework('Plan four.')).match(notice)?.[1], '2');
+    assert.equal(board.harness.pool.calls.at(-1).session_id, undefined);
+    board.harness.sg.updateChatSession(card().entityRefs.chatId, 'session-third');
+    changeWork('second');
+    await stop(`Second part.\n${DONE}`);
+    assert.doesNotMatch(await rework('Plan five.'), notice);
+    assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-third', 'a change keeps the session again');
+  });
+
+  it('keeps the session of a first blocked run, which the rework answers', async () => {
+    await assigned(['one'], null);
+    changeWork('first');
+    await stop(`First part.\n${DONE}`);
+    await rework('Plan two.');
+    await stop(`${'Report. '.repeat(750)}\nESCALATION_KIND: insufficient_context\nESCALATION_DETAIL: Which port?\nWORKFLOW_RESULT: blocked`);
+    board.harness.clock.value += 3_600_000;
+    await rework('Use port 8080.');
+    assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
+  });
+
+  it('notices a first executor run that changed nothing', async () => {
+    await assigned(['one'], null);
+    await stop(`Not starting.\n${DONE}`);
+    await rework('Plan two.');
+    assert.equal(board.harness.runOf(CARD).sessionContinuity.reason, 'no_change');
+  });
+
+  it('keeps the session of an automatic continuation after a round without a change', async () => {
+    await assigned(['one', 'two']);
+    changeWork('first');
+    await stop(`ITEM C1: DONE - ok\n${DONE}`);
+    await stop(`Nothing yet.\n${DONE}`);
+    assert.equal(runs('execute').length, 3);
+    assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
   });
 
   it('runs an already decided continuation after the switch goes off, then returns to the orchestrator', async () => {

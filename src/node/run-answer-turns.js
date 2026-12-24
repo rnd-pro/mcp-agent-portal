@@ -28,6 +28,16 @@ export function decidingTurn(text) {
 }
 
 /**
+ * A text to put between the lines `<<<` and `>>>`: a line that holds nothing but such a marker is broken up, so it cannot
+ * close the quote. Every other line, also one with a marker inside code, and the length stay as they are.
+ * @param {string} text
+ * @returns {string}
+ */
+export function quotedText(text) {
+  return text.replace(/^[^\S\r\n]*(?:<<<|>>>)[^\S\r\n]*$/gm, line => line.replace('<<<', '< <').replace('>>>', '> >'));
+}
+
+/**
  * A final answer cut to a size limit. The newest turns stay whole and the oldest one that does not fit keeps its
  * start, so neither a short closing remark nor long interim turns push the report out. One turn keeps its start.
  * @param {string|null|undefined} text
