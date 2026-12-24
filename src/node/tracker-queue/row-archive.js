@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/state-file.js';
 import { writeJsonAtomic } from '../ops/file-lock.js';
 import { createArchiveBackups, PRIVATE_FILE } from './archive-backups.js';
-import { judgeMove, rowHash, rowName, rowPlaces, rowPosition, rowsNamed } from './archive-rules.js';
+import { judgeMove, plainNumber, rowHash, rowName, rowPlaces, rowPosition, rowsNamed } from './archive-rules.js';
 import { isFormula, RowMoveError, rowContent, rowProblem } from './google-sheets-archive.js';
 
 /** @typedef {import('./archive-rules.js').SheetTabs} SheetTabs */
@@ -31,8 +31,15 @@ import { isFormula, RowMoveError, rowContent, rowProblem } from './google-sheets
  *   `shown`: a hash of their texts, which saves the look at the formulas
  * @property {PendingMove|null} pending a move that is not compared yet
  * @property {{ at: number, message: string }|null} stopped
- * @property {Record<string, { own: string[], written: string[], to?: 'task'|'history' }>} strayed rows that moved by
- *   mistake: their notes, those of the intended row that they got, and the tab they got to
+ * @property {Record<string, StrayedRow>} strayed rows that moved by mistake and are still as that move left them
+ */
+
+/**
+ * @typedef {object} StrayedRow
+ * @property {string[]} own its notes
+ * @property {string[]} written the notes of the intended row, which it got
+ * @property {'task'|'history'} to the tab it got to
+ * @property {Record<string, string>} content its texts and formulas by column
  */
 
 /** @typedef {{ held: { taskId: string, reason: string }[], stopped: string|null }} ArchiveStatus */
@@ -41,10 +48,11 @@ import { isFormula, RowMoveError, rowContent, rowProblem } from './google-sheets
 const RESTORE_TRIES = 3;
 
 let notesOf = stored => stored.map(cell => cell.note ?? '');
+let textsOf = stored => stored.map(cell => cell.formattedValue ?? '');
 
-// The cells of a row with the notes that a wrong move replaced, unless somebody changed the notes since.
+// The cells of a row with the notes that a wrong move replaced.
 function withOwnNotes(stored, notes) {
-  if (!notes || !isDeepStrictEqual(notesOf(stored), notes.written)) return stored;
+  if (!notes) return stored;
   return stored.map(({ note: _, ...cell }, index) => (notes.own[index] ? { ...cell, note: notes.own[index] } : cell));
 }
 
@@ -106,6 +114,36 @@ export function createRowArchive(context) {
     return result;
   }
 
+  // A row that a wrong move took is the owner's again once it stands elsewhere or says something else.
+  function keepStrayed(state, unchanged) {
+    let gone = Object.keys(state.strayed).filter(name => !unchanged(name, state.strayed[name]));
+    if (!gone.length) return;
+    for (let name of gone) delete state.strayed[name];
+    save(state);
+  }
+
+  // A poll reads neither notes nor formulas.
+  function checkStrayedTexts(state, { tasks, archive: history }) {
+    let nameOf = ({ fields: texts }) => {
+      let number = plainNumber(texts[identity.number]);
+      return texts[identity.id]?.trim() || (number ? `#${number}` : null);
+    };
+    if (history) keepStrayed(state, (name, { to, content }) => {
+      if (name.startsWith('row:')) return true;
+      let found = (to === 'task' ? tasks : history.tasks).filter(task => nameOf(task) === name);
+      return found.length === 1 && Object.entries(content ?? {}).every(([column, text]) => (
+        text.startsWith('=') || found[0].fields[column] === text));
+    });
+  }
+
+  function checkStrayedRows(state, tabs) {
+    keepStrayed(state, (name, { to, content, written }) => {
+      let found = rowsNamed(tabs[to], name, identity);
+      return found.length === 1 && isDeepStrictEqual(byColumn(tabs[to].header, rowContent(found[0])), content)
+        && isDeepStrictEqual(notesOf(found[0].stored), written);
+    });
+  }
+
   let contentHash = (header, row) => rowHash(byColumn(header, rowContent(row)));
   let shownHash = fieldTexts => rowHash(byColumn(Object.keys(fieldTexts), Object.values(fieldTexts)));
 
@@ -152,6 +190,10 @@ export function createRowArchive(context) {
         own: notesOf(saved.stored),
         written: notesOf(pending.stored),
         to: pending.to,
+        content: byColumn(saved.header, rowContent({
+          ...saved,
+          cells: textsOf(saved.stored),
+        })),
       };
     }
     if (problem) {
@@ -183,7 +225,7 @@ export function createRowArchive(context) {
    *   `read`: the cells as read, when others shall be written
    */
   async function transfer(state, tabs, { name, from, to, row, stored, read = stored }) {
-    let cells = stored.map(cell => cell.formattedValue ?? '');
+    let cells = textsOf(stored);
     let problem = from && rowProblem({ row, cells, stored }, archive.headerRow);
     if (problem) throw new RowMoveError(problem, { row: true });
     let { header, rows, sheetId, columns } = tabs[from ?? to];
@@ -319,6 +361,7 @@ export function createRowArchive(context) {
       return;
     }
     let tabs = await archive.readTabs();
+    checkStrayedRows(state, tabs);
     let problem = tabsProblem(tabs, 'task');
     if (problem) {
       blocked(problem);
@@ -333,6 +376,7 @@ export function createRowArchive(context) {
     if (!on) status.held = [];
     if (!on && !fs.existsSync(stateFile)) return;
     let state = load();
+    checkStrayedTexts(state, listing);
     if (state.pending && archive?.readTabs) settle(state, await archive.readTabs());
     else if (on && archive.readTabs) await pass(state, listing);
     else if (on) blocked('the setting needs "access": "rest" and a history tab.');
@@ -349,6 +393,7 @@ export function createRowArchive(context) {
 
   async function restoreOnce(state, name) {
     let tabs = await archive.readTabs();
+    checkStrayedRows(state, tabs);
     let notes = state.strayed[name];
     // A restore that took this row instead of another one is undone the same way.
     let present = rowsNamed(tabs.task, name, identity);
@@ -396,7 +441,7 @@ export function createRowArchive(context) {
     },
     /**
      * Moves a row from the history tab back to the task tab as it is now, wherever it stands there; a row that an
-     * earlier restore took by mistake goes back to the history tab. Only a row that is on neither tab is written from
+     * earlier restore took by mistake goes back to the history tab while it is unchanged. Only a row that is on neither tab is written from
      * its last backup.
      * @param {string} name a task ID, or the name an alert gave a row without one
      * @returns {Promise<{ ok: boolean, reason?: string, message?: string }>}

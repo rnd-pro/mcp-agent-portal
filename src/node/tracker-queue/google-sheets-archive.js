@@ -126,12 +126,12 @@ function columnFilling(grid, headerRow) {
       if (left === index) continue;
       let top = row;
       while (isFilled(grid[top]?.[index])) top -= 1;
-      // An array may show nothing in some of its cells.
+      // An array may show nothing in some of its cells. A formula to the left explains the cell only when none stands
+      // above it.
       let source = top;
       while (source > 0 && !grid[source]?.[index]?.userEnteredValue) source -= 1;
-      if (spills({ formula: formulaOf(grid[source]?.[index]) })) return `${columnLetter(index + 1)}${source + 1}`;
-      // A formula to the left explains the cell only when none stands above it.
-      if (isFormula(grid[top]?.[index]) || (top < row - 1 && !isFormula(values[left]))) return `${columnLetter(index + 1)}${top + 1}`;
+      if (isFormula(grid[source]?.[index])) return `${columnLetter(index + 1)}${source + 1}`;
+      if (top < row - 1 && !isFormula(values[left])) return `${columnLetter(index + 1)}${top + 1}`;
     }
   }
   return null;

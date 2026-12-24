@@ -519,12 +519,140 @@ describe('automatic archiving of finished tracker rows', () => {
       assert.deepEqual(google.state.history.find(cells => cells[1] === 'T-9'), other);
     });
 
-    it('restores it as usual when somebody put it back by hand', async () => {
-      google.state.history.push(google.state.grid.pop());
+    it('restores it as it is when somebody put it back by hand', async () => {
+      let there = google.state.grid.pop();
+      google.state.history.push(there);
       assert.deepEqual(await queue.restoreArchived('T-9'), { ok: true });
-      assert.deepEqual(google.state.grid[1], other);
+      assert.deepEqual(google.state.grid[1], there);
+      assert.deepEqual(await queue.restoreArchived('T-9'), {
+        ok: false,
+        reason: 'row_present',
+      });
     });
   });
+
+  describe('after a shift made a restore take another row that lives on', () => {
+    let queue;
+    let present = {
+      ok: false,
+      reason: 'row_present',
+    };
+
+    beforeEach(async () => {
+      let other = row(9);
+      other[4] = ruled('Other', { note: 'Another note' });
+      useSheet([row(1)], [HEADER, other]);
+      queue = createQueue();
+      await polls(queue, 2);
+      google.state.beforeNextWrite = () => google.state.history.splice(1, 0, google.state.history.pop());
+      await queue.restoreArchived('T-1');
+      assert.deepEqual(taskIds(), ['T-9']);
+    });
+
+    it('leaves it on the task tab once it is reopened, also when it looks as before later', async () => {
+      let before = google.state.grid[1];
+      google.state.grid[1] = row(9, {
+        ...OPEN,
+        Claim: FOREIGN_CLAIM,
+      });
+      google.state.grid[1][3] = 'In progress';
+      assert.deepEqual(await queue.restoreArchived('T-9'), present);
+      google.state.grid[1] = before;
+      assert.deepEqual(await queue.restoreArchived('T-9'), present, 'the mark is gone');
+    });
+
+    it('leaves it on the task tab after polls saw it changed or elsewhere in between', async () => {
+      let state = fs.readFileSync(queueFile('-archive.json'), 'utf8');
+      let before = google.state.grid[1];
+      google.state.grid[1] = [...before.slice(0, 3), 'New', ...before.slice(4)];
+      await polls(createQueue({ workerId: 'w2' }), 1);
+      google.state.grid[1] = before;
+      assert.deepEqual(await createQueue().restoreArchived('T-9'), present);
+
+      fs.writeFileSync(queueFile('-archive.json'), state);
+      google.state.history.push(google.state.grid.pop());
+      await polls(createQueue(), 1);
+      google.state.grid.push(google.state.history.pop());
+      assert.deepEqual(await createQueue().restoreArchived('T-9'), present);
+    });
+
+    it('leaves it on the task tab when only a note changed', async () => {
+      google.state.grid[1][4] = ruled('Other', { note: 'Newer note' });
+      assert.deepEqual(await queue.restoreArchived('T-9'), present);
+    });
+
+    it('still takes it back after polls that saw it as it was', async () => {
+      await polls(queue, 3);
+      assert.deepEqual(await queue.restoreArchived('T-9'), { ok: true });
+    });
+  });
+
+  it('does not bring back a note that the owner deleted after a wrong move', async () => {
+    let other = row(2, OPEN);
+    other[4] = NOTED;
+    useSheet([row(1), other]);
+    let queue = createQueue();
+    await polls(queue, 1);
+    google.state.beforeNextWrite = () => google.state.grid.splice(1, 0, google.state.grid.pop());
+    await polls(queue, 1);
+    assert.deepEqual(historyIds(), ['T-2']);
+    google.state.history.pop();
+    google.state.grid.push(row(2));
+    await polls(createQueue({ archiveBy: '' }), 1);
+    await polls(createQueue(), 4);
+    assert.deepEqual(historyIds(), ['T-1', 'T-2']);
+    assert.equal(google.state.history[2][4], 'Work 2');
+  });
+
+  it('takes no row formulas that show nothing for an array', async () => {
+    let header = ['Task #', 'Task ID', 'Agent ID', 'Status', 'Bar', 'Task', 'Progress', 'Activity', 'Duration', 'Finished',
+      'Notification', 'Claim', 'Input'];
+    let line = (at, number, status = 'Done') => {
+      let done = number && status === 'Done';
+      return [
+        number ? `#${number}` : '', number ? `T-${number}` : '', number ? 'w1' : '', number ? status : '',
+        formula(`=IF(G${at}="","",SPARKLINE(G${at},{"charttype","bar";"max",1;"color1","#D1EFD6"}))`, ''),
+        number ? `Work ${number}` : '', done ? '100%' : '',
+        formula(`=IF(J${at}="","",TEXT(J${at},"d mmm"))`, ''),
+        formula(`=IF(J${at}="","",J${at}-$J${at})`, ''),
+        done ? '2026-06-30 10:00' : '', '', '', '',
+      ];
+    };
+    useSheet([]);
+    google.state.grid = [
+      header,
+      ...[2, 3, 4, 5].map(at => line(at, at - 1, 'Paused')),
+      line(6, 5),
+      line(7, 6, 'Paused'),
+      ...Array.from({ length: 900 }, (_, index) => line(index + 8, null)),
+    ];
+    google.state.history = [
+      header,
+      line(2, 20),
+      line(3, 21),
+    ];
+    let queue = createQueue();
+    await polls(queue, 2);
+    assert.deepEqual(historyIds(), ['T-5', 'T-20', 'T-21']);
+    assert.deepEqual(google.state.history[1], line(2, 5));
+    assert.deepEqual(await queue.restoreArchived('T-5'), { ok: true });
+    assert.deepEqual(google.state.grid[5], line(6, 5));
+    assert.equal(google.state.grid.length, 907);
+    assert.deepEqual(alerts, []);
+  });
+
+  for (let columnCounts of [{ grid: 14, history: 13 }, { grid: 13, history: 14 }, { grid: 12, history: 40 }]) {
+    it(`moves a row both ways between tabs with ${columnCounts.grid} and ${columnCounts.history} columns`, async () => {
+      useSheet([row(1)]);
+      google.state.columnCounts = columnCounts;
+      let queue = createQueue();
+      await polls(queue, 2);
+      assert.deepEqual(historyIds(), ['T-1']);
+      assert.deepEqual(await queue.restoreArchived('T-1'), { ok: true });
+      assert.deepEqual(google.state.grid[1], row(1));
+      assert.deepEqual(alerts, []);
+    });
+  }
 
   it('leaves a row that an archiving moved by mistake where somebody put it back by hand', async () => {
     useSheet([
@@ -653,6 +781,17 @@ describe('automatic archiving of finished tracker rows', () => {
         return cells;
       }),
     ]),
+    ...Object.fromEntries(['={1;"";3;"";5}', '=VSTACK(D2:D4)', '=TRANSPOSE(A2:C2)'].map(text => [
+      `the array ${text} starts with a gap beside a formula column`,
+      () => useSheet([row(1)], [
+        HEADER,
+        ...[2, 3, 4].map(number => {
+          let cells = row(number, { Related: formula(`=D${number}`, 'Done') });
+          cells[11] = [formula(text, '1'), '', filledByFormula('3')][number - 2];
+          return cells;
+        }),
+      ]),
+    ])),
     'an open row has a note beside the header': () => useSheet([row(1), [...row(2, OPEN), ruled('', { note: 'beside' })]]),
     'an array formula stands below the tasks': () => useSheet([
       row(1),
