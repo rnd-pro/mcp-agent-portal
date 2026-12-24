@@ -6,6 +6,7 @@ import { ensureGatewayAlive, getGatewayPort, localGatewayDisabled } from './loca
 import { registerLocal } from './mdns.js';
 import { getStateGraph } from '../state-graph.js';
 import { attachRuntimeContinuity, claimRuntimeGeneration, runtimePortFields } from '../runtime-continuity/runtime-continuity.js';
+import { runtimeSnapshot } from '../runtime-snapshot/index.js';
 
 const projectRoot = resolve(process.argv[2] || '.');
 
@@ -20,11 +21,16 @@ function cleanup() {
       removePortFile(projectRoot);
     }
   } catch { /* non-critical */ }
+  try {
+    runtimeSnapshot.stop();
+  } catch { /* the process ends anyway */ }
 }
 
 process.on('exit', cleanup);
 process.on('SIGINT', () => { cleanup(); process.exit(); });
 process.on('SIGTERM', () => { cleanup(); process.exit(); });
+
+runtimeSnapshot.start();
 
 // Start the web server and MCP Proxy Manager
 const { server, proxyManager, networkAccess } = startWebServer(projectRoot);
