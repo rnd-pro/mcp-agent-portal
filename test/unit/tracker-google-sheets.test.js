@@ -1599,10 +1599,9 @@ describe('google sheets new rows', () => {
       code: 'row_changed',
     });
     assert.deepEqual(google.state.writes, []);
-    assert.deepEqual(await source.appendRow(patch, 'Task ID'), {
-      rowKey: '3',
-      created: true,
-    });
+    let result = await source.appendRow(patch, 'Task ID');
+    assert.equal(result.rowKey, '3');
+    assert.equal(result.created, true);
     assert.deepEqual(google.state.grid[1], taskRow({
       Task: 'Typed meanwhile',
     }));

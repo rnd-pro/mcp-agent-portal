@@ -5,9 +5,11 @@ import { tryFileLock } from '../ops/file-lock.js';
 import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
 import { createQueueJournal } from './queue-journal.js';
 import { reportDisplacedWrite } from './displaced-writes.js';
+import { awaitsOwnerReview } from './review-stage.js';
 import { createClaimWriter, ownerFields } from './tracker-claim.js';
 import { createArchiveRules } from './archive-rules.js';
 import { createArchivedTasks } from './archived-tasks.js';
+import { createAcceptanceDisplay } from './tracker-acceptance.js';
 import { createArtifactColumn } from './artifact-column.js';
 import { createCheckedWrites } from './tracker-checked-writes.js';
 import { createTrackerHistory } from './tracker-history.js';
@@ -178,6 +180,7 @@ export function createTrackerQueue(options) {
   let skipStatuses = new Set([
     ...(options.skipStatuses ?? DEFAULT_SKIP_STATUSES).map(status => status.toLowerCase()),
     PAUSED_STATUS,
+    ...[donePatch[fields.status]].filter(Boolean).map(status => status.toLowerCase()),
   ]);
   let eligibleStatuses = options.eligibleStatuses
     ? new Set(options.eligibleStatuses.map(status => status.toLowerCase()))
@@ -229,6 +232,7 @@ export function createTrackerQueue(options) {
     filePath: path.join(stateDir, `${sourceKey}.row-memory.json`),
     identity,
     fields,
+    rowStates: { donePatch, claimedPatch, statusEvents: options.statusEvents, notifications },
     alert,
     now,
     assertCurrent: reason => fence?.assertCurrent(reason),
@@ -253,12 +257,13 @@ export function createTrackerQueue(options) {
     return !eligibleStatuses || eligibleStatuses.has(status);
   }
 
+  let endAwaitsReview = awaitsOwnerReview(donePatch[fields.status], options.statusEvents);
   let {
     writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
     renewClaim, acknowledge, release, snapshotPatch, finishedPatch, recoverDelivery, complete,
   } = createRowWriter({
     writeChecked: checked.write,
-    source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now,
+    source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now, endAwaitsReview,
     patches: {
       claimed: claimedPatch,
       done: donePatch,
@@ -282,6 +287,10 @@ export function createTrackerQueue(options) {
     dispatcher, fields, options, coalesceMs, owner, journal,
     assignedHere, acknowledge, release, alert, now,
     asksToRun: ownerAsksToRun,
+  });
+
+  let acceptanceDisplay = createAcceptanceDisplay({
+    fields, statusEvents, notifications, owner, journal, writeRow, snapshotPatch, assignedHere, now,
   });
 
   let archivedTasks = createArchivedTasks({
@@ -339,7 +348,7 @@ export function createTrackerQueue(options) {
   });
 
   let redeliver = createRedeliver({
-    ...rowAccess, finishedPatch, snapshotPatch, donePatch, notifications, now, dispatcher,
+    ...rowAccess, finishedPatch, snapshotPatch, donePatch, notifications, now, dispatcher, endAwaitsReview,
   });
 
   let rowArchive = createRowArchive({
@@ -353,6 +362,8 @@ export function createTrackerQueue(options) {
       numberField: identity.number,
       questionFields: options.contextFields ?? [],
       inputFingerprint: task => inputSnapshot(task.fields, inputFields).fingerprint,
+      statusEvents,
+      assignedHere,
     }),
   });
 
@@ -395,6 +406,7 @@ export function createTrackerQueue(options) {
           } catch (error) {
             if (error.code !== 'event_failed') throw error;
           }
+          if (tasks.includes(task)) await acceptanceDisplay.show(task);
         }
         let capacity = await reconcileActive(listing, result);
         await claimNew(listing, result, capacity);

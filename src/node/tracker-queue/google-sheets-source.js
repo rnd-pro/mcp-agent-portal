@@ -1,5 +1,7 @@
 import { createSheetArchive } from './google-sheets-archive.js';
-import { sheetCellValue, spills } from './google-sheets-values.js';
+import { sheetCellValue, sheetNumberFormat, spills } from './google-sheets-values.js';
+import { createFormatRepair } from './google-sheets-format-repair.js';
+import { isTimed, placedWarnings, planRowTemplate, withValues } from './row-template.js';
 import { columnLetter, createMcpSheetsTransport, createRestSheetsTransport, isRefused, quoteSheet } from './google-sheets-transports.js';
 import { createWriteCheck, displacedReport, holdsOwnRow, judgeWrite } from './row-check.js';
 import { assertRowGuard, registerTaskSourceType, RowChangedError, RowDisplacedError, WriteUnconfirmedError } from './task-sources.js';
@@ -72,6 +74,36 @@ export class RowAppendError extends Error {
 function freeRow(block, headerRow) {
   let last = block.rows.findLastIndex(cells => cells.some(isFilled));
   return Math.max(headerRow, block.row + last) + 1;
+}
+
+// The number column is optional: a sheet without it gets no number. A Task # the sheet computes by formula, or one copied
+// from a task row, is the sheet's own numbering, so the app writes none.
+function numberedRow({ columns, numberField, patch, computed, formulas }) {
+  let column = columns.get(numberField);
+  return Boolean(numberField) && column !== undefined && !Object.hasOwn(patch, numberField)
+    && !computed.has(column) && !formulas.some(item => item.column === column);
+}
+
+function assertWritable(values, { columns, computed }) {
+  let formulas = Object.keys(values).filter(name => computed.has(columns.get(name)));
+  if (formulas.length) {
+    throw new RowAppendError('formula_column', `The tracker sheet computes ${formulas.join(', ')} by formula, so no row can be added.`);
+  }
+}
+
+/**
+ * The cells of the free row an append starts from: its own values, formulas, formats and choice lists.
+ * @param {{ rows: Array<Array<object>> }|null} prepared the free row, read with its formats
+ * @returns {Array<object>}
+ */
+function preparedCells(prepared) {
+  return [...(prepared?.rows[0] ?? [])].map(({ value, formula, format, validation }) => ({
+    // An unticked checkbox is the only value a free row holds.
+    value,
+    formula,
+    format,
+    validation,
+  }));
 }
 
 /**
@@ -195,9 +227,28 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     };
   }
 
+  /**
+   * The number after the highest Task # on either tab, read as a number with or without a leading `#`. A history tab
+   * that exists but cannot be read stops the append: a number reused from a partial read would collide.
+   * @param {string} idField the Task ID column; only rows that hold one count
+   * @param {string} numberField
+   * @returns {Promise<number>}
+   */
+  async function nextTaskNumber(idField, numberField) {
+    let tabs = [readTable()];
+    if (!await lacksHistoryTab()) tabs.push(readTable(quoteSheet(historySheet)));
+    let numbers = (await Promise.all(tabs)).flatMap(({ rows }) => rows
+      .filter(item => String(item.fields[idField] ?? '').trim())
+      .map(item => String(item.fields[numberField] ?? '').trim()));
+    let highest = numbers.reduce((max, text) => (/^#?\d+$/.test(text) ? Math.max(max, Number(text.replace(/^#/, ''))) : max), 0);
+    return highest + 1;
+  }
+
   // The row is inserted, never written over a present one: rows that moved since the read are pushed down. What the
-  // free row was prepared with (formulas, formats, validation) goes into the new row.
-  async function appendRow(patch, idField) {
+  // free row was prepared with (formulas, formats, validation) goes into the new row, and what it lacks comes from the
+  // nearest task row above that has it. With `numberField` the new row takes the next numeric Task # unless the patch
+  // names one or the sheet computes it by formula.
+  async function appendRow(patch, idField, numberField = '') {
     let zone = await timeZoneFor(patch);
     let header = await transport.readRange(`${tab}!${headerRow}:${headerRow}`);
     let columns = headerColumns(header?.values?.[0] ?? [], rangeStart(header?.range).column);
@@ -205,7 +256,7 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     if (missing.length) {
       throw new RowAppendError('missing_fields', `The tracker sheet has no ${missing.join(', ')} column in header row ${headerRow}.`);
     }
-    let { sheetId, rowCount, blocks: [block] } = await transport.readCells([tab]);
+    let { sheetId, rowCount, blocks: [block] } = await transport.readCells([tab], { computed: true });
     let idIndex = columns.get(idField) - block.column;
     let held = block.rows.findIndex((cells, index) => block.row + index > headerRow
       && String(cells[idIndex]?.value ?? '').trim() === String(patch[idField]).trim());
@@ -213,40 +264,48 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
       return {
         rowKey: String(block.row + held),
         created: false,
+        warnings: [],
       };
     }
     let row = freeRow(block, headerRow);
     let { computed, prepared } = await freeRowCells(openArrays(block, headerRow, row), row, rowCount);
-    let formulas = Object.keys(patch).filter(name => computed.has(columns.get(name)));
-    if (formulas.length) {
-      throw new RowAppendError('formula_column', `The tracker sheet computes ${formulas.join(', ')} by formula, so no row can be added.`);
-    }
-    let cells = [...(prepared?.rows[0] ?? [])].map(({ value, formula, format, validation }) => ({
-      // An unticked checkbox is the only value a free row holds.
-      value,
-      formula,
-      format,
-      validation,
-    }));
-    for (let [name, value] of Object.entries(patch)) {
-      let index = columns.get(name) - (prepared?.column ?? 1);
-      while (cells.length <= index) cells.push({});
-      cells[index] = {
-        ...cells[index],
-        value: sheetCellValue(value, zone),
-      };
-    }
+    let base = prepared?.column ?? 1;
+    let template = planRowTemplate({
+      block,
+      headerRow,
+      columns,
+      idField,
+      row,
+      base,
+      cells: preparedCells(prepared),
+      computed,
+      patchNames: Object.keys(patch),
+    });
+    let values = numberedRow({ columns, numberField, patch, computed, formulas: template.formulas })
+      ? { ...patch, [numberField]: await nextTaskNumber(idField, numberField) }
+      : patch;
+    assertWritable(values, { columns, computed });
     await transport.insertRow({
       sheetId,
       row,
-      column: prepared?.column ?? 1,
-      cells,
+      column: base,
+      cells: withValues(template.cells, values, { columns, base, zone }),
       prepared: Boolean(prepared),
+      formulas: template.formulas,
     });
+    let warnings = await placedAfterInsert({ row, idColumn: columns.get(idField), id: patch[idField], formulas: template.formulas, supplied: template.supplied });
+    for (let warning of warnings) console.warn(`[tracker-queue] ${warning}`);
     return {
       rowKey: String(row),
       created: true,
+      warnings,
     };
+  }
+
+  // The new row is read back by its number and checked; a mismatch is reported, never repaired.
+  async function placedAfterInsert(check) {
+    let { blocks: [placed] } = await transport.readCells([`${tab}!${check.row}:${check.row}`], { computed: true });
+    return placedWarnings({ ...check, placed });
   }
 
   /** @param {{ range?: string, values?: string[][] }} data a whole tab */
@@ -301,11 +360,22 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     throw new RowChangedError(check.rowKey, check.identity.id);
   }
 
+  // Reads the row's formats before the table and the guard are read, so the extra call adds no gap before the guard.
+  // Only a transport that reads formats can tell; the other transports write no format at all.
+  async function rowHasFormat(range, row) {
+    if (!transport.readCells) return () => true;
+    let { blocks } = await transport.readCells([`${range}!${row}:${row}`], { computed: true });
+    let block = blocks[0];
+    return column => Boolean(block?.rows[0]?.[column - block.column]?.format?.numberFormat);
+  }
+
   async function writeRow(name, rowKey, patch, guard = {}, identity = undefined) {
     let range = quoteSheet(name);
     let row = rowNumber(rowKey);
     // Read before the row, so nothing comes between the guard check and the write.
     let zone = await timeZoneFor(patch);
+    let timedFields = Object.keys(patch).filter(field => isTimed(patch[field]));
+    let hasFormat = timedFields.length ? await rowHasFormat(range, row) : () => true;
     let { columns, rows } = await readTable(range);
     assertRowGuard(rowKey, rows.find(item => item.rowKey === String(row))?.fields ?? {}, guard);
     let cells = Object.entries(patch).map(([name, value]) => {
@@ -315,6 +385,7 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
         row,
         column,
         value: sheetCellValue(value, zone),
+        ...(isTimed(value) && !hasFormat(column) ? { numberFormat: sheetNumberFormat(value) } : {}),
       };
     });
     if (!cells.length) return;
@@ -402,6 +473,7 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     },
 
     ...(transport.readCells ? { appendRow } : {}),
+    ...(transport.writeNumberFormats ? { repairFormats: createFormatRepair({ transport, sheet, readTable, headerRow }) } : {}),
   };
 }
 

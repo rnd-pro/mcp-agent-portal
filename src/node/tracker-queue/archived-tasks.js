@@ -2,7 +2,7 @@
 // task; nothing here writes to that tab.
 import crypto from 'node:crypto';
 
-import { DONE_STAGE } from './owner-stage.js';
+import { endStageOf } from './review-stage.js';
 
 /** @typedef {import('./queue-journal.js').JournalEntry} JournalEntry */
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
@@ -51,7 +51,7 @@ export function createArchivedTasks({ dispatcher, fields, patches, statusEvents,
     await complete({ ...entry, answeredKey }, delivery.state, result, {
       output: delivered && delivery.outputField ? task.fields[delivery.outputField] : null,
       delivered,
-      shown: delivered && delivery.state === 'done' ? { progress: 100, stage: DONE_STAGE } : entry.shown,
+      shown: delivered && delivery.state === 'done' ? { progress: 100, stage: endStageOf(Boolean(delivery.review)) } : entry.shown,
     });
   }
 
