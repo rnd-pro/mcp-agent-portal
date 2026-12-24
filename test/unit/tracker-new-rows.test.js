@@ -36,13 +36,13 @@ describe('new tracker rows', () => {
     });
   });
 
-  function setup({ grid, history }) {
+  function setup({ grid, history, formats = FORMATS, settings = {} }) {
     let google = createFakeGoogle({
       spreadsheetId: SPREADSHEET_ID,
       sheet: SHEET,
       grid,
       history,
-      formats: FORMATS,
+      formats,
     });
     let secrets = createMemorySecrets();
     let workspace = createWorkspaceService({
@@ -58,6 +58,7 @@ describe('new tracker rows', () => {
       spreadsheetId: SPREADSHEET_ID,
       sheet: SHEET,
       access: 'rest',
+      ...settings,
     }, {
       services,
     });
@@ -92,6 +93,34 @@ describe('new tracker rows', () => {
     });
     await source.appendRow(patch, 'Task ID', 'Task #');
     assert.equal(Number(google.state.grid[2][0]), 6);
+  });
+
+  for (let historySheet of [
+    '',
+    null,
+  ]) it(`numbers a row from the working tab alone when historySheet is ${JSON.stringify(historySheet)}`, async () => {
+    let { google, source } = setup({
+      grid: [HEADER, rowOf({ 'Task #': '5', 'Task ID': 'T-5' })],
+      history: [HEADER, rowOf({ 'Task #': '127', 'Task ID': 'T-127' })],
+      settings: {
+        historySheet,
+      },
+    });
+    await source.appendRow(patch, 'Task ID', 'Task #');
+    assert.equal(google.state.grid[2][0], 6);
+  });
+
+  it('counts a Task # that the sheet shows with a thousands separator', async () => {
+    let { google, source } = setup({
+      grid: [HEADER, rowOf({ 'Task #': 1250, 'Task ID': 'T-1250' })],
+      history: [HEADER, rowOf({ 'Task #': 999, 'Task ID': 'T-999' })],
+      formats: {
+        'Task #': 'grouped',
+      },
+    });
+    assert.equal((await source.listRows())[0].fields['Task #'], '1,250');
+    await source.appendRow(patch, 'Task ID', 'Task #');
+    assert.equal(google.state.grid[2][0], 1251);
   });
 
   it('adds no row when the history tab exists but cannot be read', async () => {
@@ -144,7 +173,7 @@ describe('new tracker rows', () => {
     const DATETIME = {
       numberFormat: {
         type: 'DATE_TIME',
-        pattern: 'yyyy-mm-dd hh:mm:ss',
+        pattern: 'yyyy-mm-dd hh:mm',
       },
     };
     const PERCENT = {

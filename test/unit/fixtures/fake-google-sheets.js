@@ -91,6 +91,7 @@ const SERIAL_EPOCH = Date.UTC(1899, 11, 30);
 const DISPLAY = {
   percent: value => `${Math.round(value * 100)}%`,
   date: value => new Date(SERIAL_EPOCH + Math.round(value * 86_400_000)).toISOString().slice(0, 10),
+  grouped: value => value.toLocaleString('en-US'),
   datetime: value => new Date(SERIAL_EPOCH + Math.round(value * 86_400_000)).toISOString().slice(0, 16).replace('T', ' '),
 };
 
@@ -163,7 +164,7 @@ function gridCell(value, computed) {
  * @param {Array<Array<string|number>>} [options.history] the rows of a `History` tab; without it the tab is missing
  * @param {string} [options.timeZone]
  * @param {number} [options.rowCount] rows of the tab, filled or not
- * @param {Record<string, 'percent'|'date'|'datetime'>} [options.formats] number format per header name of row 1
+ * @param {Record<string, 'percent'|'date'|'datetime'|'grouped'>} [options.formats] number format per header name of row 1
  */
 export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone = 'Etc/UTC', formats = {}, rowCount = 1000 }) {
   let state = {
@@ -179,6 +180,8 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
     /** Called once, just before or just after the next write is stored: another person edits the sheet. */
     beforeNextWrite: null,
     afterNextWrite: null,
+    /** Called with each Sheets REST request before it is answered. */
+    onRequest: null,
     rowCount,
     /**
      * The next write: `before` fails with nothing stored, `after` fails with the cells stored; `hang-before` and
@@ -686,6 +689,10 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
   }
 
   async function sheetsApi(url, init) {
+    state.onRequest?.({
+      method: init.method,
+      url,
+    });
     if (unauthorized() || !state.accessTokens.has(bearer(init))) {
       return respond(401, {
         error: {

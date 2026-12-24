@@ -20,6 +20,9 @@ export class RowAppendError extends Error {
   }
 }
 
+// A Task # as the sheet shows it, also with the thousands separators of its number format.
+const TASK_NUMBER = /^#?(\d+|\d{1,3}([.,'’\s]\d{3})+)$/;
+
 /**
  * The row after the last one a person or a queue filled. Formula cells do not fill a row, so a column with formulas
  * prepared far below the tasks does not move it.
@@ -92,7 +95,7 @@ function openArrays(block, headerRow, row) {
  * @param {object} deps
  * @param {import('./google-sheets-transports.js').SheetsTransport} deps.transport one that reads cells and inserts rows
  * @param {string} deps.sheet the tracker tab
- * @param {string} deps.historySheet
+ * @param {string} deps.historySheet '' for none
  * @param {number} deps.headerRow
  * @param {() => Promise<Map<string, number>>} deps.readColumns the columns of the tracker tab by header name
  * @param {(range?: string) => Promise<{ rows: import('./task-sources.js').TrackerRow[] }>} deps.readTable
@@ -133,20 +136,20 @@ export function createRowAppend({ transport, sheet, historySheet, headerRow, rea
   }
 
   /**
-   * The number after the highest Task # on either tab, read as a number with or without a leading `#`. A history tab
-   * that exists but cannot be read stops the append: a number reused from a partial read would collide.
+   * The number after the highest Task # on either tab, read as a number with or without a leading `#` or
+   * thousands separators. A history tab that exists but cannot be read stops the append: a number reused from a
+   * partial read would collide.
    * @param {string} idField the Task ID column; only rows that hold one count
    * @param {string} numberField
    * @returns {Promise<number>}
    */
   async function nextTaskNumber(idField, numberField) {
     let tabs = [readTable()];
-    if (!await lacksHistoryTab()) tabs.push(readTable(quoteSheet(historySheet)));
+    if (historySheet && !await lacksHistoryTab()) tabs.push(readTable(quoteSheet(historySheet)));
     let numbers = (await Promise.all(tabs)).flatMap(({ rows }) => rows
       .filter(item => String(item.fields[idField] ?? '').trim())
       .map(item => String(item.fields[numberField] ?? '').trim()));
-    let highest = numbers.reduce((max, text) => (/^#?\d+$/.test(text) ? Math.max(max, Number(text.replace(/^#/, ''))) : max), 0);
-    return highest + 1;
+    return Math.max(0, ...numbers.filter(text => TASK_NUMBER.test(text)).map(text => Number(text.replace(/\D/g, '')))) + 1;
   }
 
   // The new row is read back by its number and checked; a mismatch is reported, never repaired.
