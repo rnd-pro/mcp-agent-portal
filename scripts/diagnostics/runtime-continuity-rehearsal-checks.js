@@ -20,8 +20,10 @@ export function sessionsWithTwoAgents(entries) {
   return [...doubled];
 }
 
-/** A resume takes a reconcile of the ended run and one start; a refused start waits for the next board tick. */
+/** A resume takes a reconcile of the ended run and one start, counted from the next try after the last refused start. */
 const RESUME_LIMIT_MS = 10_000;
+/** A host that stays busy longer proves nothing about the resume. */
+const RESUME_TOTAL_LIMIT_MS = 300_000;
 
 /**
  * @param {any} report the rehearsal report
@@ -83,8 +85,9 @@ export function rehearsalChecks(report) {
   same('the card holds no work lease while it is paused', restart.after.cardLease, null);
   same('the paused row resumes its session after New', resumed.resumedSession, true);
   checks.push({
-    name: 'the paused row resumes in time, or the log says why its start was refused',
-    ok: resumed.afterNewMs <= RESUME_LIMIT_MS || resumed.refusedStarts.length > 0,
+    name: 'the paused row resumes in time after New or after its last refused start',
+    ok: resumed.resumedSession && resumed.afterNewMs <= RESUME_TOTAL_LIMIT_MS
+      && resumed.afterNewMs <= (resumed.refusedStarts.at(-1)?.nextTryMs ?? 0) + RESUME_LIMIT_MS,
     seen: [resumed.afterNewMs, resumed.refusedStarts],
   });
   same('the resumed session runs each step once', resumed.steps, allSteps);
@@ -104,5 +107,21 @@ export function rehearsalChecks(report) {
   same('the previous release runs alone after the rollback', [report.rollback.history.at(-1).detail?.candidateStop, report.rollbackBackends.running], ['stopped', [report.rollbackBackends.serving]]);
   same('the offline rollback is committed', report.offlineRollback.phase, 'committed');
   same('release A runs at the end', report.finalIdentity?.commit, report.manifests.a.commit);
+  same('a backend without a supervisor restarts twice, also without a commit identity', report.terminalRestarts, [
+    {
+      phase: 'done',
+      reason: null,
+      generations: 1,
+      commit: null,
+      running: 1,
+    },
+    {
+      phase: 'done',
+      reason: null,
+      generations: 1,
+      commit: null,
+      running: 1,
+    },
+  ]);
   return checks;
 }

@@ -9,6 +9,7 @@ import path from 'node:path';
 
 import { waitFor } from './runtime-continuity-rehearsal-parts.js';
 
+const BOARD_TICK_MS = 60_000;
 const LIVE_RUN_STATUSES = new Set([
   'requested',
   'running',
@@ -57,6 +58,32 @@ export function createPausedProbe({ api, rowOf, effectsFile, agentLog, stepsFile
     if (!fs.existsSync(effectsFile)) return [];
     return fs.readFileSync(effectsFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
       .filter(effect => sessions.includes(effect.sessionId));
+  }
+
+  /**
+   * Records every refused start of a card from its queue entry, with the time of the next try: the entry keeps only
+   * the last refusal, and the log names each reason once.
+   * @param {string} cardId
+   */
+  function watchRefusals(cardId) {
+    let since = Date.now();
+    let refusals = new Map();
+    let timer = setInterval(async () => {
+      let entries = await state('workflowQueueEntries').catch(() => ({}));
+      for (let { cardId: owner, capacityWait: wait } of Object.values(entries)) {
+        if (owner !== cardId || !(wait?.lastAt >= since)) continue;
+        refusals.set(wait.lastAt, {
+          afterMs: wait.lastAt - since,
+          reason: wait.reason,
+          // The first board tick that may try again.
+          nextTryMs: (wait.retryAt ?? wait.lastAt) + BOARD_TICK_MS - since,
+        });
+      }
+    }, 500);
+    return () => {
+      clearInterval(timer);
+      return [...refusals.values()];
+    };
   }
 
   /**
@@ -205,6 +232,7 @@ export function createPausedProbe({ api, rowOf, effectsFile, agentLog, stepsFile
     effectsOf,
     executeSession,
     agentEvent,
+    watchRefusals,
     watchParked,
   };
 }

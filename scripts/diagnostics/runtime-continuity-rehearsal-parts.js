@@ -309,6 +309,21 @@ export async function waitFor(check, { timeoutMs, intervalMs = 50, what }) {
 }
 
 /**
+ * @param {(method: string, url: string, body?: object) => Promise<{status: number, body: any}>} api
+ * @param {string} cardId
+ * @param {{commit: string, releaseDir: string}} candidate
+ */
+export async function setCandidate(api, cardId, candidate) {
+  let card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card;
+  let updated = await api('POST', '/api/workflow-board/cards/update', {
+    cardId,
+    expectedVersion: card.version,
+    patch: { metadata: { ...card.metadata, runtimeCandidate: candidate } },
+  });
+  if (!updated.body?.ok) throw new Error(`Candidate not recorded: ${JSON.stringify(updated.body)}`);
+}
+
+/**
  * Owner-only activation: a card carrying a release and edits of that card start nothing, and an apply that is
  * not bound to the preview (another snapshot, an older card revision) is refused and records nothing.
  * @param {object} context

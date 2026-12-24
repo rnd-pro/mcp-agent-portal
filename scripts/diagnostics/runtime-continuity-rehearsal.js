@@ -13,6 +13,7 @@
 // the pause, the claim, the checkpoint and the session stay, and nothing starts before the row moves to New.
 // From there the backend runs under a stand-in for the desktop supervisor and is restarted through its restart record,
 // once without an answer and once carried out, while another row works (runtime-continuity-rehearsal-managed.js).
+// After the offline rollback the backend starts its successor itself, twice, without a commit identity.
 // Timings and counts go to --out. The run fails when one of the checks in runtime-continuity-rehearsal-checks.js does.
 //
 //   node scripts/diagnostics/runtime-continuity-rehearsal.js --port 49121 --out <dir> [--keep]
@@ -24,8 +25,8 @@ import { parseArgs } from 'node:util';
 
 import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/isolated-run.js';
 import { HARNESS_CLEAR_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } from '../../packages/agent-pool-mcp/src/runtime/harness-isolation.js';
-import { buildRelease, hangingBackendSource, ownerBindingChecks, request, runningBackends, stubClaudeSource, syntheticCommit, unreliablePsSource, waitFor, watchRows } from './runtime-continuity-rehearsal-parts.js';
-import { createSupervisor, rehearseManagedRestart } from './runtime-continuity-rehearsal-managed.js';
+import { buildRelease, hangingBackendSource, ownerBindingChecks, request, runningBackends, setCandidate, stubClaudeSource, syntheticCommit, unreliablePsSource, waitFor, watchRows } from './runtime-continuity-rehearsal-parts.js';
+import { createSupervisor, rehearseManagedRestart, rehearseTerminalRestarts } from './runtime-continuity-rehearsal-managed.js';
 import { rehearsalChecks } from './runtime-continuity-rehearsal-checks.js';
 import { claimExpiry, claimToken, createPausedProbe } from './runtime-continuity-rehearsal-paused.js';
 
@@ -203,16 +204,6 @@ async function activate(cardId) {
   return { preview: preview.body, activationId: applied.body.detail, repeated };
 }
 
-async function setCandidate(cardId, candidate) {
-  let card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card;
-  let updated = await api('POST', '/api/workflow-board/cards/update', {
-    cardId,
-    expectedVersion: card.version,
-    patch: { metadata: { ...card.metadata, runtimeCandidate: candidate } },
-  });
-  if (!updated.body?.ok) throw new Error(`Candidate not recorded: ${JSON.stringify(updated.body)}`);
-}
-
 // Stops the backend until the lease of the row's claim has ended; the supervisor starts the same release again.
 async function restartPastLease(title, session) {
   let before = await paused.kept(title, session);
@@ -297,7 +288,7 @@ try {
   await waitFor(() => fs.existsSync(path.join(releases, 'b', 'release.json')), { timeoutMs: 240_000, what: 'the agent to stage release B' });
   mark('release_b_staged');
   let cardId = rowOf('Stage the next Portal release').session;
-  await setCandidate(cardId, { commit: manifests.b.commit, releaseDir: path.join(releases, 'b') });
+  await setCandidate(api, cardId, { commit: manifests.b.commit, releaseDir: path.join(releases, 'b') });
   mark('candidate_recorded', { cardId });
 
   // 2. The owner activates B: drain at a checkpoint, snapshot, activator, health gate.
@@ -401,8 +392,7 @@ try {
     after: await paused.kept(PAUSED_RUNNING, session),
   });
   setStatus(PAUSED_RUNNING, 'New');
-  let supervisedLog = path.join(outDir, 'backend-supervised.log');
-  let logged = fs.statSync(supervisedLog).size;
+  let refusals = paused.watchRefusals(pausedCardId);
   let resumeAt = mark('paused_row_to_new_again', { parkedSamples: report.paused.restart.parked.samples, violations: report.paused.restart.parked.violations.length });
   await waitForDone(PAUSED_RUNNING);
   mark('paused_running_done');
@@ -410,7 +400,7 @@ try {
   report.paused.resumed = {
     resumedSession: Boolean(resumedStart),
     afterNewMs: resumedStart ? resumedStart.at - resumeAt : null,
-    refusedStarts: fs.readFileSync(supervisedLog).subarray(logged).toString('utf8').split('\n').filter(line => line.includes(`start of card ${pausedCardId} refused`)),
+    refusedStarts: refusals(),
     steps: paused.effectsOf([session]).map(effect => effect.step),
     claimTokens: [...new Set(rows.changes.filter(change => change.title === PAUSED_RUNNING && change.claim).map(change => claimToken(change.claim)))],
   };
@@ -454,6 +444,14 @@ try {
   report.offlineRollback = { ...offline, wallMs: Date.now() - offlineStart };
   mark('offline_rollback_ended', { phase: offline?.phase, rollbackMs: offline?.result?.rollbackMs });
   report.finalIdentity = (await api('GET', '/api/runtime/continuity')).body?.identity;
+  report.terminalRestarts = await rehearseTerminalRestarts({
+    api,
+    readRecord: () => readManagedRestart(stateDir),
+    readOwner: () => readGeneration(stateDir),
+    releaseDir: path.join(releases, 'a'),
+    running: () => runningBackends(releases),
+  });
+  mark('terminal_restarts_ended', { phases: report.terminalRestarts.map(item => item.phase) });
 } catch (error) {
   process.exitCode = 1;
   report.error = error.stack ?? String(error);
@@ -485,6 +483,8 @@ try {
   report.checks = report.error ? [] : rehearsalChecks(report);
   for (let check of report.checks) process.stdout.write(`${check.ok ? 'ok  ' : 'FAIL'} ${check.name}${check.ok ? '' : ` ${JSON.stringify(check.seen)}`}\n`);
   if (report.checks.some(check => !check.ok)) process.exitCode = 1;
+  // Also a backend that started its successor itself.
+  started.push(readGeneration(stateDir)?.process);
   report.processes = started.filter(Boolean).map(identity => ({ pid: identity.pid, startedAt: identity.startedAt ?? null }));
   for (let identity of started.filter(Boolean)) await stopProcess(identity, { graceMs: 5000 });
   let logsDir = path.join(stateDir, 'runtime-continuity', 'logs');

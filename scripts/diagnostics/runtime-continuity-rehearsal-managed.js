@@ -167,3 +167,36 @@ export async function rehearseManagedRestart({ api, supervisor, probe, rowOf, re
     supervisor: supervisor.seen,
   };
 }
+
+/**
+ * Two restarts of a backend that starts its successor itself. An offline rollback started it as one certain generation,
+ * and its release loses the manifest, so the successors have no commit identity.
+ * @param {object} context
+ * @param {(method: string, url: string, body?: object) => Promise<{status: number, body: any}>} context.api
+ * @param {() => any} context.readRecord
+ * @param {() => any} context.readOwner the generation file
+ * @param {string} context.releaseDir
+ * @param {() => number[]} context.running the PIDs of all backends
+ */
+export async function rehearseTerminalRestarts({ api, readRecord, readOwner, releaseDir, running }) {
+  fs.rmSync(path.join(releaseDir, 'release.json'));
+  let results = [];
+  for (let pass = 1; pass <= 2; pass += 1) {
+    let before = readOwner();
+    let answer = await api('POST', '/api/restart');
+    if (!answer.body?.restartId) throw new Error(`Restart ${pass} without a supervisor refused: ${JSON.stringify(answer.body)}`);
+    let record = await waitFor(() => {
+      let current = readRecord();
+      return current?.id === answer.body.restartId && ENDED_PHASES.has(current.phase) ? current : null;
+    }, { timeoutMs: 90_000, what: `restart ${pass} without a supervisor to end` });
+    let after = readOwner();
+    results.push({
+      phase: record.phase,
+      reason: record.reason,
+      generations: after.generation - before.generation,
+      commit: after.commit,
+      running: running().length,
+    });
+  }
+  return results;
+}
