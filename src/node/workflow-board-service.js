@@ -13159,6 +13159,12 @@ export function createWorkflowBoardService(opts = {}) {
     if (!Number.isFinite(lease.leaseExpiresAt) || lease.leaseExpiresAt <= now()) {
       return createFailure('card_lease', 'The lease of the run on the card has expired.');
     }
+    return null;
+  }
+
+  // The first check that denies a run the session of its project orchestrator, or null when the run is its turn.
+  function stageTurnFailure(run) {
+    let key = run.projectOrchestrator;
     if (orchestratorInboxes.read(key).runId !== run.id) {
       return createFailure('orchestrator_turn', 'The run is not the current turn of the project orchestrator.');
     }
@@ -13216,9 +13222,11 @@ export function createWorkflowBoardService(opts = {}) {
       .map(([name]) => name);
   }
 
+  // A pause frees the session for the turns of other cards. The request a paused turn recorded before stays valid:
+  // its run still holds the card, and a changed card drops it.
   function validStageIntent(run, card) {
     let intent = run?.stageIntent;
-    return Boolean(!stageAuthorityFailure(run, card) && intent && ['execute', 'audit'].includes(intent.stage)
+    return Boolean(!stageAuthorityFailure(run, card) && (run.suspension || !stageTurnFailure(run)) && intent && ['execute', 'audit'].includes(intent.stage)
       && typeof intent.plan === 'string' && intent.plan.trim() && intent.plan.length <= PLAN_TEXT_LIMIT
       && (intent.testingMode === undefined || TESTING_MODES.includes(intent.testingMode))
       && !changedDecisionParts(intent, card).length && intent.runId === run.id
@@ -13244,7 +13252,8 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let run = stateGraph.get(`workflowRuns/${args.runId}`);
     let card = stateGraph.get(`workflowCards/${args.cardId}`);
-    let denied = stageCallerFailure(run, args, principal, context.verifiedTaskId) ?? stageAuthorityFailure(run, card);
+    let denied = stageCallerFailure(run, args, principal, context.verifiedTaskId)
+      ?? stageAuthorityFailure(run, card) ?? stageTurnFailure(run);
     if (denied) return rejectWith('stage_authority_mismatch', [denied]);
     let intent = {
       runId: run.id, leaseOwner: run.leaseOwner, revisions: stageDecisionRevisions(card),

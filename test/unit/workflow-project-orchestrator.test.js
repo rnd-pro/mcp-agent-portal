@@ -962,6 +962,41 @@ describe('project orchestrator sessions', () => {
     assert.equal(card.metadata.auditPlan.text, 'Review the finished change.');
   });
 
+  // The turn recorded its request and ended while the owner paused the card; the session went to another card meanwhile.
+  async function requestPausedBehindAnotherTurn(cardId) {
+    readyCard(cardId);
+    await service.orchestrateWorkItem({ cardId, force: true });
+    assert.equal(requestStage(cardId, 'execute').ok, true);
+    await service.controlWorkItem({ cardId, action: 'pause', reason: 'Paused in the tracker.' });
+    readyCard(`${cardId}-next`);
+    await service.orchestrateWorkItem({ cardId: `${cardId}-next`, force: true });
+    assert.equal(runOf(`${cardId}-next`).status, 'running', 'a paused turn does not hold the session');
+  }
+
+  it('applies the request of a paused turn after the pause, although the session served another card meanwhile', async () => {
+    await requestPausedBehindAnotherTurn('held');
+    await settleTurn('held');
+    clock += 31 * 60_000;
+    await service.reconcileWorkflowRecovery({ boardId: board.id });
+    assert.equal(service.getCard('held').columnId, 'ready', 'nothing moves while the card is paused');
+    service.resumeWorkItem({ cardId: 'held', reason: 'Paused in the tracker.' });
+    await settleTurn('held');
+    let card = service.getCard('held');
+    assert.equal(card.metadata.orchestratorBlock ?? null, null);
+    assert.equal(card.columnId, 'in-progress');
+    assert.equal(card.metadata.plan.text, 'Review the finished change.');
+  });
+
+  it('drops the request of a paused turn when the card changed during the pause', async () => {
+    await requestPausedBehindAnotherTurn('changed');
+    sg.merge('workflowCards/changed', { body: 'Changed scope.' }, 'test');
+    service.resumeWorkItem({ cardId: 'changed', reason: 'Paused in the tracker.' });
+    await settleTurn('changed');
+    let card = service.getCard('changed');
+    assert.equal(card.columnId, 'ready');
+    assert.equal(card.metadata.orchestratorBlock.cause, 'stage_request_outdated');
+  });
+
   it('records why a stage request could not be applied at the end of the turn', async () => {
     await executedCardInReady('paused');
     assert.equal(requestStage('paused', 'audit').ok, true);
