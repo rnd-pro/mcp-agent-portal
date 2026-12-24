@@ -22,7 +22,9 @@ import {
   internalMcpToolBlockedResult,
   isInternalMcpToolName,
 } from './mcp-tool-visibility.js';
-import { resolveVerifiedBinding } from '../server/agent-identity-resolver.js';
+import { callerFromTaskSecret, verifiedToolContext } from '../server/agent-identity-resolver.js';
+import { journalInternalToolRefusal } from '../server/caller-audit.js';
+import { getStateGraph } from '../state-graph.js';
 
 // Per-task secret carried by Agent-Pool-spawned agents for verified identity.
 // Server-resolved only; a body-supplied agent_slug is never trusted as identity.
@@ -330,6 +332,7 @@ async function processMessage(msg, req, opts, sessionId) {
     if (sess && sess.chatId && toolName === 'call_tool') {
       let nestedName = args.name;
       if (isInternalMcpToolName(nestedName)) {
+        journalInternalToolRefusal(getStateGraph(), callerFromTaskSecret(sess.taskSecret), nestedName);
         return {
           jsonrpc: '2.0',
           id: msg.id,
@@ -338,6 +341,7 @@ async function processMessage(msg, req, opts, sessionId) {
       }
     }
     if (isInternalMcpToolName(toolName)) {
+      journalInternalToolRefusal(getStateGraph(), callerFromTaskSecret(sess?.taskSecret), toolName);
       return {
         jsonrpc: '2.0',
         id: msg.id,
@@ -371,17 +375,10 @@ async function processMessage(msg, req, opts, sessionId) {
     // Fail-closed — an absent/invalid secret leaves verifiedSlug null, so the
     // principal layer falls back to the anonymous read-only floor. The plaintext
     // secret never reaches onToolCall, logs, or the result.
-    let binding = resolveVerifiedBinding(sess?.taskSecret);
-    let verifiedSlug = binding?.slug || undefined;
-
     try {
       let result = await opts.onToolCall(toolName, args, {
         browserOrigin: req?.headers?.origin !== undefined,
-        context: {
-          verifiedSlug,
-          verifiedTaskId: binding?.taskId || undefined,
-          verifiedScope: binding?.scope || undefined,
-        },
+        context: verifiedToolContext(sess?.taskSecret),
       });
       return { jsonrpc: '2.0', id: msg.id, result };
     } catch (err) {

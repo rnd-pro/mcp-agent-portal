@@ -1,4 +1,5 @@
 import { hasPageHeaders } from '../network-auth.js';
+import { markVerdict } from '../caller-verdict.js';
 import { json, parseBody } from './http.js';
 
 /**
@@ -19,7 +20,9 @@ export function createImprovementProposalRoutes({ resolveService, mutationContex
       return json(res, { ok: false, error: 'Owner session required.' }, 403);
     }
     try {
-      json(res, { ok: true, ...await decide(await parseBody(req), context) });
+      let result = await decide(await parseBody(req), context);
+      markVerdict(res, result);
+      json(res, { ok: true, ...result });
     } catch (error) {
       json(res, { ok: false, error: error.message }, 400);
     }

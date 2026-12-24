@@ -241,3 +241,90 @@ export function evaluateIntent(intent, principal, context) {
     capability: required,
   };
 }
+
+/**
+ * Who asked for a state change. Derived from server-verified provenance only (a task secret, a tool credential,
+ * the owner's page headers); payload fields never decide it.
+ */
+export const CALLER_TYPE = {
+  OWNER_PAGE: 'owner_page',
+  AGENT_RUN: 'agent_run',
+  LOCAL_TOOL: 'local_tool',
+  UNIDENTIFIED: 'unidentified',
+};
+
+function unidentifiedCaller() {
+  return { type: CALLER_TYPE.UNIDENTIFIED, name: 'unidentified', taskId: null, runId: null, main: false };
+}
+
+/**
+ * Classify a request's caller. An uncertain match is unidentified: a presented task secret that does not resolve
+ * stays unidentified even when page headers are also present.
+ *
+ * @param {object} input
+ * @param {boolean} [input.secretPresented] a task secret header was sent
+ * @param {{slug: string, taskId?: string|null, runId?: string|null}|null} [input.binding] resolved secret binding
+ * @param {{name: string}|null} [input.localTool] verified named local tool credential
+ * @param {boolean} [input.ownPage] the request carries the owner's page provenance
+ * @param {(binding: object) => boolean} [input.isMainTask] true when the binding is the live MAIN run
+ * @returns {{type: string, name: string, taskId: string|null, runId: string|null, main: boolean}}
+ */
+export function classifyCaller({
+  secretPresented = false,
+  binding = null,
+  localTool = null,
+  toolPresented = false,
+  ownPage = false,
+  isMainTask = () => false,
+} = {}) {
+  if (secretPresented) {
+    if (!binding?.slug) return unidentifiedCaller();
+    return {
+      type: CALLER_TYPE.AGENT_RUN,
+      name: binding.slug,
+      taskId: binding.taskId ?? null,
+      runId: binding.runId ?? null,
+      main: Boolean(isMainTask(binding)),
+    };
+  }
+  if (localTool?.name) {
+    return { type: CALLER_TYPE.LOCAL_TOOL, name: localTool.name, taskId: null, runId: null, main: false };
+  }
+  if (toolPresented) return unidentifiedCaller();
+  if (ownPage) {
+    return { type: CALLER_TYPE.OWNER_PAGE, name: 'owner', taskId: null, runId: null, main: false };
+  }
+  return unidentifiedCaller();
+}
+
+/**
+ * Actions an identified agent run may not perform. `process.restart` is open to the verified MAIN run only.
+ * Unlisted actions are not limited by caller type.
+ */
+const AGENT_RUN_REFUSALS = {
+  'process.stop': () => true,
+  'process.restart': caller => !caller.main,
+  'process.replace': () => true,
+  'settings.limits': () => true,
+  'state.reset': () => true,
+};
+
+const REFUSAL_PHRASES = Object.freeze({
+  'process.stop': 'stop the Portal backend',
+  'process.restart': 'restart the Portal backend',
+  'process.replace': 'replace the Portal app',
+  'settings.limits': 'change settings that decide its own limits',
+  'state.reset': 'reset Portal state',
+});
+
+/**
+ * @param {{type: string, name: string, main: boolean}} caller
+ * @param {string} action
+ * @returns {string|null} refusal reason, null when allowed
+ */
+export function callerRefusal(caller, action) {
+  if (caller?.type !== CALLER_TYPE.AGENT_RUN) return null;
+  let refuses = AGENT_RUN_REFUSALS[action];
+  if (!refuses || !refuses(caller)) return null;
+  return `Agent run "${caller.name}" is refused: it cannot ${REFUSAL_PHRASES[action]}.`;
+}

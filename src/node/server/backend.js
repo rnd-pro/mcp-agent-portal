@@ -4,10 +4,21 @@ import { startWebServer } from './web-server.js';
 import { writePortFile, removePortFile, readPortFile } from './backend-lifecycle.js';
 import { ensureGatewayAlive, getGatewayPort, localGatewayDisabled } from './local-gateway.js';
 import { registerLocal } from './mdns.js';
+import { localToolToken } from './local-tool-token.js';
 import { getStateGraph } from '../state-graph.js';
 import { attachRuntimeContinuity, claimRuntimeGeneration, runtimePortFields } from '../runtime-continuity/runtime-continuity.js';
 
 const projectRoot = resolve(process.argv[2] || '.');
+
+{
+  let { agentStartRefusal, reportRefusedStart } = await import('./agent-start-guard.js');
+  let refusal = agentStartRefusal();
+  if (refusal) {
+    console.error(refusal);
+    await reportRefusedStart();
+    process.exit(1);
+  }
+}
 
 // The generation is claimed before the state loads, so a backend of an older generation is fenced at once.
 claimRuntimeGeneration();
@@ -43,6 +54,12 @@ import('../gateways/telegram.js').then(m => {
 }).catch(err => {
   console.error('[portal] Failed to load Telegram gateway:', err.message);
 });
+
+try {
+  localToolToken();
+} catch (err) {
+  console.error('[portal] Local tool token unavailable, the CLI will act unidentified:', err.message);
+}
 
 // Wait for port to be assigned, then write port file
 const checkInterval = setInterval(() => {

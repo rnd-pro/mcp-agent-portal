@@ -687,7 +687,7 @@ describe('workflow board model and service', () => {
     assert.equal(result.event.eventType, 'decomposition');
     assert.deepEqual(
       result.event.sideEffects.map(item => item.type),
-      ['child_card_created', 'child_card_created', 'parent_closed'],
+      ['decomposition_caller', 'child_card_created', 'child_card_created', 'parent_closed'],
     );
 
     // Processed-idea close: the parent's work IS the decomposition, so it auto-closes to the terminal

@@ -34,7 +34,10 @@ const ROLE_ENTRY = {
   decision: 'row 7',
 };
 const SPELLINGS = ['modelAuthorization', 'model_authorization'];
-const PERSON = { principal: humanPrincipal({ label: 'local-human' }) };
+const PERSON = {
+  principal: humanPrincipal({ label: 'local-human' }),
+  caller: { type: 'owner_page', name: 'owner', taskId: null, runId: null },
+};
 const CALLERS = {
   'an agent': { principal: agentPrincipal({ slug: 'ui-designer' }) },
   'a local client': { principal: mcpClientPrincipal() },

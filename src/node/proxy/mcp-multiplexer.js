@@ -18,6 +18,10 @@ import {
   prepareDelegateTaskCall,
   resolveChatCreationAgent,
 } from './chat-delegate-routing.js';
+import { journalInternalToolRefusal } from '../server/caller-audit.js';
+import { childToolAction } from '../server/caller-actions.js';
+import { verifiedToolContext } from '../server/agent-identity-resolver.js';
+import { getStateGraph } from '../state-graph.js';
 import {
   internalMcpToolBlockedResult,
   isInternalMcpToolName,
@@ -32,6 +36,7 @@ import {
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../iso/workflow-board.js';
 import { applyTaskSessionToChat } from '../session-id.js';
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
+import { guardChatLimits, requestedChatLimits } from '../server/chat-limit-guard.js';
 
 const INTERNAL_TASK_STATE_TIMEOUT_MS = 5_000;
 const TOOL_INDEX_REBUILD_TIMEOUT_MS = 10_000;
@@ -385,6 +390,15 @@ export async function resumeChatTool(proxyManager, args = {}, context = {}) {
   if (!chat) {
     return jsonTextResult({ ok: false, chatId, error: `Chat not found: ${chatId}` }, { isError: true });
   }
+  let chatLimit = guardChatLimits({
+    sg,
+    caller: context?.caller,
+    projectId: chat.projectId ?? null,
+    chatId,
+    stored: chat,
+    requested: requestedChatLimits(args),
+  });
+  if (chatLimit) return jsonTextResult({ ok: false, chatId, error: chatLimit.error, refusal: chatLimit.refusal }, { isError: true });
   let files = normalizeFilesForRouting(args.files);
   let bypassReason = workflowBypassReason(args);
   if (requiresWorkflowBoard(chat) && !bypassReason) {
@@ -525,9 +539,17 @@ export async function resumeChatTool(proxyManager, args = {}, context = {}) {
 
 /** Multiplexes IDE WebSocket connections to multiple child MCP servers. */
 export class MCPMultiplexer {
-  constructor(proxyManager, ws = null) {
+  /**
+   * @param {object} proxyManager
+   * @param {object|null} [ws]
+   * @param {{taskSecret?: string}} [options] taskSecret is present only when the upgrade carried the task-secret
+   *   header; it stays in memory on this connection and is resolved again on every tools/call
+   */
+  constructor(proxyManager, ws = null, options = {}) {
     this.proxyManager = proxyManager;
     this.ws = ws;
+    this.secretPresented = options.taskSecret !== undefined;
+    this.taskSecret = options.taskSecret;
     /** @type {Map<number, { serverName: string, originalId: number }>} */
     this.requestMap = new Map();
     this.nextInternalId = 1;
@@ -782,6 +804,13 @@ export class MCPMultiplexer {
     let toolName = msg.params?.name;
     let args = msg.params?.arguments || {};
 
+    if (this.secretPresented) {
+      await this._sendRoutedCall(msg, toolName, args, verifiedToolContext(this.taskSecret, { fresh: true }));
+      return;
+    }
+
+    let headerless = verifiedToolContext(undefined);
+
     try {
       if (toolName === 'discover_tools') {
         await this._ensureIndex();
@@ -858,6 +887,20 @@ export class MCPMultiplexer {
           });
           return;
         }
+        let chatLimit = guardChatLimits({
+          sg,
+          caller: headerless.caller,
+          projectId,
+          requested: requestedChatLimits(args),
+        });
+        if (chatLimit) {
+          this.sendToIde({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: jsonTextResult({ ok: false, error: chatLimit.error, refusal: chatLimit.refusal }, { isError: true }),
+          });
+          return;
+        }
         let resourceGroup = normalizeResourceGroup(args.resource_group);
         let chat = sg.createChat({
           name: args.name,
@@ -914,7 +957,7 @@ export class MCPMultiplexer {
       }
 
       if (toolName === 'resume_chat') {
-        let result = await resumeChatTool(this.proxyManager, args);
+        let result = await resumeChatTool(this.proxyManager, args, headerless);
         this.sendToIde({
           jsonrpc: '2.0',
           id: msg.id,
@@ -924,7 +967,7 @@ export class MCPMultiplexer {
       }
 
       if (isPortalOrchestratorTool(toolName)) {
-        let result = await handlePortalOrchestratorTool(this.proxyManager, toolName, args, 'mcp');
+        let result = await handlePortalOrchestratorTool(this.proxyManager, toolName, args, 'mcp', { context: headerless });
         this.sendToIde({
           jsonrpc: '2.0',
           id: msg.id,
@@ -979,6 +1022,7 @@ export class MCPMultiplexer {
         }
 
         if (isInternalMcpToolName(realToolName)) {
+          journalInternalToolRefusal(getStateGraph(), headerless.caller, realToolName);
           this.sendToIde({
             jsonrpc: '2.0',
             id: msg.id,
@@ -1004,6 +1048,11 @@ export class MCPMultiplexer {
             id: msg.id,
             error: { code: -32601, message: `Unknown tool: "${realToolName}". Use discover_tools to find available tools.` },
           });
+          return;
+        }
+
+        if (childToolAction(entry.server, realToolName)) {
+          await this._sendRoutedCall(msg, realToolName, realArgs, headerless);
           return;
         }
 
@@ -1040,6 +1089,27 @@ export class MCPMultiplexer {
         },
       });
     }
+  }
+
+  /**
+   * Run a tools/call through the guarded HTTP router with the given caller context and answer the IDE with its result.
+   * A secret-bearing socket never reaches the unguarded forward below; an unwired router fails the call.
+   * @param {object} msg
+   * @param {string} toolName
+   * @param {object} args
+   * @param {ReturnType<typeof verifiedToolContext>} context
+   * @returns {Promise<void>}
+   */
+  async _sendRoutedCall(msg, toolName, args, context) {
+    let result;
+    try {
+      let route = this.proxyManager.toolCallRouter;
+      if (typeof route !== 'function') throw new Error('the guarded tool router is not wired; the call is refused');
+      result = await route(toolName, args, { context });
+    } catch (err) {
+      result = { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true };
+    }
+    this.sendToIde({ jsonrpc: '2.0', id: msg.id, result });
   }
 
   /**
