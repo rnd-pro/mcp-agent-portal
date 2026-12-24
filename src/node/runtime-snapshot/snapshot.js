@@ -46,6 +46,7 @@ export const STATUS_LIST_CAP = 5;
  * @property {{tests: {running: Reading, queued: Reading}, builds: {running: Reading, queued: Reading}, servers: {running: Reading}, items: RuntimeItem[], otherProjects: number}} operations
  * @property {{items: RuntimeItem[], totals: {running: Reading, leftOver: Reading}, notAttributed: Reading, unattributed: Array<{pid: number, startedAt: number, name: string}>, otherProjects: number}} browsers
  * @property {{version: Reading, commit: Reading, update: {state: Reading, checkedAt: Reading}}} app
+ * @property {{heapUsed: Reading, heapLimit: Reading, rss: Reading, chatWritesWaiting: Reading}} backend the backend process: heap of the app thread (MB), its heap limit (MB), resident memory of the whole process (MB), chat files not yet on disk
  * @property {{count: Reading, items: object[], otherProjects: number}} pausedRuns paused workflow runs: state and observed end times
  * @property {{kind: 'main'}|{kind: 'project', projectId: string}|{kind: 'totals'}} scope
  */
@@ -362,6 +363,7 @@ export function renderRuntimeSnapshotText(snapshot, now, { full = false } = {}) 
     `- Browsers: ${readingText(snapshot.browsers.totals.running, now, { ...sample, format: value => `${value} running` })}, ${readingText(snapshot.browsers.totals.leftOver, now, { ...sample, format: value => `${value} left over from finished runs` })}${otherBrowsers}`,
     `- Not attributed browsers: ${readingText(snapshot.browsers.notAttributed, now, { ...sample, format: String })}${unattributedText ? `; ${unattributedText}${unattributedMore > 0 ? ` (+${unattributedMore} more)` : ''}` : (snapshot.scope.kind === 'main' ? '' : ' (pids listed for the Workspace Coordinator only)')}`,
     `- App: version ${readingText(snapshot.app.version, now, { limitMs: Infinity, format: nameText })}, commit ${readingText(snapshot.app.commit, now, { limitMs: Infinity, format: nameText })}; update state ${readingText(update.state, now, { limitMs: UPDATE_LIMIT_MS, format: String })}, checked ${checked}`,
+    `- Backend process: heap in use ${readingText(snapshot.backend.heapUsed, now, { ...sample, format: value => amount(value, 'MB') })} of limit ${readingText(snapshot.backend.heapLimit, now, { limitMs: Infinity, format: value => amount(value, 'MB') })}; whole process including the sampler worker ${readingText(snapshot.backend.rss, now, { ...sample, format: value => amount(value, 'MB') })}; chat writes waiting ${readingText(snapshot.backend.chatWritesWaiting, now, { ...sample, format: String })}`,
     `- Sampler: last reading ${readingText(snapshot.sampler.durationMs, now, { ...sample, format: value => `took ${Math.round(value)} ms in the worker` })}, joined in ${readingText(snapshot.sampler.joinMs, now, { ...sample, format: value => `${Math.round(value)} ms on the app thread` })}${snapshot.sampler.failure ? `; failure now: ${snapshot.sampler.failure}` : ''}`,
   ];
   let shown = linesWithin(lists, limit - totals.join('\n').length - NOTE_ROOM);
