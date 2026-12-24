@@ -55,7 +55,9 @@ function createPanel() {
   let region = document.createElement('sn-async-state');
   panel.append(region);
   let overlay = [];
+  panel.style.display = '';
   Object.assign(panel, {
+    offsetWidth: 1,
     _routePrefix: 'graph',
     _showLoader: () => overlay.push('show'),
     _hideLoader: () => overlay.push('hide'),
@@ -81,6 +83,7 @@ function createLoad({ graphOf = null, activeProjectId = 'alpha' } = {}) {
     emitted,
     region,
     overlay,
+    panel,
     load,
   };
 }
@@ -134,13 +137,59 @@ describe('graph skeleton load state', () => {
     assert.deepEqual(emitted.map((item) => item.name), ['skeleton-loaded']);
   });
 
-  it('waits for the pending app request of a project switch instead of sending its own', () => {
-    let { app, requests, overlay, load } = createLoad();
+  it('retry emits skeleton-loaded when no shared skeleton of the project is loaded', async () => {
+    let { requests, emitted, region, load } = createLoad();
+    load.fetch('alpha');
+    requests[0].reject(new Error('injected 500'));
+    await tick();
+
+    region.dispatchEvent(new CustomEvent('async-state-retry'));
+    requests[1].resolve({ n: {} });
+    await tick();
+
+    assert.deepEqual(emitted.map((item) => item.name), ['skeleton-loaded']);
+  });
+
+  it('retry emits skeleton-detailed when a shared compact skeleton of the project is loaded', async () => {
+    let { app, requests, emitted, region, load } = createLoad();
     app.state.skeletonProjectId = 'alpha';
+    app.state.skeleton = { n: {} };
+    load.fetch('alpha');
+    requests[0].reject(new Error('injected 500'));
+    await tick();
+
+    region.dispatchEvent(new CustomEvent('async-state-retry'));
+    requests[1].resolve({ n: {}, I: {} });
+    await tick();
+
+    assert.deepEqual(emitted.map((item) => item.name), ['skeleton-detailed']);
+  });
+
+  it('requests the imports detail once while visible and nothing while hidden', () => {
+    let { app, requests, overlay, panel, load } = createLoad();
+    app.state.skeletonProjectId = 'alpha';
+    app.state.skeleton = { n: {} };
+    panel.style.display = 'none';
     load.waitForSkeleton('alpha');
     assert.equal(requests.length, 0);
     assert.equal(overlay[0], 'show');
 
+    panel.style.display = '';
+    load.waitForSkeleton('alpha');
+    load.waitForSkeleton('alpha');
+    assert.equal(requests.length, 1);
+  });
+
+  it('does not request while an imports detail is already loaded for the project', () => {
+    let { app, requests, load } = createLoad();
+    app.state.skeletonProjectId = 'alpha';
+    app.state.skeleton = { n: {}, I: {} };
+    load.waitForSkeleton('alpha');
+    assert.equal(requests.length, 0);
+  });
+
+  it('requests the detail of the other project after a switch', () => {
+    let { app, requests, load } = createLoad();
     app.state.skeletonProjectId = 'beta';
     load.waitForSkeleton('alpha');
     assert.equal(requests.length, 1);
@@ -180,6 +229,16 @@ describe('graph skeleton load state', () => {
     await tick();
     assert.deepEqual(emitted.map(event => event.detail.id), ['current']);
     assert.equal(region.getAttribute('state'), 'idle');
+  });
+
+  it('ends the refresh notice on cancel and lets the same project load again at once', () => {
+    let { requests, region, load } = createLoad({ graphOf: 'alpha' });
+    load.fetch('alpha');
+    assert.equal(region.getAttribute('state'), 'refreshing');
+    load.cancel();
+    assert.equal(region.getAttribute('state'), 'idle');
+    load.fetch('alpha');
+    assert.equal(requests.length, 2);
   });
 
   // A graph left in a hidden workspace published its late skeleton as the active project's: the other workspace's

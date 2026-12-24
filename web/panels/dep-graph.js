@@ -286,13 +286,10 @@ export class DepGraph extends Symbiote {
       }
 
       // Rebuild graph in new mode
-      this._graphBuilt = false;
       this._initialViewRestored = false;
       this._lastFlatFocusRestoreKey = null;
       if (this._failsafeTimer) { clearTimeout(this._failsafeTimer); this._failsafeTimer = null; }
-      this._showLoader();
-      let skeleton = this._load.loadedSkeleton(this._load.projectId());
-      if (skeleton) this._buildGraph(skeleton);
+      this._redrawGraph();
     };
 
     viewModeBtn?.addEventListener('click', () => {
@@ -347,9 +344,11 @@ export class DepGraph extends Symbiote {
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0].contentRect;
       if (rect.width > 0 && rect.height > 0) {
-        let skeleton = this._graphBuilt ? null : this._load.loadedSkeleton(this._load.projectId());
+        if (this._graphBuilt) return;
+        let skeleton = this._load.loadedSkeleton(this._load.projectId());
         // Wrap in rAF to prevent loop if ResizeObserver caught mid-render
         if (skeleton) requestAnimationFrame(() => this._buildGraph(skeleton));
+        else this._load.waitForSkeleton(this._load.projectId());
       }
     });
     ro.observe(this);
@@ -379,6 +378,11 @@ export class DepGraph extends Symbiote {
         this._graphBuilt = false;
       }
       if (this._graphBuilt || this.style.display === 'none' || this.offsetWidth === 0) return;
+      // The shared skeleton is the compact answer; the graph asks for its imports only while it is visible.
+      if (!e.detail.I) {
+        this._load.waitForSkeleton(projectId);
+        return;
+      }
       requestAnimationFrame(() => this._buildGraph(e.detail));
     };
     this._onSkeletonFailed = (e) => {
@@ -420,11 +424,17 @@ export class DepGraph extends Symbiote {
     events.addEventListener('skeleton-pending', this._onSkeletonInvalidated);
     events.addEventListener('skeleton-cleared', this._onSkeletonInvalidated);
     events.addEventListener('skeleton-loaded', this._onSkeletonLoaded);
+    events.addEventListener('skeleton-detailed', this._onSkeletonLoaded);
     events.addEventListener('skeleton-failed', this._onSkeletonFailed);
     // A mounted graph can skip rebuilding only after its exact snapshot is confirmed.
     this._onActiveProjectChanged = () => {
       const projectId = getActiveRouteProjectId();
-      if (!panelShowsProject(this, projectId) || this._load.hasGraph(projectId)) return;
+      if (!panelShowsProject(this, projectId)) {
+        // An answer requested before the switch must not count as current after the return.
+        this._load.cancel();
+        return;
+      }
+      if (this._load.hasGraph(projectId)) return;
       this._graphBuilt = false;
       // Let the current route and mounted panels settle before checking the router's request.
       queueMicrotask(() => {
@@ -558,6 +568,7 @@ export class DepGraph extends Symbiote {
       events.removeEventListener('skeleton-cleared', this._onSkeletonInvalidated);
     }
     if (this._onSkeletonLoaded) events.removeEventListener('skeleton-loaded', this._onSkeletonLoaded);
+    if (this._onSkeletonLoaded) events.removeEventListener('skeleton-detailed', this._onSkeletonLoaded);
     if (this._onSkeletonFailed) events.removeEventListener('skeleton-failed', this._onSkeletonFailed);
     this._load?.dispose();
     if (this._onActiveProjectChanged) dashEvents.removeEventListener('active-project-changed', this._onActiveProjectChanged);
@@ -946,11 +957,17 @@ export class DepGraph extends Symbiote {
 
   _rebuildWithGraphMetadata() {
     this._renderClusterPanel();
-    let skeleton = this._load.loadedSkeleton(this._load.projectId());
-    if (!skeleton || !this._graphBuilt) return;
+    if (this._graphBuilt) this._redrawGraph();
+  }
+
+  /** Replaces the drawing. The shared tree may be compact again after a project switch, so its imports may be requested. */
+  _redrawGraph() {
+    let projectId = this._load.projectId();
+    let skeleton = this._load.loadedSkeleton(projectId);
     this._graphBuilt = false;
     this._showLoader();
-    this._buildGraph(skeleton);
+    if (skeleton) this._buildGraph(skeleton);
+    else this._load.waitForSkeleton(projectId);
   }
 
   async _saveGraphMetadataFromEditor() {

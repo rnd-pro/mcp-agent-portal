@@ -14529,6 +14529,8 @@ export function createWorkflowBoardService(opts = {}) {
       createdAt: card.createdAt,
       updatedAt: ts,
     });
+    let stamps = withLinkedFiles(nextCard.metadata.callerStamps, { caller: stampCaller(principal, context), textSource: context.textSource, input: args, current: card, card: nextCard }, stateGraph);
+    if (stamps) nextCard.metadata.callerStamps = stamps;
     let checks = getChecks(card.id);
     let staleChecks = affectsWork ? Object.keys(checks).filter(key => FLOOR_CHECK_KEYS.has(key)) : [];
     for (let key of staleChecks) delete checks[key];

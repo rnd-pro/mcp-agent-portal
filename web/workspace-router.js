@@ -141,6 +141,9 @@ function loadProjectTree(projectId) {
   api('/api/skeleton', { projectId }, { signal: controller.signal }).then(sk => {
     if (skeletonController !== controller || _currentProjectId !== projectId) return;
     if (!skeletonMatchesProject(sk, projectId)) return;
+    // A visible graph may have announced its tree with imports since this load began; the compact tree must not replace it.
+    let announced = state.skeletonProjectId === (projectId || null) ? state.skeleton : null;
+    if (announced && (announced === sk || (announced.I && !sk.I))) return;
     state.skeleton = sk;
     state.skeletonProjectId = projectId || null;
     emit('skeleton-loaded', sk);
