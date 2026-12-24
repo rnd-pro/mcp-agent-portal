@@ -160,6 +160,7 @@ import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provid
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
 import { readDirRefusal } from '../../packages/agent-pool-mcp/src/runner/read-dirs.js';
+import { currentHandedFolders, handedFolderRecord, projectArtifactsFolder } from './workflow-read-folders.js';
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { stageProtocolForRoutes } from './resource-policy/executor-capabilities.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
@@ -212,7 +213,6 @@ import {
   auditOutputLines, declaredOutputs, freeOutputsDir, keepOutputs, keptOutputsBlock, pinOutputs, redeclaredOutputs,
 } from './workflow-card-outputs.js';
 import { deliverablesRoot } from './workspace-lifecycle/deliverables.js';
-import { currentHandedFolders, handedFolderRecord, projectArtifactsFolder } from './workflow-read-folders.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { cardStopRefusal, guardStop, refuseStop, stoppableTasks } from './server/task-stop-scope.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyRunEvent } from '../../src/node/chat-events/run-events.js';
+import { runApprovalMode } from '../../packages/agent-pool-mcp/src/runner/run-profile.js';
 
 let ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 
@@ -190,7 +191,14 @@ describe('resource groups demo contract', () => {
     assert.ok(toolDefinitionsSource.includes('reasoningEffort'), 'agent-pool tool definitions must publish provider reasoning effort metadata');
     assert.equal(toolDefinitionsSource.includes('fallback_profiles'), false, 'agent-pool group schema must not publish legacy fallback_profiles');
     assert.ok(toolDefinitionsSource.includes('approval_mode'), 'agent-pool group schema must publish group-owned approval mode');
-    assert.ok(serverSource.includes('resourceGroupApprovalMode(resourceGroup)'), 'delegate_task must resolve approval mode from resource groups');
+    assert.ok(serverSource.includes('runApprovalMode('), 'delegate_task must resolve its approval mode in one place');
+    let groupMode = resourceGroup => runApprovalMode({}, {
+      audit: false,
+      toolMode: 'yolo',
+      resourceGroup,
+    });
+    assert.equal(groupMode({ approval_mode: 'auto_edit' }), 'auto_edit', 'delegate_task must resolve approval mode from resource groups');
+    assert.equal(groupMode({ policy: 'read-only' }), 'plan', 'a group policy sets the mode when the group names none');
     assert.ok(serverSource.includes('resourceGroup?.timeout'), 'delegate_task must resolve timeout from resource groups');
     assert.ok(serverSource.includes('const hasExplicitRuntimeRoute = Boolean(args.route || args.provider || args.model)'), 'a resolved route or an explicit provider/model must not inherit agent-owned resource groups');
     assert.ok(serverSource.includes('hasExplicitRuntimeRoute ? null : agentDef?.resourceGroup'), 'agent-owned resource groups must only apply when the runtime route is not explicit');
