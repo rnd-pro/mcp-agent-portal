@@ -1,6 +1,6 @@
 // Which caller action each mutating HTTP route performs, for the caller rules and the journal. `settings.limits`,
-// `process.*`, `state.reset` and `continuity.drain` are refused for identified agent runs (principal.js; MAIN's own turn
-// may restart and drain). The other actions are recorded only. Previews, reads, UI layout, chats, goals, project tabs,
+// `process.*`, `state.reset` and `continuity.*` are refused for identified agent runs (principal.js; MAIN's own turn
+// may restart, drain and release). The other actions are recorded only. Previews, reads, UI layout, chats, goals, project tabs,
 // review and card commands are not listed: they change no persistent settings or limits, and the board tool path
 // records card changes itself. Settings-dependent routes (POST /api/settings, POST /api/state/commit,
 // POST /api/state/reset) decide their action from the request and call runCallerAction themselves. MCP_CALLER_ACTIONS

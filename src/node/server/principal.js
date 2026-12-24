@@ -309,6 +309,7 @@ const AGENT_RUN_REFUSALS = {
   'process.replace': () => true,
   'process.agent_pool': caller => !caller.main,
   'continuity.drain': caller => !caller.main,
+  'continuity.release': caller => !caller.main,
   'settings.limits': () => true,
   'state.reset': () => true,
 };
@@ -319,6 +320,7 @@ const REFUSAL_PHRASES = Object.freeze({
   'process.replace': 'prepare or replace the Portal app',
   'process.agent_pool': 'replace or remove the server that runs the tasks',
   'continuity.drain': 'suspend the running tasks of every project',
+  'continuity.release': 'lift a drain of the runtime',
   'settings.limits': 'change settings that decide its own limits',
   'state.reset': 'reset Portal state',
 });

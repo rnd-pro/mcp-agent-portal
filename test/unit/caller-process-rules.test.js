@@ -36,7 +36,7 @@ beforeEach(() => {
     run('main-worker', 'card-main', null),
     run('site', 'card-site', 'site-key'),
   ], 'test');
-  let paths = ['/api/restart', '/api/runtime/continuity/drain', ...['discover', 'plan', 'defer', 'status'].map(name => DESKTOP + name)];
+  let paths = ['/api/restart', '/api/runtime/continuity/drain', '/api/runtime/continuity/release', ...['discover', 'plan', 'defer', 'status'].map(name => DESKTOP + name)];
   let stubs = Object.fromEntries(paths.map(path => [`POST ${path}`, (_req, res) => {
     reached.push(path);
     res.writeHead(200);
@@ -72,8 +72,8 @@ function rows() {
     .map(row => [row.action, row.target, row.result, row.caller.taskId]);
 }
 
-describe('restart and drain over HTTP', () => {
-  for (let [path, action] of [['/api/restart', 'process.restart'], ['/api/runtime/continuity/drain', 'continuity.drain']]) {
+describe('restart, drain and release over HTTP', () => {
+  for (let [path, action] of [['/api/restart', 'process.restart'], ['/api/runtime/continuity/drain', 'continuity.drain'], ['/api/runtime/continuity/release', 'continuity.release']]) {
     it(`${action} is open to the own turn of MAIN, not to a worker on its card or a project orchestrator`, async () => {
       for (let task of ['task-main-worker', 'task-site']) assert.equal(await post(path, task), 403, task);
       assert.deepEqual(reached, []);
