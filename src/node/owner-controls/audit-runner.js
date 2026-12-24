@@ -182,6 +182,30 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
   }
 
   /**
+   * End an audit without a verdict of its reviewer. It approves nothing, and a new audit can be requested.
+   * @param {object} card
+   * @param {object} audit
+   * @param {string} error
+   * @param {object} context
+   * @returns {object} the failed record
+   */
+  function markFailed(card, audit, error, context) {
+    let failed = {
+      ...audit,
+      status: 'failed',
+      completedAt: now(),
+      error,
+    };
+    deps.writeCard(card.id, {
+      metadata: {
+        independentAudit: failed,
+      },
+    }, context);
+    journal(card, failed, 'failed');
+    return failed;
+  }
+
+  /**
    * Move an audit forward: read the reviewer's verdict, or mark it stale after a change.
    * @param {object} state
    * @param {Map<string, object>} runtimeTasks
@@ -198,6 +222,8 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
     }
     if (audit.status !== 'running') return null;
     let task = runtimeTasks.get(audit.taskId);
+    // The record exists before the audit names it, and it is removed only some time after the end of its task.
+    if (!task) return markFailed(card, audit, 'the record of the review task is gone, and its verdict was not read', context);
     if (!ENDED_TASK_STATUSES.has(String(task?.status ?? ''))) return null;
     let findings = deps.finalAnswerText([audit.taskId], runtimeTasks) ?? '';
     // The end is reported before the final answer is stored in the chat: wait for the answer.

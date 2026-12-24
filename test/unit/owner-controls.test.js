@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createBoardHarness } from './fixtures/orchestration-board.js';
+import { TASK_RECORD_TTL_MS, restoreTaskRecordPurges } from '../../src/node/proxy/task-record-purge.js';
+import { commitAuditOf } from '../../src/node/workflow-commit-gate.js';
 import { derivePrincipal } from '../../src/node/server/principal.js';
 
 function configHash(file) {
@@ -179,6 +181,37 @@ describe('owner controls', () => {
     assert.equal(started[0].model, 'claude-haiku-5-5', 'the override takes effect at the next run');
     assert.match(started[0].prompt, /Handoff: you take over this card/);
   });
+
+  for (let [name, answer] of [['with its verdict unread', 'All good.\nCOMPLETION_PROOF: PASS'], ['without an answer', null]]) {
+    it(`ends an audit whose task ended ${name} and is gone, and lets a new one start`, async () => {
+      harness.readyCard('a2');
+      await harness.service.orchestrateWorkItem({ cardId: 'a2', force: true });
+      await harness.finish('a2', 'Plan: write the page.');
+      await command('a2', 'request_audit');
+      let audit = () => harness.service.getCard('a2').metadata.independentAudit;
+      let { taskId } = audit();
+      await controls().reconcile({}, {});
+      assert.equal(audit().status, 'running', 'the task has only just started');
+      harness.sg.merge(`tasks/${taskId}`, { status: 'completed', completedAt: Date.now() - TASK_RECORD_TTL_MS - 1000, events: answer ? [{ text: answer }] : [] });
+      if (!answer) {
+        await controls().reconcile({}, {});
+        assert.equal(audit().status, 'running', 'the answer can still arrive');
+      }
+      harness.sg.updateChatTask(audit().chatId, null);
+      // A backend that starts later than the retention of the record.
+      restoreTaskRecordPurges(harness.sg);
+      assert.equal(harness.sg.get(`tasks/${taskId}`), undefined);
+      await controls().reconcile({}, {});
+      assert.deepEqual([audit().status, audit().taskId], ['failed', taskId]);
+      assert.match(audit().error, /review task is gone/);
+      await controls().reconcile({}, {});
+      assert.equal(audit().status, 'failed');
+      let deciding = commitAuditOf(harness.service.getCard('a2'), {}, harness.service.getRunsForCard('a2'), audit().artifactRevision);
+      assert.notEqual(deciding?.status, 'approved');
+      assert.equal((await command('a2', 'request_audit')).status, 'audit_requested');
+      assert.deepEqual([audit().status, audit().attempts], ['running', 2]);
+    });
+  }
 
   it('holds acceptance for an independent audit and never closes on a stale approval', async () => {
     let repo = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-audit-repo-'));
