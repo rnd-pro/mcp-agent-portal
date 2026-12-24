@@ -20,7 +20,8 @@ release notes, and archive length and SHA256. The bundled Portal root contains `
 An HTTPS directory URL can serve the same three files. Staging verifies the signature and archive
 before publishing the staged directory. Activation verifies the archive and extracted tree again.
 
-Only an owner-approved Runtime Control command can start replacement. Its preview binds the digest,
+Only an owner-approved Runtime Control command or MAIN's named `update` right, for which the server
+builds the proof (release card, audit and tests of the commit), can start replacement. Its preview binds the digest,
 commit, version and current generation. Repeating the same command preserves its result. A refusal,
 stale preview or drain deadline leaves the current application responsible for pending work.
 The app directory and its parent must allow the operator to rename the bundle. State must live
@@ -48,7 +49,14 @@ The updater owns application and data safety. MAIN and the project orchestrators
 interrupted work should resume after checking current results. Completed operations are not replayed.
 The notification remains in MAIN's durable inbox while MAIN is unavailable.
 
-If the helper is interrupted, close the desktop and ensure no helper is still running. Read
+If the helper gives up while it still waits for the desktop to exit (about 30 s), nothing was replaced: the
+running backend cancels the handover and accepts work again.
+
+If the backend ends during the drain, nothing was replaced either: the app starts it again, and the next
+healthy backend of the same commit cancels the handover. It does not while the former backend may still run
+or while `helper.lock` exists.
+
+If the helper is interrupted later, close the desktop and ensure no helper is still running. Read
 `<state>/runtime-continuity/desktop-handover.json` for the work directory and phase. From the
 copied runtime, invoke the following with the actual absolute paths.
 

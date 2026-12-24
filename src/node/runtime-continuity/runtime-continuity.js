@@ -4,23 +4,30 @@
 import path from 'node:path';
 
 import { portalStateDir } from '../ops/portal-paths.js';
-import { signalDesktopHandover } from '../orchestration/desktop-handover-signal.js';
 import { currentBuildIdentity } from './build-identity.js';
 import { admissionHold } from './admission-hold.js';
 import { candidateOf, createRuntimeActivation } from './activation.js';
 import { listActivations } from './activation-record.js';
+import { cancelInterruptedDrain } from './desktop-handover.js';
 import { readHandover } from './desktop-recovery.js';
 import { createDesktopUpdateMonitor } from './desktop-update-monitor.js';
 import { createRuntimeDrain } from './drain.js';
-import { claimGeneration, createGenerationFence, readGeneration } from './generation.js';
+import { createChangeResults } from './change-results.js';
+import { claimGeneration, completeClaim, createGenerationFence, readGeneration } from './generation.js';
+import { identityChecks } from './identity-checks.js';
 import { createLoadReconciler } from './load-reconcile.js';
+import { createManagedRestart, readManagedRestart } from './managed-restart.js';
 import { operationalHealth } from './operational-health.js';
+import { scheduleBackendRestart } from '../server/restart-backend.js';
 import { pauseIntake, queueStatus, resumeIntake } from '../plugins/tracker-queue/index.js';
 
 const RECHECK_MS = 5000;
+// A read of the process table can block for 5 s.
+const IDENTITY_RETRY_MS = 30_000;
 const POOL_CHECK_TIMEOUT_MS = 3000;
 const CANDIDATES_SHOWN = 10;
 const DESKTOP_TRIAL_PREFIX = 'desktop-trial:';
+const DESKTOP_HANDOVER_ENDED = ['committed', 'rolled_back', 'cancelled'];
 
 /** @type {import('./generation.js').GenerationRecord|null} */
 let claimed = null;
@@ -104,6 +111,28 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     }),
     projectRoot,
     getPort,
+    reportLast: () => results.report(),
+  });
+  let managedRestart = createManagedRestart({
+    stateDir,
+    stateGraph,
+    drain,
+    identity: () => ({
+      ...runtimeIdentity(),
+      generation: claimed?.generation ?? 0,
+    }),
+    otherHandover() {
+      let phase = desktopHandover()?.phase;
+      if (phase && !DESKTOP_HANDOVER_ENDED.includes(phase)) return 'desktop_handover_in_progress';
+      return activation.inProgress()?.fromGeneration === claimed?.generation ? 'activation_in_progress' : null;
+    },
+    reportLast: () => results.report(),
+    replaceSelf: onError => scheduleBackendRestart({
+      proxyManager,
+      projectRoot,
+      getPort,
+      onError,
+    }),
   });
   let desktopUpdates = createDesktopUpdateMonitor({ stateDir });
   desktopUpdates.start();
@@ -130,28 +159,17 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     }
   }
 
-  function identityChecks() {
-    let identity = runtimeIdentity();
+  function ownershipChecks(needsCommit = true) {
     let owner = null;
     try {
       owner = readGeneration(stateDir);
     } catch { /* An unreadable generation cannot prove ownership. */ }
-    let processIdentity = identity.process;
-    let validProcess = Number.isSafeInteger(processIdentity?.pid) && processIdentity.pid === process.pid
-      && Number.isFinite(processIdentity.startedAt) && typeof processIdentity.name === 'string'
-      && processIdentity.name.length > 0;
-    let current = Boolean(validProcess && identity.commit && Number.isSafeInteger(identity.generation)
-      && identity.generation > 0 && owner?.generation === identity.generation && owner.commit === identity.commit
-      && owner.activationId === identity.activationId && owner.process?.pid === processIdentity.pid
-      && owner.process.startedAt === processIdentity.startedAt && owner.process.name === processIdentity.name
-      && fence?.isCurrent());
-    let schema = Number.isSafeInteger(identity.stateSchema) && identity.stateSchema > 0
-      && Number.isSafeInteger(owner?.stateSchema) && owner.stateSchema > 0
-      && identity.stateSchema >= owner.stateSchema;
-    return [
-      { name: 'generation', state: current ? 'ok' : 'failed', detail: null },
-      { name: 'schema', state: schema ? 'ok' : 'failed', detail: null },
-    ];
+    return identityChecks({
+      identity: runtimeIdentity(),
+      owner,
+      fenceCurrent: Boolean(fence?.isCurrent()),
+      needsCommit,
+    });
   }
 
   function desktopHandover() {
@@ -162,7 +180,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       return { phase: 'unavailable', outcome: null, failure: 'record_unavailable' };
     }
     if (!record) return null;
-    let terminal = ['committed', 'rolled_back', 'cancelled'].includes(record.phase);
+    let terminal = DESKTOP_HANDOVER_ENDED.includes(record.phase);
     let failure = record.detail || record.reason || record.phase === 'rolled_back';
     return {
       phase: record.phase,
@@ -179,39 +197,61 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     return { commit, version, stateSchema, generation, activationId, process: processIdentity };
   }
 
-  function notifyMainOfHandover() {
-    if (admissionHold() || !claimed || !fence?.isCurrent()) return;
-    let record = readHandover(stateDir);
-    if (!record || record.stateDir !== stateDir || !['committed', 'rolled_back'].includes(record.phase)) {
-      return;
-    }
-    let commit = record.phase === 'committed' ? record.commit : record.previousCommit;
-    if (!commit || claimed.commit !== commit || !Number.isSafeInteger(record.generation)
-      || claimed.generation < record.generation
-      || (claimed.generation === record.generation && claimed.activationId !== record.id)
-      || (claimed.generation > record.generation && claimed.activationId && claimed.activationId !== record.id)) {
-      return;
-    }
-    if (signalDesktopHandover(stateGraph, record)) {
-      proxyManager.workflowBoardService?.reconcileTick?.requestTick();
+  let results = createChangeResults({
+    stateDir,
+    stateGraph,
+    claimed: () => claimed,
+    wake: () => proxyManager.workflowBoardService?.reconcileTick?.requestTick(),
+  });
+
+  let healthWithoutCommit = () => health({ needsCommit: false });
+  let settling = false;
+  async function settleRestart() {
+    if (settling) return;
+    settling = true;
+    try {
+      await managedRestart.settle({
+        claimedAt: claimed.claimedAt,
+        health: healthWithoutCommit,
+      });
+      let own = {
+        generation: claimed.generation,
+        commit: claimed.commit,
+      };
+      if (readHandover(stateDir)?.phase === 'draining' && !admissionHold() && (await healthWithoutCommit()).ok) {
+        cancelInterruptedDrain({ stateDir, own });
+      }
+      if (!admissionHold()) results.report();
+      await results.reportSupervisorFailure(healthWithoutCommit);
+    } catch (error) {
+      console.error('[runtime-continuity] restart or failure record unavailable:', error.message);
+    } finally {
+      settling = false;
     }
   }
 
+  let identityReadAt = claimed?.claimedAt ?? 0;
   let handoverError = null;
   let recoveryError = null;
   // Recheck unresolved tasks in load order so a result can be adopted even without a process identity.
   let recheck = setInterval(() => {
     try {
+      if (claimed && !claimed.process && Date.now() - identityReadAt >= IDENTITY_RETRY_MS) {
+        claimed = completeClaim(stateDir, claimed);
+        identityReadAt = Date.now();
+      }
       if (desktopTrialHeld()) return;
-      if (identityChecks().some(check => check.state !== 'ok')) return;
+      if (ownershipChecks(false).some(check => check.state !== 'ok')) return;
       try {
-        notifyMainOfHandover();
+        if (!admissionHold()) results.report();
         handoverError = null;
       } catch (error) {
         let message = error.message ?? String(error);
-        if (handoverError !== message) console.error('[runtime-continuity] handover signal unavailable:', message);
+        if (handoverError !== message) console.error('[runtime-continuity] result of a restart or an update unavailable:', message);
         handoverError = message;
       }
+      settleRestart();
+      if (!claimed.commit) return;
       let tasks = Object.entries(stateGraph.get('tasks') ?? {}).filter(([, task]) =>
         task?.status === 'running'
         && ['process_alive', 'process_unverified'].includes(task.continuity?.outcome));
@@ -282,47 +322,51 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       }));
   }
 
+  /**
+   * The health the activator gates on. Verified desktop trials defer watcher and pool checks.
+   * @param {{needsCommit?: boolean}} [options]
+   * @returns {Promise<{ok: boolean, checks: Array<{name: string, state: string, detail: string|null}>}>}
+   */
+  async function health({ needsCommit = true } = {}) {
+    let held = desktopTrialHeld();
+    let deferred = held && verifiedDesktopTrial();
+    let identity = ownershipChecks(needsCommit);
+    let checks = [
+      {
+        name: 'state',
+        state: stateGraph.version >= 0 ? 'ok' : 'failed',
+        detail: `version ${stateGraph.version}`,
+      },
+      ...identity,
+    ];
+    if (held) {
+      checks.push(
+        { name: 'desktop_trial', state: deferred ? 'ok' : 'failed', detail: null },
+        { name: 'watcher', state: 'deferred', detail: 'desktop trial hold' },
+        { name: 'pool', state: 'deferred', detail: 'desktop trial hold' },
+      );
+    } else if (checks.every(check => check.state === 'ok')) {
+      checks.push(watcherCheck(), await poolCheck());
+    } else {
+      checks.push(
+        { name: 'watcher', state: 'unavailable', detail: 'runtime identity unavailable' },
+        { name: 'pool', state: 'unavailable', detail: 'runtime identity unavailable' },
+      );
+    }
+    return {
+      ok: checks.every(check => check.state === 'ok' || check.state === 'skipped'
+        || (deferred && check.state === 'deferred')),
+      checks,
+    };
+  }
+
   return {
     drain,
     activation,
+    managedRestart,
     desktopUpdates,
     desktopHandover,
-    /**
-     * The health the activator gates on. Verified desktop trials defer watcher and pool checks.
-     * @returns {Promise<{ok: boolean, checks: Array<{name: string, state: string, detail: string|null}>}>}
-     */
-    async health() {
-      let held = desktopTrialHeld();
-      let deferred = held && verifiedDesktopTrial();
-      let identity = identityChecks();
-      let checks = [
-        {
-          name: 'state',
-          state: stateGraph.version >= 0 ? 'ok' : 'failed',
-          detail: `version ${stateGraph.version}`,
-        },
-        ...identity,
-      ];
-      if (held) {
-        checks.push(
-          { name: 'desktop_trial', state: deferred ? 'ok' : 'failed', detail: null },
-          { name: 'watcher', state: 'deferred', detail: 'desktop trial hold' },
-          { name: 'pool', state: 'deferred', detail: 'desktop trial hold' },
-        );
-      } else if (checks.every(check => check.state === 'ok')) {
-        checks.push(watcherCheck(), await poolCheck());
-      } else {
-        checks.push(
-          { name: 'watcher', state: 'unavailable', detail: 'runtime identity unavailable' },
-          { name: 'pool', state: 'unavailable', detail: 'runtime identity unavailable' },
-        );
-      }
-      return {
-        ok: checks.every(check => check.state === 'ok' || check.state === 'skipped'
-          || (deferred && check.state === 'deferred')),
-        checks,
-      };
-    },
+    health,
     status() {
       return {
         identity: reportIdentity(),
@@ -332,6 +376,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
         loadOutcomes: stateGraph.loadOutcomes ?? [],
         operationalHealth: operationalHealth(stateGraph, { recoveryError }),
         desktopHandover: desktopHandover(),
+        managedRestart: readManagedRestart(stateDir),
         desktopUpdates: desktopUpdates.status(),
       };
     },

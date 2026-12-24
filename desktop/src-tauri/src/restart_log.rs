@@ -3,11 +3,11 @@
 use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The time in UTC, as `2026-01-31T23:59:58Z`.
-fn utc(seconds: u64) -> String {
+pub fn utc(seconds: u64) -> String {
     let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
     // The civil date of a day count, with years that start in March so that a leap day ends its year.
     let shifted = days + 719_468;
@@ -58,28 +58,33 @@ impl RestartLog {
         }
     }
 
-    /// Appends the line, if the status needs one. A log that cannot be written never stops the supervisor.
+    /// Appends the line, if the status needs one.
     pub fn record(&self, state: &str, restarts: usize, error: Option<&str>) {
         let logged = self.logged.replace(restarts);
         let Some(message) = message(state, restarts, logged, error) else {
             return;
         };
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |time| time.as_secs());
-        let line = format!("[desktop] {} {message}\n", utc(seconds));
-        let written = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.file)
-            .and_then(|mut file| file.write_all(line.as_bytes()));
-        if let Err(error) = written {
-            // Not eprintln!: it panics when stderr is closed.
-            let _ = writeln!(
-                std::io::stderr(),
-                "agent portal: cannot write the backend log: {error}"
-            );
-        }
+        append(&self.file, &message);
+    }
+}
+
+/// Appends one line with the time. A log that cannot be written never stops the app.
+pub fn append(file: &Path, message: &str) {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    let line = format!("[desktop] {} {message}\n", utc(seconds));
+    let written = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .and_then(|mut file| file.write_all(line.as_bytes()));
+    if let Err(error) = written {
+        // Not eprintln!: it panics when stderr is closed.
+        let _ = writeln!(
+            std::io::stderr(),
+            "agent portal: cannot write the backend log: {error}"
+        );
     }
 }
 

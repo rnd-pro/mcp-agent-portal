@@ -403,6 +403,22 @@ describe('TaskRouter terminal lifecycle handling', () => {
     assert.deepEqual(sg.get('tasks/task-limited').providerLimit, providerLimit);
   });
 
+  it('records the suspension a run ended at together with its status', (t) => {
+    let { router, sg } = createRouter(t);
+    let seen = [];
+    let commit = sg.commit.bind(sg);
+    sg.commit = (...args) => {
+      let result = commit(...args);
+      let task = sg.get('tasks/task-parked');
+      if (task?.status === 'done') seen.push(task.suspended ?? null);
+      return result;
+    };
+    router.route({
+      params: { taskId: 'task-parked', type: 'done', data: { result: { suspended: { reason: 'restart' }, sessionId: 's1' } } },
+    });
+    assert.deepEqual(seen[0], { reason: 'restart', sessionId: 's1' }, 'no reader sees a finished run first');
+  });
+
   it('sets terminal StateGraph status from notification type when meta is absent', (t) => {
     let { router, sg } = createRouter(t);
     for (let type of ['done', 'error', 'cancelled', 'lost']) {

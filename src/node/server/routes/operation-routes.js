@@ -9,7 +9,7 @@ import { readProjectTree } from '../../project-graph/conditional-tree.js';
 import { readScanSettings } from '../../workspace-lifecycle/settings.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
-import { scheduleBackendRestart } from '../restart-backend.js';
+import { portalRestart } from '../portal-restart.js';
 import { guardToolCall, localOwnerPage, recordCallerAction } from '../caller-audit.js';
 import { childToolAction } from '../caller-actions.js';
 import { resolveRequestCaller, verifiedRequestContext } from '../agent-identity-resolver.js';
@@ -48,6 +48,12 @@ export function createOperationRoutes(ctx) {
     projectRoot,
   });
 
+  let restart = portalRestart({
+    proxyManager,
+    projectRoot,
+    getPort: () => (typeof getServerAddress === 'function' ? getServerAddress()?.port : null) || null,
+  });
+
   // Replacing or removing the Agent Pool server ends every running task. The audit wrapper journals the 403.
   function poolRefusal(req, name) {
     if (isPublicMcpToolServer(name)) return null;
@@ -65,11 +71,19 @@ export function createOperationRoutes(ctx) {
     },
 
     'POST /api/restart': (req, res) => {
-      json(res, { ok: true, message: 'Restarting...' });
-      scheduleBackendRestart({
-        proxyManager,
-        projectRoot,
-        getPort: () => (typeof getServerAddress === 'function' ? getServerAddress()?.port : null) || null,
+      let caller = resolveRequestCaller(req, { ownPage: localOwnerPage });
+      let started = restart.start({
+        actor: caller.name,
+        taskId: caller.taskId,
+      });
+      if (!started.ok) {
+        json(res, { error: started.message, reason: started.reason }, 409);
+        return;
+      }
+      json(res, {
+        ok: true,
+        message: 'Restarting...',
+        ...(started.id ? { restartId: started.id } : {}),
       });
     },
 

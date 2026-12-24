@@ -16,6 +16,7 @@ import { createProjectOrchestrators, isOrchestratorAgent } from '../project-orch
 import { estimateTokens, resolveContextBudget } from '../resource-policy/context-budget.js';
 import { lastConversationMessage } from '../chat-events/chat-event.js';
 import { runtimeSnapshot } from '../runtime-snapshot/index.js';
+import { isRuntimeSignal, runtimeSignalText } from './runtime-signals.js';
 
 const RELATION_TEXT = {
   depends_on: {
@@ -194,13 +195,7 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let events = orchestration.inboxes?.pending(target.scope) ?? [];
   let eventsText = events.length
     ? `New events for this turn:\n${events.map(event => {
-      let notification = target.scope === MAIN_SCOPE && event.type === 'notification'
-        && event.payload?.channel === 'desktop_handover' ? event.payload : null;
-      if (notification) {
-        return line(`Desktop handover ${notification.handoverId}: ${notification.outcome} `
-          + `(journal:${notification.journalId}). Use this single durable notification to reassess interrupted work `
-          + 'with its project owners. Decide what still needs resuming from current results. Never replay completed operations.');
-      }
+      if (target.scope === MAIN_SCOPE && isRuntimeSignal(event)) return line(runtimeSignalText(event.payload));
       return line(`${event.type}${event.taskId ? ` (${event.taskId})` : ''}: ${event.id}`);
     }).join('\n')}\n\n`
     : '';

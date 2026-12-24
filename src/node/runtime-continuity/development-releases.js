@@ -148,3 +148,26 @@ export async function developmentReleases(currentVersion, { etag = null } = {}) 
   // Only cache an ETag when the entire release window fit on page 1.
   return { releases, truncated, signal, etag: singlePage ? pageOneEtag : null, notModified: false };
 }
+
+/**
+ * Whether the published main branch contains a commit, asked from the trusted repository and not from a local checkout.
+ * @param {string} commit
+ * @returns {Promise<boolean>} false for a commit GitHub does not know
+ */
+export async function commitOnMain(commit) {
+  if (!/^[a-f0-9]{40}$/.test(commit)) return false;
+  // The second page leaves out the list of changed files.
+  let response = await fetch(`https://api.github.com/repos/${REPOSITORY}/compare/${commit}...main?per_page=1&page=2`, {
+    headers: { Accept: 'application/vnd.github+json' },
+    redirect: 'error',
+    credentials: 'omit',
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (response.status === 404) {
+    await response.body?.cancel();
+    return false;
+  }
+  if (response.status !== 200) await responseStream(response);
+  let { status, base_commit: base } = await response.json();
+  return base?.sha === commit && ['ahead', 'identical'].includes(status);
+}

@@ -49,6 +49,8 @@ export function createDesktopUpdateController({
   let started = false;
 
   function assertIdle() {
+    // An update the app never carried out ends in this process.
+    if (started && continuity()?.desktopHandover?.()?.outcome === 'cancelled') started = false;
     if (starting || started) throw new Error('A desktop handover is already in progress.');
   }
 
@@ -168,9 +170,11 @@ export function createDesktopUpdateController({
 
   /**
    * @param {CandidateSelection & {previewId: string, commandId: string, snapshotId?: string|null}} input
+   * @param {{authorization?: import('../main-rights/update-authorization.js').RuntimeAuthorization|null, confirm?: () => void,
+   *   onBegun?: () => void}} [right] of MAIN, see startDesktopHandover; never part of the input, which an owner's request fills
    * @returns {Promise<{ok: true, id: string, phase: string}>}
    */
-  async function start({ digest, commit, version, previewId, commandId, snapshotId = null }) {
+  async function start({ digest, commit, version, previewId, commandId, snapshotId = null }, { authorization = null, confirm, onBegun } = {}) {
     let activation = activationOf();
     if (typeof commandId !== 'string' || !/^[a-f0-9-]{36}$/.test(commandId)) {
       throw new Error('A command ID is required.');
@@ -188,7 +192,7 @@ export function createDesktopUpdateController({
     starting = true;
     let result = Promise.resolve().then(async () => {
       try {
-        let record = await activation.desktopStart({ digest, commit, version, commandId });
+        let record = await activation.desktopStart({ digest, commit, version, commandId, authorization, confirm, onBegun });
         if (!record?.id || record.ok === false || record.phase !== 'stop_desktop') {
           throw new Error(record?.reason || 'Desktop handover was not started.');
         }

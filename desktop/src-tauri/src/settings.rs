@@ -233,6 +233,7 @@ impl Settings {
             ("AGENT_PORTAL_BUNDLED_SERVERS".to_string(), "1".to_string()),
             // The supervised backend claims the state snapshot on each start, including restarts.
             ("PORTAL_BACKEND".to_string(), "1".to_string()),
+            (crate::managed_restart::SUPPORT_ENV.to_string(), "1".to_string()),
             // Own state beside a terminal or IDE portal: they share only the settings file.
             (
                 "PORTAL_STATE_DIR".to_string(),

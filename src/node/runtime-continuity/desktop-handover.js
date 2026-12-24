@@ -3,7 +3,6 @@ import { execFile, spawn } from 'node:child_process';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import { readProcessIdentity } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
@@ -14,11 +13,89 @@ import { currentBuildIdentity } from './build-identity.js';
 import { verifyDesktopCandidate } from './desktop-candidate.js';
 import { handoverFile, readHandover, treeDigest, writeDurable } from './desktop-recovery.js';
 import { continuityDir, readGeneration } from './generation.js';
+import { DRAIN_DEADLINE_MS } from './managed-restart.js';
+import { untilRecorded } from './record-retry.js';
+import { processState } from './release-launch.js';
 
 /** @type {Map<string, DesktopHandoverPlan>} */
 const previews = new Map();
 const exec = promisify(execFile);
-const RECOVERY = fileURLToPath(new URL('./desktop-recovery.js', import.meta.url));
+/** What the detached recovery helper needs; it runs from a copy outside the app. */
+export const HELPER_FILES = Object.freeze([
+  'desktop-helper.js',
+  'desktop-recovery.js',
+  'desktop-process.js',
+]);
+/**
+ * The helper waits a limited time for the app to exit. When it has ended before that, nothing else can end the handover:
+ * record it as cancelled, then let the work go on. Until that is written the app can still exit, so the hold stays.
+ * @param {object} options
+ * @param {{id: string, stateDir: string, intakePausedAt?: number}} options.record
+ * @param {() => Promise<void>} options.release
+ * @param {number} [options.retryMs]
+ * @returns {Promise<boolean>} whether this call ended the handover
+ */
+export async function cancelAbandonedHandover({ record, release, retryMs }) {
+  let abandoned = false;
+  await untilRecorded(() => {
+    let current = readHandover(record.stateDir);
+    // A failed attempt can still have written the phase.
+    let open = ['draining', 'stop_desktop', ...(abandoned ? ['cancelled'] : [])];
+    abandoned = current?.id === record.id && open.includes(current.phase);
+    if (abandoned) recordCancelled(current, 'The desktop app did not exit in time.');
+  }, {
+    label: `[desktop-handover] ${record.id} cancelled`,
+    retryMs,
+  });
+  if (abandoned) await release();
+  return abandoned;
+}
+
+/** @param {import('./desktop-recovery.js').DesktopHandover} record @param {string} reason */
+function recordCancelled(record, reason) {
+  writeDurable(handoverFile(record.stateDir), {
+    ...record,
+    phase: 'cancelled',
+    reason,
+    updatedAt: Date.now(),
+    intakePauseMs: record.intakePausedAt ? Date.now() - record.intakePausedAt : 0,
+  });
+}
+
+/**
+ * End a handover whose backend ended during the drain. Nothing was replaced: only that backend could ask for the switch,
+ * and the helper gives up when nobody does. The lock of the helper keeps a waiting helper and the offline recovery out.
+ * @param {{stateDir: string, own: {generation: number, commit: string|null}}} options the running backend
+ * @returns {boolean} whether this call ended the handover
+ */
+export function cancelInterruptedDrain({ stateDir, own }) {
+  let interrupted = () => {
+    let record = readHandover(stateDir);
+    return record?.phase === 'draining' && record.stateDir === stateDir && own.generation > record.fromGeneration
+      && own.commit === record.previousCommit && record.previousProcess
+      && ['gone', 'reused'].includes(processState(record.previousProcess)) ? record : null;
+  };
+  let record = interrupted();
+  if (!record) return false;
+  let lock = path.join(record.workDir, 'helper.lock');
+  let fd;
+  try {
+    fd = fsSync.openSync(lock, 'wx', 0o600);
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  }
+  try {
+    fsSync.writeFileSync(fd, String(process.pid));
+    record = interrupted();
+    if (record) recordCancelled(record, 'The backend ended during the drain.');
+    return Boolean(record);
+  } finally {
+    fsSync.closeSync(fd);
+    fsSync.unlinkSync(lock);
+  }
+}
+
 const TERMINAL = new Set(['committed', 'rolled_back', 'cancelled']);
 
 /**
@@ -92,17 +169,21 @@ export async function planDesktopHandover({ stateDir, digest }) {
 /**
  * Recheck the approved preview, drain, and start the detached recovery helper.
  * The activation owner supplies its runtime dependencies and a deduplicated command ID.
- * @param {{stateDir: string, digest: string, commit: string, version: string, commandId: string}} input
+ * @param {{stateDir: string, digest: string, commit: string, version: string, commandId: string,
+ *   authorization?: import('../main-rights/update-authorization.js').RuntimeAuthorization|null,
+ *   confirm?: () => void, onBegun?: () => void}} input `confirm` throws to refuse, right before the handover begins;
+ *   `onBegun`: it has begun, and what fails from here on ends as the result of its record
  * @param {object} runtime
  * @param {ReturnType<typeof import('./drain.js').createRuntimeDrain>} runtime.drain
  * @param {{flush: () => void}} runtime.stateGraph
  * @param {string} runtime.projectRoot
  * @param {() => number|null} runtime.getPort
+ * @param {() => void} [runtime.reportLast] delivers the result of the last handover, whose record this one replaces
  * @returns {Promise<import('./desktop-recovery.js').DesktopHandover>}
  */
 export async function startDesktopHandover(input, runtime) {
-  let { stateDir, digest, commit, version, commandId } = input;
-  let { drain, stateGraph, projectRoot, getPort } = runtime;
+  let { stateDir, digest, commit, version, commandId, authorization = null, confirm, onBegun } = input;
+  let { drain, stateGraph, projectRoot, getPort, reportLast } = runtime;
   let port = getPort();
   if (!/^[a-f0-9-]{36}$/.test(commandId ?? '') || !drain?.drain || !stateGraph?.flush
     || !Number.isInteger(port) || port <= 0 || port > 65535 || !path.isAbsolute(projectRoot ?? '')) {
@@ -137,6 +218,13 @@ export async function startDesktopHandover(input, runtime) {
   let draining = false;
   let transferring = false;
   let drainId = `desktop-${commandId}`;
+  async function releaseHold() {
+    if (drain.active?.id === drainId && admissionHold()?.drainId === drainId) await drain.release();
+    if (admissionHold()?.drainId === drainId) {
+      clearAdmissionHold();
+      resumeIntake();
+    }
+  }
   try {
     previous = readHandover(stateDir);
     if (previous && !TERMINAL.has(previous.phase)) throw new Error('A desktop handover is already in progress.');
@@ -150,8 +238,7 @@ export async function startDesktopHandover(input, runtime) {
     if (bundleDigest !== treeDigest(candidate.appPath)) throw new Error('Copied desktop bundle differs.');
     let helper = path.join(workDir, 'desktop-helper.js');
     let node = path.join(workDir, 'node');
-    await fs.copyFile(RECOVERY, path.join(workDir, 'desktop-recovery.js'));
-    await fs.copyFile(new URL('./desktop-helper.js', import.meta.url), helper);
+    for (let name of HELPER_FILES) await fs.copyFile(new URL(`./${name}`, import.meta.url), path.join(workDir, name));
     await fs.writeFile(path.join(workDir, 'package.json'), '{"type":"module"}', { mode: 0o600 });
     await fs.copyFile(process.execPath, node);
     await fs.chmod(node, 0o700);
@@ -179,17 +266,22 @@ export async function startDesktopHandover(input, runtime) {
       bundleDigest,
       port,
       healthTimeoutMs: 60_000,
+      authorization,
       phase: 'draining',
     };
-    writeDurable(handoverFile(stateDir), record);
     if (admissionHold()) throw new Error('Another runtime drain already holds admission.');
+    reportLast?.();
+    confirm?.();
+    writeDurable(handoverFile(stateDir), record);
     draining = true;
-    let result = await drain.drain({
+    let drained = drain.drain({
       drainId,
-      reason: 'The owner approved a desktop update.',
-      deadlineMs: 300_000,
+      reason: 'An approved desktop update starts.',
+      deadlineMs: DRAIN_DEADLINE_MS,
       generation: owner.generation.generation,
     });
+    onBegun?.();
+    let result = await drained;
     record.intakePausedAt = result.startedAt;
     held = true;
     if (result.outcome !== 'drained') throw new Error('The runtime did not drain before the deadline.');
@@ -206,6 +298,13 @@ export async function startDesktopHandover(input, runtime) {
       await new Promise((resolve, reject) => {
         child.once('spawn', resolve);
         child.once('error', reject);
+      });
+      child.once('exit', () => {
+        if (!transferring) return;
+        cancelAbandonedHandover({
+          record,
+          release: releaseHold,
+        }).catch(error => console.error('[desktop-handover] the hold stays:', error.message));
       });
       child.unref();
       let ready = path.join(workDir, 'helper-ready');
@@ -225,21 +324,13 @@ export async function startDesktopHandover(input, runtime) {
     return record;
   } catch (error) {
     if (transferring) {
-      throw new Error('Desktop stop durability is uncertain; the drain remains held.', { cause: error });
+      throw new Error('Desktop stop durability is uncertain; the drain is held until the helper ends.', { cause: error });
     }
-    if (held || draining) {
-      if (drain.active?.id === drainId && admissionHold()?.drainId === drainId) await drain.release();
-      if (admissionHold()?.drainId === drainId) {
-        clearAdmissionHold();
-        resumeIntake();
-      }
-    }
+    if (held || draining) await releaseHold();
     let current = record && readHandover(stateDir);
     if (current?.id === commandId && current.phase === 'draining') {
-      let intakePauseMs = record.intakePausedAt ? Date.now() - record.intakePausedAt : 0;
-      writeDurable(handoverFile(stateDir), {
-        ...record, phase: 'cancelled', reason: error.message, intakePauseMs,
-      });
+      // In the background: nobody acts on this phase, and the caller gets the error now.
+      untilRecorded(() => recordCancelled(record, error.message), { label: `[desktop-handover] ${commandId} cancelled` });
     }
     throw error;
   } finally {

@@ -157,6 +157,7 @@ import { createOrchestrationState } from './orchestration/orchestration-state.js
 import { taskHistory } from './orchestration/task-history.js';
 import { createChatLifecycle } from './orchestration/chat-lifecycle.js';
 import { createOrchestratorInboxes } from './orchestration/orchestrator-inbox.js';
+import { isRuntimeSignal } from './orchestration/runtime-signals.js';
 import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
@@ -1269,9 +1270,10 @@ export function createWorkflowBoardService(opts = {}) {
 
   async function auditArtifactRevision(card) {
     let revision = await workingRevision(cardWorkingDir(card));
-    if (!revision || !cardWorktree(card)) return revision;
-    let key = await cardArtifactRevision(card);
-    return key ? { ...revision, key } : null;
+    if (!revision) return null;
+    let key = cardWorktree(card) ? await cardArtifactRevision(card) : revision.key;
+    // An audit names a commit only when the checkout holds nothing else.
+    return key ? { ...revision, key, commit: revision.dirty ? null : revision.sha } : null;
   }
 
   // MAIN and the project orchestrator checkpoints, folded from this board's journal.
@@ -5878,6 +5880,17 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // Why the last start of a queue entry was refused. The entry's own record ends with its start, and the card then
+  // shows no trace of the wait: the log keeps one line for each reason.
+  let startRefusals = new Map();
+  function logStartRefusal(entry, refusal, error) {
+    let reason = refusal?.reason ?? 'not_started';
+    if (startRefusals.get(entry.admissionId) === reason) return;
+    startRefusals.set(entry.admissionId, reason);
+    let next = refusal?.until ? new Date(refusal.until).toISOString() : 'the next board tick';
+    console.warn(`[workflow-board] start of card ${entry.cardId} refused (${reason}), next try at ${next}: ${refusal?.message ?? error ?? 'no slot granted'}`);
+  }
+
   // Admit one queue entry. (1) commitCAS-fenced admission write (D1.3, inv 36): in one durable frame
   // write the admission record carrying admissionId + set lifecycle=admitting. (2) Reserve the slot
   // by delegating with admission_id (D1.1/D1.2): agent-pool acquires the ledger slot keyed by
@@ -6186,6 +6199,7 @@ export function createWorkflowBoardService(opts = {}) {
       // provider cooldown also defers the entry to the end of its window.
       let refusal = orchestrateResult?.refusal ?? null;
       let liveEntry = stateGraph.get(`workflowQueueEntries/${entry.admissionId}`) ?? entry;
+      logStartRefusal(entry, refusal, orchestrateResult?.error);
       let entryOps = [];
       if (refusal) {
         let capacityWait = capacityWaitRecord(liveEntry.capacityWait, refusal);
@@ -6220,6 +6234,7 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
 
+    startRefusals.delete(entry.admissionId);
     // (3b) Granted: the run is durable (running) and the per-card lease is held. Promote
     // lifecycle→running and REMOVE the queue entry + admission record now that running is durable
     // (AD-2: the overlap ends only here). Advance the round-robin cursor to this group.
@@ -6363,11 +6378,10 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  // A handover is a request for MAIN's next eligible turn, never a request to replay work.
+  // A handover or a restart is a request for MAIN's next eligible turn, never a request to replay work.
   function wakeMainForHandover(board) {
     let inbox = orchestratorInboxes.read(MAIN_SCOPE);
-    let pending = inbox.events.some(event => event.type === 'notification'
-      && event.payload?.channel === 'desktop_handover');
+    let pending = inbox.events.some(isRuntimeSignal);
     if (!pending || runningProjectOrchestratorTurn(MAIN_SCOPE) || !proxyManager?.requestFromChild) return;
     if (!['armed', 'autonomous'].includes(board.mode) || admissionHold()) return;
 
@@ -8933,6 +8947,7 @@ export function createWorkflowBoardService(opts = {}) {
                 status: 'passed',
                 signedBy: auditor,
                 artifactRevision: reviewed.artifactRevision,
+                commit: reviewed.commit ?? null,
                 reason: `autonomous mode: independent reviewer ${auditor} reported PASS`,
                 at: runtimeNow,
               };
@@ -8954,6 +8969,7 @@ export function createWorkflowBoardService(opts = {}) {
                 }
                 : daemonSignedCheck('autonomous mode: audit run reported PASS', runtimeNow);
               signed.artifactRevision = reviewed.artifactRevision;
+              signed.commit = reviewed.commit ?? null;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
             }
@@ -12884,8 +12900,10 @@ export function createWorkflowBoardService(opts = {}) {
       }
       : null;
     // The fallback may run in a fresh thread without the original work or findings.
+    let audited = routedStage === 'audit' ? await auditArtifactRevision(card) : null;
     let auditRevision = routedStage === 'audit' ? {
-      artifactRevision: (await auditArtifactRevision(card))?.key ?? null,
+      artifactRevision: audited?.key ?? null,
+      commit: audited?.commit ?? null,
       scopeRevision: scopeRevision(card),
       ...(cardWorktree(card) && card.metadata.outputs?.paths
         ? { outputs: await pinOutputs(cardWorktree(card).path, card.metadata.outputs.paths) } : {}),
