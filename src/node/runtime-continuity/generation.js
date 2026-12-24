@@ -95,6 +95,28 @@ export function claimGeneration({ stateDir, identity, expected, activationId = n
   });
 }
 
+/**
+ * Read the process identity again when the process table was unreadable at the claim.
+ * @param {string} stateDir
+ * @param {GenerationRecord} claimed the generation of this process, without a process identity
+ * @param {(pid: number) => GenerationRecord['process']} [read]
+ * @returns {GenerationRecord} unchanged when the table is still unreadable or another generation owns the state
+ */
+export function completeClaim(stateDir, claimed, read = readProcessIdentity) {
+  let identity = read(process.pid);
+  if (!identity) return claimed;
+  let file = generationFile(stateDir);
+  return withFileLockSync(`${file}.lock`, () => {
+    if (readGeneration(stateDir)?.generation !== claimed.generation) return claimed;
+    let record = {
+      ...claimed,
+      process: identity,
+    };
+    writeJsonAtomic(file, record);
+    return record;
+  });
+}
+
 export class GenerationFencedError extends Error {
   /**
    * @param {number} own

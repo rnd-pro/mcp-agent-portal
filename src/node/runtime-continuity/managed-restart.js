@@ -15,6 +15,7 @@ import { processState } from './release-launch.js';
 export const DRAIN_DEADLINE_MS = 5 * 60_000;
 const STOP_DEADLINE_MS = 15_000;
 const HEALTH_DEADLINE_MS = 60_000;
+const RECORD_RETRY_MS = 1000;
 const TERMINAL_PHASES = new Set([
   'done',
   'cancelled',
@@ -40,7 +41,7 @@ const TERMINAL_PHASES = new Set([
 
 const REFUSALS = Object.freeze({
   desktop_restart_unsupported: 'The installed desktop app cannot restart the backend safely. Update the app, or use its menu to restart the backend.',
-  runtime_identity_unavailable: 'The process identity of this backend is unknown.',
+  runtime_identity_unavailable: 'The process identity of this backend is unknown. It is read again every half minute: try later.',
   restart_in_progress: 'A restart is already in progress.',
   desktop_handover_in_progress: 'An app update is in progress.',
   activation_in_progress: 'A runtime activation is in progress.',
@@ -81,6 +82,7 @@ export function readManagedRestart(stateDir) {
  * @param {NodeJS.ProcessEnv} [options.env]
  * @param {() => number} [options.now]
  * @param {number} [options.stopDeadlineMs] how long the starter has to stop this process
+ * @param {number} [options.recordRetryMs]
  */
 export function createManagedRestart({
   stateDir,
@@ -92,6 +94,7 @@ export function createManagedRestart({
   env = process.env,
   now = Date.now,
   stopDeadlineMs = STOP_DEADLINE_MS,
+  recordRetryMs = RECORD_RETRY_MS,
 }) {
   function open() {
     let record = readManagedRestart(stateDir);
@@ -117,13 +120,18 @@ export function createManagedRestart({
     writeDurable(managedRestartFile(stateDir), record);
   }
 
-  // The record first: the app must not stop a backend that has taken up work again.
+  // The record first: the app must not stop a backend that has taken up work again. While the record cannot be
+  // written, the request to stop is still open, so the hold stays too.
   async function giveUp(record, drainId, phase, reason) {
     console.error(`[managed-restart] ${record.id} ${phase}: ${reason}`);
-    try {
-      advance(record, { phase, reason });
-    } catch (error) {
-      console.error(`[managed-restart] ${record.id} not recorded as ${phase}:`, error.message);
+    for (let attempt = 1, recorded = false; !recorded; attempt += 1) {
+      try {
+        advance(record, { phase, reason });
+        recorded = true;
+      } catch (error) {
+        if (attempt === 1) console.error(`[managed-restart] ${record.id} not recorded as ${phase}, trying again:`, error.message);
+        await new Promise(resolve => setTimeout(resolve, recordRetryMs));
+      }
     }
     if (drain.active?.id === drainId) await drain.release();
   }

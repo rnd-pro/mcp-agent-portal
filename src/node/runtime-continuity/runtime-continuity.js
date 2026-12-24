@@ -12,7 +12,7 @@ import { readHandover } from './desktop-recovery.js';
 import { createDesktopUpdateMonitor } from './desktop-update-monitor.js';
 import { createRuntimeDrain } from './drain.js';
 import { createChangeResults } from './change-results.js';
-import { claimGeneration, createGenerationFence, readGeneration } from './generation.js';
+import { claimGeneration, completeClaim, createGenerationFence, readGeneration } from './generation.js';
 import { identityChecks } from './identity-checks.js';
 import { createLoadReconciler } from './load-reconcile.js';
 import { createManagedRestart, readManagedRestart } from './managed-restart.js';
@@ -21,6 +21,8 @@ import { scheduleBackendRestart } from '../server/restart-backend.js';
 import { pauseIntake, queueStatus, resumeIntake } from '../plugins/tracker-queue/index.js';
 
 const RECHECK_MS = 5000;
+// A read of the process table can block for 5 s.
+const IDENTITY_RETRY_MS = 30_000;
 const POOL_CHECK_TIMEOUT_MS = 3000;
 const CANDIDATES_SHOWN = 10;
 const DESKTOP_TRIAL_PREFIX = 'desktop-trial:';
@@ -217,11 +219,16 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     }
   }
 
+  let identityReadAt = claimed?.claimedAt ?? 0;
   let handoverError = null;
   let recoveryError = null;
   // Recheck unresolved tasks in load order so a result can be adopted even without a process identity.
   let recheck = setInterval(() => {
     try {
+      if (claimed && !claimed.process && Date.now() - identityReadAt >= IDENTITY_RETRY_MS) {
+        claimed = completeClaim(stateDir, claimed);
+        identityReadAt = Date.now();
+      }
       if (desktopTrialHeld()) return;
       if (ownershipChecks(false).some(check => check.state !== 'ok')) return;
       try {

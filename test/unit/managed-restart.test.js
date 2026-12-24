@@ -146,6 +146,28 @@ describe('managed restart', () => {
     assert.deepEqual(intake, ['pause', 'resume']);
   });
 
+  it('keeps the hold until the withdrawn request is recorded', async () => {
+    let service = restart({
+      stopDeadlineMs: 100,
+      recordRetryMs: 10,
+    });
+    let ended = requested(service);
+    let dir = path.join(stateDir, 'runtime-continuity');
+    while (readManagedRestart(stateDir).phase === 'draining') await new Promise(resolve => setTimeout(resolve, 5));
+    fs.chmodSync(dir, 0o500);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      assert.equal(readManagedRestart(stateDir).phase, 'stop_backend');
+      assert.ok(admissionHold(), 'the app can still stop this backend');
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+    assert.equal((await ended).phase, 'cancelled');
+    assert.equal(readManagedRestart(stateDir).phase, 'cancelled');
+    assert.equal(admissionHold(), null);
+    assert.equal(service.refusal(), null);
+  });
+
   it('starts its successor itself only without a desktop app', async () => {
     let calls = 0;
     let record = await requested(restart({
