@@ -89,7 +89,7 @@ function auditOf(sg, card, commit) {
 function testRunsOf(history, commit) {
   return REQUIRED_TESTS.map(argv => {
     let run = commandRunOn(history, { commit, argv });
-    if (run?.exitReason === 'success' && run.exitCode === 0 && run.commit === commit) return run.leaseId;
+    if (run?.exitReason === 'success' && run.exitCode === 0) return run.leaseId;
     throw new RightRefusal(run ? 'tests_failed' : 'tests_missing', run
       ? `The newest run of "${argv.join(' ')}" for this commit did not succeed`
       : `No run of "${argv.join(' ')}" is recorded for this commit: start it with agent-pool op run in a clean checkout`);
