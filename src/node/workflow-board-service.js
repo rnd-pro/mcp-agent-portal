@@ -12553,6 +12553,7 @@ export function createWorkflowBoardService(opts = {}) {
           auditColumnId: columnIdByAction(ensureBoard(card.boardId), 'audit'),
           stageProtocol: args.stageProtocol,
           runId: args.runId,
+          isMain: args.projectSession?.key === MAIN_SCOPE,
         })
         : '',
       args.stage === 'execute' ? `\n${executorRules(card)}\n` : '',
