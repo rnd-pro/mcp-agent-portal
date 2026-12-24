@@ -2,7 +2,7 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { signalDesktopHandover } from '../../src/node/orchestration/desktop-handover-signal.js';
+import { signalDesktopHandover } from '../../src/node/orchestration/runtime-signals.js';
 import { prepareOrchestratorTurn } from '../../src/node/orchestration/turn-context.js';
 import {
   HUMAN,

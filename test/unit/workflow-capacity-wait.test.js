@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -194,6 +194,21 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(service.getCard(execution.id).columnId, 'quality-audit');
     assert.equal(service.getCard(execution.id).lifecycle, 'idle');
     assert.equal(entryOf(execution.id), null);
+  });
+
+  it('logs a refused start once with its reason', async () => {
+    let warn = mock.method(console, 'warn', () => {});
+    try {
+      let card = readyCard('logged');
+      enqueue(card);
+      pool.answer = refusalResult(HOST_CPU_TEXT, { reason: 'host_cpu', until: null, retryAfterMs: null, load: null });
+      for (let pass = 1; pass <= 3; pass += 1) await service.drainWorkflowQueue(board.id, {});
+      let lines = warn.mock.calls.map(call => String(call.arguments[0])).filter(line => line.includes(`card ${card.id} refused`));
+      assert.equal(lines.length, 1);
+      assert.match(lines[0], /\(host_cpu\), next try at the next board tick: .*Host is constrained/);
+    } finally {
+      warn.mock.restore();
+    }
   });
 
   it('keeps a host-refused card queued with no failed run, flag or blocked transition, and admits it after recovery', async () => {

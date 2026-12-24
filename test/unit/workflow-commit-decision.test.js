@@ -421,7 +421,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(commitAuditOf(card, { audit: { status: 'failed', signedBy: 'code-reviewer', artifactRevision: 'r' } }), null);
     assert.deepEqual(
       commitAuditOf(card, { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: 'r', at: 5 } }),
-      { status: 'approved', artifactRevision: 'r', signedBy: 'code-reviewer', source: 'board', at: 5 },
+      { status: 'approved', artifactRevision: 'r', commit: null, signedBy: 'code-reviewer', source: 'board', at: 5 },
     );
   });
 

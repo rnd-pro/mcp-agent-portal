@@ -1,10 +1,12 @@
 #!/usr/bin/env node
-// Standalone macOS recovery entry. Its copied Node runtime and this file live outside both apps.
+// Standalone macOS recovery entry. Its copied Node runtime and the files named in HELPER_FILES live outside both apps.
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+
+import { processState, waitStopped } from './desktop-process.js';
 
 /**
  * @typedef {object} DesktopHandover
@@ -30,6 +32,7 @@ import path from 'node:path';
  * @property {string} bundleDigest
  * @property {number} port
  * @property {number} healthTimeoutMs
+ * @property {import('../main-rights/update-authorization.js').RuntimeAuthorization|null} [authorization] of MAIN's right
  * @property {'draining'|'stop_desktop'|'snapshotting'|'replacing'|'candidate_starting'|
  *   'stop_for_restore'|'restoring_state'|'restoring'|'committed'|'rolled_back'|'cancelled'} phase
  * @property {number} [generation]
@@ -108,34 +111,7 @@ export function treeDigest(root) {
   return hash.digest('hex');
 }
 
-function processMatches(identity) {
-  if (!identity) throw new Error('Missing process identity.');
-  let output;
-  try {
-    output = execFileSync('/bin/ps', ['-p', String(identity.pid), '-o', 'etime=', '-o', 'comm='], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
-  } catch (error) {
-    if (error.status === 1) return false;
-    throw error;
-  }
-  let match = /^(\S+)\s+(.+)$/.exec(output);
-  if (!match) throw new Error('Cannot identify process.');
-  let [days, clock] = match[1].includes('-') ? match[1].split('-') : ['0', match[1]];
-  let seconds = clock.split(':').map(Number).reduce((total, part) => total * 60 + part, 0);
-  let startedAt = Date.now() - (seconds + Number(days) * 86400) * 1000;
-  return path.basename(match[2]) === identity.name && Math.abs(startedAt - identity.startedAt) <= 3000;
-}
-
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-
-async function waitStopped(identity, timeoutMs) {
-  let deadline = Date.now() + timeoutMs;
-  while (processMatches(identity)) {
-    if (Date.now() >= deadline) throw new Error('The previous owner has not stopped.');
-    await sleep(200);
-  }
-}
 
 function entries(stateDir) {
   // Continuity owns the recovery artifacts and the monotonic generation fence.
@@ -330,7 +306,7 @@ function generation(stateDir) {
 
 async function stopCurrent(record) {
   let current = generation(record.stateDir);
-  if (current.process && processMatches(current.process)) {
+  if (current.process && processState(current.process) !== 'gone') {
     // The desktop must stop its own backend; never signal an unidentified process.
     throw new Error('Close the supervised desktop before offline recovery.');
   }

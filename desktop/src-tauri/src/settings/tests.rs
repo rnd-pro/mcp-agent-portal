@@ -22,6 +22,7 @@ fn supervised_backend_claims_the_installation_state() {
     let env: std::collections::HashMap<_, _> = service.env.into_iter().collect();
     assert_eq!(env["PORTAL_STATE_DIR"], "desktop-state");
     assert_eq!(env["PORTAL_BACKEND"], "1");
+    assert_eq!(env["PORTAL_DESKTOP_RESTART"], "1");
 }
 
 #[test]

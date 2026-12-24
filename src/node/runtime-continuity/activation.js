@@ -16,10 +16,12 @@ import {
   advanceActivation,
   createActivation,
   listActivations,
+  readActivation,
   snapshotIdFor,
   takeSnapshot,
 } from './activation-record.js';
 
+const drainIdOf = activationId => `drain-${activationId}`;
 const ACTIVATOR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'activator.js');
 export const DEFAULT_DRAIN_DEADLINE_MS = 5 * 60_000;
 export const DEFAULT_HEALTH_TIMEOUT_MS = 20_000;
@@ -52,11 +54,12 @@ export function candidateOf(card) {
  * @param {() => {commit: string|null, generation: number, releaseDir: string, process: object|null}} options.identity
  * @param {string} options.projectRoot
  * @param {() => number|null} options.getPort
- * @param {(activationId: string) => void} [options.spawnActivator]
+ * @param {() => void} [options.reportLast] delivers the result of the last desktop handover
+ * @param {(activationId: string, onEnd: () => void) => void} [options.spawnActivator] `onEnd`: the activator has ended
  * @param {() => number} [options.now]
  */
-export function createRuntimeActivation({ stateDir, stateGraph, drain, identity, projectRoot, getPort, spawnActivator, now = Date.now }) {
-  spawnActivator ??= (activationId) => {
+export function createRuntimeActivation({ stateDir, stateGraph, drain, identity, projectRoot, getPort, reportLast, spawnActivator, now = Date.now }) {
+  spawnActivator ??= (activationId, onEnd) => {
     let logFile = path.join(continuityDir(stateDir), 'logs', `${activationId}.log`);
     fs.mkdirSync(path.dirname(logFile), {
       recursive: true,
@@ -66,7 +69,7 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
       ...process.env,
     };
     delete env.PORTAL_BACKEND;
-    spawn(process.execPath, [
+    let activator = spawn(process.execPath, [
       ACTIVATOR,
       '--state-dir',
       stateDir,
@@ -80,9 +83,30 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
         log,
       ],
       env,
-    }).unref();
+    });
+    activator.once('exit', onEnd);
+    activator.once('error', onEnd);
+    activator.unref();
     fs.closeSync(log);
   };
+
+  /** End the hold of an activation this backend survived, so it takes up its work again. */
+  async function releaseHold(id) {
+    if (drain.active?.id === drainIdOf(id)) await drain.release();
+  }
+
+  // This process still runs after its activator ended: the handover did not happen.
+  function activatorEnded(id) {
+    let record = readActivation(stateDir, id);
+    if (record && !TERMINAL_PHASES.has(record.phase)) {
+      advanceActivation(stateDir, id, 'failed', now(), {
+        detail: {
+          reason: 'the activator ended before it stopped this backend',
+        },
+      });
+    }
+    releaseHold(id).catch(error => console.error(`[runtime-continuity] hold of ${id} not released:`, error.message));
+  }
 
   function inProgress() {
     return listActivations(stateDir).find(record => !TERMINAL_PHASES.has(record.phase)) ?? null;
@@ -109,7 +133,8 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
     if ((manifest.stateSchema ?? 0) < stateSchema) return { reason: 'schema_newer', detail: `${stateSchema} > ${manifest.stateSchema ?? 0}` };
     let running = inProgress();
     if (running) return { reason: 'activation_in_progress', detail: running.id };
-    let repeated = listActivations(stateDir).find(record => record.candidate.commit === candidate.commit && record.fromGeneration === current.generation && record.phase !== 'cancelled');
+    // An activation this generation survived did not take place: the candidate may be tried again.
+    let repeated = listActivations(stateDir).find(record => record.candidate.commit === candidate.commit && record.fromGeneration === current.generation && !['cancelled', 'failed'].includes(record.phase));
     if (repeated) return { reason: 'already_requested', detail: repeated.id };
     return null;
   }
@@ -148,14 +173,14 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
   async function handOver(record, deadlineMs) {
     advanceActivation(stateDir, record.id, 'draining', now());
     let drained = await drain.drain({
-      drainId: `drain-${record.id}`,
+      drainId: drainIdOf(record.id),
       reason: `Runtime activation ${record.id}: stop at the next safe checkpoint; the run resumes on the new version.`,
       deadlineMs,
       generation: record.fromGeneration,
       activationId: record.id,
     });
     if (drained.outcome !== 'drained') {
-      await drain.release();
+      await releaseHold(record.id);
       advanceActivation(stateDir, record.id, 'cancelled', now(), {
         detail: {
           reason: 'drain_deadline',
@@ -182,7 +207,7 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
         },
       },
     });
-    spawnActivator(record.id);
+    spawnActivator(record.id, () => activatorEnded(record.id));
   }
 
   return {
@@ -197,12 +222,12 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
       return planDesktopHandover({ stateDir, digest });
     },
     /**
-     * @param {{digest: string, commit: string, version: string, commandId: string}} input
+     * @param {Omit<Parameters<typeof startDesktopHandover>[0], 'stateDir'>} input
      * @returns {ReturnType<typeof startDesktopHandover>}
      */
-    desktopStart({ digest, commit, version, commandId }) {
-      return startDesktopHandover({ stateDir, digest, commit, version, commandId }, {
-        stateGraph, drain, projectRoot, getPort,
+    desktopStart(input) {
+      return startDesktopHandover({ ...input, stateDir }, {
+        stateGraph, drain, projectRoot, getPort, reportLast,
       });
     },
     /**
@@ -251,7 +276,8 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
             },
           });
         } catch { /* the record ended already */ }
-      });
+        return releaseHold(record.id);
+      }).catch(error => console.error(`[runtime-continuity] hold of ${record.id} not released:`, error.message));
       return {
         ok: true,
         activationId: record.id,

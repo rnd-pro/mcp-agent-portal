@@ -54,11 +54,12 @@ describe('read-only stage worktree check', () => {
     fs.rmSync(repo, { recursive: true, force: true });
   });
 
-  async function auditing(cardId) {
+  async function auditing(cardId, work = _worktree => {}) {
     harness.readyCard(cardId, { cwd: repo });
     await harness.service.orchestrateWorkItem({ cardId, force: true });
     await harness.finish(cardId, 'Plan: write the page.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
     await harness.service.orchestrateWorkItem({ cardId, force: true });
+    work(harness.service.getCard(cardId).metadata.worktree.path);
     await harness.finish(cardId, 'Wrote the page.');
     await harness.service.requestWorkflowTransition({
       cardId,
@@ -135,6 +136,12 @@ describe('read-only stage worktree check', () => {
     assert.notEqual(card.columnId, 'done');
   });
 
+  it('names no commit for an audit of changes that are not committed', async () => {
+    let audited = await auditing('ro5', worktree => fs.appendFileSync(path.join(worktree, 'page.md'), 'work\n'));
+    assert.ok(audited.auditRevision.artifactRevision);
+    assert.equal(audited.auditRevision.commit, null);
+  });
+
   it('records the pinned revision when an unchanged audit passes', async () => {
     let run = await auditing('ro4');
     await harness.finish('ro4', 'Looks good.\nCOMPLETION_PROOF: PASS');
@@ -151,6 +158,8 @@ describe('read-only stage worktree check', () => {
     let card = harness.service.getCard('ro4');
     let checks = harness.sg.get('workflowChecks/ro4')?.checks;
     assert.equal(checks?.audit?.artifactRevision, run.auditRevision.artifactRevision);
+    let head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: before.metadata.worktree.path, encoding: 'utf-8' }).trim();
+    assert.deepEqual([run.auditRevision.commit, checks.audit.commit], [head, head]);
     if (card.metadata?.resultAudit) {
       assert.equal(card.metadata.resultAudit.artifactRevision, run.auditRevision.artifactRevision);
     }

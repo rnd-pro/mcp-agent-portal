@@ -30,6 +30,9 @@ export function formatServerDuration(seconds) {
   return minutes > 0 ? `${minutes}m ${rest}s` : `${rest}s`;
 }
 
+const RESTART_POLL_MS = 2000;
+const RESTART_ANSWER_TRIES = 30;
+
 /**
  * Server status and lifecycle of the Settings panel: uptime and auto-shutdown metrics, and the Refresh, Restart and
  * Stop actions, which live in the panel menu (Layout actions) instead of a card of the page.
@@ -117,6 +120,29 @@ export class ServerLifecycle {
     }
   }
 
+  /**
+   * Follow a restart: the server first lets its tasks reach a checkpoint, then stops, and the new one records the end.
+   * @param {string|undefined} restartId absent for a server without a restart record
+   * @returns {Promise<{phase: string, reason?: string|null}|null>} null when the server did not come back
+   */
+  async restartEnd(restartId) {
+    let unanswered = 0;
+    while (unanswered < RESTART_ANSWER_TRIES) {
+      await new Promise(resolve => setTimeout(resolve, RESTART_POLL_MS));
+      try {
+        let { managedRestart } = await (await fetch('/api/runtime/continuity')).json();
+        unanswered = 0;
+        if (!restartId) return { phase: 'done' };
+        if (managedRestart?.id !== restartId) return null;
+        if (['done', 'cancelled', 'failed'].includes(managedRestart.phase)) return managedRestart;
+      } catch {
+        unanswered++;
+        setStatus(this.status, tPortal('text.serverStoppedReconnecting'), 'warning');
+      }
+    }
+    return null;
+  }
+
   async restart() {
     let status = this.status;
     setStatus(status, tPortal('text.restartingServer'), 'warning');
@@ -126,26 +152,16 @@ export class ServerLifecycle {
         let body = await response.json().catch(() => ({}));
         throw new Error(body.error || `HTTP ${response.status}`);
       }
-      setStatus(status, tPortal('text.serverStoppedReconnecting'), 'warning');
-      let retries = 0;
-      let timer = setInterval(async () => {
-        retries++;
-        try {
-          if ((await fetch('/api/project-info')).ok) {
-            clearInterval(timer);
-            setStatus(status, tPortal('text.serverRestarted'), 'success');
-            this.refresh();
-            setTimeout(() => setStatus(status, '', 'muted'), 3000);
-            return;
-          }
-        } catch {
-          // Expected while the server restarts.
-        }
-        if (retries > 15) {
-          clearInterval(timer);
-          setStatus(status, tPortal('text.serverRestartFailed'), 'error');
-        }
-      }, 1000);
+      let { restartId } = await response.json();
+      let ended = await this.restartEnd(restartId);
+      if (!ended) {
+        setStatus(status, tPortal('text.serverRestartFailed'), 'error');
+        return;
+      }
+      if (ended.phase !== 'done') throw new Error(ended.reason);
+      setStatus(status, tPortal('text.serverRestarted'), 'success');
+      this.refresh();
+      setTimeout(() => setStatus(status, '', 'muted'), 3000);
     } catch (error) {
       setStatus(status, tPortal('text.errorWithMessage', { message: error.message }), 'error');
     }

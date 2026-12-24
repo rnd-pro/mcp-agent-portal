@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { recordCallerAction } from '../server/caller-audit.js';
 import { MAIN_RIGHT, RightRefusal, rightSpecOf, storedRecord } from './rights.js';
 import { prepareForOwner } from './prepare.js';
+import { MAIN_RIGHTS_STATE_PATH, saveRecord } from './right-record.js';
 import { restartRight } from './restart-right.js';
 import { rolesSkillsRight } from './roles-skills-right.js';
 import { settingsRight } from './settings-right.js';
@@ -28,19 +29,20 @@ import { workflowRight } from './workflow-right.js';
  *
  * @typedef {object} RightHandler
  * @property {(deps: RightDeps, args: any) => RightChange|Promise<RightChange>} preview changes nothing
- * @property {(deps: RightDeps, change: RightChange, steps: {announce: () => void, fail: () => void}) => unknown} apply `announce` writes the
- *   history entry and the journal row; every handler calls it after its checks and before it changes anything. `fail`
+ * @property {(deps: RightDeps, change: RightChange, steps: {announce: () => string, fail: () => void}) => unknown} apply `announce` writes the
+ *   history entry and the journal row and returns the id of the entry; every handler calls it after its checks and before it changes anything. `fail`
  *   records an error that comes after the answer.
  * @property {(deps: RightDeps, record: RightChange) => boolean} [holds] true while the changed thing has the new value;
  *   present with `undo`
+ * @property {(deps: RightDeps, record: {id: string}) => {ended: boolean, ok: boolean}|null} [outcome] of a change whose
+ *   result comes after the answer: its entry stays pending until then, and null means that it never began
  * @property {(deps: RightDeps, record: RightChange, steps: {announce: () => void}) => unknown} [undo] absent when the
  *   right has no undo; `announce` writes the history entries, after the checks and before the change
  */
 
-export const MAIN_RIGHTS_STATE_PATH = 'mainRights';
+export { MAIN_RIGHTS_STATE_PATH } from './right-record.js';
 export const PREVIEW_TTL_MS = 5 * 60 * 1000;
 
-const SOURCE = 'main-rights';
 const HISTORY_VIEW_LIMIT = 50;
 
 /** @type {Readonly<Record<string, RightHandler>>} */
@@ -156,14 +158,6 @@ export function prepareChange(deps, args) {
   });
 }
 
-function saveRecord(sg, ...records) {
-  sg.commit(records.map(record => ({
-    op: 'set',
-    path: `${MAIN_RIGHTS_STATE_PATH}/${record.id}`,
-    value: record,
-  })), SOURCE, { durable: true });
-}
-
 /** Whether the thing a record is about has its new value; false when that cannot be read. */
 function stillHolds(deps, record) {
   try {
@@ -171,6 +165,19 @@ function stillHolds(deps, record) {
   } catch {
     return false;
   }
+}
+
+/** The result of an entry whose process is gone, or null while it is still to come. */
+function settledState(deps, record) {
+  let { outcome } = HANDLERS[record.right];
+  if (!outcome) return { failed: !stillHolds(deps, record) };
+  let result;
+  try {
+    result = outcome(deps, record);
+  } catch {
+    return null;
+  }
+  return result && !result.ended ? null : { failed: !result?.ok };
 }
 
 function recordOf(caller, action, { right, target, change, before, after }) {
@@ -204,7 +211,8 @@ function settlePending(deps) {
   // The latest first: whether an undo took place decides whether its change can still be undone.
   for (let record of left.sort((a, b) => String(b.at).localeCompare(String(a.at)))) {
     if (record.action === 'apply') {
-      saveRecord(deps.sg, { ...record, pending: false, failed: !stillHolds(deps, record) });
+      let settled = settledState(deps, record);
+      if (settled) saveRecord(deps.sg, { ...record, pending: false, ...settled });
       continue;
     }
     let undone = storedRecord(deps.sg, MAIN_RIGHTS_STATE_PATH, record.undoes);
@@ -232,23 +240,26 @@ function takePreview(caller, previewId) {
  */
 export function applyPreview(deps, args) {
   let { sg, caller } = deps;
+  settlePending(deps);
   let { entry, refusal } = takePreview(caller, args.previewId);
   return answered(deps, { action: 'apply', target: entry?.target ?? 'preview' }, async () => {
     if (refusal) throw refusal;
+    let handler = HANDLERS[entry.right];
     let record = null;
     let announce = () => {
       record = recordOf(caller, 'apply', entry);
       inProgress.add(record.id);
-      // Only a right whose result can be read back has a pending entry: a restart ends this process.
-      saveRecord(sg, { ...record, pending: Boolean(HANDLERS[entry.right].holds) });
+      // Only a right whose result can be read back has a pending entry.
+      saveRecord(sg, { ...record, pending: Boolean(handler.holds || handler.outcome) });
       journalRight(sg, caller, { action: 'apply', target: entry.target, result: 'accepted' });
+      return record.id;
     };
     let fail = () => {
       saveRecord(sg, { ...record, failed: true });
       journalRight(sg, caller, { action: 'apply', target: entry.target, result: 'failed', reason: 'error' });
     };
     try {
-      await HANDLERS[entry.right].apply(deps, entry, { announce, fail });
+      await handler.apply(deps, entry, { announce, fail });
     } catch (error) {
       if (!record) throw error;
       if (stillHolds(deps, entry)) {
@@ -261,14 +272,23 @@ export function applyPreview(deps, args) {
     } finally {
       inProgress.delete(record?.id);
     }
-    if (HANDLERS[entry.right].holds) saveRecord(sg, record);
-    return { ok: true, recordId: record.id, right: entry.right, target: entry.target, after: entry.after };
+    if (handler.holds) saveRecord(sg, record);
+    return {
+      ok: true,
+      recordId: record.id,
+      right: entry.right,
+      target: entry.target,
+      after: entry.after,
+      ...(handler.outcome ? { pending: true } : {}),
+    };
   });
 }
 
 function appliedRecord(sg, recordId) {
   let record = storedRecord(sg, MAIN_RIGHTS_STATE_PATH, recordId);
-  return record?.action === 'apply' && !record.failed && !record.pending ? record : null;
+  if (record?.action !== 'apply' || record.failed) return null;
+  // A pending change of a right without undo is found, so that the refusal names the real reason.
+  return record.pending && HANDLERS[record.right].undo ? null : record;
 }
 
 /**
