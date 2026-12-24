@@ -109,10 +109,10 @@ Every linked file can be read. Agents can edit a card, so metadata and download 
 
 - the owner's page, for links the save adds. A link that an agent wrote before stays unreleased until the owner removes it and adds it again;
 - the tracker row, as the Portal reads it;
-- the owner's messages in a chat (its latest 200 links), for a card that a run of that chat creates. Messages sent before the Portal recorded them do not count;
+- the text the owner typed in a chat (its latest 200 links), for a card created by a run that the owner started there. The goal, attached context and queued messages do not count: agents can write a goal and its queue, so a queued message is not proven to be the owner's. A run that another run delegated into the chat gets nothing from it. Messages sent before the Portal recorded them do not count;
 - the parent card, for a new child card whose text repeats a link that is released there.
 
-A link that a run, an approved proposal, a chat goal or another local client brings in stays readable, but its metadata and download are not released. The run context says so. Cards written before this record existed are judged by origin: cards of tracker rows and cards created on the owner's page have their links released, and so do their child cards. Edits that agents made to those cards earlier were not recorded, so such a link is still released. MAIN, audits and consultations have no such limit.
+A link that a run, an approved proposal, a chat goal or another local client brings in stays readable, but its metadata and download are not released. The run context says so. Cards written before this record existed are judged by origin: cards of tracker rows and cards created on the owner's page have their links released, and so do their child cards. Edits that agents made to those cards earlier were not recorded, so such a link is still released. Records of the first version, which could take a goal link for the owner's, only narrow what the origin gives; to release a file the owner added to an agent's card then, remove the link and add it again. MAIN, audits and consultations have no such limit.
 
 ### Tools of a run
 

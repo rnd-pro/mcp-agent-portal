@@ -1,8 +1,8 @@
 // Google files a card's text links to, and which of them its runs may also see the metadata of and download. Every linked
 // file can be read; anyone who edits a card can put a link into it, so for those two a link counts only from a trusted
-// source: the owner's page, the tracker row as the Portal reads it, the owner's messages in the chat whose run creates the
-// card, or the parent card when it already counted there. The ids are
-// recorded when the text is written, from the caller the Portal verified, in the service-owned `callerStamps.linkedFiles`.
+// source: the owner's page, the tracker row as the Portal reads it, what the owner typed in the chat where the owner started
+// the run that creates the card, or the parent card when it already counted there. The ids are
+// recorded when the text is written, from the caller the Portal verified, in the service-owned `callerStamps.releasedFiles`.
 import { CALLER_TYPE } from '../server/principal.js';
 import { googleIdsIn } from './google-links.js';
 
@@ -31,8 +31,9 @@ export function linkedIds(item) {
 }
 
 /**
- * The linked files of a card that count. A card written before the record existed is judged by its origin: a tracker row,
- * the owner's page, or its parent card.
+ * The linked files of a card that count. A card without the record is judged by its origin: a tracker row, the owner's
+ * page, or its parent card. An older record (`linkedFiles`) could take links of a chat goal for the owner's: it only narrows
+ * what the origin gives.
  * @param {any} card
  * @param {(cardId: string) => any} cardOf
  * @param {number} [depth] how many parents of older cards were followed
@@ -42,7 +43,8 @@ export function trustedLinks(card, cardOf, depth = 0) {
   let ids = linkedIds(card);
   let stamps = card?.metadata?.callerStamps;
   if (!ids.length) return [];
-  if (Array.isArray(stamps?.linkedFiles)) return ids.filter(id => stamps.linkedFiles.includes(id));
+  if (Array.isArray(stamps?.releasedFiles)) return ids.filter(id => stamps.releasedFiles.includes(id));
+  if (Array.isArray(stamps?.linkedFiles)) ids = ids.filter(id => stamps.linkedFiles.includes(id));
   let author = stamps?.createdBy?.type ?? null;
   if (card.metadata?.tracker?.taskId && (!author || author === 'daemon')) return ids;
   if (author === CALLER_TYPE.OWNER_PAGE && !card.metadata.proposal) return ids;
@@ -70,9 +72,9 @@ function broughtIn({ caller, textSource, input, current, card, parent }, stateGr
   let known = linkedIds(current);
   let ids = [];
   if (caller?.type === CALLER_TYPE.OWNER_PAGE) ids = linkedIds(card).filter(id => !known.includes(id));
-  if (!current && caller?.type === CALLER_TYPE.AGENT_RUN && task?.chatId) {
-    // Written by orchestration/chat-access.js when the owner sends a message; an edit brings nothing.
-    ids = stateGraph.get(`chatAccess/${task.chatId}`)?.ownerFiles ?? [];
+  if (!current && caller?.type === CALLER_TYPE.AGENT_RUN && task?.ownerChatId) {
+    // Both written by orchestration/chat-access.js when the owner sends a message; an edit brings nothing.
+    ids = stateGraph.get(`chatAccess/${task.ownerChatId}`)?.ownerLinks ?? [];
   }
   // An agent passes on the files of its own card only; MAIN and the Portal itself place cards under any parent.
   let ownParent = caller?.type !== CALLER_TYPE.AGENT_RUN || caller.main || task?.workflowCardId === parent?.id;
@@ -90,7 +92,7 @@ function broughtIn({ caller, textSource, input, current, card, parent }, stateGr
  * @returns {object|undefined}
  */
 export function withLinkedFiles(stamps, { caller, textSource = null, input = null, current = null, card, parent = null }, stateGraph) {
-  let { linkedFiles, ...rest } = stamps ?? {};
+  let { linkedFiles, releasedFiles, ...rest } = stamps ?? {};
   let ids = linkedIds(card);
   if (!ids.length) return stamps ? rest : undefined;
   let counted = [
@@ -106,6 +108,6 @@ export function withLinkedFiles(stamps, { caller, textSource = null, input = nul
   ];
   return {
     ...rest,
-    linkedFiles: ids.filter(id => counted.includes(id)),
+    releasedFiles: ids.filter(id => counted.includes(id)),
   };
 }

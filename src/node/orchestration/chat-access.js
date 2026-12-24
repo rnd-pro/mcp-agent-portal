@@ -1,17 +1,18 @@
 // What the server knows of a chat's access and no agent may write (`chatAccess/<chatId>`):
 // - `working`: whether the run that created the chat was one of a working role; the chat keeps that run's limits;
-// - `ownerFiles`: the Google files the owner linked in messages of the chat, released to the cards its runs create.
+// - `ownerLinks`: the Google files linked in the text the owner typed in the chat, released to the cards that a run the
+//   owner started there creates (`ownerChatId` of its task). An older `ownerFiles` also held links of goals: it is ignored.
 import { callerRoute, isWorkingRoute } from '../google-workspace/agent-scope.js';
 import { googleIdsIn } from '../google-workspace/google-links.js';
 import { CALLER_TYPE } from '../server/principal.js';
 
 const CHAT_ACCESS = 'chatAccess';
-const MAX_OWNER_FILES = 200;
+const MAX_OWNER_LINKS = 200;
 
 /**
  * @param {object} stateGraph
  * @param {string|null|undefined} chatId
- * @returns {{working?: boolean, ownerFiles?: string[]}|null}
+ * @returns {{working?: boolean, ownerLinks?: string[]}|null}
  */
 export function chatAccess(stateGraph, chatId) {
   return chatId ? stateGraph.get(`${CHAT_ACCESS}/${chatId}`) ?? null : null;
@@ -48,21 +49,37 @@ export function recordCreatedChat(stateGraph, chatId, context) {
 }
 
 /**
- * Record the files the owner links in a message sent from the owner's page.
+ * Record the files the owner links in the text typed on the owner's page. An older page does not send that text apart from
+ * the prompt: nothing is recorded then.
  * @param {object} stateGraph
  * @param {string} chatId
- * @param {string} text
+ * @param {unknown} ownerText
  * @param {{type?: string}|null|undefined} caller
  * @returns {void}
  */
-export function recordOwnerMessage(stateGraph, chatId, text, caller) {
-  if (caller?.type !== CALLER_TYPE.OWNER_PAGE) return;
-  let known = chatAccess(stateGraph, chatId)?.ownerFiles ?? [];
-  let added = googleIdsIn(text).filter(id => !known.includes(id));
+export function recordOwnerMessage(stateGraph, chatId, ownerText, caller) {
+  if (caller?.type !== CALLER_TYPE.OWNER_PAGE || typeof ownerText !== 'string') return;
+  let known = chatAccess(stateGraph, chatId)?.ownerLinks ?? [];
+  let added = googleIdsIn(ownerText).filter(id => !known.includes(id));
   if (!added.length) return;
   write(stateGraph, chatId, {
-    ownerFiles: [...known, ...added].slice(-MAX_OWNER_FILES),
+    ownerLinks: [...known, ...added].slice(-MAX_OWNER_LINKS),
   });
+}
+
+/**
+ * Record on a task that the owner started it in a chat. Agents cannot write `tasks`.
+ * @param {object} stateGraph
+ * @param {string} chatId
+ * @param {string} taskId
+ * @param {{type?: string}|null|undefined} caller
+ * @returns {void}
+ */
+export function recordOwnerRun(stateGraph, chatId, taskId, caller) {
+  if (caller?.type !== CALLER_TYPE.OWNER_PAGE) return;
+  stateGraph.merge(`tasks/${taskId}`, {
+    ownerChatId: chatId,
+  }, 'chat-access');
 }
 
 function write(stateGraph, chatId, fields) {

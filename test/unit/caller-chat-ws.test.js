@@ -77,11 +77,25 @@ describe('what a chat keeps of the caller that wrote it', () => {
   it('records the files the owner links, and nothing from an agent that writes to the same chat', async () => {
     let sg = getStateGraph();
     let { id: chatId } = sg.createChat({ name: 'links', approval_mode: 'plan' }, 'test');
-    let ownerFiles = () => sg.get(`chatAccess/${chatId}`)?.ownerFiles;
-    await server._handleChatSend(null, { chatId, prompt: `Read ${LINK}` }, { caller: { ...AGENT_CALLER } }).catch(() => {});
-    assert.equal(ownerFiles(), undefined);
-    await server._handleChatSend(null, { chatId, prompt: `Read ${LINK}` }, { caller: OWNER_CALLER }).catch(() => {});
-    assert.deepEqual(ownerFiles(), [FILE]);
+    let ownerLinks = () => sg.get(`chatAccess/${chatId}`)?.ownerLinks;
+    let taskId = '11111111-2222-4333-8444-666666666666';
+    server.mcpProxy.requestFromChild = async () => ({
+      content: [],
+      structuredContent: {
+        taskId,
+      },
+    });
+    let send = (params, caller) => server._handleChatSend(null, { chatId, prompt: `Goal ${LINK}\n\nGo on.`, ...params }, { caller });
+    assert.equal((await send({ ownerText: LINK }, { ...AGENT_CALLER })).ok, true);
+    assert.equal(ownerLinks(), undefined);
+    assert.equal(sg.get(`tasks/${taskId}`)?.ownerChatId, undefined);
+    assert.equal((await send({}, OWNER_CALLER)).ok, true);
+    assert.equal(ownerLinks(), undefined, 'an older page does not say what the owner typed');
+    await send({ ownerText: 'Go on.' }, OWNER_CALLER);
+    assert.equal(ownerLinks(), undefined, 'a link of the goal or a queued message in the prompt');
+    await send({ ownerText: `Read ${LINK}` }, OWNER_CALLER);
+    assert.deepEqual(ownerLinks(), [FILE]);
+    assert.equal(sg.get(`tasks/${taskId}`).ownerChatId, chatId);
     sg.deleteChat(chatId, 'test');
     assert.equal(sg.get(`chatAccess/${chatId}`) ?? null, null);
   });
