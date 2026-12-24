@@ -12,7 +12,10 @@ import { json, parseBody } from './http.js';
 import { scheduleBackendRestart } from '../restart-backend.js';
 import { guardToolCall, localOwnerPage, recordCallerAction } from '../caller-audit.js';
 import { childToolAction } from '../caller-actions.js';
-import { resolveRequestCaller } from '../agent-identity-resolver.js';
+import { resolveRequestCaller, verifiedRequestContext } from '../agent-identity-resolver.js';
+import { guardTaskStop, isTaskStopTool } from '../task-stop-scope.js';
+import { callerRefusal } from '../principal.js';
+import { isPublicMcpToolServer } from '../../proxy/mcp-tool-visibility.js';
 import { screenDelegationArguments } from '../../orchestration/caller-stamp.js';
 import { appendDirectRunEvents, directMessages } from '../../chat-events/direct-run.js';
 import { publicHistory } from '../../chat-events/public-history.js';
@@ -44,6 +47,12 @@ export function createOperationRoutes(ctx) {
     stateGraph: ctx.stateGraph || getStateGraph(),
     projectRoot,
   });
+
+  // Replacing or removing the Agent Pool server ends every running task. The audit wrapper journals the 403.
+  function poolRefusal(req, name) {
+    if (isPublicMcpToolServer(name)) return null;
+    return callerRefusal(resolveRequestCaller(req, { ownPage: localOwnerPage }), 'process.agent_pool');
+  }
 
   return {
     'POST /api/stop': (req, res) => {
@@ -117,8 +126,15 @@ export function createOperationRoutes(ctx) {
           }
           callParams = { ...callParams, arguments: screened.args };
         }
-        let result = await proxyManager.requestFromChild(serverName, method, callParams);
-        json(res, result);
+        let send = () => proxyManager.requestFromChild(serverName, method, callParams);
+        if (method !== 'tools/call' || !isTaskStopTool(serverName, callParams.name)) return json(res, await send());
+        let stopped = await guardTaskStop({
+          sg: context.stateGraph,
+          context: verifiedRequestContext(req, { ownPage: localOwnerPage }),
+          taskId: callParams.arguments?.task_id,
+        }, send);
+        if (stopped.refusal) return json(res, { error: stopped.refusal, refused: true }, 403);
+        json(res, stopped.result);
       } catch (err) {
         json(res, { error: err.message }, 500);
       }
@@ -130,6 +146,8 @@ export function createOperationRoutes(ctx) {
         if (!name) throw new Error('Missing server name');
         let entry = findInRegistry(name);
         if (!entry) throw new Error(`"${name}" not found in registry`);
+        let refusal = poolRefusal(req, name);
+        if (refusal) return json(res, { error: refusal }, 403);
         proxyManager.addServer(name, { command: entry.command, args: entry.args });
         json(res, { ok: true, name, hot: true });
       } catch (err) {
@@ -141,6 +159,8 @@ export function createOperationRoutes(ctx) {
       try {
         let { name, command, args, env } = await parseBody(req);
         if (!name || !command) throw new Error('Missing name or command');
+        let refusal = poolRefusal(req, name);
+        if (refusal) return json(res, { error: refusal }, 403);
         let def = { command, args: args || [], ...(env ? { env } : {}) };
         proxyManager.addServer(name, def);
         json(res, { ok: true, name, hot: true });
@@ -153,6 +173,8 @@ export function createOperationRoutes(ctx) {
       try {
         let { name } = await parseBody(req);
         if (!name) throw new Error('Missing server name');
+        let refusal = poolRefusal(req, name);
+        if (refusal) return json(res, { error: refusal }, 403);
         proxyManager.removeServer(name);
         json(res, { ok: true, name, hot: true });
       } catch (err) {

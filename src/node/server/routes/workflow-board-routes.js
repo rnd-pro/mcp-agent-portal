@@ -5,7 +5,7 @@ import { derivePrincipal } from '../principal.js';
 import { json, parseBody as parseJsonBody } from './http.js';
 import { withoutPrototypeKeys } from '../../../iso/safe-keys.js';
 import { createImprovementProposalRoutes } from './improvement-proposal-routes.js';
-import { resolveRequestCaller } from '../agent-identity-resolver.js';
+import { resolveRequestCaller, verifiedRequestContext } from '../agent-identity-resolver.js';
 import { localOwnerPage, runCallerAction } from '../caller-audit.js';
 import { markVerdict } from '../caller-verdict.js';
 
@@ -51,11 +51,15 @@ export function createWorkflowBoardRoutes(ctx = {}) {
     return derivePrincipal({ channel: 'unknown' });
   };
 
-  let mutationContext = (req) => ({
-    proxyManager: ctx.proxyManager,
-    principal: principalForRequest(req),
-    caller: resolveRequestCaller(req, { ownPage: localOwnerPage }),
-  });
+  let mutationContext = (req) => {
+    let callerContext = verifiedRequestContext(req, { ownPage: localOwnerPage });
+    return {
+      proxyManager: ctx.proxyManager,
+      principal: principalForRequest(req),
+      caller: callerContext.caller,
+      callerContext,
+    };
+  };
 
   let requestTransition = async (req, res) => {
     try {

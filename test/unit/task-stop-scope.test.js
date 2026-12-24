@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { handlePortalOrchestratorTool } from '../../src/node/proxy/portal-orchestrator-tools.js';
+import { resumeChatTool } from '../../src/node/proxy/mcp-multiplexer.js';
+import { touchesLimitState } from '../../src/node/server/state-write-guard.js';
 import { MAIN_CALLER, contextOf, createRightsHarness } from './fixtures/main-rights.js';
 
 const PROJECT_RUN = Object.freeze({
@@ -61,7 +63,7 @@ function stopRows() {
 }
 
 describe('stopping a chat task as an agent run', () => {
-  for (let taskId of ['same-project', 'by-card', 'delegated', 'consultation', 'earlier-turn', 'turn-2']) {
+  for (let taskId of ['same-project', 'delegated', 'consultation', 'earlier-turn', 'turn-2']) {
     it(`lets a project orchestrator stop "${taskId}"`, async () => {
       assert.notEqual((await stop({ taskId })).isError, true);
       assert.notEqual((await stop({ taskId }, PROJECT_RUN, 'finish_chat_task')).isError, true);
@@ -75,6 +77,7 @@ describe('stopping a chat task as an agent run', () => {
     ['under-other', 'other_project'],
     ['main-turn', 'unknown_project'],
     ['no-project', 'unknown_project'],
+    ['by-card', 'unknown_project'],
     ['loop-a', 'unknown_project'],
     ['missing', 'unknown_task'],
     ['__proto__', 'unknown_task'],
@@ -125,5 +128,98 @@ describe('stopping a chat task as an agent run', () => {
     for (let caller of callers) assert.notEqual((await stop({ taskId: 'other-project' }, caller)).isError, true);
     assert.equal(stopped.length, 4);
     assert.deepEqual(stopRows(), []);
+  });
+});
+
+describe('stopping a delegate in a later turn of the chat', () => {
+  let chat;
+  let starts;
+
+  let turn = taskId => contextOf({ ...PROJECT_RUN, taskId, runId: null });
+
+  function startTurn(taskId, chatId, value = {}) {
+    harness.sg.commit([{ op: 'set', path: `tasks/${taskId}`, value: { status: 'running', chatId, ...value } }], 'agent-pool:created');
+    harness.sg.updateChatTask(chatId, taskId);
+    return turn(taskId);
+  }
+
+  function newChat(name, projectId = null) {
+    return harness.sg.createChat({ name, projectId }, 'test').id;
+  }
+
+  async function delegate(context, chatId) {
+    let answer = JSON.parse((await resumeChatTool({ ...proxy, stateGraph: harness.sg, projectRoot: harness.dir }, { chatId, prompt: 'Work', provider: 'codex' }, context)).content[0].text);
+    assert.equal(answer.ok, true, answer.error);
+    harness.sg.merge(`tasks/${answer.taskId}`, { status: 'running', chatId }, 'agent-pool:created');
+    return answer.taskId;
+  }
+
+  async function stopsAs(context, taskId) {
+    let answer = await handlePortalOrchestratorTool(proxy, 'cancel_chat_task', { taskId }, 'mcp-http', { stateGraph: harness.sg, context });
+    return answer.isError !== true;
+  }
+
+  beforeEach(() => {
+    starts = 0;
+    proxy.requestFromChild = async (_server, _method, { name }) => {
+      if (name !== 'delegate_task') return { content: [{ type: 'text', text: '{}' }] };
+      starts += 1;
+      let taskId = `0000000${starts}-0000-4000-8000-000000000000`;
+      return { content: [{ type: 'text', text: `Started task ${taskId}` }], structuredContent: { taskId } };
+    };
+    chat = newChat('Owner chat');
+  });
+
+  it('works without a card and after the delegating task is purged', async () => {
+    let child = await delegate(startTurn('first', chat), newChat('Child'));
+    harness.sg.del('tasks/first', 'task-ttl');
+    assert.equal(await stopsAs(startTurn('later', chat), child), true);
+  });
+
+  it('reaches a delegate of the delegate', async () => {
+    let childChat = newChat('Child');
+    let child = await delegate(startTurn('first', chat), childChat);
+    let grandchild = await delegate(turn(child), newChat('Grandchild'));
+    harness.sg.del('tasks/first', 'task-ttl');
+    harness.sg.del(`tasks/${child}`, 'task-ttl');
+    assert.equal(await stopsAs(startTurn('later', chat), grandchild), true);
+  });
+
+  it('refuses a turn of another chat, also one linked to this chat by the run itself', async () => {
+    let child = await delegate(startTurn('first', chat), newChat('Child'));
+    let foreign = startTurn('foreign', newChat('Foreign'));
+    assert.equal(await stopsAs(foreign, child), false);
+    let linked = await handlePortalOrchestratorTool(proxy, 'update_chat', { chatId: chat, pendingTaskId: 'foreign' }, 'mcp-http', { stateGraph: harness.sg, context: foreign });
+    assert.equal(linked.isError, true);
+    assert.equal(harness.sg.getChat(chat).pendingTaskId, 'first');
+    let unlinked = await handlePortalOrchestratorTool(proxy, 'update_chat', { chatId: chat, pendingTaskId: '' }, 'mcp-http', { stateGraph: harness.sg, context: foreign });
+    assert.equal(unlinked.isError, true);
+    assert.equal(await stopsAs(foreign, child), false);
+  });
+
+  it('refuses a run that another chat started in this one', async () => {
+    let child = await delegate(startTurn('first', chat), newChat('Child'));
+    let intruder = await delegate(startTurn('foreign', newChat('Foreign')), chat);
+    assert.equal(await stopsAs(turn(intruder), child), false);
+  });
+
+  it('gives a delegated run no project of the chat it was put into', async () => {
+    let child = await delegate(startTurn('first', chat), newChat('Child', 'site'));
+    assert.equal(harness.sg.get(`tasks/${child}`).delegation.projectId, 'site');
+    assert.equal(await stopsAs(turn(child), 'same-project'), false);
+    let own = await delegate(contextOf(PROJECT_RUN), newChat('Other child', 'other'));
+    assert.equal(harness.sg.get(`tasks/${own}`).delegation.projectId, 'site');
+    assert.equal(await stopsAs(turn(own), 'same-project'), true);
+    assert.equal(await stopsAs(turn(own), 'other-project'), false);
+  });
+
+  it('lets a project orchestrator in an owner chat of its project stop the tasks of that project', async () => {
+    let scoped = projectId => ({ ...startTurn(`owner-${projectId}`, newChat('Own project', projectId)), verifiedScope: { schema: 'task-scope/v1', fingerprint: 'f', projectId } });
+    assert.equal(await stopsAs(scoped('site'), 'same-project'), true);
+    assert.equal(await stopsAs(scoped('site'), 'other-project'), false);
+  });
+
+  it('keeps the delegation record out of reach of agents', () => {
+    for (let path of ['tasks', 'tasks/x', 'tasks/x/delegation', 'tasks/x/delegation/chatIds', 'tasks/x/chatId']) assert.equal(touchesLimitState([{ op: 'merge', path, value: {} }]), true);
   });
 });

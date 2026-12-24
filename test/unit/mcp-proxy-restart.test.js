@@ -81,9 +81,16 @@ test('private settlement wakes the board once after routing without forwarding t
   proxy.multiplexerCallbacks.add((server, msg) => {
     if (msg.method === 'notifications/task/event') trace.push('leaked');
   });
-  proxy.servers.set('settle', { command: process.execPath, args: [script], agents: 0, crashes: 0 });
-  proxy.spawnServer('settle');
-  await proxy.requestFromChild('settle', 'tools/call', { name: 'settle' });
+  // Only the server named agent-pool may report tasks; the fixture replaces its bundled command.
+  proxy.servers.set('agent-pool', {
+    command: process.execPath, args: [script], agents: 0, crashes: 0,
+    env: { AGENT_PORTAL_BUNDLED_SERVERS: '0' },
+  });
+  proxy.servers.set('other', { command: process.execPath, args: [script], agents: 0, crashes: 0 });
+  proxy.spawnServer('other');
+  await proxy.requestFromChild('other', 'tools/call', { name: 'settle' });
+  proxy.spawnServer('agent-pool');
+  await proxy.requestFromChild('agent-pool', 'tools/call', { name: 'settle' });
   await wake.promise;
   assert.deepEqual(trace, ['event', 'done', 'wake']);
 });

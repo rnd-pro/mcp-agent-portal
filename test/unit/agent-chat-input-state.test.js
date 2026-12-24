@@ -342,8 +342,8 @@ describe('agent chat input state', () => {
     assert.match(wsClient, /restart\(chatId, prompt, chatParams, sessionId, taskId\)/);
     assert.match(wsClient, /method: 'chat\.restart'/);
     assert.match(wsServer, /msg\.method === 'chat\.restart'/);
-    assert.match(wsServer, /async _handleChatRestart\(ws, params, caller = null\)/);
-    assert.match(wsServer, /name: 'cancel_task'[\s\S]*await this\._handleChatSend\(ws, params, caller, true\);/);
+    assert.match(wsServer, /async _handleChatRestart\(ws, params, context = null\)/);
+    assert.match(wsServer, /name: 'cancel_task'[\s\S]*await this\._handleChatSend\(ws, params, context, true\);/);
   });
 
   it('extracts an agent generated title from the first final reply', () => {

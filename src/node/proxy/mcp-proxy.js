@@ -580,7 +580,7 @@ export class MCPProxyManager {
           try {
             let msg = JSON.parse(line.slice('__TASK_NOTIFY__'.length));
             // Agent Pool settles on stderr. Its payload must stay off the MCP multiplexers.
-            if (msg.method === 'notifications/task/event') {
+            if (serverName === 'agent-pool' && msg.method === 'notifications/task/event') {
               this.#routeTaskEvent(msg, isTerminalTaskNotificationType(msg.params?.type));
             }
           } catch (err) {
@@ -741,7 +741,8 @@ export class MCPProxyManager {
       req.resolve(msg.result || msg);
       return;
     }
-    if (msg.method === 'notifications/task/event') this.#routeTaskEvent(msg, true);
+    // Only Agent Pool reports tasks: another server must not write a task record.
+    if (serverName === 'agent-pool' && msg.method === 'notifications/task/event') this.#routeTaskEvent(msg, true);
     for (let cb of this.multiplexerCallbacks) {
       cb(serverName, msg);
     }

@@ -69,12 +69,12 @@ describe('only the live MAIN run may use the rights', () => {
   it('resolves MAIN from the task secret: its own turn only, not a worker on its card, a revoked or a foreign secret', () => {
     let store = getTaskSecretStore();
     let { secret } = store.mint({ taskId: 'task-turn', serverAssignedSlug: 'orchestrator' });
-    let run = { runId: 'run-turn', cardId: 'card-main', main: true, mainTurn: true };
+    let run = { runId: 'run-turn', cardId: 'card-main', main: true };
     let mainOf = value => verifiedToolContext(value).freshCaller().main;
     try {
       setVerifiedRunLookup(taskId => (taskId === 'task-turn' ? run : null));
       assert.equal(mainOf(secret), true);
-      run = { ...run, mainTurn: false };
+      run = { ...run, main: false };
       assert.equal(mainOf(secret), false);
       run = null;
       assert.equal(mainOf(secret), false);

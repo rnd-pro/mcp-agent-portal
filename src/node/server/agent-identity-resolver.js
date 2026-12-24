@@ -102,9 +102,9 @@ export function _resetVerifiedSlugCache() {
 let verifiedRunLookup = () => null;
 
 /**
- * Wire the live-run lookup of the workflow board: verified task id to {runId, cardId, main, mainTurn}, or null.
- * `main` is any live run on a card of MAIN, `mainTurn` only MAIN's own orchestrator turn.
- * @param {(taskId: string) => {runId: string, cardId: string, main: boolean, mainTurn?: boolean}|null} lookup
+ * Wire the live-run lookup of the workflow board: verified task id to {runId, cardId, main}, or null.
+ * `main` is MAIN's own orchestrator turn only: a card of MAIN can also hold other runs.
+ * @param {(taskId: string) => {runId: string, cardId: string, main: boolean}|null} lookup
  */
 export function setVerifiedRunLookup(lookup) {
   verifiedRunLookup = lookup;
@@ -132,7 +132,7 @@ function verifiedRunOf(taskId) {
 
 /**
  * Caller of a per-task secret. An unresolvable secret is unidentified; a resolved one is an agent run whose MAIN
- * status comes from its live run on a global MAIN card, never from the role name.
+ * status comes from its live run, MAIN's own orchestrator turn, never from the role name.
  *
  * @param {string|undefined|null} secret plaintext secret, absent when undefined or null
  * @param {object} [deps]
@@ -179,15 +179,10 @@ export function resolveRequestCaller(req, deps = {}) {
   });
 }
 
-// A card of MAIN can also hold other runs. The named rights belong to MAIN's own orchestrator turn alone.
-function mainTurnOnly(caller) {
-  return caller.main ? { ...caller, main: verifiedRunOf(caller.taskId)?.mainTurn === true } : caller;
-}
-
 /**
  * Tool-call context of a presented per-task secret, shared by every MCP transport: the verified slug, task id and
  * scope, and the caller. The WebSocket path passes fresh: true so that a revoked or expired secret, or a run that
- * has ended, is seen on the next call. `freshCaller` reads both again and is MAIN only for MAIN's own turn.
+ * has ended, is seen on the next call. `freshCaller` reads both again.
  * @param {string|undefined|null} taskSecret plaintext secret, absent when no header was presented
  * @param {object} [deps] see callerFromTaskSecret; fresh bypasses the positive cache
  * @returns {{verifiedSlug?: string, verifiedTaskId?: string, verifiedScope?: object, caller: ReturnType<typeof classifyCaller>, freshCaller: () => ReturnType<typeof classifyCaller>}}
@@ -199,6 +194,21 @@ export function verifiedToolContext(taskSecret, deps = {}) {
     verifiedTaskId: binding?.taskId || undefined,
     verifiedScope: binding?.scope || undefined,
     caller: callerFromTaskSecret(taskSecret, deps),
-    freshCaller: () => mainTurnOnly(callerFromTaskSecret(taskSecret, { ...deps, fresh: true })),
+    freshCaller: () => callerFromTaskSecret(taskSecret, { ...deps, fresh: true }),
+  };
+}
+
+/**
+ * The verified context of an HTTP request or a socket upgrade, with the same fields as a tool call.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {object} [deps] see resolveRequestCaller
+ * @returns {ReturnType<typeof verifiedToolContext>}
+ */
+export function verifiedRequestContext(req, deps = {}) {
+  let freshCaller = () => resolveRequestCaller(req, { ...deps, fresh: true });
+  return {
+    ...verifiedToolContext(req?.headers?.[TASK_SECRET_HEADER], { fresh: true }),
+    caller: freshCaller(),
+    freshCaller,
   };
 }

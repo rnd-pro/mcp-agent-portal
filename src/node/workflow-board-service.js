@@ -213,6 +213,7 @@ import {
 } from './workflow-card-outputs.js';
 import { deliverablesRoot } from './workspace-lifecycle/deliverables.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
+import { cardStopRefusal, guardStop, refuseStop, stoppableTasks } from './server/task-stop-scope.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
@@ -2452,8 +2453,7 @@ export function createWorkflowBoardService(opts = {}) {
     return {
       runId: run.id,
       cardId: run.cardId,
-      main: Boolean(card && isMainCard(card)),
-      mainTurn: Boolean(card && isMainCard(card) && run.projectOrchestrator === MAIN_SCOPE),
+      main: Boolean(card && isMainCard(card) && run.projectOrchestrator === MAIN_SCOPE),
       limits: board && card ? parentLimits(board, card) : null,
     };
   }
@@ -11488,6 +11488,8 @@ export function createWorkflowBoardService(opts = {}) {
     let affectedCards = [];
     let sideEffects = [];
     if (action === 'pause' || action === 'stop') {
+      let refused = refuseCardStops(activeCardsForBoardControl(board, args), context, `board:${board.id}`);
+      if (refused) return refused;
       let cardAction = action === 'pause' ? 'pause' : 'stop';
       for (let card of activeCardsForBoardControl(board, args)) {
         let result = await controlWorkItem({
@@ -14428,15 +14430,37 @@ export function createWorkflowBoardService(opts = {}) {
     return effects;
   }
 
+  // A stop that touches several cards is refused before the first one changes.
+  function refuseCardStops(cards, context, target) {
+    let asking = context.callerContext ?? context;
+    let openRuns = card => getRunsForCard(card.id).filter(run => !TERMINAL_RUN_STATUSES.has(run.status));
+    let reason = cards.map(card => cardStopRefusal(stateGraph, asking, card, openRuns(card))).find(Boolean) ?? null;
+    let refusal = refuseStop({ sg: stateGraph, context: asking, target, reason });
+    return refusal ? { ok: false, verdict: 'blocked', reason: refusal, capability: null } : null;
+  }
+
   async function controlWorkItem(args = {}, context = {}) {
-    let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
-    let controlGate = gate(
-      isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control',
-      principal,
-      { cardId },
-    );
+    let controlGate = gate(controlIntent(context), resolvePrincipal(context), { cardId });
     if (!controlGate.ok) return controlGate;
+    let target = `card:${cardId}`;
+    let refused = refuseCardStops([getCard(cardId)], context, target);
+    if (refused) return refused;
+    let { result } = await guardStop({
+      sg: stateGraph,
+      context: context.callerContext ?? context,
+      target,
+      reason: null,
+    }, () => controlCard(cardId, args, context));
+    return result;
+  }
+
+  function controlIntent(context) {
+    return isDaemonPrincipal(resolvePrincipal(context)) ? 'daemon.bookkeeping' : 'card.control';
+  }
+
+  async function controlCard(cardId, args, context) {
+    let principal = resolvePrincipal(context);
     let actor = principal.label;
     let action = textOrNull(args.action) ?? 'pause';
     if (!['pause', 'stop', 'cancel'].includes(action)) {
@@ -14444,10 +14468,10 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let card = getCard(cardId);
     let ts = now();
-    let taskIds = uniqueArray([
+    let taskIds = stoppableTasks(stateGraph, context.callerContext ?? context, uniqueArray([
       ...card.entityRefs.taskIds,
       ...getRunsForCard(card.id).flatMap(run => run.taskIds),
-    ]);
+    ]));
     let sideEffects = [];
     let pm = context.proxyManager ?? proxyManager;
     // A pause stops new work at once and asks each live task to suspend.
@@ -15928,6 +15952,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
     return {
       authorize: (type, context, extra) => gate(type, resolvePrincipal(context), extra),
+      refuseStops: refuseCardStops,
       principalOf: context => resolvePrincipal(context),
       runtimeActivation: opts.runtimeActivation ?? null,
       runsOf: cardId => getRunsForCard(cardId),

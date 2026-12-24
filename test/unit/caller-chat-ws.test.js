@@ -39,7 +39,7 @@ describe('a chat send from an identified agent run keeps its chat within its lim
   it('refuses a chat turn above the card approval mode before any task starts', async () => {
     let sg = getStateGraph();
     let { id: chatId } = sg.createChat({ name: 'ws-limit', approval_mode: 'plan' }, 'test');
-    let result = await server._handleChatSend(null, { chatId, prompt: 'work', approval_mode: 'yolo' }, AGENT_CALLER);
+    let result = await server._handleChatSend(null, { chatId, prompt: 'work', approval_mode: 'yolo' }, { caller: AGENT_CALLER });
     assert.equal(result.ok, false);
     assert.equal(result.refusal.field, 'approval_mode');
     assert.equal(childCalls, 0);

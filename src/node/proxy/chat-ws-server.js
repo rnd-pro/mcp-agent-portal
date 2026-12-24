@@ -5,8 +5,14 @@ import { applyTaskSessionToChat } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import { normalizeResourceGroup, prepareDelegateTaskCall, resolveChatCreationAgent } from './chat-delegate-routing.js';
 import { localOwnerPage } from '../server/caller-audit.js';
-import { resolveRequestCaller } from '../server/agent-identity-resolver.js';
+import { verifiedRequestContext } from '../server/agent-identity-resolver.js';
 import { guardChatRequest } from '../server/chat-limit-guard.js';
+import { guardTaskStop, recordDelegation, taskLinkRefusal } from '../server/task-stop-scope.js';
+
+function refusedStop(ws, chatId, error) {
+  if (ws?.readyState === 1) ws.send(JSON.stringify({ method: 'chat.error', params: { chatId, error } }));
+  return { ok: false, error };
+}
 
 function refusedChatSend(ws, chatLimit) {
   if (ws?.readyState === 1) ws.send(JSON.stringify({ method: 'chat.error', params: { error: chatLimit.error } }));
@@ -29,19 +35,19 @@ export class ChatWsServer {
 
   handleUpgrade(req, socket, head) {
     let wss = new WebSocketServer({ noServer: true });
-    let caller = resolveRequestCaller(req, { ownPage: localOwnerPage });
+    let context = verifiedRequestContext(req, { ownPage: localOwnerPage });
     wss.handleUpgrade(req, socket, head, (ws) => {
       ws.on('message', async (data) => {
         try {
           let msg = JSON.parse(data.toString());
           if (msg.method === 'chat.send') {
-            await this._handleChatSend(ws, msg.params || {}, caller);
+            await this._handleChatSend(ws, msg.params || {}, context);
           } else if (msg.method === 'chat.restart') {
-            await this._handleChatRestart(ws, msg.params || {}, caller);
+            await this._handleChatRestart(ws, msg.params || {}, context);
           } else if (msg.method === 'chat.resume') {
-            await this._handleChatResume(ws, msg.params || {});
+            await this._handleChatResume(ws, msg.params || {}, context);
           } else if (msg.method === 'chat.cancel') {
-            await this._handleChatCancel(ws, msg.params || {});
+            await this._handleChatCancel(ws, msg.params || {}, context);
           }
         } catch (e) {
           console.error('[ChatWS] Message handler error:', e);
@@ -65,25 +71,31 @@ export class ChatWsServer {
   /**
    * @param {'send'|'cancel'|'restart'} action
    * @param {Record<string, any>} params
+   * @param {object|null} [context] verified context of the request
    * @returns {Promise<Record<string, any>>}
    */
-  async runCommand(action, params, caller = null) {
+  async runCommand(action, params, context = null) {
     let { chatId, taskId } = params;
-    let refused = action === 'restart' ? this._chatRequestRefusal(params, caller) : null;
+    let refused = action === 'restart' ? this._chatRequestRefusal(params, context) : null;
     if (refused) return refusedChatSend(null, refused);
     if (action !== 'send') {
-      let answer = await this.mcpProxy.requestFromChild('agent-pool', 'tools/call', {
-        name: 'cancel_task',
-        arguments: { task_id: taskId },
-      });
+      let { refusal, result: answer } = await this._cancelTask(taskId, context);
+      if (refusal) return refusedStop(null, chatId, refusal);
       if (answer.isError) return { ok: false, error: 'Cancellation failed' };
       if (action === 'cancel') return { ok: true, taskId };
     }
-    return this._handleChatSend(null, { ...params, chatId }, caller, action === 'restart');
+    return this._handleChatSend(null, { ...params, chatId }, context, action === 'restart');
   }
 
-  _chatRequestRefusal(params, caller) {
-    return guardChatRequest({ sg: getStateGraph(), caller, params, projectRoot: this.mcpProxy.projectRoot });
+  _cancelTask(taskId, context) {
+    return guardTaskStop({ sg: getStateGraph(), context, taskId }, () => this.mcpProxy.requestFromChild('agent-pool', 'tools/call', {
+      name: 'cancel_task',
+      arguments: { task_id: taskId },
+    }));
+  }
+
+  _chatRequestRefusal(params, context) {
+    return guardChatRequest({ sg: getStateGraph(), caller: context?.caller, params, projectRoot: this.mcpProxy.projectRoot });
   }
 
   /**
@@ -111,10 +123,10 @@ export class ChatWsServer {
   /**
    * @param {object|null} ws
    * @param {object} params
-   * @param {object|null} [caller]
+   * @param {object|null} [context] verified context of the request
    * @param {boolean} [preGuarded] true when the caller already passed the chat limit check
    */
-  async _handleChatSend(ws, params, caller = null, preGuarded = false) {
+  async _handleChatSend(ws, params, context = null, preGuarded = false) {
     let { chatId, prompt, sessionId, timeout, model, provider, approval_mode, resource_group, context_mode } = params;
     let reasoningEffort = params.reasoningEffort ?? params.reasoning_effort;
     let serviceTier = params.serviceTier ?? params.service_tier;
@@ -128,7 +140,7 @@ export class ChatWsServer {
     let sg = getStateGraph();
     if (!ws && !sg.getChat(chatId)) throw new Error('Chat unavailable');
     if (!preGuarded) {
-      let refused = guardChatRequest({ sg, caller, params: { ...params, chatId }, projectRoot: this.mcpProxy.projectRoot });
+      let refused = guardChatRequest({ sg, caller: context?.caller, params: { ...params, chatId }, projectRoot: this.mcpProxy.projectRoot });
       if (refused) return refusedChatSend(ws, refused);
     }
     if (!chatId || !sg.getChat(chatId)) {
@@ -238,6 +250,7 @@ export class ChatWsServer {
       if (settled) return { ok: true, chatId, taskId, settled };
       if (taskId) {
         sg.updateChatTask(chatId, taskId);
+        recordDelegation(sg, context, { taskId, chatId });
         this.subscribe(taskId, ws, chatId);
 
         if (this.mcpProxy.taskRouter) {
@@ -259,9 +272,9 @@ export class ChatWsServer {
     }
   }
 
-  async _handleChatRestart(ws, params, caller = null) {
+  async _handleChatRestart(ws, params, context = null) {
     let { chatId } = params;
-    let refused = this._chatRequestRefusal({ ...params, chatId }, caller);
+    let refused = this._chatRequestRefusal({ ...params, chatId }, context);
     if (refused) return refusedChatSend(ws, refused);
     let taskId = params.taskId;
     if (!taskId && chatId) {
@@ -270,20 +283,20 @@ export class ChatWsServer {
     }
     if (taskId) {
       try {
-        await this.mcpProxy.requestFromChild('agent-pool', 'tools/call', {
-          name: 'cancel_task',
-          arguments: { task_id: taskId },
-        });
+        let { refusal } = await this._cancelTask(taskId, context);
+        if (refusal) return refusedStop(ws, chatId, refusal);
       } catch (err) {
         console.error('[Chat] Failed to cancel task before restart:', err.message);
       }
     }
-    await this._handleChatSend(ws, params, caller, true);
+    await this._handleChatSend(ws, params, context, true);
   }
 
-  async _handleChatResume(ws, params) {
+  async _handleChatResume(ws, params, context = null) {
     let { chatId, taskId } = params;
     if (!taskId) return;
+    let linkRefusal = taskLinkRefusal({ sg: getStateGraph(), context, chatId, taskId });
+    if (linkRefusal) return refusedStop(ws, chatId, linkRefusal);
 
     this.subscribe(taskId, ws, chatId);
 
@@ -291,7 +304,7 @@ export class ChatWsServer {
       let result = await fetchTaskResult(this.mcpProxy, taskId);
       let text = result.content?.find(c => c.text && !c.text.startsWith('__EVENTS__:'))?.text || '';
       
-          if (text && !text.includes('still running')) {
+      if (text && !text.includes('still running')) {
         if (text.includes('Task not found')) {
           this._recoverLostTask(ws, chatId, taskId);
         } else {
@@ -349,7 +362,7 @@ export class ChatWsServer {
     }
   }
 
-  async _handleChatCancel(ws, params) {
+  async _handleChatCancel(ws, params, context = null) {
     let { chatId, taskId } = params;
     if (!taskId && chatId) {
       let chat = getStateGraph().getChat(chatId);
@@ -357,10 +370,8 @@ export class ChatWsServer {
     }
     if (taskId) {
       try {
-        await this.mcpProxy.requestFromChild('agent-pool', 'tools/call', {
-          name: 'cancel_task',
-          arguments: { task_id: taskId }
-        });
+        let { refusal } = await this._cancelTask(taskId, context);
+        if (refusal) return refusedStop(ws, chatId, refusal);
       } catch (e) { console.error('Failed to cancel task:', e); }
     }
   }

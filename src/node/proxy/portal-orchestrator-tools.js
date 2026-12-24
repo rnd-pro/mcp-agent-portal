@@ -11,7 +11,7 @@ import { runtimeStatusView } from '../runtime-snapshot/status-view.js';
 import { answerTurns, boundedAnswer } from '../run-answer-turns.js';
 import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
-import { guardTaskStop } from './chat-task-scope.js';
+import { guardTaskStop, taskLinkRefusal } from '../server/task-stop-scope.js';
 import { rightsRuntime } from '../main-rights/rights-runtime.js';
 import { MAIN_RIGHTS_TOOL, handleMainRightsTool } from './main-rights-tools.js';
 import { guardChatLimits, requestedChatLimits } from '../server/chat-limit-guard.js';
@@ -1284,9 +1284,12 @@ export async function handlePortalOrchestratorTool(
       requested: requestedChatLimits(updates),
     });
     if (chatLimit) return errorResult(chatLimit.error);
-    updateChatSettings(sg, chatId, updates, source, 'orchestrator');
     let taskId = pendingTaskId ?? pending_task_id;
-    if (pendingTaskId !== undefined || pending_task_id !== undefined) sg.updateChatTask(chatId, taskId ? String(taskId) : null);
+    let linksTask = pendingTaskId !== undefined || pending_task_id !== undefined;
+    let linkRefusal = linksTask ? taskLinkRefusal({ sg, context: options.context, chatId, taskId }) : null;
+    if (linkRefusal) return errorResult(linkRefusal);
+    updateChatSettings(sg, chatId, updates, source, 'orchestrator');
+    if (linksTask) sg.updateChatTask(chatId, taskId ? String(taskId) : null);
     broadcastChat(proxyManager, chatId);
     return textResult({ ok: true, chat: sg.getChat(chatId) });
   }
