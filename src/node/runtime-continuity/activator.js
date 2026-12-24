@@ -16,7 +16,8 @@ import { agentStartRefusal } from '../server/agent-start-guard.js';
 import { readReleaseManifest, readBuildIdentity } from './build-identity.js';
 import { continuityDir, readGeneration } from './generation.js';
 import { advanceActivation, createActivation, listActivations, readActivation } from './activation-record.js';
-import { ENDED_STATES, healthGate, processState, startRelease, stopProcess } from './release-launch.js';
+import { readProcessIdentity } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
+import { ENDED_STATES, healthGate, releaseRuns, startRelease, stopProcess, stopRelease } from './release-launch.js';
 
 /**
  * @param {string} stateDir
@@ -39,7 +40,7 @@ function isDesktopRelease(releaseDir) {
  * @param {import('./activation-record.js').ActivationRecord} options.record
  * @param {{commit: string|null, releaseDir: string}} options.release
  * @param {string} options.logId
- * @returns {Promise<{ok: boolean, generation: number, identity: object|null, gate: object}>}
+ * @returns {Promise<{ok: boolean, generation: number, identity: object|null, child: import('node:child_process').ChildProcess, gate: object}>}
  */
 async function startAndGate({ stateDir, record, release, logId }) {
   let generation = (readGeneration(stateDir)?.generation ?? 0) + 1;
@@ -58,12 +59,13 @@ async function startAndGate({ stateDir, record, release, logId }) {
       commit: release.commit,
     },
     timeoutMs: record.healthTimeoutMs,
-    alive: () => processState(started.identity) !== 'gone',
+    alive: () => releaseRuns(started.child),
   });
   return {
     ok: gate.ok,
     generation,
-    identity: started.identity,
+    identity: started.identity ?? readProcessIdentity(started.pid),
+    child: started.child,
     gate,
   };
 }
@@ -73,17 +75,25 @@ async function startAndGate({ stateDir, record, release, logId }) {
  * @param {import('./activation-record.js').ActivationRecord} record
  * @param {number} handoverStart
  * @param {string} reason
- * @param {object|null} failedIdentity the candidate process to stop first
+ * @param {import('node:child_process').ChildProcess|null} candidate the candidate process to stop first
  * @returns {Promise<number>} exit code
  */
-async function rollBack(stateDir, record, handoverStart, reason, failedIdentity) {
+async function rollBack(stateDir, record, handoverStart, reason, candidate) {
   let rollbackStart = Date.now();
   advanceActivation(stateDir, record.id, 'rolling_back', rollbackStart, {
     detail: {
       reason,
     },
   });
-  let candidateStop = failedIdentity ? await stopProcess(failedIdentity) : 'none';
+  let candidateStop = candidate ? await stopRelease(candidate) : 'gone';
+  if (!ENDED_STATES.has(candidateStop)) {
+    advanceActivation(stateDir, record.id, 'failed', Date.now(), {
+      detail: {
+        reason: `the candidate did not stop (${candidateStop}); the previous release was not started beside it`,
+      },
+    });
+    return 1;
+  }
   let restored = await startAndGate({
     stateDir,
     record,
@@ -148,7 +158,7 @@ export async function runActivation(stateDir, id) {
     release: record.candidate,
     logId: id,
   });
-  if (!candidate.ok) return rollBack(stateDir, record, handoverStart, `health gate: ${candidate.gate.reason}`, candidate.identity);
+  if (!candidate.ok) return rollBack(stateDir, record, handoverStart, `health gate: ${candidate.gate.reason}`, candidate.child);
   let at = Date.now();
   advanceActivation(stateDir, id, 'committed', at, {
     fields: {

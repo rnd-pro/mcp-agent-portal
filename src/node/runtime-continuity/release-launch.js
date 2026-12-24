@@ -19,7 +19,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
  * @param {string|null} options.activationId
  * @param {string} options.logFile
  * @param {NodeJS.ProcessEnv} [options.env]
- * @returns {{pid: number, identity: {pid: number, startedAt: number, name: string}|null}}
+ * @returns {{pid: number, child: import('node:child_process').ChildProcess, identity: {pid: number, startedAt: number, name: string}|null}}
  */
 export function startRelease({ releaseDir, projectRoot, port, generation, activationId, logFile, env = process.env }) {
   let entry = path.join(releaseDir, 'src', 'node', 'server', 'backend.js');
@@ -51,6 +51,7 @@ export function startRelease({ releaseDir, projectRoot, port, generation, activa
   fs.closeSync(log);
   return {
     pid: child.pid,
+    child,
     identity: readProcessIdentity(child.pid),
   };
 }
@@ -143,7 +144,7 @@ export function processState(identity) {
   }
 }
 
-/** The answers of stopProcess that prove the end of the process. */
+/** The answers of stopProcess and stopRelease that prove the end of the process. */
 export const ENDED_STATES = new Set([
   'stopped',
   'gone',
@@ -192,4 +193,28 @@ export async function stopProcess(identity, { graceMs = 5000, proofMs = 30_000 }
   state = await settledState(read, ['alive', 'unknown'], Date.now() + 1000);
   if (state === 'unknown') return 'unproven';
   return state === 'alive' ? 'survived' : 'stopped';
+}
+
+/**
+ * Whether a release this process started still runs. Its own child needs no process table.
+ * @param {import('node:child_process').ChildProcess} child
+ * @returns {boolean}
+ */
+export function releaseRuns(child) {
+  return child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+}
+
+/**
+ * Stop a release this process started.
+ * @param {import('node:child_process').ChildProcess} child
+ * @param {{graceMs?: number}} [options]
+ * @returns {Promise<'stopped'|'gone'|'survived'>}
+ */
+export async function stopRelease(child, { graceMs = 5000 } = {}) {
+  if (!releaseRuns(child)) return 'gone';
+  let read = () => (releaseRuns(child) ? 'alive' : 'stopped');
+  child.kill('SIGTERM');
+  if (await settledState(read, ['alive'], Date.now() + graceMs) === 'stopped') return 'stopped';
+  child.kill('SIGKILL');
+  return await settledState(read, ['alive'], Date.now() + graceMs) === 'stopped' ? 'stopped' : 'survived';
 }

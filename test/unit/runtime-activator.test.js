@@ -31,6 +31,11 @@ import { claimGeneration } from ${JSON.stringify(GENERATION_MODULE)};
 let releaseDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 let manifest = JSON.parse(fs.readFileSync(path.join(releaseDir, 'release.json'), 'utf8'));
 if (manifest.broken) process.exit(3);
+if (manifest.hangs) {
+  fs.writeFileSync(path.join(releaseDir, 'pid'), String(process.pid));
+  process.on('SIGTERM', () => {});
+  await new Promise(() => setInterval(() => {}, 1000));
+}
 let record = claimGeneration({
   stateDir: process.env.PORTAL_STATE_DIR,
   identity: { ...manifest, releaseDir },
@@ -39,6 +44,7 @@ let record = claimGeneration({
 http.createServer((request, response) => {
   response.end(JSON.stringify({
     identity: { generation: record.generation, commit: manifest.commit },
+    pid: process.pid,
     health: { ok: true, checks: [] },
   }));
 }).listen(Number(process.env.AGENT_PORTAL_PORT), '127.0.0.1');
@@ -199,6 +205,22 @@ exec /bin/ps "$@"
     assert.equal(processExists(staying.pid), true, 'a process that is not proven the same is not killed');
     let late = await start('setTimeout(() => process.exit(0), 900)');
     assert.equal(await withFailingPs(1, () => stopProcess(late, { graceMs: 300, proofMs: 5_000 })), 'stopped');
+  });
+
+  it('ends a hanging candidate before it starts the previous release, also without the process table', async () => {
+    let current = release('current', { commit: 'a'.repeat(40) });
+    let candidate = release('candidate', { commit: 'b'.repeat(40), hangs: true });
+    let identity = await startCurrent(current);
+    drainedActivation('act-hangs', current, candidate, identity);
+    // One read names the current release; the identity of the candidate stays unknown.
+    let code = await withFailingPs(1, () => runActivation(stateDir, 'act-hangs'));
+    let record = readActivation(stateDir, 'act-hangs');
+    let answer = await getJson(PORT, '/');
+    started.push(readProcessIdentity(answer.pid));
+    let candidatePid = Number(fs.readFileSync(path.join(candidate.releaseDir, 'pid'), 'utf8'));
+    assert.equal(processExists(candidatePid), false, 'the candidate still runs');
+    assert.deepEqual([code, record.phase, record.history.at(-1).detail?.candidateStop], [2, 'rolled_back', 'stopped']);
+    assert.equal(answer.identity.commit, current.commit);
   });
 
   it('starts no candidate beside a generation it cannot prove stopped', async () => {
