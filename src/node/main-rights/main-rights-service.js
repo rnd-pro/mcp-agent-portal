@@ -4,6 +4,7 @@ import { recordCallerAction } from '../server/caller-audit.js';
 import { MAIN_RIGHT, RightRefusal, rightSpecOf } from './rights.js';
 import { restartRight } from './restart-right.js';
 import { settingsRight } from './settings-right.js';
+import { updateRight } from './update-right.js';
 
 /**
  * @typedef {import('../server/principal.js').classifyCaller} ClassifyCaller
@@ -39,6 +40,7 @@ const HISTORY_VIEW_LIMIT = 50;
 /** @type {Readonly<Record<string, RightHandler>>} */
 const HANDLERS = Object.freeze({
   [MAIN_RIGHT.RESTART]: restartRight,
+  [MAIN_RIGHT.UPDATE]: updateRight,
   [MAIN_RIGHT.SETTINGS]: settingsRight,
 });
 
