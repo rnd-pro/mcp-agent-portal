@@ -272,6 +272,7 @@ describe('large and binary tool results', () => {
       'an assignment in quotes on its own line': `x\\n${['PASS', 'WORD'].join('')}=\\"${'fake-1'.repeat(2)}\\"\\n`,
       'a first letter as a code': `x \\u0067${token.slice(1)}`,
       'JSON inside a string': `{\\"a\\":\\"x\\\\n${token}\\"}`,
+      'JSON inside a string of JSON inside a string': `x\\\\\\\\n${token}`,
     };
 
     for (let [name, hidden] of Object.entries(cases)) {
@@ -309,6 +310,71 @@ describe('large and binary tool results', () => {
     let value = JSON.parse(result.content[0].text);
     assert.equal(value[text], 1);
     assert.match(value.note, /^\[stored as file\]/);
+  });
+
+  describe('never store base64 without a sign that holds a secret', () => {
+    let token = ['gh', 'p_', 'x1'.repeat(12)].join('');
+    let line = 'Une ligne du caf\u00e9.\n'.repeat(200);
+    let contents = {
+      'in binary data': Buffer.concat([crypto.randomBytes(3000), Buffer.from(`key: ${token}`), crypto.randomBytes(3000)]),
+      'in a UTF-16 text': Buffer.from(`\ufeff${line}key: ${token}\n${line}`, 'utf16le'),
+      'in a Latin-1 text': Buffer.from(`${line}key: ${token}\n${line}`, 'latin1'),
+    };
+    let texts = parts => ({
+      content: parts.map(text => ({
+        type: 'text',
+        text,
+      })),
+    });
+    let short = Array.from({ length: 30 }, (item, id) => `${id} ${'word '.repeat(600)}`);
+    let ways = {
+      'a small answer': data => texts([JSON.stringify({
+        note: data,
+      })]),
+      'JSON with many short fields': data => texts([JSON.stringify({
+        note: data,
+        rows: Array(9000).fill('row'),
+      })]),
+      'one large text': (data, bytes) => texts([Buffer.concat(Array(6).fill(bytes)).toString('base64')]),
+      'beside many parts': data => texts([data, ...short]),
+    };
+
+    for (let [name, bytes] of Object.entries(contents)) {
+      for (let [way, given] of Object.entries(ways)) {
+        it(`${name}: ${way}`, async () => {
+          let data = bytes.toString('base64');
+          let answer = given(data, bytes);
+          let result = await storedToolResult(answer, 'files_get', folder);
+          assert.deepEqual(result.content[0], answer.content[0]);
+          assert.ok(files().every(file => !read(file).includes(data.slice(0, 400))));
+          if (way === 'a small answer') assert.equal(result, answer);
+          else assert.match(result.content.at(-1).text, /contains a secret/);
+        });
+      }
+    }
+
+    it('in any form a file can hold it', async () => {
+      let data = Buffer.concat([crypto.randomBytes(300_000), Buffer.from(`key: ${token}`), crypto.randomBytes(300_000)]).toString('base64');
+      let lines = data.replace(/.{76}/g, '$&\r\n');
+      for (let [name, text] of Object.entries({
+        'over several pieces': data,
+        'at another place of the pieces': `"${data}"`,
+        'in lines': lines,
+        'in lines of a JSON text': JSON.stringify(lines),
+        'behind an ordinary line': `: names\n${contents['in binary data'].toString('base64').replace(/.{76}/g, '$&\n')}`,
+        'URL-safe': data.replaceAll('+', '-').replaceAll('/', '_'),
+        'with escaped slashes': JSON.stringify(data).replaceAll('/', '\\/').replaceAll('+', '\\u002b'),
+      })) {
+        for (let kind of Object.values(RESULT_KINDS)) {
+          await assert.rejects(storeResult(folder, {
+            kind,
+            name: hash => hash,
+            type: 'text/plain',
+            bytes: Buffer.from(text),
+          }), /contains a secret/, name);
+        }
+      }
+    });
   });
 
   it('keep a part that cannot be stored out of the file for the others', async () => {
@@ -719,6 +785,16 @@ describe('a Google file above a limit', () => {
       assert.equal(result.structuredContent.refused, 'too_large');
       for (let pattern of [component, limit, /example-file-id-0001/, /readFolders/]) assert.match(result.content[0].text, pattern);
     }
+  });
+
+  it('is recognised without delay in an answer with a long run of one character', () => {
+    let started = performance.now();
+    for (let run of [' ', '\n', '\t', '1', '1 ', 'file ', 'limit ', '1,', 'maximum size ']) {
+      let long = run.repeat(200_000);
+      for (let message of [long, `The file${long}`, `The file exceeds${long}`, `maximum${long}`, `The file size exceeds the limit${long}of 5`]) sizeRefusal(message);
+    }
+    assert.ok(performance.now() - started < 5000);
+    assert.match(sizeRefusal(`The  file\t is 25 MB,\r\n which   exceeds the maximum  size of   10 MB.${' '.repeat(200_000)}`), /Limit: 10 MB/);
   });
 
   it('states a limit only when the answer names it as one', () => {

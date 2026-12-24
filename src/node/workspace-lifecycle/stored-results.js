@@ -27,6 +27,9 @@ const ESCAPED = Object.freeze({
   t: '\t',
 });
 const ESCAPE_LEVELS = 3;
+// Base64 in one line, in lines, or URL-safe.
+const BASE64_RUN = /[\w+/-]+(?:\r?\n[\w+/-]+)*/g;
+const BASE64_LENGTH = 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const KEPT_DAYS = 30;
 const FAILURES = Object.freeze({
@@ -105,11 +108,30 @@ function unescaped(text) {
   return text.replace(ESCAPE, (all, code, letter) => (code ? String.fromCharCode(parseInt(code, 16)) : ESCAPED[letter] ?? letter)).replaceAll('\0', '');
 }
 
+// What the long base64 runs of a text decode to. A piece can begin inside a run, and an ordinary line can stand before
+// its first one, so each place where its groups of four may begin is tried.
+function decodedRuns(text) {
+  return [...text.matchAll(BASE64_RUN)].filter(([run]) => run.length >= BASE64_LENGTH).flatMap(({ 0: run, index }) => {
+    let offsets = new Set(index ? [0] : [0, 1, 2, 3]);
+    let length = 0;
+    let lines = run.split(/\r?\n/);
+    for (let line of lines) {
+      offsets.add(length % 4);
+      length += line.length;
+    }
+    let joined = lines.join('');
+    return [...offsets].map(offset => searchableText(Buffer.from(joined.slice(offset), 'base64')));
+  });
+}
+
 // The text as it stands and with the escapes of JSON resolved, also of JSON inside a JSON string: the `n` of an escaped
-// line break would hide the start of a token behind it.
-function secretInText(text) {
+// line break would hide the start of a token behind it. The base64 in it is decoded and searched in the same way.
+function secretInText(text, isDecoded = false) {
   for (let level = 0; level <= ESCAPE_LEVELS; level++) {
     let hit = secretHit(text);
+    if (!hit && !isDecoded) {
+      for (let decoded of decodedRuns(text)) hit ??= secretInText(decoded, true);
+    }
     if (hit || !text.includes('\\')) return hit;
     text = unescaped(text);
   }
@@ -210,12 +232,15 @@ function pruneSometimes(folder) {
   pruneToolResults(folder, now).catch(error => console.error(`[stored-results] cleanup of ${project} failed: ${error.message}`));
 }
 
-async function write(folder, { kind, name, type, bytes }) {
+async function assertStorable(bytes) {
   if (bytes.length > STORED_FILE_MEGABYTES * 1024 * 1024) {
     throw new NotStored(`it is larger than ${STORED_FILE_MEGABYTES} MB`, { tooLarge: true });
   }
   let secret = await secretIn(bytes);
   if (secret) throw new NotStored(`it contains a secret (${secret})`);
+}
+
+async function write(folder, { kind, name, type, bytes }) {
   let dir = path.join(folder.dir, kind);
   let sha256 = sha256Of(bytes);
   let target = path.join(dir, name(sha256.slice(0, 12)));
@@ -248,6 +273,8 @@ async function write(folder, { kind, name, type, bytes }) {
  * @returns {Promise<StoredFile>} rejects with `NotStored`
  */
 export async function storeResult(folder, result, timeoutMs = STORE_TIMEOUT_MS) {
+  // The search in a large file takes seconds; the time limit is for the file system.
+  await assertStorable(result.bytes);
   let timer;
   let late = new Promise((resolve, reject) => {
     timer = setTimeout(() => reject(new NotStored('its file system does not answer')), timeoutMs);
