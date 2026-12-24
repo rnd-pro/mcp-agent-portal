@@ -100,11 +100,11 @@ function releaseCard({ columnId = 'done', audit = {} } = {}) {
 }
 
 /** The audit stage of the board for the release card: its check and the stored audit run. */
-function boardAudit({ check = {}, run = {} } = {}) {
+function boardAudit({ check = {}, run = {}, updatedAt = null } = {}) {
   harness.sg.commit([{
     op: 'set',
     path: 'workflowChecks/release',
-    value: { cardId: 'release', checks: { audit: { status: 'passed', signedBy: 'board-auditor', at: 2000, ...check } } },
+    value: { cardId: 'release', checks: { audit: { status: 'passed', signedBy: 'board-auditor', at: 2000, ...check } }, updatedAt },
   }, {
     op: 'set',
     path: 'workflowRuns/run-audit',
@@ -232,10 +232,14 @@ describe('update right', () => {
       await answer(() => boardAudit({ check: { status: 'failed' }, run: { auditRevision: null } })),
       await answer(() => boardAudit({ check: { status: 'stale' } })),
       await answer(() => boardAudit({ check: { status: 'failed', at: 500 }, run: { auditRevision: null, completedAt: 500 } })),
+      await answer(() => boardAudit({ check: { status: 'failed', at: null }, run: { auditRevision: null, completedAt: 500 }, updatedAt: 500 })),
+      await answer(() => boardAudit({ check: { status: 'failed', at: null }, run: { auditRevision: null, completedAt: 500 }, updatedAt: 3000 })),
+      await answer(() => boardAudit({ check: { status: 'failed', at: null }, run: { auditRevision: null, completedAt: 500 } })),
       await answer(() => boardAudit({ check: { at: 500 }, run: { status: 'running', completedAt: null, auditRevision: null } })),
       await answer(() => { boardAudit(); releaseCard({ audit: { status: 'changes_requested', completedAt: 3000 } }); }),
       await answer(() => { boardAudit(); releaseCard({ audit: { completedAt: 3000, commit: other.commit } }); }),
-    ], ['run-audit', 'audit_other_commit', 'audit_superseded', 'audit_superseded', 'audit-1', 'audit_superseded',
+    ], ['run-audit', 'audit_other_commit', 'audit_superseded', 'audit_superseded', 'audit-1',
+      'audit-1', 'audit_superseded', 'audit_superseded', 'audit_superseded',
       'audit_missing', 'audit_other_commit']);
   });
 

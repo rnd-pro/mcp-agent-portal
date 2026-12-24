@@ -94,16 +94,17 @@ export function auditRefusal(audit, revision) {
  * @param {Record<string, any>|null|undefined} checks the card's checks record
  * @param {object[]} runs the card's runs
  * @param {string|null} [revision] the card worktree revision the commit would ship
+ * @param {number|null} [checkedAt] when the checks record was last written
  * @returns {{ id?: string, status: string, artifactRevision?: string|null, scopeRevision?: string, commit?: string|null, signedBy?: string, source?: string, at?: number|null }|null}
  */
-export function commitAuditOf(card, checks, runs, revision = null) {
+export function commitAuditOf(card, checks, runs, revision = null, checkedAt = null) {
   let owner = independentAuditOf(card);
   let board = boardPassOf(card, checks);
   let approvals = [
     owner?.status === 'approved' ? { ...owner, source: 'owner', at: Number(owner.completedAt ?? 0) } : null,
     board,
   ];
-  let deciding = decidingAudit({ card, check: checks?.audit, runs, approvals, revision });
+  let deciding = decidingAudit({ card, check: checks?.audit, runs, approvals, revision, checkedAt });
   return deciding && deciding.source !== 'owner' ? deciding : owner ?? board;
 }
 

@@ -79,7 +79,7 @@ describe('the newest audit decides about a reviewed commit (real git fixtures)',
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  function audits({ owner = null, board = null, run = null }) {
+  function audits({ owner = null, board = null, run = null, checkedAt = null }) {
     let card = service.getCard(CARD_ID);
     let metadata = { ...card.metadata };
     for (let name of ['independentAudit', 'commitApproval', 'commitManifest']) delete metadata[name];
@@ -110,6 +110,7 @@ describe('the newest audit decides about a reviewed commit (real git fixtures)',
       value: {
         cardId: CARD_ID,
         checks: board ? { audit: { signedBy: 'code-reviewer', artifactRevision: revision, ...board } } : {},
+        updatedAt: checkedAt,
       },
     }, {
       op: 'set',
@@ -142,9 +143,15 @@ describe('the newest audit decides about a reviewed commit (real git fixtures)',
     'a board pass before an owner audit without a verdict': { owner: { status: 'failed', completedAt: 200 }, board: { status: 'passed', at: 100 } },
     'a board pass before a change of the scope': { owner: { status: 'stale', completedAt: 90, staleAt: 200 }, board: { status: 'passed', at: 100 } },
     'a board pass while an owner audit runs': { owner: { status: 'running' }, board: { status: 'passed', at: 100 } },
+    'an owner approval before the last write of an undated failure': {
+      owner: { status: 'approved', completedAt: 100 }, board: { status: 'failed' }, checkedAt: 200,
+    },
     'an owner approval while a board audit runs': { owner: { status: 'approved', completedAt: 100 }, run: { status: 'running', completedAt: null } },
   };
   const ACCEPTED = {
+    'an owner approval after the last write of an undated failure': {
+      owner: { status: 'approved', completedAt: 200 }, board: { status: 'failed' }, checkedAt: 100,
+    },
     'a board pass after a failed owner audit': { owner: { status: 'changes_requested', completedAt: 100 }, board: { status: 'passed', at: 200 } },
     'an owner approval after a failed board audit': { owner: { status: 'approved', completedAt: 200 }, board: { status: 'failed', at: 100 } },
     'an owner approval alone': { owner: { status: 'approved', completedAt: 100 } },
@@ -208,6 +215,16 @@ describe('the audit that decides about a card', () => {
   it('is the refusal of two at the same time', () => {
     assert.equal(deciding({ check: { status: 'failed', artifactRevision: 'r', at: 5 } }).status, 'failed');
     assert.equal(deciding({ check: { status: 'failed', artifactRevision: 'r', at: 4 } }), approval);
+  });
+
+  it('is a refusal without a time, unless the approval came after the last write of the checks', () => {
+    let check = { status: 'failed', artifactRevision: 'r' };
+    assert.equal(deciding({ check, checkedAt: 4 }), approval);
+    assert.equal(deciding({ check, checkedAt: 5 }).status, 'failed');
+    assert.equal(deciding({ check, checkedAt: 6 }).status, 'failed');
+    assert.equal(deciding({ check }).status, 'failed', 'nothing is known');
+    assert.equal(deciding({ check: { ...check, at: 6 }, checkedAt: 4 }).status, 'failed', 'its own time counts first');
+    assert.equal(deciding({ check, checkedAt: 6, approvals: [{ ...approval, at: 0 }] }).status, 'failed');
   });
 
   it('is no other run, no ended audit run and no approval of another revision', () => {

@@ -71,10 +71,11 @@ function ownerAuditOf(card) {
 function auditOf(sg, card, commit) {
   let runs = Object.values(sg.get('workflowRuns') ?? {})
     .filter(run => run.cardId === card.id && (run.roleRouting?.stage ?? run.routing?.stage) === 'audit');
-  let check = sg.get(`workflowChecks/${card.id}`)?.checks?.audit;
+  let { checks, updatedAt: checkedAt } = sg.get(`workflowChecks/${card.id}`) ?? {};
+  let check = checks?.audit;
   let approvals = [ownerAuditOf(card), boardAuditOf(check, runs)].filter(item => item !== null);
   if (!approvals.length || auditHolds(card)) throw new RightRefusal('audit_missing', 'The card has no passed independent audit');
-  let deciding = decidingAudit({ card, check, runs, approvals });
+  let deciding = decidingAudit({ card, check, runs, approvals, checkedAt });
   let audit = approvals.find(item => item === deciding);
   if (!audit || runs.some(run => !run.auditRevision?.passedAt && Number(run.completedAt ?? run.updatedAt) > audit.at)) {
     throw new RightRefusal('audit_superseded', 'A later audit of the card did not pass');

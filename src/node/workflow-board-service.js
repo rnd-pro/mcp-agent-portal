@@ -1915,6 +1915,12 @@ export function createWorkflowBoardService(opts = {}) {
     return clone(record?.checks ?? {});
   }
 
+  // The audit that decides about a commit of the card's given revision.
+  function commitAuditFor(card, revision) {
+    let checkedAt = stateGraph.get(`workflowChecks/${card.id}`)?.updatedAt ?? null;
+    return commitAuditOf(card, getChecks(card.id), getRunsForCard(card.id), revision, checkedAt);
+  }
+
   function auditPassedFor(cardId) {
     let checks = getChecks(cardId);
     return checkPassed(checks.audit) || checkPassed(checks.auditWaiver);
@@ -11055,7 +11061,7 @@ export function createWorkflowBoardService(opts = {}) {
       manifest,
       message: review.message ?? null,
       title: card.title,
-      audit: commitAuditOf(card, getChecks(card.id), getRunsForCard(card.id), revision),
+      audit: commitAuditFor(card, revision),
       revision,
       reviewChecks,
     });
@@ -16263,6 +16269,7 @@ export function createWorkflowBoardService(opts = {}) {
       rejectTerminalColumnId,
       decisionColumnId,
       getChecks,
+      commitAuditFor,
       listEvents,
       stateGraph,
       now,

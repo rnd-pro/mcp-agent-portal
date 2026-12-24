@@ -7,11 +7,11 @@ import { RUNNING_RUN_STATUSES } from './workflow-run-liveness.js';
  * @property {string} status `approved`, or why it is no approval
  * @property {'owner'|'board'} source
  * @property {string|null} artifactRevision null when it names none
- * @property {number} at of the verdict; an audit that still runs, and a refusal without a time, are the newest
+ * @property {number} at of the verdict; an audit that still runs, and a refusal of unknown time, are the newest
  */
 
 /** The audits of a card that do not approve it now: a verdict against it, one that went stale, and any that still runs. */
-function refusalsOf(card, check, runs) {
+function refusalsOf(card, check, runs, checkedAt) {
   let owner = independentAuditOf(card);
   /** @type {CardAudit[]} */
   let refusals = [];
@@ -29,7 +29,7 @@ function refusalsOf(card, check, runs) {
       status: typeof check === 'object' ? String(check.status ?? 'failed') : 'failed',
       source: 'board',
       artifactRevision: check.artifactRevision ?? null,
-      at: Number.isFinite(check.at) ? check.at : Infinity,
+      at: [check.at, checkedAt].find(Number.isFinite) ?? Infinity,
     });
   }
   for (let run of runs) {
@@ -54,11 +54,13 @@ function refusalsOf(card, check, runs) {
  * @param {object[]} input.runs runs of the card
  * @param {Array<T|null>} input.approvals the approvals this caller accepts as proven
  * @param {string|null} [input.revision] null: any revision
+ * @param {number|null} [input.checkedAt] when the checks were last written. A refusal without a time is not newer than
+ *   that, so only an approval after it is proven to be the newer one.
  * @returns {T|CardAudit|null}
  */
-export function decidingAudit({ card, check, runs, approvals, revision = null }) {
+export function decidingAudit({ card, check, runs, approvals, revision = null, checkedAt = null }) {
   let audits = [
-    ...refusalsOf(card, check, runs).filter(audit => revision === null || !audit.artifactRevision || audit.artifactRevision === revision),
+    ...refusalsOf(card, check, runs, checkedAt).filter(audit => revision === null || !audit.artifactRevision || audit.artifactRevision === revision),
     ...approvals.filter(audit => audit !== null && (revision === null || audit.artifactRevision === revision)),
   ];
   return audits.reduce((newest, audit) => (newest && newest.at >= audit.at ? newest : audit), null);

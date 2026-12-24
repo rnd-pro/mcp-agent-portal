@@ -297,7 +297,20 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     let retry = await service.completeCard(args);
     assert.equal(retry.idempotent, true, JSON.stringify(retry));
     assert.equal(service.getCard('explicit').version, card.version);
+
+    assert.ok(Object.hasOwn(card.metadata, 'releasedArtifactRevision'), 'its worktree is released');
+    let endAudit = startAnotherAudit('explicit');
+    assert.equal((await service.completeCard(args)).error, 'audit_required');
+    endAudit();
+    assert.equal((await service.completeCard(args)).idempotent, true);
   });
+
+  /** A second audit of the card that still runs. */
+  function startAnotherAudit(cardId) {
+    let run = { id: 'run-other-audit', cardId, status: 'running', startedAt: now, updatedAt: now, taskIds: [], roleRouting: { stage: 'audit' } };
+    sg.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: run }], 'test:audit');
+    return () => sg.commit([{ op: 'delete', path: `workflowRuns/${run.id}` }], 'test:audit');
+  }
 
   it('rejects a stale PASS, untrusted commit evidence and another agent making a decision', async () => {
     createService();
@@ -528,6 +541,10 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     } }], 'test:invalid-manifest');
     assert.equal((await service.completeCard(args)).error, 'approval_stale');
     sg.commit([{ op: 'set', path: 'workflowCards/lost-record', value: approvedCard }], 'test:restore');
+    let endAudit = startAnotherAudit(card.id);
+    let audited = await service.commitCardForCard({ cardId: card.id });
+    assert.deepEqual([audited.error, audited.reason], ['approval_stale', 'the landed commit no longer matches the reviewed approval']);
+    endAudit();
     let result = await service.completeCard(args);
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.deepEqual(result.commitDecision.commits, [sha]);

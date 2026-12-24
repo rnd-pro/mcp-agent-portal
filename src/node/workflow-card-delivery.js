@@ -7,7 +7,7 @@ import {
 } from '../iso/workflow-board.js';
 import { isOrchestratorAgent } from './project-orchestrators.js';
 import {
-  auditRefusal, commitAuditOf, missingCommitChecks, reviewedCommitMessage,
+  auditRefusal, missingCommitChecks, reviewedCommitMessage,
 } from './workflow-commit-gate.js';
 import { pinnedCommitRefusal, treeDiffersOnlyAtPins } from './workflow-commit-submodules.js';
 import { redeliveryFor } from './tracker-queue/redeliveries.js';
@@ -97,6 +97,7 @@ export function createCardDelivery(deps) {
     rejectTerminalColumnId,
     decisionColumnId,
     getChecks,
+    commitAuditFor,
     listEvents,
     stateGraph,
     now,
@@ -232,7 +233,7 @@ export function createCardDelivery(deps) {
     let head = await plainGit(['rev-parse', 'HEAD'], wt.path);
     if (!head.ok) return { ok: false, reason: 'cannot read the card HEAD' };
     if (head.stdout.trim() === (approval.baseSha ?? wt.baseSha)) return { ok: true, commit: null };
-    let audit = commitAuditOf(card, getChecks(card.id), getRunsForCard(card.id), revision);
+    let audit = commitAuditFor(card, revision);
     if (!approval.baseSha || !approval.stagedTree || !revision
       || approval.artifactRevision !== revision || auditRefusal(audit, revision)
       || auditHolds(card) || !checkPassed(getChecks(card.id).audit)
@@ -320,7 +321,7 @@ export function createCardDelivery(deps) {
       ? await cardArtifactRevision(card) : (await auditArtifactRevision(card))?.key ?? null;
     if (getCard(card.id).version !== card.version) return { ok: false, error: 'card_changed', cardId: card.id };
     let checks = getChecks(card.id);
-    let audit = commitAuditOf(card, checks, getRunsForCard(card.id), revision);
+    let audit = commitAuditFor(card, revision);
     if (resultOnly && resultAuditValid(card, revision)) return null;
     let reason = auditRefusal(audit, revision);
     if (reason || auditHolds(card) || !checkPassed(checks.audit)
@@ -366,7 +367,7 @@ export function createCardDelivery(deps) {
       if (decision.decision === 'committed' && !(committedSha && decision.commits?.includes(committedSha))) {
         return { ok: false, error: 'approval_stale', cardId: card.id };
       }
-      let audit = commitAuditOf(card, getChecks(card.id), getRunsForCard(card.id), decision.artifactRevision);
+      let audit = commitAuditFor(card, decision.artifactRevision);
       if (resultAuditValid(card, decision.artifactRevision)
         || !auditRefusal(audit, decision.artifactRevision)) return null;
       return { ok: false, error: 'audit_required', cardId: card.id };
@@ -530,7 +531,7 @@ export function createCardDelivery(deps) {
         worktreePath: wt.path,
         approval,
         manifest: card.metadata?.commitManifest ?? null,
-        audit: commitAuditOf(card, getChecks(card.id), getRunsForCard(card.id), revision),
+        audit: commitAuditFor(card, revision),
         revision,
       });
       if (staleReason) return { ok: false, error: 'approval_stale', cardId: card.id, reason: staleReason };
