@@ -39,10 +39,13 @@ describe('Project Graph calls of agents', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function call(server, target) {
+  function call(server, target, others = {}) {
     return manager.requestFromChild(server, 'tools/call', {
       name: 'get_skeleton',
-      arguments: { path: target },
+      arguments: {
+        path: target,
+        ...others,
+      },
     });
   }
 
@@ -76,6 +79,26 @@ describe('Project Graph calls of agents', () => {
       assert.deepEqual(calls, []);
     });
   }
+
+  it('refuses the folder names in another letter case', async () => {
+    await assert.rejects(call('project-graph', path.join(dir, '.AGENT-Workspaces/worktrees/shop/card-1')), /Cannot index/);
+    await assert.rejects(call('project-graph', path.join(dir, 'shop/.Agent-Portal-Worktrees/card-1')), /Cannot index/);
+    assert.deepEqual(calls, []);
+  });
+
+  it('refuses a copy named by a file argument of a call for the project', async () => {
+    let file = '.agent-portal-worktrees/card-1/index.js';
+    for (let named of [{ file }, { file: path.join(dir, 'shop', file) }, { files: ['index.js', file] }, { scope: [file] }]) {
+      await assert.rejects(call('project-graph', path.join(dir, 'shop'), named), /Cannot index/);
+      await assert.rejects(call('project-graph', undefined, named), /Cannot index/);
+    }
+    assert.deepEqual(calls, []);
+    await call('project-graph', path.join(dir, 'shop'), {
+      file: 'src/index.js',
+      scope: 'all',
+    });
+    assert.equal(calls.length, 1);
+  });
 
   it('passes a project folder, a call without a path and the calls of other servers', async () => {
     await call('project-graph', path.join(dir, 'shop/src'));

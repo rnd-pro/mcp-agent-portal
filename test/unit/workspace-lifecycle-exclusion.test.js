@@ -89,6 +89,16 @@ describe('workspace lifecycle exclusion', () => {
     assert.equal(ok.arguments.path, path.join(ROOT, 'src'));
   });
 
+  it('refuses a managed file in the Project Graph arguments of a project call', () => {
+    let file = '.agent-workspaces/worktrees/p/t/index.js';
+    for (let target of [ROOT, '.']) {
+      assert.throws(
+        () => resolveProjectScopedToolParams({ arguments: { projectId: 'p1', path: target, file } }, () => ROOT, settings),
+        /inside a managed agent-workspaces folder/,
+      );
+    }
+  });
+
   it('refuses to register a managed path as a project in the state graph, whatever the caller', () => {
     let stateGraph = {
       _state: { projects: {} },
