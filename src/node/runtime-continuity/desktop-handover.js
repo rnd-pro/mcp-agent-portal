@@ -3,7 +3,6 @@ import { execFile, spawn } from 'node:child_process';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import { readProcessIdentity } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
@@ -18,7 +17,12 @@ import { continuityDir, readGeneration } from './generation.js';
 /** @type {Map<string, DesktopHandoverPlan>} */
 const previews = new Map();
 const exec = promisify(execFile);
-const RECOVERY = fileURLToPath(new URL('./desktop-recovery.js', import.meta.url));
+/** What the detached recovery helper needs; it runs from a copy outside the app. */
+export const HELPER_FILES = Object.freeze([
+  'desktop-helper.js',
+  'desktop-recovery.js',
+  'desktop-process.js',
+]);
 const TERMINAL = new Set(['committed', 'rolled_back', 'cancelled']);
 
 /**
@@ -150,8 +154,7 @@ export async function startDesktopHandover(input, runtime) {
     if (bundleDigest !== treeDigest(candidate.appPath)) throw new Error('Copied desktop bundle differs.');
     let helper = path.join(workDir, 'desktop-helper.js');
     let node = path.join(workDir, 'node');
-    await fs.copyFile(RECOVERY, path.join(workDir, 'desktop-recovery.js'));
-    await fs.copyFile(new URL('./desktop-helper.js', import.meta.url), helper);
+    for (let name of HELPER_FILES) await fs.copyFile(new URL(`./${name}`, import.meta.url), path.join(workDir, name));
     await fs.writeFile(path.join(workDir, 'package.json'), '{"type":"module"}', { mode: 0o600 });
     await fs.copyFile(process.execPath, node);
     await fs.chmod(node, 0o700);
