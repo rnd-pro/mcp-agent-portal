@@ -26,13 +26,13 @@ const UNDO = Object.freeze({
 export const MAIN_RIGHTS = Object.freeze({
   [MAIN_RIGHT.RESTART]: Object.freeze({
     label: 'Restart the Portal backend',
-    fields: Object.freeze([]),
+    fields: Object.freeze(['cardId']),
     undo: UNDO.NONE,
     undoNote: 'A restart has no undo: the process is replaced, and nothing can be restored afterwards.',
   }),
   [MAIN_RIGHT.UPDATE]: Object.freeze({
     label: 'Update the Portal app to the offered signed Development candidate',
-    fields: Object.freeze([]),
+    fields: Object.freeze(['cardId']),
     undo: UNDO.NONE,
     undoNote: 'A failed start rolls back by itself; there is no undo after a successful update.',
   }),

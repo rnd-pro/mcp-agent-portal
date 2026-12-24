@@ -1,0 +1,176 @@
+// What the runtime tells about a restart or an update: one notice in the journal before it, and one result in MAIN's
+// durable inbox after it. The journal and the inbox can be written separately because both writes use one retained id.
+import { MAIN_SCOPE } from './checkpoint-fold.js';
+import { appendJournalEvent, journalEventId } from './orchestration-journal.js';
+import { createOrchestratorInboxes } from './orchestrator-inbox.js';
+
+const SOURCE = 'runtime-continuity';
+const SIGNAL_ID = /^[A-Za-z0-9._-]{1,128}$/;
+
+export const RUNTIME_CHANNEL = Object.freeze({
+  HANDOVER: 'desktop_handover',
+  RESTART: 'managed_restart',
+  SUPERVISOR: 'supervisor_failure',
+});
+
+const CHANNELS = new Set(Object.values(RUNTIME_CHANNEL));
+
+/**
+ * @param {{type?: string, payload?: any}} event an inbox event
+ * @returns {boolean} whether the runtime sent it to MAIN
+ */
+export function isRuntimeSignal(event) {
+  return event.type === 'notification' && CHANNELS.has(event.payload?.channel);
+}
+
+/**
+ * @param {object} stateGraph
+ * @param {{channel: string, prefix: string, changeId: string, outcome: string, reason: string, facts?: Record<string, unknown>}} signal
+ * @returns {boolean} whether the inbox accepted a new signal
+ */
+function signalMain(stateGraph, { channel, prefix, changeId, outcome, reason, facts = {} }) {
+  let id = journalEventId(prefix, changeId);
+  let identity = {
+    channel,
+    handoverId: changeId,
+    outcome,
+  };
+  let { event } = appendJournalEvent(stateGraph, {
+    id,
+    eventType: 'notification',
+    boardId: null,
+    cardId: null,
+    reason,
+    records: [{
+      type: 'notification',
+      ...identity,
+      ...facts,
+    }],
+    at: Date.now(),
+    actor: SOURCE,
+  }, SOURCE, { durable: true });
+  let notification = event.sideEffects?.find(effect => effect.type === 'notification' && effect.channel === channel);
+  if (notification?.handoverId !== changeId || notification.outcome !== outcome) {
+    throw new Error('The runtime notification conflicts with its journal record.');
+  }
+  let inboxes = createOrchestratorInboxes({ stateGraph, source: SOURCE });
+  return inboxes.enqueue(MAIN_SCOPE, {
+    id,
+    type: 'notification',
+    payload: {
+      ...identity,
+      ...facts,
+      journalId: id,
+    },
+  }, { durable: true, retainId: true }).queued;
+}
+
+function ended(record, phases) {
+  return typeof record?.id === 'string' && SIGNAL_ID.test(record.id) && phases.includes(record.phase);
+}
+
+/**
+ * Publish a verified desktop handover.
+ * @param {object} stateGraph
+ * @param {{id: string, phase: string}} handover
+ * @returns {boolean} whether the inbox accepted a new signal
+ */
+export function signalDesktopHandover(stateGraph, handover) {
+  if (!ended(handover, ['committed', 'rolled_back', 'cancelled'])) return false;
+  return signalMain(stateGraph, {
+    channel: RUNTIME_CHANNEL.HANDOVER,
+    prefix: 'handover',
+    changeId: handover.id,
+    outcome: handover.phase,
+    reason: 'The desktop handover has ended. MAIN should review interrupted work.',
+  });
+}
+
+/**
+ * Publish the result of a managed restart.
+ * @param {object} stateGraph
+ * @param {import('../runtime-continuity/managed-restart.js').RestartRecord} restart
+ * @returns {boolean} whether the inbox accepted a new signal
+ */
+export function signalManagedRestart(stateGraph, restart) {
+  if (!ended(restart, ['done', 'cancelled', 'failed'])) return false;
+  return signalMain(stateGraph, {
+    channel: RUNTIME_CHANNEL.RESTART,
+    prefix: 'restart',
+    changeId: restart.id,
+    outcome: restart.phase,
+    reason: `The managed restart has ended: ${restart.phase}.`,
+    facts: {
+      cardId: restart.authorization?.cardId ?? null,
+      durationMs: restart.updatedAt - restart.requestedAt,
+      suspended: restart.drain?.suspended ?? 0,
+      detail: restart.reason,
+    },
+  });
+}
+
+/**
+ * Publish that the desktop app had given up on the backend.
+ * @param {object} stateGraph
+ * @param {{id: string, at: number}} failure
+ * @returns {boolean} whether the inbox accepted a new signal
+ */
+export function signalSupervisorFailure(stateGraph, { id, at }) {
+  if (typeof id !== 'string' || !SIGNAL_ID.test(id)) return false;
+  return signalMain(stateGraph, {
+    channel: RUNTIME_CHANNEL.SUPERVISOR,
+    prefix: 'supervisor',
+    changeId: id,
+    outcome: 'failed',
+    reason: 'The desktop app had stopped starting the backend. It runs again.',
+    facts: { at },
+  });
+}
+
+/**
+ * Tell in the journal of the card that a restart or an update begins.
+ * @param {object} stateGraph
+ * @param {{id: string, right: string, authorization: {cardId: string|null, commit: string|null}, runs: number|string, deadlineMs: number}} change
+ * @returns {void}
+ */
+export function noticeRuntimeChange(stateGraph, { id, right, authorization, runs, deadlineMs }) {
+  let at = Date.now();
+  let card = authorization.cardId ? stateGraph.get(`workflowCards/${authorization.cardId}`) : null;
+  appendJournalEvent(stateGraph, {
+    id: journalEventId('runtime-notice', id),
+    eventType: 'notification',
+    boardId: card?.boardId ?? null,
+    cardId: authorization.cardId,
+    reason: `MAIN starts a Portal ${right}. Running tasks (${runs}) stop at their next checkpoint and resume afterwards.`,
+    records: [{
+      type: 'notification',
+      channel: 'runtime_notice',
+      changeId: id,
+      right,
+      commit: authorization.commit,
+      runs,
+      deadlineAt: at + deadlineMs,
+    }],
+    at,
+  }, SOURCE, { durable: true });
+}
+
+/**
+ * The line MAIN's turn shows for a runtime signal.
+ * @param {any} signal the payload of the inbox event
+ * @returns {string}
+ */
+export function runtimeSignalText({ channel, handoverId, outcome, journalId, ...facts }) {
+  if (channel === RUNTIME_CHANNEL.RESTART) {
+    return `Managed restart ${handoverId}: ${outcome} after ${Math.round(facts.durationMs / 1000)} s, `
+      + `${facts.suspended} running tasks were suspended${facts.detail ? `. ${facts.detail}` : ''} (journal:${journalId}). `
+      + 'This is its one result. Suspended work resumes by itself; do not repeat the restart without a new reason.';
+  }
+  if (channel === RUNTIME_CHANNEL.SUPERVISOR) {
+    return `The desktop app had stopped starting the backend at ${new Date(facts.at).toISOString()} (journal:${journalId}). `
+      + 'The backend runs again. Check interrupted work with its project owners and tell the owner.';
+  }
+  return `Desktop handover ${handoverId}: ${outcome} `
+    + `(journal:${journalId}). Use this single durable notification to reassess interrupted work `
+    + 'with its project owners. Decide what still needs resuming from current results. Never replay completed operations.';
+}

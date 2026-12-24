@@ -28,6 +28,8 @@ export function portalRestart({ proxyManager, projectRoot, getPort }) {
      * @param {object} request
      * @param {string} request.actor
      * @param {string|null} [request.taskId]
+     * @param {string} [request.id]
+     * @param {import('../main-rights/update-authorization.js').RuntimeAuthorization|null} [request.authorization]
      * @param {() => void} [request.onNotRestarted] called when this process goes on
      * @returns {{ok: true, id: string|null}|{ok: false, reason: string, message: string}}
      */

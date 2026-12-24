@@ -13,7 +13,7 @@ import { admissionHold } from '../../src/node/runtime-continuity/admission-hold.
 import { createRuntimeActivation } from '../../src/node/runtime-continuity/activation.js';
 import { listActivations } from '../../src/node/runtime-continuity/activation-record.js';
 import { readBuildIdentity } from '../../src/node/runtime-continuity/build-identity.js';
-import { signalDesktopHandover } from '../../src/node/orchestration/desktop-handover-signal.js';
+import { signalDesktopHandover } from '../../src/node/orchestration/runtime-signals.js';
 import { createOrchestratorInboxes } from '../../src/node/orchestration/orchestrator-inbox.js';
 import { derivePrincipal, evaluateIntent } from '../../src/node/server/principal.js';
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';

@@ -4,7 +4,6 @@
 import path from 'node:path';
 
 import { portalStateDir } from '../ops/portal-paths.js';
-import { signalDesktopHandover } from '../orchestration/desktop-handover-signal.js';
 import { currentBuildIdentity } from './build-identity.js';
 import { admissionHold } from './admission-hold.js';
 import { candidateOf, createRuntimeActivation } from './activation.js';
@@ -12,6 +11,7 @@ import { listActivations } from './activation-record.js';
 import { readHandover } from './desktop-recovery.js';
 import { createDesktopUpdateMonitor } from './desktop-update-monitor.js';
 import { createRuntimeDrain } from './drain.js';
+import { createChangeResults } from './change-results.js';
 import { claimGeneration, createGenerationFence, readGeneration } from './generation.js';
 import { createLoadReconciler } from './load-reconcile.js';
 import { createManagedRestart, readManagedRestart } from './managed-restart.js';
@@ -202,23 +202,12 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     return { commit, version, stateSchema, generation, activationId, process: processIdentity };
   }
 
-  function notifyMainOfHandover() {
-    if (admissionHold() || !claimed || !fence?.isCurrent()) return;
-    let record = readHandover(stateDir);
-    if (!record || record.stateDir !== stateDir || !['committed', 'rolled_back'].includes(record.phase)) {
-      return;
-    }
-    let commit = record.phase === 'committed' ? record.commit : record.previousCommit;
-    if (!commit || claimed.commit !== commit || !Number.isSafeInteger(record.generation)
-      || claimed.generation < record.generation
-      || (claimed.generation === record.generation && claimed.activationId !== record.id)
-      || (claimed.generation > record.generation && claimed.activationId && claimed.activationId !== record.id)) {
-      return;
-    }
-    if (signalDesktopHandover(stateGraph, record)) {
-      proxyManager.workflowBoardService?.reconcileTick?.requestTick();
-    }
-  }
+  let results = createChangeResults({
+    stateDir,
+    stateGraph,
+    claimed: () => claimed,
+    wake: () => proxyManager.workflowBoardService?.reconcileTick?.requestTick(),
+  });
 
   let settling = false;
   async function settleRestart() {
@@ -229,8 +218,9 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
         claimedAt: claimed.claimedAt,
         health,
       });
+      await results.reportSupervisorFailure(health);
     } catch (error) {
-      console.error('[runtime-continuity] restart record unavailable:', error.message);
+      console.error('[runtime-continuity] restart or failure record unavailable:', error.message);
     } finally {
       settling = false;
     }
@@ -244,11 +234,11 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       if (desktopTrialHeld()) return;
       if (identityChecks().some(check => check.state !== 'ok')) return;
       try {
-        notifyMainOfHandover();
+        if (!admissionHold()) results.report();
         handoverError = null;
       } catch (error) {
         let message = error.message ?? String(error);
-        if (handoverError !== message) console.error('[runtime-continuity] handover signal unavailable:', message);
+        if (handoverError !== message) console.error('[runtime-continuity] result of a restart or an update unavailable:', message);
         handoverError = message;
       }
       settleRestart();

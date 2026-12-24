@@ -32,6 +32,7 @@ import { processState, waitStopped } from './desktop-process.js';
  * @property {string} bundleDigest
  * @property {number} port
  * @property {number} healthTimeoutMs
+ * @property {import('../main-rights/update-authorization.js').RuntimeAuthorization|null} [authorization] of MAIN's right
  * @property {'draining'|'stop_desktop'|'snapshotting'|'replacing'|'candidate_starting'|
  *   'stop_for_restore'|'restoring_state'|'restoring'|'committed'|'rolled_back'|'cancelled'} phase
  * @property {number} [generation]

@@ -12,7 +12,7 @@ import { writeDurable } from './desktop-recovery.js';
 import { continuityDir, readGeneration } from './generation.js';
 import { processState } from './release-launch.js';
 
-const DRAIN_DEADLINE_MS = 5 * 60_000;
+export const DRAIN_DEADLINE_MS = 5 * 60_000;
 const STOP_DEADLINE_MS = 15_000;
 const HEALTH_DEADLINE_MS = 60_000;
 const TERMINAL_PHASES = new Set([
@@ -29,6 +29,7 @@ const TERMINAL_PHASES = new Set([
  * @property {number} fromGeneration
  * @property {string|null} commit
  * @property {{actor: string, taskId: string|null}} requestedBy
+ * @property {import('../main-rights/update-authorization.js').RuntimeAuthorization|null} [authorization] of MAIN's right
  * @property {number} requestedAt
  * @property {number} updatedAt
  * @property {object|null} drain
@@ -176,18 +177,20 @@ export function createManagedRestart({
      * @param {object} request
      * @param {string} request.actor
      * @param {string|null} [request.taskId]
+     * @param {string} [request.id] of the entry in the history of the rights
+     * @param {RestartRecord['authorization']} [request.authorization]
      * @param {number} [request.deadlineMs]
      * @param {(record: RestartRecord) => void} [request.onNotRestarted] called when this process goes on
      * @returns {{ok: true, id: string}|{ok: false, reason: string, message: string}}
      */
-    start({ actor, taskId = null, deadlineMs = DRAIN_DEADLINE_MS, onNotRestarted }) {
+    start({ actor, taskId = null, id = randomUUID(), authorization = null, deadlineMs = DRAIN_DEADLINE_MS, onNotRestarted }) {
       let refused = refusal();
       if (refused) return { ok: false, ...refused };
       let { commit, generation, process: backend } = identity();
       let at = now();
       /** @type {RestartRecord} */
       let record = {
-        id: randomUUID(),
+        id,
         phase: 'draining',
         backend: /** @type {RestartRecord['backend']} */ (backend),
         fromGeneration: generation,
@@ -196,6 +199,7 @@ export function createManagedRestart({
           actor,
           taskId,
         },
+        authorization,
         requestedAt: at,
         updatedAt: at,
         drain: null,

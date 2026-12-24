@@ -13,6 +13,7 @@ import { currentBuildIdentity } from './build-identity.js';
 import { verifyDesktopCandidate } from './desktop-candidate.js';
 import { handoverFile, readHandover, treeDigest, writeDurable } from './desktop-recovery.js';
 import { continuityDir, readGeneration } from './generation.js';
+import { DRAIN_DEADLINE_MS } from './managed-restart.js';
 
 /** @type {Map<string, DesktopHandoverPlan>} */
 const previews = new Map();
@@ -23,6 +24,27 @@ export const HELPER_FILES = Object.freeze([
   'desktop-recovery.js',
   'desktop-process.js',
 ]);
+/**
+ * The helper waits a limited time for the app to exit. When it has ended before that, nothing else can end the handover:
+ * record it as cancelled, then let the work go on.
+ * @param {object} options
+ * @param {{id: string, stateDir: string, intakePausedAt?: number}} options.record
+ * @param {() => Promise<void>} options.release
+ * @returns {Promise<boolean>} whether this call ended the handover
+ */
+export async function cancelAbandonedHandover({ record, release }) {
+  let current = readHandover(record.stateDir);
+  if (current?.id !== record.id || !['draining', 'stop_desktop'].includes(current.phase)) return false;
+  writeDurable(handoverFile(record.stateDir), {
+    ...current,
+    phase: 'cancelled',
+    reason: 'The desktop app did not exit in time.',
+    intakePauseMs: current.intakePausedAt ? Date.now() - current.intakePausedAt : 0,
+  });
+  await release();
+  return true;
+}
+
 const TERMINAL = new Set(['committed', 'rolled_back', 'cancelled']);
 
 /**
@@ -96,7 +118,8 @@ export async function planDesktopHandover({ stateDir, digest }) {
 /**
  * Recheck the approved preview, drain, and start the detached recovery helper.
  * The activation owner supplies its runtime dependencies and a deduplicated command ID.
- * @param {{stateDir: string, digest: string, commit: string, version: string, commandId: string}} input
+ * @param {{stateDir: string, digest: string, commit: string, version: string, commandId: string,
+ *   authorization?: import('../main-rights/update-authorization.js').RuntimeAuthorization|null}} input
  * @param {object} runtime
  * @param {ReturnType<typeof import('./drain.js').createRuntimeDrain>} runtime.drain
  * @param {{flush: () => void}} runtime.stateGraph
@@ -105,7 +128,7 @@ export async function planDesktopHandover({ stateDir, digest }) {
  * @returns {Promise<import('./desktop-recovery.js').DesktopHandover>}
  */
 export async function startDesktopHandover(input, runtime) {
-  let { stateDir, digest, commit, version, commandId } = input;
+  let { stateDir, digest, commit, version, commandId, authorization = null } = input;
   let { drain, stateGraph, projectRoot, getPort } = runtime;
   let port = getPort();
   if (!/^[a-f0-9-]{36}$/.test(commandId ?? '') || !drain?.drain || !stateGraph?.flush
@@ -141,6 +164,13 @@ export async function startDesktopHandover(input, runtime) {
   let draining = false;
   let transferring = false;
   let drainId = `desktop-${commandId}`;
+  async function releaseHold() {
+    if (drain.active?.id === drainId && admissionHold()?.drainId === drainId) await drain.release();
+    if (admissionHold()?.drainId === drainId) {
+      clearAdmissionHold();
+      resumeIntake();
+    }
+  }
   try {
     previous = readHandover(stateDir);
     if (previous && !TERMINAL.has(previous.phase)) throw new Error('A desktop handover is already in progress.');
@@ -182,6 +212,7 @@ export async function startDesktopHandover(input, runtime) {
       bundleDigest,
       port,
       healthTimeoutMs: 60_000,
+      authorization,
       phase: 'draining',
     };
     writeDurable(handoverFile(stateDir), record);
@@ -189,8 +220,8 @@ export async function startDesktopHandover(input, runtime) {
     draining = true;
     let result = await drain.drain({
       drainId,
-      reason: 'The owner approved a desktop update.',
-      deadlineMs: 300_000,
+      reason: 'An approved desktop update starts.',
+      deadlineMs: DRAIN_DEADLINE_MS,
       generation: owner.generation.generation,
     });
     record.intakePausedAt = result.startedAt;
@@ -210,6 +241,13 @@ export async function startDesktopHandover(input, runtime) {
         child.once('spawn', resolve);
         child.once('error', reject);
       });
+      child.once('exit', () => {
+        if (!transferring) return;
+        cancelAbandonedHandover({
+          record,
+          release: releaseHold,
+        }).catch(error => console.error('[desktop-handover] the hold stays:', error.message));
+      });
       child.unref();
       let ready = path.join(workDir, 'helper-ready');
       let deadline = Date.now() + 5_000;
@@ -228,15 +266,9 @@ export async function startDesktopHandover(input, runtime) {
     return record;
   } catch (error) {
     if (transferring) {
-      throw new Error('Desktop stop durability is uncertain; the drain remains held.', { cause: error });
+      throw new Error('Desktop stop durability is uncertain; the drain is held until the helper ends.', { cause: error });
     }
-    if (held || draining) {
-      if (drain.active?.id === drainId && admissionHold()?.drainId === drainId) await drain.release();
-      if (admissionHold()?.drainId === drainId) {
-        clearAdmissionHold();
-        resumeIntake();
-      }
-    }
+    if (held || draining) await releaseHold();
     let current = record && readHandover(stateDir);
     if (current?.id === commandId && current.phase === 'draining') {
       let intakePauseMs = record.intakePausedAt ? Date.now() - record.intakePausedAt : 0;

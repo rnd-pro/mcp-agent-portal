@@ -221,11 +221,12 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
       return planDesktopHandover({ stateDir, digest });
     },
     /**
-     * @param {{digest: string, commit: string, version: string, commandId: string}} input
+     * @param {{digest: string, commit: string, version: string, commandId: string,
+     *   authorization?: import('../main-rights/update-authorization.js').RuntimeAuthorization|null}} input
      * @returns {ReturnType<typeof startDesktopHandover>}
      */
-    desktopStart({ digest, commit, version, commandId }) {
-      return startDesktopHandover({ stateDir, digest, commit, version, commandId }, {
+    desktopStart({ digest, commit, version, commandId, authorization = null }) {
+      return startDesktopHandover({ stateDir, digest, commit, version, commandId, authorization }, {
         stateGraph, drain, projectRoot, getPort,
       });
     },

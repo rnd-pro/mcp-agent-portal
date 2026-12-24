@@ -156,6 +156,7 @@ import { createOrchestrationState } from './orchestration/orchestration-state.js
 import { taskHistory } from './orchestration/task-history.js';
 import { createChatLifecycle } from './orchestration/chat-lifecycle.js';
 import { createOrchestratorInboxes } from './orchestration/orchestrator-inbox.js';
+import { isRuntimeSignal } from './orchestration/runtime-signals.js';
 import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
@@ -6287,11 +6288,10 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  // A handover is a request for MAIN's next eligible turn, never a request to replay work.
+  // A handover or a restart is a request for MAIN's next eligible turn, never a request to replay work.
   function wakeMainForHandover(board) {
     let inbox = orchestratorInboxes.read(MAIN_SCOPE);
-    let pending = inbox.events.some(event => event.type === 'notification'
-      && event.payload?.channel === 'desktop_handover');
+    let pending = inbox.events.some(isRuntimeSignal);
     if (!pending || runningProjectOrchestratorTurn(MAIN_SCOPE) || !proxyManager?.requestFromChild) return;
     if (!['armed', 'autonomous'].includes(board.mode) || admissionHold()) return;
 
