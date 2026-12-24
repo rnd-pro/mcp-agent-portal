@@ -297,7 +297,7 @@ describe('tracker rows of the improvement proposals', () => {
     assert.equal(standing().Stage, 'To decide: 2');
     assert.equal(standing()['Agent ID'], '');
     assert.equal(standing()['Input Context'], '');
-    assert.equal(standing()['Task #'], '');
+    assert.equal(standing()['Task #'], '2', 'the app numbers the rows it creates: the next number after the existing task 1');
     for (let item of proposals().list(owner).items.filter(entry => entry.state === 'open')) {
       proposals().decide({ id: item.id, revision: 1, decision: 'reject' }, owner);
     }

@@ -91,6 +91,7 @@ const SERIAL_EPOCH = Date.UTC(1899, 11, 30);
 const DISPLAY = {
   percent: value => `${Math.round(value * 100)}%`,
   date: value => new Date(SERIAL_EPOCH + Math.round(value * 86_400_000)).toISOString().slice(0, 10),
+  grouped: value => value.toLocaleString('en-US'),
   datetime: value => new Date(SERIAL_EPOCH + Math.round(value * 86_400_000)).toISOString().slice(0, 16).replace('T', ' '),
 };
 
@@ -163,7 +164,7 @@ function gridCell(value, computed) {
  * @param {Array<Array<string|number>>} [options.history] the rows of a `History` tab; without it the tab is missing
  * @param {string} [options.timeZone]
  * @param {number} [options.rowCount] rows of the tab, filled or not
- * @param {Record<string, 'percent'|'date'|'datetime'>} [options.formats] number format per header name of row 1
+ * @param {Record<string, 'percent'|'date'|'datetime'|'grouped'>} [options.formats] number format per header name of row 1
  */
 export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone = 'Etc/UTC', formats = {}, rowCount = 1000 }) {
   let state = {
@@ -179,6 +180,8 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
     /** Called once, just before or just after the next write is stored: another person edits the sheet. */
     beforeNextWrite: null,
     afterNextWrite: null,
+    /** Called with each Sheets REST request before it is answered. */
+    onRequest: null,
     rowCount,
     /**
      * The next write: `before` fails with nothing stored, `after` fails with the cells stored; `hang-before` and
@@ -195,6 +198,10 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
     mcpQuotaExceeded: 0,
     mcpCalls: [],
     mcpSessions: new Set(),
+    /** Number formats written by the queue, `row:column` → format; a value write keeps them. */
+    cellFormats: new Map(),
+    /** Each format-only write as `{ row, column, numberFormat }`. */
+    formatWrites: [],
   };
   let tab = `'${sheet.replace(/'/g, '\'\'')}'`;
 
@@ -294,7 +301,16 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
   // Only the parts the field mask names, as the real API answers.
   function readGrid(params) {
     let computed = params.get('fields').includes('userEnteredValue,effectiveValue,');
-    let gridRow = row => ({ values: (row ?? []).map(value => gridCell(value, computed)) });
+    let gridRow = (row, number) => ({
+      values: (row ?? []).map((value, index) => {
+        let cell = gridCell(value, computed);
+        let format = state.cellFormats.get(`${number}:${index + 1}`);
+        return computed && format ? {
+          ...cell,
+          userEnteredFormat: format,
+        } : cell;
+      }),
+    });
     return {
       sheets: [
         {
@@ -305,12 +321,12 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
             },
           },
           data: params.getAll('ranges').map((range) => {
-            if (range === tab) return { rowData: state.grid.map(gridRow) };
+            if (range === tab) return { rowData: state.grid.map((row, index) => gridRow(row, index + 1)) };
             let match = /^(.*)!(\d+):\2$/.exec(range);
             if (match?.[1] !== tab || Number(match[2]) > state.rowCount) throw new Error(`fake sheets: unexpected range ${range}`);
             return {
               startRow: Number(match[2]) - 1,
-              rowData: [gridRow(state.grid[Number(match[2]) - 1])],
+              rowData: [gridRow(state.grid[Number(match[2]) - 1], Number(match[2]))],
             };
           }),
         },
@@ -335,8 +351,63 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
     editOnce('afterNextWrite');
   }
 
-  // Both requests of one batchUpdate. An array formula above fills the new row as it filled the one it pushes down.
-  function insertRow({ range, inheritFromBefore }, { start, rows: [{ values }], fields }) {
+  // One batchUpdate of value and format masks: a cell's value where the mask names it, its number format where the
+  // mask names one; the cell's other formatting and its other fields are left as they were.
+  function writeMasked(requests) {
+    let cells = [];
+    for (let { updateCells } of requests) {
+      let { start, rows, fields } = updateCells;
+      if (start.sheetId !== SHEET_ID) throw new Error('Invalid sheetId.');
+      let row = start.rowIndex + 1;
+      let column = start.columnIndex + 1;
+      if (row > state.rowCount) throw new Error(`fake sheets: row ${row} exceeds the grid of ${state.rowCount} rows`);
+      let entry = rows[0].values[0];
+      if (fields.includes('userEnteredFormat.numberFormat')) {
+        let key = `${row}:${column}`;
+        let numberFormat = entry.userEnteredFormat.numberFormat;
+        state.cellFormats.set(key, {
+          ...state.cellFormats.get(key),
+          numberFormat,
+        });
+        state.formatWrites.push({
+          row,
+          column,
+          numberFormat,
+        });
+      }
+      if (fields.includes('userEnteredValue')) {
+        let value = entry.userEnteredValue;
+        cells.push({
+          row,
+          column,
+          value: value.stringValue ?? value.numberValue ?? value.boolValue,
+        });
+      }
+    }
+    write('rest', true, cells);
+  }
+
+  // A PASTE_FORMULA copy as the Sheets API makes it: a relative row reference moves by the distance of the rows. This
+  // models only relative row references of plain formulas; it is not proof of how Google Sheets treats other formulas.
+  function copyFormula({ copyPaste }) {
+    let { source, destination, pasteType } = copyPaste;
+    if (pasteType !== 'PASTE_FORMULA' || source.startColumnIndex !== destination.startColumnIndex) {
+      throw new Error('fake sheets: unexpected copy');
+    }
+    let from = state.grid[source.startRowIndex]?.[source.startColumnIndex];
+    if (!from?.formula) throw new Error('fake sheets: the copied cell holds no formula');
+    let offset = destination.startRowIndex - source.startRowIndex;
+    let text = from.formula.replace(/(?<![\w$])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![\w(])/g, (match, col, letters, dollar, digits) => (
+      dollar ? match : `${col}${letters}${Number(digits) + offset}`
+    ));
+    let target = state.grid[destination.startRowIndex];
+    while (target.length <= destination.startColumnIndex) target.push('');
+    target[destination.startColumnIndex] = formula(text);
+  }
+
+  // Both requests of one batchUpdate, and the copies after them. An array formula above fills the new row as it filled
+  // the one it pushes down.
+  function insertRow({ range, inheritFromBefore }, { start, rows: [{ values }], fields }, copies = []) {
     editOnce('beforeNextWrite');
     let row = range.startIndex + 1;
     if (range.sheetId !== SHEET_ID || start.sheetId !== SHEET_ID || start.rowIndex !== range.startIndex
@@ -351,13 +422,15 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
       let value = own?.formulaValue
         ? formulas.find(item => item.formula === own.formulaValue) ?? formula(own.formulaValue)
         : own?.stringValue ?? own?.numberValue ?? own?.boolValue ?? inserted[start.columnIndex + index] ?? '';
-      let keeps = fields.includes('dataValidation') && (entry.dataValidation || entry.userEnteredFormat);
+      let keeps = (fields.includes('dataValidation') && (entry.dataValidation || entry.userEnteredFormat))
+        || (fields.includes('userEnteredFormat') && entry.userEnteredFormat);
       inserted[start.columnIndex + index] = keeps ? ruled(value, {
         format: entry.userEnteredFormat,
         validation: entry.dataValidation,
       }) : value;
     });
     state.grid.splice(row - 1, 0, inserted);
+    copies.forEach(copyFormula);
     state.rowCount += 1;
     state.writes.push({
       access: 'rest',
@@ -616,6 +689,10 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
   }
 
   async function sheetsApi(url, init) {
+    state.onRequest?.({
+      method: init.method,
+      url,
+    });
     if (unauthorized() || !state.accessTokens.has(bearer(init))) {
       return respond(401, {
         error: {
@@ -653,8 +730,9 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
     if (init.method === 'POST' && url.pathname === `/v4/spreadsheets/${spreadsheetId}:batchUpdate`) {
       let { requests } = JSON.parse(init.body);
       if (rowMoves.handlesWrite(requests)) return storeWrite(() => moveRows(requests));
-      let [{ insertDimension }, { updateCells }] = requests;
-      return storeWrite(() => insertRow(insertDimension, updateCells));
+      if (requests[0].updateCells) return storeWrite(() => writeMasked(requests));
+      let [{ insertDimension }, { updateCells }, ...copies] = requests;
+      return storeWrite(() => insertRow(insertDimension, updateCells, copies));
     }
     let rest = url.pathname.slice(`/v4/spreadsheets/${spreadsheetId}/`.length);
     if (!url.pathname.startsWith(`/v4/spreadsheets/${spreadsheetId}/`)) {
