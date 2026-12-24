@@ -288,12 +288,106 @@ describe('capacity waits of a board card', () => {
     let since = clock;
     await pass(60_000);
     assert.equal(cards.filter(id => chatOf(id)).length, 1, 'only the first card was asked for');
-    let operations = { read: () => ({ operations: {} }), history: () => [] };
+    let operations = { read: () => ({ operations: {} }), waitHistory: () => ({ waits: [], completeFrom: null }) };
     let [entry] = service.listQueueEntries(board.id);
     sg.commit([{ op: 'set', path: 'workflowQueueEntries/left-over', value: { ...entry, admissionId: 'left-over', cardId: 'card-deleted' } }], 'test');
     let { waits } = await listCapacityWaits({ stateGraph: sg, operations, from: 0, to: clock, now: clock });
     assert.deepEqual(waits.map(wait => [wait.kind, wait.id, wait.startedAt, wait.ms, wait.end]).sort(), cards.map(id => ['card', id, since, 60_000, 'open']));
     assert.ok(waits.every(wait => wait.phases[0].reason === 'host_memory'));
+  });
+
+  describe('with a pause', () => {
+    let list = async () => {
+      let operations = { read: () => ({ operations: {} }), waitHistory: () => ({ waits: [], completeFrom: null }) };
+      let { waits } = await listCapacityWaits({ stateGraph: sg, operations, from: 0, to: clock, now: clock });
+      return Object.groupBy(waits.toSorted((a, b) => a.startedAt - b.startedAt), wait => wait.id);
+    };
+    let spans = waits => waits?.map(wait => [wait.startedAt, wait.endedAt, wait.end]);
+    let pause = async (cardId, reason) => {
+      clock += 5000;
+      await service.controlWorkItem({ cardId, action: 'pause', actor: 'test', reason }, {});
+      return clock;
+    };
+    let resume = (cardId, reason) => {
+      clock += 5000;
+      service.resumeWorkItem({ cardId, actor: 'test', reason }, {});
+      return clock;
+    };
+    /** Two queued cards behind a host refusal: only the first is asked for and gets a chat. */
+    async function waitingCards() {
+      let cards = ['card-1', 'card-2'].map(queuedCard);
+      pool.answer = refusal('host_memory', LIMITS.host_memory);
+      await pass();
+      return {
+        withChat: cards.find(id => chatOf(id)),
+        without: cards.find(id => !chatOf(id)),
+        since: clock,
+      };
+    }
+
+    it('ends the wait of a card without a chat at its pause and begins a new one after it', async () => {
+      let { without, since } = await waitingCards();
+      let pausedAt = await pause(without);
+      await pass(60_000);
+      let [first] = (await list())[without];
+      assert.deepEqual(spans([first]), [[since, pausedAt, 'known']]);
+      assert.deepEqual(first.phases.map(phase => [phase.reason, phase.at, phase.until]), [['host_memory', since, pausedAt]]);
+      assert.equal((await list())[without].length, 1, 'no open wait while it is paused');
+      let resumedAt = resume(without);
+      assert.deepEqual(spans((await list())[without]), [[since, pausedAt, 'known'], [resumedAt, null, 'open']]);
+      pool.answer = refusal('host_cpu', LIMITS.host_cpu);
+      await pass(60_000);
+      let after = (await list())[without].at(-1);
+      assert.deepEqual(after.phases.map(phase => [phase.reason, phase.at]), [['host_memory', resumedAt], ['host_cpu', clock]]);
+    });
+
+    it('lists the part before the pause also when the card gets its chat after it', async () => {
+      let { without, since } = await waitingCards();
+      let pausedAt = await pause(without);
+      let resumedAt = resume(without);
+      let chatId = sg.createChat({ name: 'later' }, 'test').id;
+      let card = sg.get(`workflowCards/${without}`);
+      sg.commit([{ op: 'set', path: `workflowCards/${without}`, value: { ...card, entityRefs: { ...card.entityRefs, chatId } } }], 'test');
+      assert.deepEqual(waitsOf(chatId).map(event => event.ts), [resumedAt]);
+      assert.deepEqual(spans((await list())[without]), [[since, pausedAt, 'known'], [resumedAt, null, 'open']]);
+    });
+
+    it('holds the wait until the last of several pauses is lifted, and over a restart', async () => {
+      let { without, since } = await waitingCards();
+      let pausedAt = await pause(without, 'Paused by the owner.');
+      await pause(without, 'Paused in the tracker.');
+      resume(without, 'Paused by the owner.');
+      await restart();
+      assert.deepEqual(spans((await list())[without]), [[since, pausedAt, 'known']]);
+      let resumedAt = resume(without, 'Paused in the tracker.');
+      assert.deepEqual(spans((await list())[without]), [[since, pausedAt, 'known'], [resumedAt, null, 'open']]);
+    });
+
+    it('takes the pause of a card above for the cards below it, with and without a chat', async () => {
+      let { withChat, without, since } = await waitingCards();
+      let above = service.createOrUpdateCard({ id: 'card-above', title: 'Above', body: 'Work item.', columnId: 'backlog', projectId: 'capacity', owner: 'orchestrator', actor: 'test' }).card.id;
+      sg.commit([withChat, without].map(id => ({ op: 'set', path: `workflowCards/${id}`, value: { ...sg.get(`workflowCards/${id}`), parentCardId: above } })), 'test');
+      let pausedAt = await pause(above);
+      for (let id of [withChat, without]) assert.deepEqual(spans((await list())[id]), [[since, pausedAt, 'known']], id);
+      let resumedAt = resume(above);
+      for (let id of [withChat, without]) assert.deepEqual(spans((await list())[id]), [[since, pausedAt, 'known'], [resumedAt, null, 'open']], id);
+    });
+
+    it('does not show a paused card as waiting when the journal lacks the pause', async () => {
+      let { without, since } = await waitingCards();
+      let card = sg.get(`workflowCards/${without}`);
+      sg.commit([{ op: 'set', path: `workflowCards/${without}`, value: { ...card, blockers: ['Paused by the owner.'] } }], 'test');
+      assert.deepEqual(spans((await list())[without]), [[since, null, 'unknown']]);
+    });
+
+    it('ends a pause the card no longer has, although the journal lacks its end', async () => {
+      let { without, since } = await waitingCards();
+      let pausedAt = await pause(without);
+      clock += 5000;
+      let card = sg.get(`workflowCards/${without}`);
+      sg.commit([{ op: 'set', path: `workflowCards/${without}`, value: { ...card, blockers: [], updatedAt: clock } }], 'test');
+      assert.deepEqual(spans((await list())[without]), [[since, pausedAt, 'known'], [clock, null, 'open']]);
+    });
   });
 
   it('records an explicit stage limit with the running and allowed count', async () => {
@@ -527,7 +621,7 @@ describe('capacity waits of a run and the list of a period', () => {
       { op: 'set', path: 'workflowRuns/run-1', value: { id: 'run-1', cardId: 'card-a', chatId: ids[0] } },
       { op: 'set', path: 'tasks/task-1', value: { chatId: ids[1] } },
     ], 'test');
-    let operations = { read: () => ({ operations: {}, waiters: { w: { taskId: 'task-1' } } }), history: () => [] };
+    let operations = { read: () => ({ operations: {}, waiters: { w: { taskId: 'task-1' } } }), waitHistory: () => ({ waits: [], completeFrom: null }) };
     let from = Date.now() + 60_000;
     let list = () => listCapacityWaits({ stateGraph: sg, operations, from, to: from + 1, now: from + 1 });
     assert.deepEqual((await list()).waits.map(wait => [wait.id, wait.end]).sort(), [['card-a', 'open'], ['task-1', 'open']]);
@@ -568,16 +662,17 @@ describe('capacity waits of a run and the list of a period', () => {
     add('w3', 'card_wait', 230_000, 240_000, { ...card, details: { waitReason: 'return' } });
     add('w4', 'run_wait', 300_000, null, { taskId: 'task-1', capacityWait: record(300_000, null) });
     let operations = {
-      historyCompleteFrom: () => 450_000,
       read: () => ({
         waiters: { 'task-1': { taskId: 'task-1' } },
         operations: { 'op-1': { leaseId: 'op-1', state: 'waiting', capacityWait: record(400_000, null, ['host_memory'], 'operation') } },
       }),
-      history: () => [
-        { leaseId: 'op-2', capacityWait: record(500_000, 501_000, ['host_memory'], 'operation') },
-        { leaseId: 'op-3', capacityWait: null, waitReasons: ['host_cpu'], requestedAt: 510_000, queueMs: 4000 },
-        { leaseId: 'op-4', capacityWait: null, waitReasons: [], requestedAt: 520_000, queueMs: 0 },
-      ],
+      waitHistory: () => ({
+        completeFrom: 450_000,
+        waits: [
+          { leaseId: 'op-2', startedAt: 500_000, endedAt: 501_000, capacityWait: record(500_000, 501_000, ['host_memory'], 'operation') },
+          { leaseId: 'op-3', startedAt: 510_000, endedAt: 514_000, capacityWait: null },
+        ],
+      }),
     };
     return operations;
   }
@@ -615,7 +710,7 @@ describe('capacity waits of a run and the list of a period', () => {
 
     // Nothing was written to the chat in this later period: only a card that is still queued has its chat read.
     let from = Date.now() + 60_000;
-    let later = () => listCapacityWaits({ stateGraph: sg, operations: { read: () => ({ operations: {}, waiters: { w: { taskId: 'task-1' } } }), history: () => [] }, from, to: from + 1, now: from + 1 });
+    let later = () => listCapacityWaits({ stateGraph: sg, operations: { read: () => ({ operations: {}, waiters: { w: { taskId: 'task-1' } } }), waitHistory: () => ({ waits: [], completeFrom: null }) }, from, to: from + 1, now: from + 1 });
     assert.equal((await later()).waits.length, 0);
     let chatId = sg.listChats()[0].id;
     sg.commit([
@@ -637,7 +732,7 @@ describe('capacity waits of a run and the list of a period', () => {
         waiters: { 'task-1': { taskId: 'task-1' } },
         operations: { 'op-1': { leaseId: 'op-1', state: 'waiting', holderLost: { at: 905_000 }, capacityWait: record(900_000, null, ['host_cpu'], 'operation') } },
       }),
-      history: () => [],
+      waitHistory: () => ({ waits: [], completeFrom: null }),
     };
     let { waits, byReason, byLength } = await listCapacityWaits({ stateGraph: sg, operations, from: 0, to: 1_000_000, now: 1_000_000 });
     assert.deepEqual(waits.map(wait => [wait.id, wait.end, wait.endedAt, wait.ms]), [
@@ -671,9 +766,64 @@ describe('capacity waits of a run and the list of a period', () => {
       { op: 'set', path: 'workflowCards/card-a', value: { id: 'card-a', lifecycle: 'queued', entityRefs: { chatId } } },
       { op: 'set', path: 'workflowQueueEntries/admission-1', value: { cardId: 'card-a', capacityWait: { since: 100, record: record(100, null, ['host_cpu'], 'card') } } },
     ], 'test');
-    let operations = { read: () => ({ operations: {} }), history: () => [] };
+    let operations = { read: () => ({ operations: {} }), waitHistory: () => ({ waits: [], completeFrom: null }) };
     let { waits } = await listCapacityWaits({ stateGraph: sg, operations, from: 0, to: 1000, now: 1000 });
     assert.deepEqual(waits.map(wait => [wait.startedAt, wait.end, wait.ms]), [[300, 'open', 700], [101, 'known', 99]]);
+  });
+
+  describe('split by pauses', () => {
+    let list = async (waits = []) => {
+      let operations = { read: () => ({ operations: {} }), waitHistory: () => ({ waits, completeFrom: null }) };
+      let result = await listCapacityWaits({ stateGraph: sg, operations, from: 0, to: 1000, now: 1000 });
+      return result.waits.toSorted((a, b) => a.startedAt - b.startedAt);
+    };
+    let spans = waits => waits.map(wait => [wait.startedAt, wait.endedAt, wait.end]);
+    let card = (id, extra) => ({ op: 'set', path: `workflowCards/${id}`, value: { id, lifecycle: 'queued', updatedAt: 950, ...extra } });
+    let control = (cardId, action, createdAt) => ({ op: 'set', path: `workflowTransitions/${cardId}-${createdAt}`, value: { id: `${cardId}-${createdAt}`, cardId, createdAt, sideEffects: [{ control: action }] } });
+    let entry = capacityWait => ({ op: 'set', path: 'workflowQueueEntries/admission-1', value: { cardId: 'card-a', capacityWait: { since: capacityWait.startedAt, record: capacityWait } } });
+    let phase = (reason, at, until) => ({ reason, at, until, readings: {}, limit: null });
+    let chatWait = (chatId, ts, updatedTs) => sg.appendChatEvent(chatId, { key: `w:${ts}`, class: 'observed', kind: 'wait', type: 'card_wait', status: updatedTs ? 'ended' : 'waiting', ts, updatedTs, links: { cardId: 'card-a' }, details: { waitReason: 'capacity' }, capacityWait: record(ts, updatedTs, ['host_cpu'], 'card') });
+
+    it('gives each part its own phases, and the attempts to the last one', async () => {
+      let phases = [phase('host_cpu', 100, 900), phase('host_memory', 900, null)];
+      sg.commit([card('card-a'), entry({ ...record(100, null, [], 'card'), attempts: 7, phases }), control('card-a', 'pause', 200), control('card-a', 'resume', 800)], 'test');
+      let waits = await list();
+      assert.deepEqual(spans(waits), [[100, 200, 'known'], [800, null, 'open']]);
+      assert.deepEqual(waits.map(wait => [wait.attempts, wait.phases.map(item => [item.reason, item.at, item.until])]), [
+        [null, [['host_cpu', 100, 200]]],
+        [7, [['host_cpu', 800, 900], ['host_memory', 900, null]]],
+      ]);
+    });
+
+    it('joins the pauses of a card and of the one above it', async () => {
+      sg.commit([
+        card('above'), card('card-a', { parentCardId: 'above' }), entry(record(100, null, ['host_cpu'], 'card')),
+        control('above', 'pause', 200), control('card-a', 'pause', 300), control('card-a', 'resume', 400), control('above', 'resume', 800),
+      ], 'test');
+      assert.deepEqual(spans(await list()), [[100, 200, 'known'], [800, null, 'open']]);
+    });
+
+    it('ends a recorded wait at a pause that outlasts it, and leaves an unknown end alone', async () => {
+      let chatId = sg.createChat({ name: 'paused' }, 'test').id;
+      chatWait(chatId, 100, 500);
+      sg.commit([card('card-a', { lifecycle: 'done' }), control('card-a', 'pause', 200), control('card-a', 'resume', 800)], 'test');
+      assert.deepEqual(spans(await list()), [[100, 200, 'known']]);
+      chatWait(chatId, 150, null);
+      assert.deepEqual(spans(await list()).at(-1), [150, null, 'unknown']);
+    });
+
+    it('takes the wait of an entry from its chat only when they overlap', async () => {
+      let chatId = sg.createChat({ name: 'run' }, 'test').id;
+      chatWait(chatId, 100, 200);
+      sg.commit([card('card-a'), entry(record(300, null, ['host_cpu'], 'card'))], 'test');
+      assert.deepEqual(spans(await list()), [[100, 200, 'known'], [300, null, 'open']]);
+      chatWait(chatId, 250, null);
+      assert.deepEqual(spans(await list()), [[100, 200, 'known'], [250, null, 'open']]);
+    });
+
+    it('shows a finished operation of an older version without the end of its wait as unknown', async () => {
+      assert.deepEqual(spans(await list([{ leaseId: 'op-1', startedAt: 100, endedAt: null, capacityWait: null }])), [[100, null, 'unknown']]);
+    });
   });
 
   it('serves the list and refuses a wrong period', async () => {

@@ -102,6 +102,22 @@ describe('faults of a wait record', () => {
     detach();
     assert.deepEqual(waits().map(event => [event.status, event.ts]), [['waiting', 100]]);
   });
+
+  for (let count of [1, 2, 3]) {
+    it(`writes a card wait of ${count} phases at the next commit when the first write failed`, () => {
+      let detach = attachBoardChatProjection(sg, { waitingOf: () => ({ reason: 'capacity', since: 100 }), now: () => 200 });
+      let phases = Array.from({ length: count }, (_, index) => ({ reason: index % 2 ? 'host_cpu' : 'host_memory', at: 100 + index, until: index < count - 1 ? 101 + index : null }));
+      sg.commit([{ op: 'set', path: 'workflowQueueEntries/admission-1', value: { cardId: 'card-a', capacityWait: { reason: 'host_cpu', since: 100, record: { startedAt: 100, endedAt: null, attempts: count, phases } } } }], 'test');
+      let show = () => sg.commit([{ op: 'set', path: 'workflowCards/card-a', value: { id: 'card-a', lifecycle: 'queued', entityRefs: { chatId } } }], 'test');
+      let repair = failWaitWrites();
+      show();
+      assert.equal(waits().length, 0);
+      repair();
+      show();
+      detach();
+      assert.deepEqual(waits().map(event => [event.status, event.ts, event.capacityWait.phases.length]), [['waiting', 100, count]]);
+    });
+  }
 });
 
 const START = 5000;
