@@ -90,6 +90,7 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
       reason: request.reason ?? previous?.reason ?? null,
       reviewer: reviewerFor(state),
       artifactRevision: revision?.key ?? null,
+      commit: revision?.commit ?? null,
       scopeRevision: scopeRevision(card),
       acceptanceCriteria: card.acceptanceCriteria ?? [],
       attempts: (previous?.attempts ?? 0) + 1,

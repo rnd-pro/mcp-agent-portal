@@ -1224,9 +1224,10 @@ export function createWorkflowBoardService(opts = {}) {
 
   async function auditArtifactRevision(card) {
     let revision = await workingRevision(cardWorkingDir(card));
-    if (!revision || !cardWorktree(card)) return revision;
-    let key = await cardArtifactRevision(card);
-    return key ? { ...revision, key } : null;
+    if (!revision) return null;
+    let key = cardWorktree(card) ? await cardArtifactRevision(card) : revision.key;
+    // An audit names a commit only when the checkout holds nothing else.
+    return key ? { ...revision, key, commit: revision.dirty ? null : revision.sha } : null;
   }
 
   // MAIN and the project orchestrator checkpoints, folded from this board's journal.
@@ -8855,6 +8856,7 @@ export function createWorkflowBoardService(opts = {}) {
                 status: 'passed',
                 signedBy: auditor,
                 artifactRevision: reviewed.artifactRevision,
+                commit: reviewed.commit ?? null,
                 reason: `autonomous mode: independent reviewer ${auditor} reported PASS`,
                 at: runtimeNow,
               };
@@ -8876,6 +8878,7 @@ export function createWorkflowBoardService(opts = {}) {
                 }
                 : daemonSignedCheck('autonomous mode: audit run reported PASS', runtimeNow);
               signed.artifactRevision = reviewed.artifactRevision;
+              signed.commit = reviewed.commit ?? null;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
             }
@@ -12702,8 +12705,10 @@ export function createWorkflowBoardService(opts = {}) {
       }
       : null;
     // The fallback may run in a fresh thread without the original work or findings.
+    let audited = routedStage === 'audit' ? await auditArtifactRevision(card) : null;
     let auditRevision = routedStage === 'audit' ? {
-      artifactRevision: (await auditArtifactRevision(card))?.key ?? null,
+      artifactRevision: audited?.key ?? null,
+      commit: audited?.commit ?? null,
       scopeRevision: scopeRevision(card),
       ...(cardWorktree(card) && card.metadata.outputs?.paths
         ? { outputs: await pinOutputs(cardWorktree(card).path, card.metadata.outputs.paths) } : {}),

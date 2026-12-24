@@ -90,7 +90,7 @@ export function auditRefusal(audit, revision) {
  * @param {{ metadata?: object }} card
  * @param {Record<string, unknown>|null|undefined} checks the card's checks record
  * @param {string|null} [revision] the card worktree revision the commit would ship
- * @returns {{ status: string, artifactRevision?: string|null, signedBy?: string, source?: string, at?: number|null }|null}
+ * @returns {{ id?: string, status: string, artifactRevision?: string|null, commit?: string|null, signedBy?: string, source?: string, at?: number|null }|null}
  */
 export function commitAuditOf(card, checks, revision = null) {
   let owner = card?.metadata?.independentAudit ?? null;
@@ -110,7 +110,7 @@ function auditTime(audit) {
  * the worktree revision it passed; a daemon self-sign never counts.
  * @param {{ metadata?: object }} card
  * @param {Record<string, unknown>|null|undefined} checks the card's checks record
- * @returns {{ status: string, artifactRevision: string|null, signedBy: string, source: string, at: number|null }|null}
+ * @returns {{ status: string, artifactRevision: string|null, commit: string|null, signedBy: string, source: string, at: number|null }|null}
  */
 function boardPassOf(card, checks) {
   let entry = checks?.audit;
@@ -126,6 +126,7 @@ function boardPassOf(card, checks) {
   return {
     status: 'approved',
     artifactRevision: typeof entry.artifactRevision === 'string' ? entry.artifactRevision : null,
+    commit: typeof entry.commit === 'string' ? entry.commit : null,
     signedBy: auditor,
     source: 'board',
     at: typeof entry.at === 'number' ? entry.at : null,
