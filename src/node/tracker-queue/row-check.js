@@ -153,6 +153,7 @@ export function judgeWrite(check, rows) {
  * @property {string} message what a person needs to put the cells back, with their earlier texts; for the app log
  * @property {string} summary the rows and columns without cell texts
  * @property {Array<{ rowKey: string, columns: string[] }>} rows
+ * @property {string[]} taskIds the tasks of the rows that were hit, as far as known
  */
 
 /**
@@ -180,6 +181,7 @@ export function displacedReport({ landed, own, hits }, check) {
           columns,
         },
       ],
+      taskIds: [],
     };
   }
   let named = hits.map(({ rowKey, id, number, columns, previous }) => ({
@@ -207,5 +209,6 @@ export function displacedReport({ landed, own, hits }, check) {
       rowKey,
       columns,
     })),
+    taskIds: hits.map(({ id }) => id).filter(Boolean),
   };
 }

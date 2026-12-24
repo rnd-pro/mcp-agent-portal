@@ -40,6 +40,7 @@ import { openResourcePolicy } from '../../common/open-resource-policy.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import { isDiscussionCard } from '../../../src/iso/workflow-board.js';
 import './CardReview.js';
+import './CardArtifacts.js';
 import './ImprovementProposals.js';
 import './WorkflowCardInspectorItems.js';
 
@@ -269,6 +270,7 @@ export class WorkflowCardInspector extends Symbiote {
     this.#renderResolution(card);
     this.#renderExecution(card, board, sameCard);
     this.ref.reviewSection.hidden = !this.ref.review.setCard(card);
+    this.ref.artifacts.setCard(card);
     this._controls.show(card);
     renderInspectorAudit(this.ref, card, board);
     this.#renderDecision(card, sameCard);

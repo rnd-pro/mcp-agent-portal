@@ -1,5 +1,5 @@
 // Tasks this installation still runs whose row a person moved to the history tab. What the row says there ends the
-// task; the queue never writes to that tab.
+// task; nothing here writes to that tab.
 import crypto from 'node:crypto';
 
 import { DONE_STAGE } from './owner-stage.js';

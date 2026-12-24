@@ -1,5 +1,5 @@
 // Output files of a card that Git does not deliver. The executor names them, the audit run fixes their hashes, and
-// the host copies exactly those bytes to the card's evidence folder before the worktree can go.
+// the host copies exactly those bytes to a durable folder of the card before the worktree can go.
 import crypto from 'node:crypto';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -16,6 +16,9 @@ const OUTPUT_LINE = /^[ \t]*OUTPUT_FILE:[ \t]*(\S.*)$/;
 const PIECE_BYTES = 256 * 1024;
 const OVERLAP = 16 * 1024;
 const MAX_MEGABYTES = 64;
+const MAX_FOLDERS = 100;
+// What an audited file never is, so a kept file of this kind is another one.
+const OTHER_FILE = /^(?:is not a file|is larger than|contains a secret)/;
 
 /**
  * @typedef {object} OutputFile
@@ -68,11 +71,12 @@ async function fileRefusal(root, name) {
 }
 
 /**
- * @param {string} root
+ * The hash of a file that may be a result, or why it may not.
+ * @param {string} root the folder below which no link is followed
  * @param {string} name
  * @returns {Promise<{sha256?: string, reason?: string}>}
  */
-async function readOutput(root, name) {
+export async function checkOutput(root, name) {
   let reason = pathRefusal(name) ?? await fileRefusal(root, name);
   if (reason) return { reason };
   let file = null;
@@ -107,11 +111,20 @@ export async function pinOutputs(root, names) {
     refused: [],
   };
   for (let name of names) {
-    let { sha256, reason } = await readOutput(root, name);
+    let { sha256, reason } = await checkOutput(root, name);
     if (reason) pinned.refused.push({ path: name, reason });
     else pinned.files.push({ path: name, sha256 });
   }
   return pinned;
+}
+
+// A file kept before has the name of a folder that `name` needs.
+async function fileOnTheWay(dir, name) {
+  for (let folder = path.dirname(name); folder !== '.'; folder = path.dirname(folder)) {
+    let stat = await fs.lstat(path.join(dir, folder)).catch(() => null);
+    if (stat?.isFile()) return true;
+  }
+  return false;
 }
 
 async function linkOnTheWay(dir, name) {
@@ -119,30 +132,73 @@ async function linkOnTheWay(dir, name) {
 }
 
 /**
+ * The folder for the audited files of a card. Bytes kept there before stay as they are: when a file of the same name
+ * has other content, or a file and a folder share a name, the files go to the next folder, `<dir>-2` and so on.
+ * A folder that cannot be judged ends the search with an error.
+ * @param {string} dir the first choice
+ * @param {PinnedOutputs|null|undefined} pinned
+ * @returns {Promise<string>}
+ */
+export async function freeOutputsDir(dir, pinned) {
+  for (let count = 1; count <= MAX_FOLDERS; count += 1) {
+    let candidate = count === 1 ? dir : `${dir}-${count}`;
+    let taken = false;
+    for (let file of pinned?.files ?? []) {
+      let { sha256, reason } = await checkOutput(candidate, file.path);
+      if (sha256 === file.sha256) continue;
+      // A link is left to the copy, which refuses it.
+      let isFree = ['is missing', 'is reached through a link'].includes(reason);
+      if (!sha256 && !isFree && !OTHER_FILE.test(reason)) throw new Error(`${path.join(candidate, file.path)} ${reason}`);
+      taken ||= !isFree || await fileOnTheWay(candidate, file.path);
+    }
+    if (!taken) return candidate;
+  }
+  throw new Error(`${dir} and the ${MAX_FOLDERS - 1} folders after it hold other files of the same names`);
+}
+
+/**
+ * `metadata.outputs` after a run declared files: the delivery it had so far stays listed under `earlier`.
+ * @param {object|null|undefined} outputs
+ * @param {string[]} paths
+ * @param {string} runId
+ * @returns {object}
+ */
+export function redeclaredOutputs(outputs, paths, runId) {
+  let { earlier = [], ...current } = outputs ?? {};
+  let deliveries = current.dir ? [...earlier, current] : earlier;
+  return {
+    paths,
+    runId,
+    ...(deliveries.length ? { earlier: deliveries } : {}),
+  };
+}
+
+/**
  * Copy the declared files with the bytes the audit saw. A file already copied by an earlier pass that then removed
  * the worktree counts as kept.
  * @param {object} input
  * @param {string} input.root the worktree
- * @param {string} input.dir the evidence folder of the card
+ * @param {string} input.base the folder below which no link is followed
+ * @param {string} input.dir the folder of the card in `base`
  * @param {string[]} input.names the declared files
  * @param {PinnedOutputs|null|undefined} input.pinned what the audit that passed saw
  * @param {(paths: string[], hashOf: (path: string) => string) => Promise<{ok: boolean, detail?: string}>} input.copy
  *   copies only bytes with the given hash
  * @returns {Promise<{files: OutputFile[], problem: string|null}>}
  */
-export async function keepOutputs({ root, dir, names, pinned, copy }) {
+export async function keepOutputs({ root, base, dir, names, pinned, copy }) {
   let files = [];
   let pending = [];
   for (let name of names) {
     let pin = pinned?.files.find(file => file.path === name);
     let refused = pinned?.refused.find(file => file.path === name);
     if (!pin) return { files: [], problem: `output file ${name} ${refused?.reason ?? 'was not part of the audit'}` };
-    let source = await readOutput(root, name);
-    let copied = source.reason === 'is missing' && (await readOutput(dir, name)).sha256 === pin.sha256;
+    let source = await checkOutput(root, name);
+    let copied = source.reason === 'is missing' && (await checkOutput(dir, name)).sha256 === pin.sha256;
     if (!copied) {
       if (source.reason) return { files: [], problem: `output file ${name} ${source.reason}` };
       if (source.sha256 !== pin.sha256) return { files: [], problem: `output file ${name} is not the version that passed the audit` };
-      if (await linkOnTheWay(dir, name)) return { files: [], problem: `the evidence folder leads ${name} through a link` };
+      if (await linkOnTheWay(base, path.join(path.relative(base, dir), name))) return { files: [], problem: `the folder for kept files leads ${name} through a link` };
       pending.push(name);
     }
     files.push({ path: name, sha256: pin.sha256 });

@@ -1,3 +1,4 @@
+import { openPreview } from '../../iso/design-preview.js';
 import { getChat } from '../config-store.js';
 
 const OUTPUT_EXCERPT_LIMIT = 3500;
@@ -43,8 +44,8 @@ export function finishNotification(card, failureNotice) {
   let commitNote = decision?.decision === 'no_commit'
     ? `No commit: ${decision.reason}`
     : shas.length ? `Commit: ${shas.join(', ')}` : null;
-  let preview = card.metadata?.publication?.preview;
-  let previewNote = preview?.publishedAt && preview.link ? `Preview: ${preview.link}` : null;
+  let preview = openPreview(card);
+  let previewNote = preview ? `Preview: ${preview.link}` : null;
   let notes = [failureNotice, commitNote, previewNote].filter(Boolean);
   return {
     ...(notes.length ? { notification: notes.join(' ') } : {}),
