@@ -11,6 +11,9 @@ import { runtimeStatusView } from '../runtime-snapshot/status-view.js';
 import { answerTurns, boundedAnswer } from '../run-answer-turns.js';
 import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
+import { guardTaskStop, taskLinkRefusal } from '../server/task-stop-scope.js';
+import { rightsRuntime } from '../main-rights/rights-runtime.js';
+import { MAIN_RIGHTS_TOOL, handleMainRightsTool } from './main-rights-tools.js';
 import { guardChatLimits, requestedChatLimits } from '../server/chat-limit-guard.js';
 import {
   WORKFLOW_BOARD_TOOLS,
@@ -200,6 +203,7 @@ export const ORCHESTRATOR_META_TOOLS = [
       },
     },
   },
+  MAIN_RIGHTS_TOOL,
   ...WORKFLOW_BOARD_TOOLS,
   ...GIT_CHANGES_TOOLS,
   ...CONSULTATION_TOOLS,
@@ -1155,7 +1159,12 @@ async function readInternalTaskState(proxyManager) {
   }
 }
 
-async function stopTask(proxyManager, sg, chatId, taskId, action, args = {}) {
+async function stopTask(proxyManager, sg, chatId, taskId, action, args = {}, context = null) {
+  let { refusal, result } = await guardTaskStop({ sg, context, taskId }, () => stopTaskNow(proxyManager, sg, chatId, taskId, action, args));
+  return refusal ? errorResult(refusal) : result;
+}
+
+async function stopTaskNow(proxyManager, sg, chatId, taskId, action, args) {
   let toolName = action === 'finish' ? 'finish_task' : 'cancel_task';
   let toolArgs = action === 'finish'
     ? {
@@ -1185,6 +1194,11 @@ export async function handlePortalOrchestratorTool(
 ) {
   if (!isPortalOrchestratorTool(toolName)) {
     return errorResult(`Unknown Agent Portal orchestrator tool: ${toolName}`);
+  }
+
+  if (toolName === MAIN_RIGHTS_TOOL.name) {
+    let graph = await getStateGraph(options);
+    return handleMainRightsTool(graph, args, options.context, rightsRuntime(proxyManager, graph, options));
   }
 
   if (isConsultationTool(toolName)) {
@@ -1270,9 +1284,12 @@ export async function handlePortalOrchestratorTool(
       requested: requestedChatLimits(updates),
     });
     if (chatLimit) return errorResult(chatLimit.error);
-    updateChatSettings(sg, chatId, updates, source, 'orchestrator');
     let taskId = pendingTaskId ?? pending_task_id;
-    if (pendingTaskId !== undefined || pending_task_id !== undefined) sg.updateChatTask(chatId, taskId ? String(taskId) : null);
+    let linksTask = pendingTaskId !== undefined || pending_task_id !== undefined;
+    let linkRefusal = linksTask ? taskLinkRefusal({ sg, context: options.context, chatId, taskId }) : null;
+    if (linkRefusal) return errorResult(linkRefusal);
+    updateChatSettings(sg, chatId, updates, source, 'orchestrator');
+    if (linksTask) sg.updateChatTask(chatId, taskId ? String(taskId) : null);
     broadcastChat(proxyManager, chatId);
     return textResult({ ok: true, chat: sg.getChat(chatId) });
   }
@@ -1284,7 +1301,7 @@ export async function handlePortalOrchestratorTool(
     if (!chat) return errorResult(`Chat not found: ${chatId}`);
     let taskId = chat.pendingTaskId;
     if (args.cancel_task && taskId) {
-      let cancelResult = await stopTask(proxyManager, sg, chatId, taskId, 'cancel', args);
+      let cancelResult = await stopTask(proxyManager, sg, chatId, taskId, 'cancel', args, options.context);
       if (cancelResult?.isError) return cancelResult;
     }
     sg.deleteChat(chatId, source);
@@ -1411,6 +1428,7 @@ export async function handlePortalOrchestratorTool(
       taskId,
       toolName === 'finish_chat_task' ? 'finish' : 'cancel',
       args,
+      options.context,
     );
     return result;
   }

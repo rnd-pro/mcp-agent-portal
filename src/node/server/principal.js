@@ -23,6 +23,7 @@ export const CAP = {
   AUDIT: 'board:audit',
   DAEMON: 'board:daemon',
   // Activating a staged Portal release restarts the runtime every agent runs in: a person's decision only.
+  // The one exception holds no capability: MAIN's update right (main-rights/update-right.js).
   RUNTIME_ACTIVATE: 'runtime:activate',
   // Approving, deferring, rejecting or reopening an improvement proposal: a person's decision only.
   PROPOSAL_DECIDE: 'proposal:decide',
@@ -266,7 +267,7 @@ function unidentifiedCaller() {
  * @param {{slug: string, taskId?: string|null, runId?: string|null}|null} [input.binding] resolved secret binding
  * @param {{name: string}|null} [input.localTool] verified named local tool credential
  * @param {boolean} [input.ownPage] the request carries the owner's page provenance
- * @param {(binding: object) => boolean} [input.isMainTask] true when the binding is the live MAIN run
+ * @param {(binding: object) => boolean} [input.isMainTask] true when the binding is MAIN's own live orchestrator turn
  * @returns {{type: string, name: string, taskId: string|null, runId: string|null, main: boolean}}
  */
 export function classifyCaller({
@@ -298,13 +299,17 @@ export function classifyCaller({
 }
 
 /**
- * Actions an identified agent run may not perform. `process.restart` is open to the verified MAIN run only.
+ * Actions an identified agent run may not perform. The ones that end or suspend the running tasks of every project
+ * are open to MAIN's own live orchestrator turn only.
  * Unlisted actions are not limited by caller type.
  */
 const AGENT_RUN_REFUSALS = {
   'process.stop': () => true,
   'process.restart': caller => !caller.main,
   'process.replace': () => true,
+  'process.agent_pool': caller => !caller.main,
+  'continuity.drain': caller => !caller.main,
+  'continuity.release': caller => !caller.main,
   'settings.limits': () => true,
   'state.reset': () => true,
 };
@@ -312,7 +317,10 @@ const AGENT_RUN_REFUSALS = {
 const REFUSAL_PHRASES = Object.freeze({
   'process.stop': 'stop the Portal backend',
   'process.restart': 'restart the Portal backend',
-  'process.replace': 'replace the Portal app',
+  'process.replace': 'prepare or replace the Portal app',
+  'process.agent_pool': 'replace or remove the server that runs the tasks',
+  'continuity.drain': 'suspend the running tasks of every project',
+  'continuity.release': 'lift a drain of the runtime',
   'settings.limits': 'change settings that decide its own limits',
   'state.reset': 'reset Portal state',
 });

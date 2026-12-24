@@ -225,6 +225,16 @@ export function createOwnerControls({ service, stateGraph, now, deps }) {
         current: currentSummary(state.card.id),
       };
     }
+    let refused = deps.refuseStops?.(actions.stoppedCards(args.action, state, params), context, `card:${state.card.id}`);
+    if (refused) {
+      return {
+        ok: false,
+        status: 'unavailable',
+        reason: 'not_permitted',
+        detail: refused.reason,
+        current: currentSummary(state.card.id),
+      };
+    }
     inFlight.add(eventId);
     try {
       let actor = deps.principalOf(context).label;

@@ -125,7 +125,7 @@ The portal does **not** expose all child tools directly. Instead, it presents a 
 | `list_chats`, `get_chat`, `get_chat_messages` | Inspect portal-owned chat state |
 | `update_chat`, `delete_chat`, `set_chat_session` | Manage chat routing and session metadata |
 | `get_chat_task_result` | Read a chat task result with final-agent-message projection, safe runtime summary, and development map |
-| `cancel_chat_task`, `finish_chat_task` | Control a chat's active task through Agent Portal |
+| `cancel_chat_task`, `finish_chat_task` | Control a chat's active task through Agent Portal; an agent run only for tasks of its own project or its own delegates |
 | `create_goal`, `list_goals`, `select_goal`, `complete_goal`, ... | Manage orchestrator goal lifecycle |
 | `get_orchestrator_status` | Orchestrator state, public MCP surface, internal runtime health, and development map |
 | `get_development_map` | Return the safe orchestration map: subagents, tasks, latest tools, usage, liveness, and prompt hints |
@@ -554,7 +554,13 @@ Managed disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`src/no
 
 ## Caller Identity
 
-State-changing HTTP routes, the state WebSocket and MCP tools record the caller type (owner page, agent run, local tool, unidentified) through `src/node/server/caller-audit.js` and `caller-actions.js`, into the existing orchestration journal. Identity comes from the server only: the per-task secret resolves through `agent-identity-resolver.js`, the local tool token through `local-tool-token.js`, and page provenance through `network-auth.js` and `request-origin.js`. Refusals for agent runs are decided in `principal.js` (`callerRefusal`). The boundary and its limits are described in `SECURITY.md`.
+State-changing HTTP routes, the state WebSocket and MCP tools record the caller type (owner page, agent run, local tool, unidentified) through `src/node/server/caller-audit.js` and `caller-actions.js`, into the existing orchestration journal. Identity comes from the server only: the per-task secret resolves through `agent-identity-resolver.js`, the local tool token through `local-tool-token.js`, and page provenance through `network-auth.js` and `request-origin.js`. Refusals for agent runs are decided in `principal.js` (`callerRefusal`). Whether a run may stop a task is decided for every path in `task-stop-scope.js`. The boundary and its limits are described in `SECURITY.md`.
+
+## Named MAIN Rights
+
+`src/node/main-rights/rights.js` holds the fixed table of five rights and the settings allowlist. `main-rights-service.js` runs preview, one-use apply and undo, writes the journal rows through `recordCallerAction` and keeps the history in the `mainRights` state root; pending previews live in memory. Each right has one handler file that calls the existing function of the owner's path: `server/restart-backend.js` (shared with `POST /api/restart`), `runtime-continuity/desktop-update-controller.js` (one instance shared with the desktop routes, so two handovers cannot run), `setSettings`, `updateWorkItem` and `updateWorkflowColumn`. `rights-runtime.js` supplies these server functions, and tests replace them.
+
+`src/node/proxy/main-rights-tools.js` exposes the `main_rights` orchestrator tool. It resolves the caller fresh through `verifiedToolContext(...).freshCaller` and checks the exact fields before a handler runs. What each right may change is described in `SECURITY.md`.
 
 ## WebSocket Channels
 

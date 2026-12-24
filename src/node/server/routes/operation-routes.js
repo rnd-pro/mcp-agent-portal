@@ -1,9 +1,4 @@
 import { portalCycleEnabled } from '../../ops/isolation.js';
-import { spawn } from 'node:child_process';
-import { openSync, unlinkSync } from 'node:fs';
-import { homedir } from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { browserMcpCallRefusal } from '../browser-tool-policy.js';
 import { knownProjectRoots, portalContainmentContext, resolveContainedPath } from '../project-containment.js';
 import { lintFile } from '../lint-service.js';
@@ -14,14 +9,16 @@ import { readProjectTree } from '../../project-graph/conditional-tree.js';
 import { readScanSettings } from '../../workspace-lifecycle/settings.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
+import { scheduleBackendRestart } from '../restart-backend.js';
 import { guardToolCall, localOwnerPage, recordCallerAction } from '../caller-audit.js';
 import { childToolAction } from '../caller-actions.js';
-import { resolveRequestCaller } from '../agent-identity-resolver.js';
+import { resolveRequestCaller, verifiedRequestContext } from '../agent-identity-resolver.js';
+import { guardTaskStop, isTaskStopTool } from '../task-stop-scope.js';
+import { callerRefusal } from '../principal.js';
+import { isPublicMcpToolServer } from '../../proxy/mcp-tool-visibility.js';
 import { screenDelegationArguments } from '../../orchestration/caller-stamp.js';
 import { appendDirectRunEvents, directMessages } from '../../chat-events/direct-run.js';
 import { publicHistory } from '../../chat-events/public-history.js';
-
-let __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const KNOWN_DELEGATION_TOOLS = new Set([
   'delegate_task',
@@ -51,6 +48,12 @@ export function createOperationRoutes(ctx) {
     projectRoot,
   });
 
+  // Replacing or removing the Agent Pool server ends every running task. The audit wrapper journals the 403.
+  function poolRefusal(req, name) {
+    if (isPublicMcpToolServer(name)) return null;
+    return callerRefusal(resolveRequestCaller(req, { ownPage: localOwnerPage }), 'process.agent_pool');
+  }
+
   return {
     'POST /api/stop': (req, res) => {
       json(res, { ok: true });
@@ -63,34 +66,11 @@ export function createOperationRoutes(ctx) {
 
     'POST /api/restart': (req, res) => {
       json(res, { ok: true, message: 'Restarting...' });
-      setTimeout(async () => {
-        let { removePortFile } = await import('../backend-lifecycle.js');
-        let backendScript = path.join(__dirname, '..', 'backend.js');
-        let currentAddress = typeof getServerAddress === 'function' ? getServerAddress() : null;
-        let currentPort = currentAddress?.port || null;
-        proxyManager.stopAll();
-        removePortFile(projectRoot);
-        let gwDir = process.env.PORTAL_LOCAL_GATEWAY_DIR || path.join(homedir(), '.local-gateway');
-        try { unlinkSync(path.join(gwDir, 'gateway.pid')); } catch {}
-        let logFile = path.join(gwDir, 'restart.log');
-        let logFd = openSync(logFile, 'a');
-        let restartCommand = [
-          'sleep 2 && exec',
-          JSON.stringify(process.execPath),
-          JSON.stringify(backendScript),
-          JSON.stringify(path.resolve(projectRoot)),
-        ].join(' ');
-        spawn('/bin/sh', ['-c', restartCommand], {
-          detached: true,
-          stdio: ['ignore', logFd, logFd],
-          env: {
-            ...process.env,
-            PORTAL_BACKEND: '1',
-            ...(currentPort ? { AGENT_PORTAL_PORT: String(currentPort) } : {}),
-          },
-        }).unref();
-        setTimeout(() => process.exit(0), 300);
-      }, 200);
+      scheduleBackendRestart({
+        proxyManager,
+        projectRoot,
+        getPort: () => (typeof getServerAddress === 'function' ? getServerAddress()?.port : null) || null,
+      });
     },
 
     'POST /api/mcp-call': async (req, res) => {
@@ -146,8 +126,15 @@ export function createOperationRoutes(ctx) {
           }
           callParams = { ...callParams, arguments: screened.args };
         }
-        let result = await proxyManager.requestFromChild(serverName, method, callParams);
-        json(res, result);
+        let send = () => proxyManager.requestFromChild(serverName, method, callParams);
+        if (method !== 'tools/call' || !isTaskStopTool(serverName, callParams.name)) return json(res, await send());
+        let stopped = await guardTaskStop({
+          sg: context.stateGraph,
+          context: verifiedRequestContext(req, { ownPage: localOwnerPage }),
+          taskId: callParams.arguments?.task_id,
+        }, send);
+        if (stopped.refusal) return json(res, { error: stopped.refusal, refused: true }, 403);
+        json(res, stopped.result);
       } catch (err) {
         json(res, { error: err.message }, 500);
       }
@@ -159,6 +146,8 @@ export function createOperationRoutes(ctx) {
         if (!name) throw new Error('Missing server name');
         let entry = findInRegistry(name);
         if (!entry) throw new Error(`"${name}" not found in registry`);
+        let refusal = poolRefusal(req, name);
+        if (refusal) return json(res, { error: refusal }, 403);
         proxyManager.addServer(name, { command: entry.command, args: entry.args });
         json(res, { ok: true, name, hot: true });
       } catch (err) {
@@ -170,6 +159,8 @@ export function createOperationRoutes(ctx) {
       try {
         let { name, command, args, env } = await parseBody(req);
         if (!name || !command) throw new Error('Missing name or command');
+        let refusal = poolRefusal(req, name);
+        if (refusal) return json(res, { error: refusal }, 403);
         let def = { command, args: args || [], ...(env ? { env } : {}) };
         proxyManager.addServer(name, def);
         json(res, { ok: true, name, hot: true });
@@ -182,6 +173,8 @@ export function createOperationRoutes(ctx) {
       try {
         let { name } = await parseBody(req);
         if (!name) throw new Error('Missing server name');
+        let refusal = poolRefusal(req, name);
+        if (refusal) return json(res, { error: refusal }, 403);
         proxyManager.removeServer(name);
         json(res, { ok: true, name, hot: true });
       } catch (err) {

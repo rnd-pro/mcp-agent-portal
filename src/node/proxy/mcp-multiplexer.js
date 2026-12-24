@@ -36,6 +36,7 @@ import {
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../iso/workflow-board.js';
 import { applyTaskSessionToChat } from '../session-id.js';
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
+import { recordDelegation } from '../server/task-stop-scope.js';
 import { guardChatLimits, requestedChatLimits } from '../server/chat-limit-guard.js';
 
 const INTERNAL_TASK_STATE_TIMEOUT_MS = 5_000;
@@ -488,7 +489,7 @@ export async function resumeChatTool(proxyManager, args = {}, context = {}) {
   let taskId = extractTaskIdFromDelegateResult(result);
   if (taskId) {
     sg.updateChatTask(chatId, taskId);
-    if (context.verifiedTaskId) sg.merge(`tasks/${taskId}`, { delegatedBy: context.verifiedTaskId }, 'mcp');
+    recordDelegation(sg, context, { taskId, chatId });
     workflowRouting = workflowRoutingForDirectTask({ chatId, chat, bypassReason, taskId });
     if (requiresWorkflowBoard(chat) && bypassReason) {
       sg.merge(`tasks/${taskId}`, {

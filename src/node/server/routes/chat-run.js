@@ -3,7 +3,7 @@ import { isRecord, validKey } from '../../../iso/portal-view.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
 import { journalChatRunGate, localOwnerPage } from '../caller-audit.js';
-import { resolveRequestCaller } from '../agent-identity-resolver.js';
+import { verifiedRequestContext } from '../agent-identity-resolver.js';
 
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_RECEIPTS = 4096;
@@ -66,7 +66,7 @@ export function createChatRunRoute(proxy, identityFor, graph = getStateGraph()) 
           ...expired.map(key => ({ op: 'delete', path: 'chatRunReceipts/' + key })),
           { op: 'set', path, value: pending },
         ], 'chat-command', { durable: true });
-        let execution = proxy.chatWsServer.runCommand(action, { ...params, sessionId: null, taskId: chat.pendingTaskId }, resolveRequestCaller(req, { ownPage: localOwnerPage }))
+        let execution = proxy.chatWsServer.runCommand(action, { ...params, sessionId: null, taskId: chat.pendingTaskId }, verifiedRequestContext(req, { ownPage: localOwnerPage }))
           .then(result => {
             graph.commit([{ op: 'set', path, value: { ...pending, result } }], 'chat-command', { durable: true });
             return result;

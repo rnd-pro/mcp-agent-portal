@@ -191,7 +191,7 @@ describe('the run command the route calls applies the same restart guard before 
     let before = snapshotOf(`chats/${chatId}`);
     let rows = journal().length;
     let caller = resolveRequestCaller({ headers: { 'x-agent-portal-task-secret': agentSecret } });
-    let result = await chatWs.runCommand('restart', { chatId, taskId: 'task-agent', prompt: PROMPT_MARKER, approval_mode: 'yolo' }, caller);
+    let result = await chatWs.runCommand('restart', { chatId, taskId: 'task-agent', prompt: PROMPT_MARKER, approval_mode: 'yolo' }, { caller });
     assert.equal(result.ok, false, JSON.stringify(result));
     assert.equal(result.refusal.field, 'approval_mode');
     assert.deepEqual(calls, []);
@@ -204,14 +204,14 @@ describe('the run command the route calls applies the same restart guard before 
   it('lets an in-limit agent restart cancel and then start, in that order', async () => {
     let chatId = makeChat({ approval_mode: 'plan', pendingTaskId: 'task-agent' });
     let caller = resolveRequestCaller({ headers: { 'x-agent-portal-task-secret': agentSecret } });
-    let result = await chatWs.runCommand('restart', { chatId, taskId: 'task-agent', prompt: 'in-limit', approval_mode: 'plan' }, caller);
+    let result = await chatWs.runCommand('restart', { chatId, taskId: 'task-agent', prompt: 'in-limit', approval_mode: 'plan' }, { caller });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.deepEqual(calls, ['cancel_task', 'delegate_task']);
   });
 
   it('lets the owner page restart with yolo, cancel first and then start', async () => {
     let chatId = makeChat({ approval_mode: 'yolo', pendingTaskId: 'task-owner' });
-    let result = await chatWs.runCommand('restart', { chatId, taskId: 'task-owner', prompt: 'owner', approval_mode: 'yolo' }, { type: 'owner_page', name: 'owner', taskId: null, runId: null });
+    let result = await chatWs.runCommand('restart', { chatId, taskId: 'task-owner', prompt: 'owner', approval_mode: 'yolo' }, { caller: { type: 'owner_page', name: 'owner', taskId: null, runId: null } });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.deepEqual(calls, ['cancel_task', 'delegate_task']);
   });

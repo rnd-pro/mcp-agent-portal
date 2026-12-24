@@ -415,6 +415,13 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
     },
   };
 
+  /** The cards whose running work an action stops or suspends. */
+  function stoppedCards(action, state, params) {
+    if (action === 'pause_branch') return pausable(state);
+    if (action === 'cancel_descendants') return selectedDescendants(state, params);
+    return ['amend_scope', 'handoff'].includes(action) ? [state.card] : [];
+  }
+
   async function apply(action, state, params, context) {
     return appliers[action](state, params, context);
   }
@@ -425,6 +432,7 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
     options,
     dependencies,
     preview,
+    stoppedCards,
     apply,
     continueHandoff: (state, runtimeTasks, context) => handoff.advance(state, runtimeTasks, context),
     continueAudit: (state, runtimeTasks, context) => audits.advance(state, runtimeTasks, context),
