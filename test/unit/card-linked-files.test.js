@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 
 import { recordOwnerMessage, recordOwnerRun } from '../../src/node/orchestration/chat-access.js';
 import { resumeChatTool } from '../../src/node/proxy/mcp-multiplexer.js';
-import { agentPrincipal, CALLER_TYPE, daemonPrincipal } from '../../src/node/server/principal.js';
+import { agentPrincipal, CALLER_TYPE } from '../../src/node/server/principal.js';
 import { touchesLimitState } from '../../src/node/server/state-write-guard.js';
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 import { closeBoards, HUMAN, openBoard } from './fixtures/card-ordering-board.js';
@@ -163,30 +163,142 @@ describe('linked Google files of a card', () => {
     });
   });
 
-  it('count from the tracker row as the Portal reads it, also when a run wrote the same link before', async () => {
-    let row = {
-      taskId: 'TASK-1',
-      rowKey: 'row-1',
-      revision: 1,
-      status: 'new',
-      title: 'Summarize the brief',
-      description: `Read ${link(BRIEF)}`,
-      fields: {},
-    };
-    let { sessionId } = await dispatcher().start(row);
-    assert.deepEqual(harness.card(sessionId).metadata.callerStamps.releasedFiles, [BRIEF]);
-    update(sessionId, { body: `Read ${link(BRIEF)} and ${link(EXTRA)}` }, agent({ cardId: sessionId }));
-    assert.deepEqual(harness.card(sessionId).metadata.callerStamps.releasedFiles, [BRIEF]);
-    update(sessionId, { priority: 'high' }, {
-      principal: daemonPrincipal({ channel: 'daemon' }),
-      textSource: 'tracker_row',
+  describe('of a tracker row', () => {
+    let folder = id => `https://drive.google.com/drive/folders/${id}`;
+    let revision;
+
+    beforeEach(() => {
+      revision = 1;
     });
-    assert.deepEqual(harness.card(sessionId).metadata.callerStamps.releasedFiles, [BRIEF], 'a row write without text');
-    update(sessionId, { body: `Read ${link(EXTRA)}` }, {
-      principal: daemonPrincipal({ channel: 'daemon' }),
-      textSource: 'tracker_row',
+
+    function row(description, fields = {}) {
+      return {
+        taskId: 'TASK-1',
+        rowKey: 'row-1',
+        revision,
+        status: 'new',
+        title: 'Summarize the brief',
+        description,
+        fields,
+      };
+    }
+
+    async function start(description, fields) {
+      return (await dispatcher().start(row(description, fields))).sessionId;
+    }
+
+    // A change of the row, as the queue hands it to the board.
+    async function change(cardId, kind, description, fields) {
+      revision += 1;
+      await dispatcher().applyEvent(cardId, row(description, fields), {
+        kind,
+        key: `TASK-1:${kind}:${revision}`,
+        revision,
+        fingerprint: `print-${revision}`,
+        status: 'In progress',
+        changed: [kind === 'priority' ? 'priority' : 'description'],
+      });
+      let card = harness.card(cardId);
+      assert.equal(card.metadata.tracker.revision, revision, 'the card took the change');
+      return card;
+    }
+
+    function counted(cardId) {
+      let { releasedFiles = [], sourcedFolders = [] } = harness.card(cardId).metadata.callerStamps ?? {};
+      return {
+        releasedFiles,
+        sourcedFolders,
+      };
+    }
+
+    // What the origin of a card gave before the record existed.
+    function withoutRecord(cardId, body) {
+      let card = harness.card(cardId);
+      let { callerStamps, ...metadata } = card.metadata;
+      harness.sg.commit([{
+        op: 'set',
+        path: `workflowCards/${cardId}`,
+        value: {
+          ...card,
+          body,
+          metadata,
+        },
+      }], 'test');
+    }
+
+    for (let kind of ['requirement_change', 'owner_response']) {
+      it(`count with each change of the row and end when it drops them (${kind})`, async () => {
+        let cardId = await start('No link yet.');
+        let steps = [
+          [`Read ${link(BRIEF)} and ${folder(EXTRA)}`, [BRIEF, EXTRA], [EXTRA]],
+          [`Read ${link(FOREIGN)} and ${folder(BRIEF)}`, [FOREIGN, BRIEF], [BRIEF]],
+          ['Read nothing.', [], []],
+          [`Read ${link(BRIEF)} and ${folder(EXTRA)}`, [BRIEF, EXTRA], [EXTRA]],
+        ];
+        for (let [text, releasedFiles, sourcedFolders] of steps) {
+          await change(cardId, kind, text);
+          assert.deepEqual(counted(cardId), {
+            releasedFiles,
+            sourcedFolders,
+          }, text);
+        }
+        assert.deepEqual((await released(cardId)).releasedFiles, [BRIEF, EXTRA]);
+      });
+
+      it(`give an older card without the record only what its row brings (${kind})`, async () => {
+        let cardId = await start(`Read ${link(BRIEF)}`);
+        withoutRecord(cardId, `Read ${link(BRIEF)}, ${link(FOREIGN)} and ${folder(EXTRA)}`);
+        harness.patchCard(cardId, {
+          acceptanceCriteria: [`Uses ${link(FOREIGN)}`],
+        });
+        let card = await change(cardId, kind, `Read ${link(BRIEF)} and ${folder(EXTRA)}`);
+        assert.match(card.acceptanceCriteria[0], new RegExp(FOREIGN), 'the text of the card and of the row are merged');
+        assert.deepEqual(counted(cardId), {
+          releasedFiles: [BRIEF, EXTRA],
+          sourcedFolders: [EXTRA],
+        });
+      });
+
+      it(`do not take over a link that a run wrote into the card (${kind})`, async () => {
+        let cardId = await start(`Read ${link(BRIEF)}`);
+        let run = agent({ cardId });
+        update(cardId, {
+          body: `Read ${link(BRIEF)} and ${folder(EXTRA)}`,
+          acceptanceCriteria: [`Uses ${link(BRIEF)}, ${link(FOREIGN)} and ${folder(EXTRA)}`],
+        }, run);
+        assert.deepEqual(counted(cardId), {
+          releasedFiles: [BRIEF],
+          sourcedFolders: [],
+        });
+        await change(cardId, kind, `Read ${link(BRIEF)} again.`);
+        assert.deepEqual(counted(cardId).releasedFiles, [BRIEF]);
+        await change(cardId, kind, 'Read nothing.');
+        assert.deepEqual(await released(cardId), {
+          taskFiles: [BRIEF, FOREIGN, EXTRA],
+          releasedFiles: [],
+        }, 'the copy of the run keeps no release of a link the row dropped');
+        await change(cardId, kind, `Read ${folder(EXTRA)}`);
+        assert.deepEqual(counted(cardId), {
+          releasedFiles: [EXTRA],
+          sourcedFolders: [EXTRA],
+        }, 'the row brings a link that a run wrote before');
+        await change(cardId, kind, 'Read nothing again.');
+        assert.deepEqual(counted(cardId), {
+          releasedFiles: [],
+          sourcedFolders: [],
+        }, 'the copy of the run keeps no folder either');
+      });
+    }
+
+    it('stay as they are when a change of the row brings no text', async () => {
+      let cardId = await start(`Read ${link(BRIEF)} and ${folder(EXTRA)}`);
+      update(cardId, { body: `Read ${link(BRIEF)}, ${folder(EXTRA)} and ${folder(FOREIGN)}` }, agent({ cardId }));
+      await change(cardId, 'priority', `Read ${folder(FOREIGN)}`);
+      assert.deepEqual(counted(cardId), {
+        releasedFiles: [BRIEF, EXTRA],
+        sourcedFolders: [EXTRA],
+      });
     });
-    assert.deepEqual(harness.card(sessionId).metadata.callerStamps.releasedFiles, [EXTRA]);
   });
 
   it('pass from a parent card to its children when the parent has them, and never through a foreign parent', async () => {

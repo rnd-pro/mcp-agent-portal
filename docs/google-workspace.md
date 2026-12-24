@@ -100,7 +100,7 @@ Metadata and download: in every verified run and chat except MAIN, audits and co
 
 Working roles (every stage run except MAIN, audits and consultations, read-only runs included, and the chats that such a run creates) are held tighter:
 
-- Files in `deny`, the task trackers included, stay denied while `enabled` is `false`.
+- Files in `deny`, the task trackers included, stay denied while `enabled` is `false`. The Portal then finds them only by the documented arguments of the tools: the check of [arguments](#arguments-of-google-tools) needs `enabled`.
 - With `enabled` and nothing in the lists that apply, every file, search and list is refused.
 - With `enabled`, a folder linked in the task counts for reading only as described under [Linked folders](#linked-folders). Folders in `allow` keep reaching everything below them, up to 12 levels.
 
@@ -109,7 +109,7 @@ Working roles (every stage run except MAIN, audits and consultations, read-only 
 Every file that is linked itself can be read. Agents can edit a card, so metadata and download are released only for a link for which the Portal recorded a trusted source at the moment the text was written:
 
 - the owner's page, for links the save adds. A link that an agent wrote before stays unreleased until the owner removes it and adds it again;
-- the tracker row, as the Portal reads it;
+- the tracker row, as the Portal reads it. When the row's text changes, the links of the row as it is then count and all earlier ones end, also where the card still holds the link in a field the row leaves empty. To release such a link again, write it into the row;
 - the text the owner typed in a chat (its latest 200 links), for a card created by a run that the owner started there. The goal, attached context and queued messages do not count: agents can write a goal and its queue, so a queued message is not proven to be the owner's. A run that another run delegated into the chat gets nothing from it. Messages sent before the Portal recorded them do not count;
 - the parent card, for a new child card whose text repeats a link that is released there.
 
@@ -129,6 +129,8 @@ With a service account, Google may want a confirmation for the listing. The save
 ### Arguments of Google tools
 
 With `enabled`, a call of a working role is refused when it names an argument that the tool's own schema does not have (`unknown_argument`), when the tool gives no schema (`schema_unknown`), and when an argument can name a file or drive that the Portal does not check (`unchecked_file_argument`). Of the official tools the last rule closes `copy_sheet_to_another_spreadsheet` and `get_shared_drive_metadata`.
+
+For every other route (audits, consultations, MAIN, chats, unverified callers) `enabled` refuses only what could carry a denied file past `deny`: an argument outside the tool's schema whose name can stand for a file, such as `file_id`, and a file id that is not one text value. Calls that follow the tool's schema stay as they are, so these routes can still name a destination spreadsheet or a shared drive that `deny` does not check.
 
 ### Tools of a run
 

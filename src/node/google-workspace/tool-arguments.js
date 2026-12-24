@@ -1,6 +1,6 @@
-// Which arguments of a Google tool name a file. The scope check (agent-scope.js) judges the ids it finds here, so for a
-// working role an argument that may name another file refuses the call: Google also accepts spellings that a tool's
-// schema does not list (`file_id` for `fileId`).
+// Which arguments of a Google tool name a file. The scope check (agent-scope.js) judges the ids it finds here, so an
+// argument that may name another file refuses the call: Google also accepts spellings that a tool's schema does not list
+// (`file_id` for `fileId`). A working role may use only arguments that are known and checked.
 const FILE_ARGUMENTS = [
   'documentId',
   'spreadsheetId',
@@ -29,6 +29,44 @@ export function fileIdsOf(args = {}) {
   return FILE_ARGUMENTS.map(name => args?.[name]).filter(id => typeof id === 'string' && id);
 }
 
+function unknownArgument(name, known) {
+  return {
+    reason: 'unknown_argument',
+    message: `the tool has no argument ${name}. It takes ${known.join(', ') || 'none'}`,
+  };
+}
+
+function uncheckedArgument(name) {
+  return {
+    reason: 'unchecked_file_argument',
+    message: `the argument ${name} can name a file or drive that the Portal does not check${FILE_ARGUMENTS.includes(name) ? '; it takes one id' : ''}`,
+  };
+}
+
+function isUncheckedId(name, value) {
+  return FILE_ARGUMENTS.includes(name) && value !== null && value !== undefined && typeof value !== 'string';
+}
+
+function mayNameUncheckedFile(name) {
+  return MAY_NAME_A_FILE.test(name) && !FILE_ARGUMENTS.includes(name) && !OTHER_ARGUMENTS.has(name);
+}
+
+/**
+ * Why a call of a route that is not a working role would pass the denied files by, or null: an argument outside the tool's
+ * schema that can name a file, or an id that is no text. Every call the schema allows passes.
+ * @param {Record<string, any>} args
+ * @param {{type?: string, properties?: Record<string, any>}|null|undefined} schema the tool's own input schema
+ * @returns {{reason: string, message: string}|null}
+ */
+export function hiddenFileRefusal(args, schema) {
+  let known = schema?.properties ? Object.keys(schema.properties) : null;
+  for (let [name, value] of Object.entries(args ?? {})) {
+    if (known && !known.includes(name) && mayNameUncheckedFile(name)) return unknownArgument(name, known);
+    if (isUncheckedId(name, value)) return uncheckedArgument(name);
+  }
+  return null;
+}
+
 /**
  * Why the arguments of a call cannot be judged by the files they name, or null.
  * @param {Record<string, any>} args
@@ -44,19 +82,8 @@ export function argumentRefusal(args, schema) {
   }
   let known = Object.keys(schema.properties ?? {});
   for (let [name, value] of Object.entries(args ?? {})) {
-    if (!known.includes(name)) {
-      return {
-        reason: 'unknown_argument',
-        message: `the tool has no argument ${name}. It takes ${known.join(', ') || 'none'}`,
-      };
-    }
-    let named = FILE_ARGUMENTS.includes(name);
-    if (named ? value !== null && value !== undefined && typeof value !== 'string' : MAY_NAME_A_FILE.test(name) && !OTHER_ARGUMENTS.has(name)) {
-      return {
-        reason: 'unchecked_file_argument',
-        message: `the argument ${name} can name a file or drive that the Portal does not check${named ? '; it takes one id' : ''}`,
-      };
-    }
+    if (!known.includes(name)) return unknownArgument(name, known);
+    if (isUncheckedId(name, value) || mayNameUncheckedFile(name)) return uncheckedArgument(name);
   }
   return null;
 }

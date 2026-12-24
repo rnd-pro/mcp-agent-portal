@@ -1,4 +1,4 @@
-// The arguments of a working role's Google calls: each one is known to the tool's schema, and none names a file unseen.
+// The arguments of Google calls: none names a file unseen, and a working role uses only those the tool's schema knows.
 import { beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -10,11 +10,12 @@ const LINKED = 'linked-document-000000001';
 const SHEET = 'linked-spreadsheet-000001';
 const CONFIGURED = 'configured-folder-0000001';
 const OTHER = 'file-of-another-task-0001';
+const DENIED = 'denied-tracker-0000000001';
 
 let calls;
 let toolsOf;
 
-function hub(product = 'drive') {
+function hub(product = 'drive', enabled = true) {
   return createAgentServer({
     client: () => ({
       listTools: async () => toolsOf(product),
@@ -28,8 +29,11 @@ function hub(product = 'drive') {
   }, product, {
     scope: createAgentScope({
       scope: normalizeAgentScope({
-        enabled: true,
+        enabled,
         revisionGuard: false,
+        deny: {
+          files: [DENIED],
+        },
         allow: {
           folders: [CONFIGURED],
         },
@@ -97,9 +101,51 @@ describe('arguments of Google tool calls', () => {
     ];
     assert.equal(await refusal('read_file_content', { fileId: LINKED }), 'schema_unknown');
     assert.equal(calls.length, 0);
-    for (let stage of ['audit', 'consult', null]) {
-      assert.equal((await call(server, 'read_file_content', { file_id: OTHER }, route(stage))).refused, null, 'as before');
+  });
+
+  it('keeps denied files from every other route under another spelling, and changes none of its documented calls', async () => {
+    let others = {
+      audit: route('audit'),
+      consult: route('consult'),
+      main: {
+        ...route('orchestrate'),
+        schema: 1,
+        working: false,
+      },
+      chat: route(null),
+      unverified: null,
+    };
+    for (let [name, caller] of Object.entries(others)) {
+      let server = hub();
+      let refusal = async (tool, args) => (await call(server, tool, args, caller)).refused;
+      calls = [];
+      assert.equal(await refusal('read_file_content', { fileId: DENIED }), 'file_denied', name);
+      for (let args of [{ file_id: DENIED }, { fileId: CONFIGURED, FileId: DENIED }]) {
+        assert.equal(await refusal('read_file_content', args), 'unknown_argument', `${name} ${JSON.stringify(args)}`);
+      }
+      assert.equal(await refusal('read_file_content', { fileId: [DENIED] }), 'unchecked_file_argument', name);
+      assert.equal(calls.length, 0, name);
+      assert.equal(await refusal('read_file_content', { fileId: CONFIGURED, verbose: true }), null, `${name}: an unknown argument that names no file`);
+      assert.equal(await refusal('get_shared_drive_metadata', { sharedDriveId: 'shared-drive-0000000000001' }), null, `${name}: a documented argument`);
     }
+    toolsOf = () => [
+      {
+        name: 'read_file_content',
+        annotations: {
+          readOnlyHint: true,
+        },
+      },
+    ];
+    assert.equal((await call(hub(), 'read_file_content', { fileId: CONFIGURED }, others.audit)).refused, null, 'a tool without a schema');
+  });
+
+  it('checks no argument while the scope is off', async () => {
+    let server = hub('drive', false);
+    for (let stage of ['execute', 'audit', null]) {
+      assert.equal((await call(server, 'read_file_content', { file_id: OTHER }, route(stage))).refused, null, String(stage));
+    }
+    assert.equal((await call(server, 'get_shared_drive_metadata', { sharedDriveId: 'shared-drive-0000000000001' }, route('execute'))).refused, null);
+    assert.equal(calls.length, 4);
   });
 
   it('lets every documented argument of the Google tools through, except those that name an unchecked file', async () => {

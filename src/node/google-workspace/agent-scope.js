@@ -35,7 +35,7 @@ import {
   linkedFolderRefusal,
   readsContent,
 } from './linked-folders.js';
-import { argumentRefusal, fileIdsOf } from './tool-arguments.js';
+import { argumentRefusal, fileIdsOf, hiddenFileRefusal } from './tool-arguments.js';
 
 export const EXPECTED_REVISION_ARGUMENT = 'expectedRevision';
 const NON_WORKING_STAGES = new Set(['audit', 'consult']);
@@ -327,13 +327,14 @@ export function createAgentScope({ scope, parentsOf, fileOf = async () => ({}), 
     },
 
     /**
-     * Why a working role's call names something the check of its files cannot see, or null. With the scope off no file is checked.
+     * Why a call names something the check of its files cannot see, or null. With the scope off no argument is checked.
      * @param {{product: string, tool: string, args: Record<string, any>, schema: any}} call
      * @param {AgentRoute|null} route
      * @returns {{ reason: string, message: string } | null}
      */
     argumentRefusal({ product, tool, args, schema }, route) {
-      let refusal = scope.enabled && isWorkingRoute(route) ? argumentRefusal(args, schema) : null;
+      if (!scope.enabled) return null;
+      let refusal = isWorkingRoute(route) ? argumentRefusal(args, schema) : hiddenFileRefusal(args, schema);
       return refusal && {
         reason: refusal.reason,
         message: `Google ${product} ${tool} is refused for ${routeLabel(route)}: ${refusal.message}.`,

@@ -22,6 +22,13 @@ export const TRACKER_ROW = 'tracker_row';
 export const PROPOSAL = 'proposal';
 
 const MAX_PARENTS = 12;
+const TEXT_FIELDS = [
+  'title',
+  'body',
+  'description',
+  'acceptanceCriteria',
+  'acceptance',
+];
 
 /**
  * @param {any} value
@@ -120,6 +127,11 @@ function broughtIn({ caller, textSource, input, current, card, parent }, stateGr
   };
 }
 
+// The row states the whole task: with its text, only its own links count, whatever the card held or an agent wrote there.
+function restatesTask({ textSource, input }) {
+  return textSource === TRACKER_ROW && TEXT_FIELDS.some(name => (input?.[name] ?? null) !== null);
+}
+
 /**
  * The stamps of a card with the linked files that count after a write. A card without links gets no record.
  * @param {object|undefined} stamps
@@ -139,14 +151,18 @@ export function withLinkedFiles(stamps, { caller, textSource = null, input = nul
     card,
     parent,
   }, stateGraph);
+  let kept = restatesTask({
+    textSource,
+    input,
+  }) ? null : current;
   let released = item => (item ? trustedLinks(item, id => stateGraph.get(`workflowCards/${id}`)) : []);
   let counted = [
-    ...released(current),
+    ...released(kept),
     ...brought.ids,
     ...released(brought.from),
   ];
   let sourced = [
-    ...sourcedFolders(current),
+    ...sourcedFolders(kept),
     ...brought.ids,
     ...sourcedFolders(brought.from),
   ];
