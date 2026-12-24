@@ -10,6 +10,8 @@ import { CALLER_TYPE } from './principal.js';
 const CHAT_PATH_LIMIT = 20;
 
 const STOP_MESSAGE = 'You may stop only tasks of your own project and tasks you delegated. Name the task in your answer; MAIN or the owner can stop it.';
+// A turn in the chat of MAIN that the board did not start, such as an answer to the owner in that chat.
+const NO_MAIN_TURN_MESSAGE = 'This turn runs in the chat of MAIN, but no live turn of MAIN on the board belongs to it, so it may stop only tasks it or this chat delegated. Name the task in your answer; the owner or a board turn of MAIN can stop it.';
 
 /** Agent Pool tools that stop one task. */
 const STOP_TOOLS = new Set(['cancel_task', 'finish_task', 'suspend_task']);
@@ -124,6 +126,11 @@ export function stoppableTasks(sg, context, taskIds) {
   return taskIds.filter(taskId => !taskStopRefusal(sg, context, taskId));
 }
 
+function stopMessage(sg, context) {
+  let chatId = taskOf(sg, callerOf(context)?.taskId)?.chatId;
+  return chatId && chatId === sg.get('orchestrationMain')?.chatId ? NO_MAIN_TURN_MESSAGE : STOP_MESSAGE;
+}
+
 function journalFor(sg, context, target, action = 'task.stop') {
   let caller = callerOf(context);
   return (result, reason = null) => {
@@ -139,7 +146,7 @@ function journalFor(sg, context, target, action = 'task.stop') {
 export function refuseStop({ sg, context, target, reason }) {
   if (!reason) return null;
   journalFor(sg, context, target)('refused', reason);
-  return STOP_MESSAGE;
+  return stopMessage(sg, context);
 }
 
 /**
@@ -184,7 +191,8 @@ export function guardTaskStop({ sg, context, taskId }, work) {
 /**
  * Record on a delegated task who delegated it: the run, its project and the path of its chats. The record outlives the
  * task of the delegating run. Agents cannot write `tasks`. Without a proven project the one of the task's chat is
- * stored, for the stop of this task only; it gives the task itself no project.
+ * stored, for the stop of this task only; it gives the task itself no project. A verified task whose caller is not
+ * classified as an agent run leaves its id only.
  * @param {any} sg state graph
  * @param {any} context verified context of the delegating call
  * @param {{taskId: string, chatId: string|null}} started
@@ -193,7 +201,11 @@ export function guardTaskStop({ sg, context, taskId }, work) {
 export function recordDelegation(sg, context, { taskId, chatId }) {
   let caller = callerOf(context);
   let delegatedBy = context?.verifiedTaskId ?? caller?.taskId;
-  if (caller?.type !== CALLER_TYPE.AGENT_RUN || !delegatedBy) return;
+  if (!delegatedBy) return;
+  if (caller?.type !== CALLER_TYPE.AGENT_RUN) {
+    sg.merge(`tasks/${taskId}`, { delegatedBy }, 'mcp');
+    return;
+  }
   let delegating = taskOf(sg, delegatedBy);
   let project = ownProject(sg, context, caller);
   sg.merge(`tasks/${taskId}`, {

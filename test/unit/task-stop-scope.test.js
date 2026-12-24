@@ -219,6 +219,15 @@ describe('stopping a delegate in a later turn of the chat', () => {
     assert.equal(await stopsAs(scoped('site'), 'other-project'), false);
   });
 
+  it('names the missing board turn in the refusal of a turn in the chat of MAIN', async () => {
+    harness.sg.commit([{ op: 'set', path: 'orchestrationMain', value: { chatId: chat } }], 'test');
+    let refusalOf = async context => (await handlePortalOrchestratorTool(proxy, 'cancel_chat_task', { taskId: 'other-project' }, 'mcp-http', { stateGraph: harness.sg, context }));
+    let inMainChat = await refusalOf(startTurn('main-chat-turn', chat));
+    assert.equal(inMainChat.isError, true);
+    assert.match(inMainChat.content[0].text, /no live turn of MAIN on the board/);
+    assert.doesNotMatch((await refusalOf(startTurn('other-turn', newChat('Other')))).content[0].text, /no live turn of MAIN/);
+  });
+
   it('keeps the delegation record out of reach of agents', () => {
     for (let path of ['tasks', 'tasks/x', 'tasks/x/delegation', 'tasks/x/delegation/chatIds', 'tasks/x/chatId']) assert.equal(touchesLimitState([{ op: 'merge', path, value: {} }]), true);
   });
