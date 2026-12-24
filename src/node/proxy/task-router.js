@@ -160,6 +160,9 @@ export class TaskRouter {
         taskUpdate.completedAt = taskUpdate.completedAt || Date.now();
         // With the status in one commit: the board judges the end of the run as soon as it sees it.
         if (data?.result?.providerLimit) taskUpdate.providerLimit = data.result.providerLimit;
+        // A run that ended at its checkpoint is told apart from a finished one in the same way (runtime-continuity/drain.js).
+        let result = data?.result ?? data;
+        if (result?.suspended) taskUpdate.suspended = { ...result.suspended, sessionId: result.sessionId ?? null };
       }
       let ops = [{ op: 'merge', path: `tasks/${taskId}`, value: taskUpdate }];
       try {
