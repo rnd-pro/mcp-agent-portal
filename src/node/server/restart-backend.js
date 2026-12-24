@@ -63,7 +63,9 @@ function restart({ removePortFile, proxyManager, projectRoot, port, system }) {
     JSON.stringify(path.resolve(projectRoot)),
   ].join(' ');
   // An activator started this process as one certain generation. The successor claims the next one.
-  let { PORTAL_RUNTIME_GENERATION: _generation, PORTAL_RUNTIME_ACTIVATION: _activation, ...env } = process.env;
+  let env = { ...process.env };
+  delete env.PORTAL_RUNTIME_GENERATION;
+  delete env.PORTAL_RUNTIME_ACTIVATION;
   system.spawn('/bin/sh', ['-c', restartCommand], {
     detached: true,
     stdio: ['ignore', logFd, logFd],
