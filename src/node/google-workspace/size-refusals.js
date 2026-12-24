@@ -5,9 +5,14 @@ const BYTES = String.raw`\d+(?:[.,]\d+)?\s*(?:bytes|[KMG]i?B)\b`;
 // What a size limit of a file or an answer can be about. A page size, a font size or the length of a name is none.
 const SUBJECT = String.raw`\b(?:payload|content|response|request entity|file|document|result|output|body|attachment)`;
 const NEAR = String.raw`(?:[^.\n]|\.\d){0,60}`;
+const SIZE_GIVEN = String.raw`(?:\s+(?:(?:is|of|has)\s+)?${BYTES}|\s+\(${BYTES}\))`;
+const EXCEEDS = String.raw`,?(?:\s+(?:which|that|and))?\s+exceed(?:s|ed|ing)?\b`;
 const TOO_LARGE = new RegExp([
   String.raw`${SUBJECT}(?:\s+size)?(?:\s+(?:is|was))?\s+too (?:large|big)\b`,
-  String.raw`${SUBJECT}(?:\s+size)?(?:\s+(?:is|of|has)\s+${BYTES}|\s+\(${BYTES}\))?,?(?:\s+(?:which|that|and))?\s+exceed(?:s|ed|ing)?\b${NEAR}(?<![\d.,])${BYTES}`,
+  String.raw`${SUBJECT}(?:\s+(?:size|length))?${SIZE_GIVEN}${EXCEEDS}`,
+  String.raw`${SUBJECT}(?:\s+(?:size|length))?${EXCEEDS}${NEAR}(?<![\d.,])${BYTES}`,
+  // A bare number behind it is not a size in bytes.
+  String.raw`${SUBJECT}${EXCEEDS}\s+(?:the\s+)?(?:maximum|max|allowed|permitted)(?:\s+(?:allowed|permitted|supported))?\s+size\b(?!\s*(?:of|is|[:=])?\s*\d)`,
   String.raw`${SUBJECT}\s+size\s+exceed(?:s|ed)\b`,
   String.raw`\bexceed(?:s|ed)\s+(?:the\s+)?(?:maximum|max|allowed)\s+(?:allowed\s+)?(?:payload|content|response|file|document|body|attachment)\s+size\b`,
 ].join('|'), 'i');
