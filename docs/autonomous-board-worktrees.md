@@ -264,7 +264,8 @@ root it lies below the evidence folder of the base repo in the same way.
 - A run may read the folder of its own card. An orchestrator may also read `reports/` of those cards below, not
   their `tools/`. Only recorded decomposition counts, not a parent id somebody wrote into a card.
 - What cannot be stored (disk full, a missing folder, a link on the way, a secret in the content, no answer within
-  10 seconds) stays in the answer with the reason. For a report the prompt says why the full copy is missing.
+  10 seconds) stays in the answer with the reason. The search for secrets finds their common forms, not every
+  encoding (for example base64 broken into short pieces, double or URL-encoded base64, or hex). For a report the prompt says why the full copy is missing.
 - `<cardId>+results/` and the folders in it are created for the owner alone (mode 700).
 - One file may have 64 MB. A larger part is refused with the component, the limit and the
   way that is open: the owner [hands the file over](google-workspace.md#folders-handed-over-to-a-card). A

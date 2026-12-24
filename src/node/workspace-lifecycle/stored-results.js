@@ -108,19 +108,12 @@ function unescaped(text) {
   return text.replace(ESCAPE, (all, code, letter) => (code ? String.fromCharCode(parseInt(code, 16)) : ESCAPED[letter] ?? letter)).replaceAll('\0', '');
 }
 
-// What the long base64 runs of a text decode to. A piece can begin inside a run, and an ordinary line can stand before
-// its first one, so each place where its groups of four may begin is tried.
+// What the long base64 runs of a text decode to. A piece can begin inside a run, and ordinary characters can stand
+// directly before the base64, so each place where its groups of four may begin is tried.
 function decodedRuns(text) {
-  return [...text.matchAll(BASE64_RUN)].filter(([run]) => run.length >= BASE64_LENGTH).flatMap(({ 0: run, index }) => {
-    let offsets = new Set(index ? [0] : [0, 1, 2, 3]);
-    let length = 0;
-    let lines = run.split(/\r?\n/);
-    for (let line of lines) {
-      offsets.add(length % 4);
-      length += line.length;
-    }
-    let joined = lines.join('');
-    return [...offsets].map(offset => searchableText(Buffer.from(joined.slice(offset), 'base64')));
+  return [...text.matchAll(BASE64_RUN)].filter(([run]) => run.length >= BASE64_LENGTH).flatMap(([run]) => {
+    let joined = run.replace(/\r?\n/g, '');
+    return [0, 1, 2, 3].map(offset => searchableText(Buffer.from(joined.slice(offset), 'base64')));
   });
 }
 

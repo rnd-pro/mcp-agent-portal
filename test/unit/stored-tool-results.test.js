@@ -353,6 +353,40 @@ describe('large and binary tool results', () => {
       }
     }
 
+    let refused = async (text, name) => {
+      for (let kind of Object.values(RESULT_KINDS)) {
+        await assert.rejects(storeResult(folder, {
+          kind,
+          name: hash => hash,
+          type: 'text/plain',
+          bytes: Buffer.from(text),
+        }), /contains a secret/, name);
+      }
+    };
+
+    it('behind other characters of base64', async () => {
+      let data = contents['in binary data'].toString('base64');
+      for (let prefix of ['id ab-', 'id abcde', 'a%0A', 'file_', 'a\nbc']) {
+        await refused(`${prefix}${data}`, prefix);
+        let answer = ways['JSON with many short fields'](`${prefix}${data}`);
+        let result = await storedToolResult(answer, 'files_get', folder);
+        assert.deepEqual(result.content[0], answer.content[0], prefix);
+        assert.match(result.content.at(-1).text, /contains a secret/, prefix);
+        assert.deepEqual(files(), [], prefix);
+      }
+    });
+
+    it('from 1000 characters', async () => {
+      let data = Buffer.concat([Buffer.alloc(300, 255), Buffer.from(`key: ${token} `), Buffer.alloc(750, 255)]).toString('base64');
+      await refused(`"${data.slice(0, 1000)}"`, '1000');
+      await storeResult(folder, {
+        kind: RESULT_KINDS.TOOLS,
+        name: hash => hash,
+        type: 'text/plain',
+        bytes: Buffer.from(`"${data.slice(0, 990)}"`),
+      });
+    });
+
     it('in any form a file can hold it', async () => {
       let data = Buffer.concat([crypto.randomBytes(300_000), Buffer.from(`key: ${token}`), crypto.randomBytes(300_000)]).toString('base64');
       let lines = data.replace(/.{76}/g, '$&\r\n');
@@ -365,14 +399,7 @@ describe('large and binary tool results', () => {
         'URL-safe': data.replaceAll('+', '-').replaceAll('/', '_'),
         'with escaped slashes': JSON.stringify(data).replaceAll('/', '\\/').replaceAll('+', '\\u002b'),
       })) {
-        for (let kind of Object.values(RESULT_KINDS)) {
-          await assert.rejects(storeResult(folder, {
-            kind,
-            name: hash => hash,
-            type: 'text/plain',
-            bytes: Buffer.from(text),
-          }), /contains a secret/, name);
-        }
+        await refused(text, name);
       }
     });
   });
