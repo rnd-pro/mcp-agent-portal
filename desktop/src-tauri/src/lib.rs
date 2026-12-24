@@ -144,7 +144,7 @@ fn watch_records(app: &tauri::AppHandle, settings: &Settings, supervisor: Arc<Su
                     handle.exit(1);
                     return;
                 }
-                Ok(Some(record)) => handover = !desktop_handover::terminal(&record),
+                Ok(Some(record)) => handover = desktop_handover::helper_acts(&record),
                 Ok(None) => {}
             }
         }
