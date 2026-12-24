@@ -740,8 +740,8 @@ export async function reapOrphanWorktrees({
     let marked = await readOwnerMarker(adminDir);
     if (marked ? marked !== owner : !reapUnmarked) continue;
     let base = await readBaseMarker(adminDir);
-    // In the folder of one repository its checkout is the base; in the shared one it may be any checkout.
-    if (!base && isShared) continue;
+    // In the folder of one repository its checkout is the base; elsewhere in the shared one it may be any checkout.
+    if (!base && isShared && !isBelow(ownRoot)) continue;
     let result = await removeWorktree({
       repoRoot: base?.repoRoot ?? repoRoot,
       baseRef: base?.baseRef ?? null,

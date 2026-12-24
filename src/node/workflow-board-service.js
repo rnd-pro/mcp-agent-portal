@@ -1327,7 +1327,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!prov.ok) {
       persistCardMetadata(card, (m) => { m.worktreeError = { reason: prov.error, at: now() }; });
       onReconcileTickError(new Error(`worktree provision failed for ${card.id}: ${prov.error}`), board?.id);
-      throw new Error(`Cannot start workflow card ${card.id} without its required Git worktree: ${prov.error}. Check Git hooks and worktree permissions, then retry.`);
+      throw new Error(`Cannot start workflow card ${card.id} without its required Git worktree. Check the reason, Git hooks and worktree permissions, then retry. Reason: ${prov.error}`);
     }
     let record = {
       path: prov.path,

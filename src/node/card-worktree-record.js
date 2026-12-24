@@ -2,7 +2,9 @@
 // left when the folder is gone. A folder that cannot be seen may be on a volume that is not connected now.
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
+import { escapeShellArg } from '../../packages/agent-pool-mcp/src/runner/ssh.js';
 import { commonGitDir } from './card-worktree-location.js';
 import { git } from './git-command.js';
 import { REPOSITORY_COPIES_DIR_NAME } from './workspace-lifecycle/layout.js';
@@ -23,6 +25,18 @@ export async function worktreeAdminDir(worktreePath) {
   return res.ok ? res.stdout.trim() || null : null;
 }
 
+// Whole or not at all: a mark cut short would make the worktree someone else's.
+async function writeMark(file, content) {
+  if (await fs.readFile(file, 'utf-8').catch(() => null) === content) return;
+  let partial = `${file}.${randomUUID()}`;
+  try {
+    await fs.writeFile(partial, content);
+    await fs.rename(partial, file);
+  } catch {
+    await fs.rm(partial, { force: true }).catch(() => {});
+  }
+}
+
 /**
  * Records the installation that made a worktree, and the checkout and ref it was cut from.
  * @param {string} worktreePath
@@ -36,8 +50,8 @@ export async function markWorktree(worktreePath, { owner, repoRoot, baseRef }) {
     repoRoot: path.resolve(repoRoot),
     baseRef,
   };
-  await fs.writeFile(path.join(adminDir, OWNER_MARKER), `${owner}\n`).catch(() => {});
-  await fs.writeFile(path.join(adminDir, BASE_MARKER), `${JSON.stringify(base)}\n`).catch(() => {});
+  await writeMark(path.join(adminDir, OWNER_MARKER), `${owner}\n`);
+  await writeMark(path.join(adminDir, BASE_MARKER), `${JSON.stringify(base)}\n`);
 }
 
 /**
@@ -99,24 +113,24 @@ async function recordDirOf(repoRoot, worktreePath) {
 /**
  * Why the record of a worktree whose folder is gone must stay, or null when nothing is lost with it.
  * @param {{ repoRoot: string, worktreePath: string, owner: string|null }} input `worktreePath` as Git lists it
- * @returns {Promise<string|null>}
+ * @returns {Promise<string|null>} a command that helps is the last line
  */
 export async function staleRecordHold({ repoRoot, worktreePath, owner }) {
   let adminDir = await recordDirOf(repoRoot, worktreePath);
   if (!adminDir) return `the Git record of the missing worktree ${worktreePath} was not found`;
-  if (await readOwnerMarker(adminDir) !== owner) {
-    return `the Git record of the missing worktree ${worktreePath} has missing or different ownership`;
-  }
   try {
     let commit = await unreferencedCommit(adminDir);
     if (commit) {
       return `the worktree ${worktreePath} is gone, but commit ${commit} made in it is on no branch or tag. Make a branch for it, then retry`;
     }
     let held = await storedSubmoduleWork({ worktreePath, adminDir, repoRoot });
-    return held && `the worktree ${worktreePath} is gone, but its Git record still has work: ${held}`;
+    if (held) return `the worktree ${worktreePath} is gone, but its Git record still has work: ${held}`;
   } catch (error) {
     return `the Git record of the missing worktree ${worktreePath} cannot be checked: ${error.message}`;
   }
+  if (await readOwnerMarker(adminDir) === owner) return null;
+  let command = ['-C', repoRoot, 'worktree', 'remove', worktreePath].map(escapeShellArg).join(' ');
+  return `the Git record of the missing worktree ${worktreePath} has missing or different ownership. It holds no work that is nowhere else. If no other installation uses it, run this command, then retry:\ngit ${command}`;
 }
 
 /**

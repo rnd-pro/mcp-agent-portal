@@ -257,6 +257,17 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.match(JSON.stringify(result), /required Git worktree|hook rejected branch/);
   });
 
+  it('ends the message with the reason, so that a command in it can be copied', async () => {
+    autonomous();
+    let command = "git push '/base' 'abc:refs/heads/rescued-abc'";
+    stub.provisionWorktree = async () => ({ ok: false, error: `work is left. To save it:\n${command}` });
+    createCard('exec-fail', 'in-progress', { files: ['src/x.js'] });
+    let result = await service.orchestrateWorkItem({ cardId: 'exec-fail', force: true });
+    let messages = JSON.stringify(result).split('required Git worktree').slice(1);
+    assert.ok(messages.length);
+    for (let message of messages) assert.ok(message.split(command)[1]?.startsWith('"'), message.slice(0, 300));
+  });
+
   it('allows pure read-only dispatch without provisioning a worktree', async () => {
     autonomous();
     createCard('read-only', 'in-progress', { files: ['src/x.js'] });

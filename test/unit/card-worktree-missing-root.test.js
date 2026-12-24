@@ -41,6 +41,7 @@ describe('card copies on a workspace root that is missing', () => {
     volume = path.join(dir, 'volume');
     fs.mkdirSync(volume);
     let library = createRepository(path.join(dir, 'library'));
+    commit(library, 'feat: library');
     repoRoot = createRepository(path.join(dir, 'shop'));
     git(repoRoot, 'submodule', '--quiet', 'add', library, 'packages/library');
     git(repoRoot, 'commit', '-q', '-m', 'chore: add library');
@@ -164,6 +165,15 @@ describe('card copies on a workspace root that is missing', () => {
       fs.rmSync(copy.path, { recursive: true, force: true });
     }
 
+    // The command is the last line of the error.
+    function runAdvice(refused) {
+      assert.equal(refused.ok, false);
+      execFileSync('/bin/sh', ['-c', refused.error.split('\n').at(-1)], {
+        cwd: dir,
+        stdio: 'pipe',
+      });
+    }
+
     it('replaces its record and no other', async () => {
       let second = await provision('second');
       let lost = path.join(dir, 'lost');
@@ -200,8 +210,83 @@ describe('card copies on a workspace root that is missing', () => {
       assert.equal(refused.ok, false);
       assert.match(refused.error, new RegExp(`packages/library.*${only.slice(0, 12)}`));
       assert.equal(records(), before);
-      execFileSync('/bin/sh', ['-c', refused.error.slice(refused.error.indexOf('git --git-dir'))], { stdio: 'ignore' });
+      runAdvice(refused);
       assert.equal((await provision('first')).ok, true);
+    });
+
+    it('prints a command that a submodule path cannot change', async () => {
+      let odd = "li b's $(touch ran-1)`touch ran-2`";
+      git(repoRoot, 'submodule', '--quiet', 'add', path.join(dir, 'library'), odd);
+      git(repoRoot, 'commit', '-q', '-m', 'chore: add another library');
+      copy = await provision('second');
+      let only = commit(path.join(copy.path, odd), 'feat: only here');
+      dropFolder();
+      runAdvice(await provision('second'));
+      assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith('ran-')), []);
+      assert.equal(git(path.join(repoRoot, odd), 'cat-file', '-t', only), 'commit');
+      assert.equal((await provision('second')).ok, true);
+    });
+
+    describe('and the base checkout has no submodule', () => {
+      let library;
+
+      beforeEach(() => {
+        library = path.join(dir, 'library');
+        git(repoRoot, 'submodule', '--quiet', 'deinit', '-f', 'packages/library');
+        fs.rmSync(path.join(repoRoot, '.git/modules'), { recursive: true, force: true });
+      });
+
+      async function provisionSecond() {
+        copy = await provision('second');
+        let submodule = path.join(copy.path, 'packages/library');
+        assert.ok(fs.existsSync(path.join(submodule, '.git')));
+        return submodule;
+      }
+
+      it('recovers when the record has only what the submodule came from', async () => {
+        await provisionSecond();
+        dropFolder();
+        let again = await provision('second');
+        assert.equal(again.ok, true, again.error);
+      });
+
+      it('recovers when no branch has the pinned commit', async () => {
+        git(library, 'checkout', '-q', '-b', 'short');
+        let pin = commit(library, 'feat: pinned');
+        git(library, 'checkout', '-q', 'main');
+        git(library, 'branch', '-q', '-D', 'short');
+        git(repoRoot, 'update-index', '--cacheinfo', `160000,${pin},packages/library`);
+        git(repoRoot, 'commit', '-q', '-m', 'chore: move library');
+        assert.equal(git(await provisionSecond(), 'rev-parse', 'HEAD'), pin);
+        dropFolder();
+        let again = await provision('second');
+        assert.equal(again.ok, true, again.error);
+      });
+
+      it('recovers when a fetched branch of the real remote has the commit', async () => {
+        let submodule = await provisionSecond();
+        let only = commit(submodule, 'feat: pushed');
+        let store = git(submodule, 'rev-parse', '--absolute-git-dir');
+        git(submodule, 'config', 'remote.origin.url', 'https://example.invalid/library.git');
+        fs.rmSync(path.join(store, 'logs/refs/remotes'), { recursive: true, force: true });
+        git(submodule, 'update-ref', 'refs/remotes/origin/work', only);
+        dropFolder();
+        let again = await provision('second');
+        assert.equal(again.ok, true, again.error);
+      });
+
+      it('refuses for a commit made in it, also one the card pinned, until the printed command saved it', async () => {
+        let only = commit(await provisionSecond(), 'feat: only here');
+        git(copy.path, 'add', 'packages/library');
+        git(copy.path, 'commit', '-q', '-m', 'chore: move library');
+        dropFolder();
+        let refused = await provision('second');
+        assert.equal(refused.ok, false);
+        assert.ok(refused.error.includes(only), refused.error);
+        runAdvice(refused);
+        assert.equal(git(repoRoot, 'cat-file', '-t', only), 'commit');
+        assert.equal((await provision('second')).ok, true);
+      });
     });
 
     it('refuses while the record has a detached commit that is on no branch', async () => {
@@ -214,6 +299,20 @@ describe('card copies on a workspace root that is missing', () => {
       assert.match(refused.error, new RegExp(only.slice(0, 12)));
       git(repoRoot, 'branch', 'rescued', only);
       assert.equal((await provision('first')).ok, true);
+    });
+
+    it('names a command that clears a record without an owner', async () => {
+      fs.rmSync(path.join(repoRoot, '.git/worktrees/first/agent-portal-owner'));
+      dropFolder();
+      runAdvice(await provision('first'));
+      assert.equal((await provision('first')).ok, true);
+    });
+
+    it('asks to save a commit before it offers to clear a record without an owner', async () => {
+      let only = commit(path.join(copy.path, 'packages/library'), 'feat: only here');
+      fs.rmSync(path.join(repoRoot, '.git/worktrees/first/agent-portal-owner'));
+      dropFolder();
+      assert.ok((await provision('first')).error.includes(only));
     });
 
     it('refuses the record of another installation', async () => {

@@ -89,6 +89,44 @@ describe('the sweep of copies cut from different checkouts of one repository', (
     assert.equal(retained[0].code, 'unmerged');
   });
 
+  it('records the base again when a copy is resumed, and leaves a right mark alone', async () => {
+    let wt = await provision('card-1', main);
+    let adminDir = git(wt.path, 'rev-parse', '--absolute-git-dir');
+    let owner = path.join(adminDir, 'agent-portal-owner');
+    let base = path.join(adminDir, 'agent-portal-base.json');
+    let read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.rmSync(base);
+    let before = fs.statSync(owner);
+    await provision('card-1', main);
+    assert.deepEqual(read(base), {
+      repoRoot: main,
+      baseRef: 'main',
+    });
+    let after = fs.statSync(owner);
+    assert.deepEqual([after.ino, after.mtimeMs], [before.ino, before.mtimeMs]);
+
+    // A reader that has the former file open never sees half of the new one.
+    let former = path.join(projectsRoot, 'former.json');
+    fs.linkSync(base, former);
+    git(main, 'checkout', '-q', '-b', 'next');
+    await provision('card-1', main);
+    assert.equal(read(base).baseRef, 'next');
+    assert.equal(read(former).baseRef, 'main');
+    assert.deepEqual(fs.readdirSync(adminDir).filter(name => name.startsWith('agent-portal-')).sort(), [
+      'agent-portal-base.json',
+      'agent-portal-owner',
+    ]);
+  });
+
+  it('removes an old copy in a base checkout that is itself in the managed folder', async () => {
+    let host = path.join(projectsRoot, '.agent-workspaces/worktrees/shop/host');
+    git(main, 'worktree', 'add', '-q', '-b', 'host', host);
+    let wt = await provision('card-1', host, { projectsRoot: null });
+    fs.rmSync(path.join(git(wt.path, 'rev-parse', '--absolute-git-dir'), 'agent-portal-base.json'));
+    assert.deepEqual(await sweep(main), []);
+    assert.deepEqual(await sweep(host), [wt.path]);
+  });
+
   it('leaves a copy without a recorded base alone', async () => {
     let byHand = path.join(projectsRoot, '.agent-workspaces/worktrees/shop/by-hand');
     git(main, 'worktree', 'add', '-q', '-b', 'agent-portal/by-hand', byHand);

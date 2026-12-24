@@ -66,7 +66,10 @@ Before a card's first file-mutating run is dispatched, the board provisions
 - When the folder that held a card's worktree is missing, for example on a volume that is not
   connected, the run stops, names the folder and changes nothing, also when that root is no longer
   set. If only the worktree itself is gone, its Git record is replaced, and no other. A record with
-  commits that are on no branch, or in no submodule of the base checkout, stops the run too.
+  commits that are on no branch, or submodule commits found nowhere else, stops the run too. The
+  message ends with a command that saves such a submodule commit.
+- Git itself can drop the record of a missing worktree: `git gc` does so at once when the files of
+  the record are older than `gc.worktreePruneExpire` (three months by default).
 - The worktree's git admin dir gets an owner marker naming the installation (a
   hash of its state file), so the reaper of another installation sharing the repo
   leaves it alone, and a record of the checkout and ref it was cut from.
