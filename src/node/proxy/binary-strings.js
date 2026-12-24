@@ -1,47 +1,66 @@
 // Which strings of a tool result are binary data in base64.
 import { isUtf8 } from 'node:buffer';
 
-// From this length on, a string is also binary when it decodes to readable text.
+// A shorter string can be a word, an id or a token.
 const LONG_TEXT = 1_000;
-// A shorter one without padding can be a word.
-const LONGEST_WORD = 23;
+// The fields that hold the content of a file in the answers of the connected servers.
+const CONTENT_FIELDS = new Set([
+  'content',
+  'contents',
+  'data',
+  'body',
+  'blob',
+  'bytes',
+  'base64',
+  'base64Content',
+]);
 const MIME_LINE = 60;
 const SIGNATURE_BYTES = 16;
+// `declared`: the media types whose files always start so.
 const SIGNATURES = [
   {
     pattern: /^%PDF-/,
     type: 'application/pdf',
+    declared: /^application\/pdf$/,
   },
   {
     pattern: /^PK\x03\x04/,
     type: 'application/zip',
+    declared: /^application\/(?:zip$|vnd\.openxmlformats-officedocument\.|vnd\.oasis\.opendocument\.)/,
   },
   {
     pattern: /^\x89PNG\r\n/,
     type: 'image/png',
+    declared: /^image\/png$/,
   },
   {
     pattern: /^\xff\xd8\xff/,
     type: 'image/jpeg',
+    declared: /^image\/jpe?g$/,
   },
   {
     pattern: /^GIF8[79]a/,
     type: 'image/gif',
+    declared: /^image\/gif$/,
   },
   {
     pattern: /^RIFF[^]{4}WEBP/,
     type: 'image/webp',
+    declared: /^image\/webp$/,
   },
   {
-    // Gzip, an older office file, MP4, WAV and MP3.
-    pattern: /^(?:\x1f\x8b\x08|\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1|[^]{4}ftyp|RIFF[^]{4}WAVE|ID3[\x02-\x04])/,
+    pattern: /^\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1/,
+    type: 'application/octet-stream',
+    declared: /^application\/(?:msword|vnd\.ms-(?:excel|powerpoint))$/,
+  },
+  {
+    // Gzip, MP4, WAV and MP3.
+    pattern: /^(?:\x1f\x8b\x08|[^]{4}ftyp|RIFF[^]{4}WAVE|ID3[\x02-\x04])/,
     type: 'application/octet-stream',
   },
 ];
 // A field of such a type usually holds the text itself.
 const TEXT_TYPE = /^text\/|[/+](?:json|xml|yaml|x-yaml|javascript|markdown|svg)\b/;
-// A field that says something about binary data, and is none itself.
-const NO_CONTENT_KEY = /hash|sha|md5|crc|sum|digest|signature|etag|token|cursor|key|name|path|count|size|length|ids?$/i;
 // A document of Google itself has no bytes: its content is text.
 const NATIVE_TYPE = /^application\/vnd\.google-apps\./;
 
@@ -62,7 +81,7 @@ function isReadable(bytes) {
   return isUtf8(bytes) && !bytes.some(byte => byte < 9 || (byte > 13 && byte < 32));
 }
 
-// Whether the object that holds a string says that it is binary data.
+// Whether the object that holds a long string says that it is binary data.
 function saysBinary(key, owner) {
   if (/base64|blob|bytes/i.test(key ?? '')) return true;
   if (!/^(?:content|contents|data|body)$/i.test(key ?? '')) return false;
@@ -70,30 +89,40 @@ function saysBinary(key, owner) {
   return /^base64$/i.test(owner?.encoding ?? '') || Boolean(type && !TEXT_TYPE.test(type));
 }
 
-// Whether a short string that its object calls binary can be meant as such: the field may name a checksum or an id, and
-// its value may be one word.
-function isShortBinary(text, key, owner) {
-  return /^[A-Za-z0-9+/]+={0,2}$/.test(text) && (text.endsWith('=') || text.length > LONGEST_WORD)
-    && !NO_CONTENT_KEY.test(key ?? '') && !NATIVE_TYPE.test(typeOf(owner) ?? '') && saysBinary(key, owner);
+// Whether a short string is the content of a file that its object describes.
+function isFileContent(start, owner) {
+  let type = typeOf(owner);
+  let isDescribed = /^base64$/i.test(owner?.encoding ?? '') || Boolean(type && !TEXT_TYPE.test(type) && !NATIVE_TYPE.test(type));
+  let expected = SIGNATURES.find(({ declared }) => type && declared?.test(type));
+  return isDescribed && (!expected || expected.pattern.test(start));
 }
 
 /**
- * The bytes of a string that is base64, or null. Names, paths and checksums use the characters of base64 too. So a string
- * counts as binary only when its object says so, or when it decodes to a known kind of file or, if it is long, to
- * readable text.
+ * Whether a string counts as binary only in the field that says so: the same short text can be a name elsewhere.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function countsByField(text) {
+  return text.length < LONG_TEXT;
+}
+
+/**
+ * The bytes of a string that is base64 of binary data, or null. Names, tokens and checksums use the characters of base64
+ * too. So a short string counts only as the content of a file that its object describes; a long one when its object says
+ * so or when it decodes to a known kind of file or to readable text.
  * @param {string} text
  * @param {string|null} [key]
  * @param {any} [owner] the object that holds the string under `key`
  * @returns {{bytes: Buffer, type: string}|null}
  */
 export function binaryOf(text, key = null, owner = null) {
+  let isLong = !countsByField(text);
+  if (!isLong && !CONTENT_FIELDS.has(key)) return null;
   let bytes = base64Bytes(text);
   if (!bytes) return null;
   let start = bytes.toString('latin1', 0, SIGNATURE_BYTES);
-  let known = SIGNATURES.find(({ pattern }) => pattern.test(start))?.type ?? null;
-  let isLong = text.length >= LONG_TEXT;
-  if (!known && isLong && isReadable(bytes)) known = 'text/plain';
-  return known || (isLong ? saysBinary(key, owner) : isShortBinary(text, key, owner)) ? {
+  let known = SIGNATURES.find(({ pattern }) => pattern.test(start))?.type ?? (isReadable(bytes) ? 'text/plain' : null);
+  return (isLong ? known || saysBinary(key, owner) : isFileContent(start, owner)) ? {
     bytes,
     type: typeOf(owner) ?? known ?? 'application/octet-stream',
   } : null;

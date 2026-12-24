@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { taskScopeOf } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
 import { STORED_FILE_MEGABYTES, tooLargeText } from '../too-large.js';
 import { RESULT_KINDS, storeResult } from '../workspace-lifecycle/stored-results.js';
-import { binaryOf, typeOf } from './binary-strings.js';
+import { binaryOf, countsByField, typeOf } from './binary-strings.js';
 
 /** Characters of one result an agent gets as text: about 10,000 tokens, as much as the Portal puts into a run's context. */
 export const INLINE_TEXT = 40_000;
@@ -278,9 +278,15 @@ class ResultStore {
       let binary = found.has(string) ? null : binaryOf(string, key, owner);
       if (binary) found.set(string, binary);
     };
-    for (let part of this.parts) {
-      if (part.value) eachString(part.value, add);
-      else add(part.text);
+    // The same text in another field would be replaced too.
+    let keepShared = (string, key, owner) => {
+      if (found.has(string) && countsByField(string) && !binaryOf(string, key, owner)) found.delete(string);
+    };
+    for (let visit of [add, keepShared]) {
+      for (let part of this.parts) {
+        if (part.value) eachString(part.value, visit);
+        else visit(part.text);
+      }
     }
     return found;
   }
