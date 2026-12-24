@@ -29,9 +29,12 @@ import { workflowRight } from './workflow-right.js';
  * @typedef {object} RightHandler
  * @property {(deps: RightDeps, args: any) => RightChange|Promise<RightChange>} preview changes nothing
  * @property {(deps: RightDeps, change: RightChange, steps: {announce: () => void, fail: () => void}) => unknown} apply `announce` writes the
- *   journal row and the history entry; a handler whose action ends the process calls it first. `fail` records an error
- *   that comes after the answer.
- * @property {(deps: RightDeps, record: RightChange) => unknown} [undo] absent when the right has no undo
+ *   history entry and the journal row; every handler calls it after its checks and before it changes anything. `fail`
+ *   records an error that comes after the answer.
+ * @property {(deps: RightDeps, record: RightChange) => boolean} [holds] true while the changed thing has the new value;
+ *   present with `undo`
+ * @property {(deps: RightDeps, record: RightChange, steps: {announce: () => void}) => unknown} [undo] absent when the
+ *   right has no undo; `announce` writes the history entries, after the checks and before the change
  */
 
 export const MAIN_RIGHTS_STATE_PATH = 'mainRights';
@@ -153,14 +156,21 @@ export function prepareChange(deps, args) {
   });
 }
 
-function saveRecord(sg, record) {
-  sg.commit([
-    {
-      op: 'set',
-      path: `${MAIN_RIGHTS_STATE_PATH}/${record.id}`,
-      value: record,
-    },
-  ], SOURCE, { durable: true });
+function saveRecord(sg, ...records) {
+  sg.commit(records.map(record => ({
+    op: 'set',
+    path: `${MAIN_RIGHTS_STATE_PATH}/${record.id}`,
+    value: record,
+  })), SOURCE, { durable: true });
+}
+
+/** Whether the thing a record is about has its new value; false when that cannot be read. */
+function stillHolds(deps, record) {
+  try {
+    return HANDLERS[record.right].holds?.(deps, record) === true;
+  } catch {
+    return false;
+  }
 }
 
 function recordOf(caller, action, { right, target, change, before, after }) {
@@ -213,10 +223,14 @@ export function applyPreview(deps, args) {
     try {
       await HANDLERS[entry.right].apply(deps, entry, { announce, fail });
     } catch (error) {
-      if (record) saveRecord(sg, { ...record, failed: true });
+      if (!record) throw error;
+      if (stillHolds(deps, entry)) {
+        journalRight(sg, caller, { action: 'apply', target: entry.target, result: 'failed', reason: 'error_after_change' });
+        return { ok: false, applied: true, recordId: record.id, error: `${error.message} The change is in place; undo it with the recordId.` };
+      }
+      saveRecord(sg, { ...record, failed: true });
       throw error;
     }
-    if (!record) announce();
     return { ok: true, recordId: record.id, right: entry.right, target: entry.target, after: entry.after };
   });
 }
@@ -241,10 +255,19 @@ export function undoRecord(deps, args) {
     if (record.undoneBy) throw new RightRefusal('already_undone', 'This change was already undone');
     let handler = HANDLERS[record.right];
     if (!handler.undo) throw new RightRefusal('no_undo', rightSpecOf(record.right).undoNote);
-    await handler.undo(deps, record);
     let undone = recordOf(caller, 'undo', { ...record, before: record.after, after: record.before });
-    saveRecord(sg, undone);
-    saveRecord(sg, { ...record, undoneBy: undone.id });
+    let announced = false;
+    let announce = () => {
+      saveRecord(sg, undone, { ...record, undoneBy: undone.id });
+      announced = true;
+    };
+    try {
+      await handler.undo(deps, record, { announce });
+    } catch (error) {
+      // An undo that did not take place leaves the change open to another undo.
+      if (announced && stillHolds(deps, record)) saveRecord(sg, record, { ...undone, failed: true });
+      throw error;
+    }
     journalRight(sg, caller, { action: 'undo', target: record.target, result: 'accepted' });
     return { ok: true, recordId: undone.id, right: record.right, target: record.target, after: record.before };
   });

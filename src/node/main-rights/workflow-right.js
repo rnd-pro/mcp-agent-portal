@@ -78,17 +78,28 @@ export const workflowRight = {
     };
   },
 
-  async apply(deps, { change, after }) {
+  async apply(deps, { change, after }, { announce }) {
     let { board } = storedColumn(deps.sg, change);
     if (board.version !== change.version) throw new RightRefusal('changed_since', 'The board changed after the preview; preview again');
+    announce();
     await write(deps, change, after, change.version);
   },
 
-  async undo(deps, { change, before, after }) {
-    let { board, column } = storedColumn(deps.sg, change);
-    if (!same(textsOf(column, Object.keys(after)), after)) {
+  holds({ sg }, { change, after }) {
+    let { column } = storedColumn(sg, change);
+    return same(textsOf(column, Object.keys(after)), after);
+  },
+
+  async undo(deps, record, { announce }) {
+    let { change, before, after } = record;
+    if (Object.keys({ ...before, ...after }).some(field => !TEXT_FIELDS.includes(field))) {
+      throw new RightRefusal('field_not_open', 'Only the title and the description of a column are open to MAIN');
+    }
+    let { board } = storedColumn(deps.sg, change);
+    if (!workflowRight.holds(deps, record)) {
       throw new RightRefusal('changed_since', 'The texts changed after this change; undo is refused');
     }
+    announce();
     await write(deps, change, before, board.version);
   },
 };

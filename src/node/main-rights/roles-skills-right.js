@@ -102,17 +102,25 @@ export const rolesSkillsRight = {
     return { target: `card:${cardId}.${skills ? 'skills' : 'role'}`, change, before, after };
   },
 
-  async apply(deps, { change, after }) {
+  async apply(deps, { change, after }, { announce }) {
     let { card } = openCard(deps.sg, change.cardId);
     if (card.version !== change.version) throw new RightRefusal('changed_since', 'The card changed after the preview; preview again');
+    announce();
     await write(deps, change, after, change.version);
   },
 
-  async undo(deps, { change, before, after }) {
+  holds({ sg }, { change, after }) {
+    let card = storedRecord(sg, 'workflowCards', change.cardId);
+    return Boolean(card) && same(fieldOf(card, change), after);
+  },
+
+  async undo(deps, record, { announce }) {
+    let { change, before } = record;
     let { card } = openCard(deps.sg, change.cardId);
-    if (!same(fieldOf(card, change), after)) {
+    if (!rolesSkillsRight.holds(deps, record)) {
       throw new RightRefusal('changed_since', 'This field of the card changed after this change; undo is refused');
     }
+    announce();
     await write(deps, change, before, card.version);
   },
 };
