@@ -53,6 +53,10 @@ const WORK_ITEM = {
   id: 'card-1',
   title: 'Update the brief',
   body: `Brief: https://docs.google.com/document/d/${TASK_DOC}/edit and the tracker https://docs.google.com/spreadsheets/d/${TRACKER}/edit`,
+  linkedFiles: [
+    TASK_DOC,
+    TRACKER,
+  ],
   acceptance: ['The brief names the plans'],
 };
 
@@ -212,6 +216,7 @@ describe('one resolved scope per task', () => {
       contextChatId: null,
       contextChat: null,
       projectId: 'demo',
+      source: 'workflow-board',
       teamMemory: memory,
       workspace: {
         permissions: {
@@ -241,6 +246,7 @@ describe('one resolved scope per task', () => {
     }), {
       enforced: true,
       deniedIds: [TRACKER],
+      working: true,
     });
     sg.flush();
   });

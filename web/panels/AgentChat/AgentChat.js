@@ -2886,6 +2886,8 @@ export class AgentChat extends Symbiote {
     if (!prompt) return;
     // A second Enter while the new chat is being created would create a second chat.
     if (this._creatingChat) return;
+    // What the owner typed: not a queued message, which agents can write too, and not what is added to the prompt below.
+    let ownerText = overridePrompt ? '' : prompt;
     let adapter = this.$.chatAdapter || 'pool';
     let sendParams = this._getChatSendParams();
     let persistedParams = this._getPersistedChatParams(sendParams);
@@ -2968,6 +2970,7 @@ export class AgentChat extends Symbiote {
       sendParams = { ...sendParams, files: [...new Set([...existingFiles, ...attachedFiles])] };
     }
 
+    if (ownerText && adapter === 'pool') sendParams = { ...sendParams, ownerText };
     let contextText = formatAttachedContextBlock(attachedContext);
     if (contextText) {
       prompt = contextText + prompt;

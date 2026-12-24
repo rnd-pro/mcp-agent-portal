@@ -52,13 +52,32 @@ Before a card's first file-mutating run is dispatched, the board provisions
 
 - The branch is `agent-portal/<cardId>`, cut from the repo's current base ref
   (its branch, or HEAD sha when detached).
-- The worktree is checked out under `.agent-portal-worktrees/<cardId>` in the
+- With a workspace root in the lifecycle settings (`workspaceLifecycle.roots`), the worktree is
+  checked out at `<root>/.agent-workspaces/worktrees/<project>/<cardId>`. The root is the one that
+  contains the base repo, else the first one. `<project>` is the folder name of the main checkout.
+  A name the [layout](../src/node/workspace-lifecycle/README.md) refuses, for example one over 128
+  characters, is shortened and gets a hash. A missing root or a link on the way stops the run.
+- Without a root it is checked out under `.agent-portal-worktrees/<cardId>` in the
   card's base repo (not under `.git/`, which agent harnesses often refuse to write).
   The board lists that folder in the repo's local exclude file, so it never shows
   as untracked even in a repo whose `.gitignore` does not list it.
+- A worktree that exists stays where it is, also after the setting changed. Its folder is used
+  only when it really is the checkout of the card branch in this repo, not a link to another one.
+- When the folder that held a card's worktree is missing, for example on a volume that is not
+  connected, the run stops, names the folder and changes nothing, also when that root is no longer
+  set. If only the worktree itself is gone, its Git record is replaced, and no other. A record with
+  commits that are on no branch, or submodule commits found nowhere else, stops the run too. The
+  message ends with a command that saves such a submodule commit.
+  When the base checkout does not have the submodule, the commit is kept in the base repo under
+  `refs/rescued/`, and the next worktree takes its pinned commit from there. Not covered: ignored
+  files in a folder that comes back during the replacement, and two starts of one card at the same moment.
+- Git itself can drop the record of a missing worktree: `git gc` does so at once when the files of
+  the record are older than `gc.worktreePruneExpire` (three months by default).
 - The worktree's git admin dir gets an owner marker naming the installation (a
   hash of its state file), so the reaper of another installation sharing the repo
-  leaves it alone.
+  leaves it alone, and a record of the checkout and ref it was cut from.
+- Untracked instruction files in the main checkout, for example a local `AGENTS.md`, are not seen by a
+  worktree in the managed folder, which is not below that checkout. Track them or put them at the root.
 - The base repo's `node_modules` is symlinked into the worktree so the release
   gate and the worker see the installed dependency tree (the link is gitignored).
 
@@ -193,7 +212,8 @@ OUTPUT_FILE: tmp/report.md
   where a folder is needed, goes to the folder `<cardId>-2`, and so on up to
   100 folders. A folder that cannot be read keeps the worktree instead. No cleanup takes anything from either folder.
 - The Portal opens kept files only below the roots set now. After a change of the projects root, files kept
-  under the former one stay on disk and are listed as missing until the root is set again.
+  under the former one stay on disk and are listed as missing until the root is set again. The same holds for
+  result files not yet delivered: those in a managed worktree are not listed after the workspace root is removed.
 - Any process on this computer can read the list of results and the listed files over the loopback address without
   a login. Over the network only an authorized session can.
 - Later runs of the cards of the same task get the file list, and a read-only
@@ -438,32 +458,37 @@ reclaims worktrees that should no longer exist, from two sources:
   worktree is removed (the branch is kept) and the pointer cleared, but only when it
   holds no work. A worktree with uncommitted or untracked changes, a changed file that
   an index flag (`assume-unchanged`, `skip-worktree`) hides from `git status`, branch
-  commits not merged into its base, a commit made in it that no branch or tag has, or a
-  state that cannot be read in full is never force-removed:
+  commits not merged into its base or a fetched branch named below, a commit made in it
+  that no branch or tag has, or a state that cannot be read in full is never force-removed:
   it is kept and recorded once under `metadata.worktree.retained` with a
   `discovered` return (a done card gets the record only, so no agent wakes).
 - A worktree whose card was **deleted** outright, leaving no metadata to drive
   the case above — swept by the `agent-portal/` branch prefix against the cards of
-  every board that may still legitimately own a worktree, and only within the managed
-  worktree root. Its branch is kept as well, and a worktree that holds work is kept
-  and reported once in the log instead of removed. The project root is swept every pass;
+  every board that may still legitimately own a worktree, and only within the repo's
+  `.agent-portal-worktrees` and its project folder in the workspace roots set now. Its
+  branch is kept as well, and a worktree that holds work is kept and reported once in
+  the log instead of removed. The project root is swept every pass;
   the other repos cards use (registered projects, card base repos) every 10 minutes,
   and there only worktrees carrying this installation's owner marker are removed.
-  A worktree marked by another installation is never removed.
+  A worktree marked by another installation is never removed. Whichever repo finds it, a worktree
+  is judged by the checkout and ref it was cut from; one in the managed folder without that record
+  is left alone.
 
 A **done** card keeps its worktree until all of this holds as well:
 
 - its root card is in a terminal column. The card of a tracker task stays open until
   the owner accepts the result, so work under review keeps its copy;
 - neither the card nor its root has an active run;
-- the branch the base branch follows, as last fetched, has its commits. A merge that
-  only the local base has does not count, nor does a squash merge. In a repository
-  without a remote the local base counts;
+- a branch of the remote, as last fetched, has all its commits: the one the base branch
+  follows, the one of the same name, or the default branch (`refs/remotes/<remote>/HEAD`).
+  A merge that only the local base has does not count, nor does a squash merge. In a
+  repository without a remote the local base counts;
 - its declared result files were copied to the evidence folder.
 
 A pass checks at most five done cards. The folder of kept result files,
 `.agent-portal-worktrees/evidence`, is never treated as a worktree, nor is anything in
-it, and a checkout that holds a `.agent-portal-worktrees` folder is kept.
+it, and a checkout that holds a `.agent-portal-worktrees` folder is kept. So is one that is the
+base repo of another card's worktree.
 
 A worktree with initialised submodules is removed only with an owner marker and
 when the submodules, at any depth, hold nothing of their own:

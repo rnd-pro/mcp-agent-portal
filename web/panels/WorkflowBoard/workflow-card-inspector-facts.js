@@ -54,6 +54,55 @@ function checklistLoopRow(card) {
   };
 }
 
+// What the newest run can call by its tool record, and what is wrong with the allowed tools of its role.
+function toolRows(scope, folderCheck) {
+  let { providers = [], warnings = [] } = scope?.tools ?? {};
+  warnings = [
+    ...warnings,
+    ...Object.entries({
+      folder_changed: folderCheck?.changed,
+      folder_unchecked: folderCheck?.unchecked,
+    }).flatMap(([code, names]) => (names ?? []).map(name => ({
+      code,
+      name,
+    }))),
+  ];
+  let rows = providers.map(item => ({
+    key: `tools:${item.provider}`,
+    label: tPortal('inspector.tools'),
+    value: [
+      tPortal('inspector.toolsCallable', {
+        provider: item.provider,
+        count: item.callable.length,
+      }),
+      ...item.refused.map(group => tPortal('inspector.toolsRefused', {
+        count: group.count,
+        layer: tPortal(`inspector.toolLayer.${group.layer}`),
+      })),
+    ].join('\n'),
+    title: item.callable.join(', '),
+  }));
+  if (warnings.length) {
+    rows.push({
+      key: 'toolWarnings',
+      label: tPortal('inspector.toolWarnings'),
+      value: warnings.map(warning => tPortal(`inspector.toolWarning.${warning.code}`, {
+        name: warning.name,
+        layer: warning.layer ? tPortal(`inspector.toolLayer.${warning.layer}`) : '',
+      })).join('\n'),
+      kind: 'warning',
+    });
+  }
+  if (scope?.folders?.length) {
+    rows.push({
+      key: 'readFolders',
+      label: tPortal('inspector.readFolders'),
+      value: scope.folders.join('\n'),
+    });
+  }
+  return rows;
+}
+
 /**
  * @param {object} card normalized (hydrated) card
  * @param {object|null} board normalized board
@@ -183,6 +232,7 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
         title: tPortal('inspector.revisionsTitle'),
       });
     }
+    rows.push(...toolRows(preparation.scope, plain.runs.findLast(run => run.folderCheck)?.folderCheck));
   }
   let decisions = routingDecisions(plain);
   if (decisions.length) {

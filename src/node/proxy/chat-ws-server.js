@@ -6,6 +6,7 @@ import { fetchTaskResult } from './mcp-helpers.js';
 import { normalizeResourceGroup, prepareDelegateTaskCall, resolveChatCreationAgent } from './chat-delegate-routing.js';
 import { localOwnerPage } from '../server/caller-audit.js';
 import { verifiedRequestContext } from '../server/agent-identity-resolver.js';
+import { recordCreatedChat, recordOwnerMessage, recordOwnerRun } from '../orchestration/chat-access.js';
 import { guardChatRequest } from '../server/chat-limit-guard.js';
 import { guardTaskStop, recordDelegation, taskLinkRefusal } from '../server/task-stop-scope.js';
 
@@ -159,9 +160,12 @@ export class ChatWsServer {
         resource_group,
       });
       chatId = chat.id;
+      recordCreatedChat(sg, chatId, context);
       sg.appendChatMessage(chatId, { role: 'user', content: prompt });
     }
 
+    // The prompt also holds the goal and queued messages, which agents can write.
+    recordOwnerMessage(sg, chatId, params.ownerText, context?.caller);
     let resolvedCwd = ws ? params.cwd : null;
     if (!resolvedCwd) {
       let chat = sg.getChat(chatId);
@@ -251,6 +255,7 @@ export class ChatWsServer {
       if (taskId) {
         sg.updateChatTask(chatId, taskId);
         recordDelegation(sg, context, { taskId, chatId });
+        recordOwnerRun(sg, chatId, taskId, context?.caller);
         this.subscribe(taskId, ws, chatId);
 
         if (this.mcpProxy.taskRouter) {

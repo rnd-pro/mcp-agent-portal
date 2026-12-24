@@ -62,6 +62,9 @@ const SNAPSHOT_INTERVAL = 5000;       // compact WAL every N commits
 const GROUP_COMMIT_MS = 50;           // async WAL flush interval (ms)
 const MAX_WS_QUEUE = 500;             // backpressure: disconnect slow clients
 const CHAT_CACHE_LIMIT = 50;          // full chat files kept hot in memory
+const CHAT_WRITE_RETRY_LIMIT = 5;     // attempts after a failed chat file write before flush-at-exit takes over
+const CHAT_WRITE_RETRY_BASE_MS = 250;
+const CHAT_WRITE_RETRY_MAX_MS = 4000;
 const CHAT_MESSAGE_PAGE_LIMIT = 100;
 const CHAT_MESSAGE_PAGE_LIMIT_MAX = 500;
 
@@ -113,6 +116,10 @@ function metadataValue(value, fallback, defaultValue = null) {
 }
 
 // ── Op Helpers ───────────────────────────────────────────
+
+function cloneValue(value) {
+  return JSON.parse(JSON.stringify(value));
+}
 
 /**
  * Traverse path, creating intermediate objects as needed.
@@ -235,7 +242,14 @@ export class StateGraph extends EventEmitter {
     this._chatFileQueue = Promise.resolve();
     this._dirtyChats = new Set();
     this._deletedChats = new Set();
+    // Write order of the newest state of each chat; the clock never restarts, so an old write never matches a new one.
     this._chatWriteSeq = new Map();
+    this._chatWriteClock = 0;
+    // Chats with one write waiting in the serial queue. Holds only ids: the state is read when the write starts.
+    this._chatWriteWaiting = new Set();
+    // At most one in-flight write per chat; stale once a flush, delete or reset made its content obsolete.
+    this._chatWriteInFlight = new Map();
+    this._chatWriteRetries = new Map();
     this._sessionFiles = new SessionJournal(this._chatsDir, {
       cacheLimit: this._chatCacheLimit,
       guard: () => !this._ownershipLost && this._ownsSnapshot(),
@@ -886,10 +900,10 @@ export class StateGraph extends EventEmitter {
       fs.writeFileSync(this._walPath, '');
       this._snapshotVersion = this._version;
       this._commitsSinceSnapshot = 0;
-      this._flushChatFilesSync();
     } catch (err) {
       console.error('[StateGraph] Sync snapshot failed:', err.message);
     }
+    this._flushChatFilesSync();
   }
 
   // Flush all pending writes and snapshot. Call on process exit.
@@ -901,8 +915,19 @@ export class StateGraph extends EventEmitter {
     this._writeSnapshotSync();
   }
 
+  // Resolves once every due chat write has been attempted. A failed write leaves its chat due for a retry or the
+  // flush at exit, so this never waits for a retry.
   async flushChatWrites() {
+    for (let chatId of this._dirtyChats) this._scheduleChatWrite(chatId);
     await this._chatFileQueue;
+  }
+
+  /**
+   * Chats whose newest state is not on disk yet: waiting, being written, or due after a failed write.
+   * @returns {number}
+   */
+  chatWritesPending() {
+    return this._dirtyChats.size;
   }
 
   /**
@@ -943,6 +968,7 @@ export class StateGraph extends EventEmitter {
     this._dirtyChats.clear();
     this._deletedChats.clear();
     this._chatWriteSeq.clear();
+    for (let flight of this._chatWriteInFlight.values()) flight.stale = true;
 
     this.flush();
     this.emit('reset', { version: this._version });
@@ -1046,7 +1072,15 @@ export class StateGraph extends EventEmitter {
   // ── Helpers ────────────────────────────────────────────
 
   _cloneChat(chat) {
-    return JSON.parse(JSON.stringify(chat));
+    return cloneValue(chat);
+  }
+
+  // Copy-on-write for a writer: a new top-level chat with its own messages array. The stored chat and the messages
+  // it holds are shared, so a writer must replace a message, never change one in place.
+  _chatUpdate(chatId) {
+    let stored = this.readChatSnapshot(chatId);
+    if (!stored) return null;
+    return { ...stored, messages: Array.isArray(stored.messages) ? [...stored.messages] : [] };
   }
 
   _chatMetadata(chat = {}, fallback = {}) {
@@ -1101,9 +1135,10 @@ export class StateGraph extends EventEmitter {
     return chat ? this._chatMetadata(chat, metadata) : metadata;
   }
 
+  // Takes ownership of chat: the caller must not change it afterwards.
   _rememberChat(chatId, chat) {
     if (this._chatCache.has(chatId)) this._chatCache.delete(chatId);
-    this._chatCache.set(chatId, this._cloneChat(chat));
+    this._chatCache.set(chatId, chat);
     this._trimChatCache();
   }
 
@@ -1126,7 +1161,7 @@ export class StateGraph extends EventEmitter {
       this._chatCache.delete(chatId);
       let events = this._journal.write(chat, receipt, controlChange);
       this._deletedChats.delete(chatId);
-      this._rememberChat(chatId, chat);
+      this._rememberChat(chatId, this._cloneChat(chat));
       if (events.length) {
         let control = this.sessionControl(chatId);
         this.emit('session', { chatId, sessionId: control.sessionId, events, control });
@@ -1136,22 +1171,87 @@ export class StateGraph extends EventEmitter {
     this._sessionFiles.resumeLegacy(chatId);
     this._deletedChats.delete(chatId);
     this._dirtyChats.add(chatId);
-    let writeSeq = (this._chatWriteSeq.get(chatId) || 0) + 1;
-    this._chatWriteSeq.set(chatId, writeSeq);
+    this._chatWriteSeq.set(chatId, ++this._chatWriteClock);
     this._rememberChat(chatId, chat);
-    this._chatFileQueue = this._chatFileQueue.then(async () => {
+    this._scheduleChatWrite(chatId);
+  }
+
+  // One waiting write per chat: a write that starts later reads the newest state, so earlier waiting ones add nothing.
+  _scheduleChatWrite(chatId) {
+    if (this._chatWriteWaiting.has(chatId)) return;
+    this._chatWriteWaiting.add(chatId);
+    this._chatFileQueue = this._chatFileQueue
+      .then(() => this._writeChatFile(chatId))
+      .catch((err) => {
+        console.warn(`[StateGraph] Chat write queue stopped on an unexpected error (${err.code ?? 'error'}); later writes go on.`);
+      });
+  }
+
+  // Never rejects: a failure is logged and leaves the chat due. Serialization happens before the first await, so the
+  // text written is the state at that moment. A newer message only supersedes it, so the finished write still lands
+  // and the chat stays due until the newest state is stored; a flush, delete or reset makes it stale and it is dropped.
+  async _writeChatFile(chatId) {
+    this._chatWriteWaiting.delete(chatId);
+    if (!this._dirtyChats.has(chatId) || this._deletedChats.has(chatId)) return;
+    let seq = this._chatWriteSeq.get(chatId);
+    let flight = { stale: false };
+    this._chatWriteInFlight.set(chatId, flight);
+    let filePath = path.join(this._chatsDir, `${chatId}.json`);
+    let tmpPath = path.join(this._chatsDir, `.${chatId}.${process.pid}.${seq}.tmp`);
+    try {
+      let text = this._chatFileText(chatId);
       await fsp.mkdir(this._chatsDir, { recursive: true });
-      let filePath = path.join(this._chatsDir, `${chatId}.json`);
-      let tmpPath = path.join(this._chatsDir, `.${chatId}.${process.pid}.${Date.now()}.tmp`);
-      await fsp.writeFile(tmpPath, JSON.stringify(chat, null, 2));
-      await fsp.rename(tmpPath, filePath);
-      if (this._chatWriteSeq.get(chatId) === writeSeq) {
-        this._dirtyChats.delete(chatId);
-        this._trimChatCache();
+      await fsp.writeFile(tmpPath, text);
+      if (flight.stale || this._deletedChats.has(chatId)) {
+        fs.rmSync(tmpPath, { force: true });
+        return;
       }
-    }).catch((err) => {
-      console.warn(`[StateGraph] Failed to write chat file ${chatId}:`, err.message);
-    });
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      this._failChatWrite(chatId, tmpPath, err);
+      return;
+    } finally {
+      if (this._chatWriteInFlight.get(chatId) === flight) this._chatWriteInFlight.delete(chatId);
+    }
+    this._clearChatRetry(chatId);
+    if (this._chatWriteSeq.get(chatId) === seq) this._dirtyChats.delete(chatId);
+    this._trimChatCache();
+  }
+
+  _chatFileText(chatId) {
+    let chat = this._chatCache.get(chatId);
+    if (!chat) throw new Error('newest state is not in memory');
+    return JSON.stringify(chat, null, 2);
+  }
+
+  _invalidateChatWrite(chatId) {
+    let flight = this._chatWriteInFlight.get(chatId);
+    if (flight) flight.stale = true;
+  }
+
+  _failChatWrite(chatId, tmpPath, err) {
+    fs.rmSync(tmpPath, { force: true });
+    let attempts = (this._chatWriteRetries.get(chatId)?.attempts ?? 0) + 1;
+    console.warn(`[StateGraph] Chat file write failed (attempt ${attempts}, ${err.code ?? 'error'}); the newest state stays pending for a retry or the exit flush.`);
+    this._clearChatRetry(chatId);
+    if (attempts > CHAT_WRITE_RETRY_LIMIT) {
+      this._chatWriteRetries.set(chatId, { attempts, timer: null });
+      return;
+    }
+    let delay = Math.min(CHAT_WRITE_RETRY_MAX_MS, CHAT_WRITE_RETRY_BASE_MS * 2 ** (attempts - 1));
+    let timer = setTimeout(() => {
+      this._chatWriteRetries.set(chatId, { attempts, timer: null });
+      if (this._dirtyChats.has(chatId)) this._scheduleChatWrite(chatId);
+    }, delay);
+    timer.unref();
+    this._chatWriteRetries.set(chatId, { attempts, timer });
+  }
+
+  _clearChatRetry(chatId) {
+    let entry = this._chatWriteRetries.get(chatId);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    this._chatWriteRetries.delete(chatId);
   }
 
   _queueChatDelete(chatId) {
@@ -1160,37 +1260,64 @@ export class StateGraph extends EventEmitter {
     this._sessionFiles.forget(chatId);
     this._chatCache.delete(chatId);
     this._dirtyChats.delete(chatId);
+    this._chatWriteSeq.delete(chatId);
+    this._invalidateChatWrite(chatId);
+    this._clearChatRetry(chatId);
     this._deletedChats.add(chatId);
     if (this._journal) {
       fs.rmSync(this._journal.paths(chatId).file, { force: true });
       if (sessionId) this.emit('session', { chatId, sessionId, deleted: true, events: [], control: null });
       return;
     }
-    this._chatFileQueue = this._chatFileQueue.then(async () => {
-      await fsp.rm(path.join(this._chatsDir, `${chatId}.json`), { force: true });
+    this._chatFileQueue = this._chatFileQueue.then(() => {
+      if (!this._deletedChats.has(chatId)) return;
+      fs.rmSync(path.join(this._chatsDir, `${chatId}.json`), { force: true });
     }).catch((err) => {
       console.warn(`[StateGraph] Failed to delete chat file ${chatId}:`, err.message);
     });
   }
 
+  // Synchronous flush for process exit. One chat's failure keeps that chat due and does not stop the others.
   _flushChatFilesSync() {
     try {
-      if (!fs.existsSync(this._chatsDir)) fs.mkdirSync(this._chatsDir, { recursive: true });
-      for (let chatId of this._dirtyChats) {
-        let chat = this._chatCache.get(chatId);
-        if (!chat) continue;
-        fs.writeFileSync(path.join(this._chatsDir, `${chatId}.json`), JSON.stringify(chat, null, 2));
-      }
-      for (let chatId of this._deletedChats) {
-        let file = path.join(this._chatsDir, `${chatId}.json`);
-        if (fs.existsSync(file)) fs.unlinkSync(file);
-      }
-      this._dirtyChats.clear();
-      this._chatWriteSeq.clear();
-      this._trimChatCache();
-      this._deletedChats.clear();
+      fs.mkdirSync(this._chatsDir, { recursive: true });
     } catch (err) {
-      console.warn('[StateGraph] Failed to flush chat files:', err.message);
+      console.warn('[StateGraph] Failed to flush chat files:', err.code ?? 'error');
+      return;
+    }
+    for (let chatId of [...this._dirtyChats]) {
+      try {
+        let chat = this._chatCache.get(chatId);
+        if (!chat) throw new Error('newest state is not in memory');
+        this._replaceChatFileSync(chatId, JSON.stringify(chat, null, 2));
+        this._dirtyChats.delete(chatId);
+        this._chatWriteSeq.delete(chatId);
+        this._invalidateChatWrite(chatId);
+        this._clearChatRetry(chatId);
+      } catch (err) {
+        console.warn(`[StateGraph] Failed to flush a chat file (${err.code ?? 'error'}); it stays pending.`);
+      }
+    }
+    for (let chatId of [...this._deletedChats]) {
+      try {
+        fs.rmSync(path.join(this._chatsDir, `${chatId}.json`), { force: true });
+        this._deletedChats.delete(chatId);
+      } catch (err) {
+        console.warn(`[StateGraph] Failed to delete a chat file (${err.code ?? 'error'}).`);
+      }
+    }
+    this._trimChatCache();
+  }
+
+  _replaceChatFileSync(chatId, text) {
+    let filePath = path.join(this._chatsDir, `${chatId}.json`);
+    let tmpPath = path.join(this._chatsDir, `.${chatId}.${process.pid}.exit.tmp`);
+    try {
+      fs.writeFileSync(tmpPath, text);
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      fs.rmSync(tmpPath, { force: true });
+      throw err;
     }
   }
 
@@ -1334,7 +1461,7 @@ export class StateGraph extends EventEmitter {
       goalIntentActive: Boolean(opts.goalIntentActive),
       goalQueueMode: opts.goalQueueMode || null,
     };
-    this._queueChatWrite(id, chatData);
+    this._queueChatWrite(id, cloneValue(chatData));
 
     return { id };
   }
@@ -1541,7 +1668,7 @@ export class StateGraph extends EventEmitter {
     if (!state?.receipts.has(runId) || state.outcomes.has(runId)) return;
     let chat = this.getChat(chatId);
     let now = Date.now();
-    chat.messages.push(...messages.map(row => ({ ...row, ts: now, requestId })));
+    chat.messages.push(...messages.map(row => ({ ...cloneValue(row), ts: now, requestId })));
     if (chat.pendingTaskId === runId) chat.pendingTaskId = null;
     chat.lastTaskStatus = status;
     chat.updatedAt = now;
@@ -1572,9 +1699,9 @@ export class StateGraph extends EventEmitter {
 
   // Append message + update metadata.
   appendChatMessage(chatId, msg) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat) return;
-    chat.messages.push({ ...msg, ts: Date.now() });
+    chat.messages.push({ ...cloneValue(msg), ts: Date.now() });
     chat.updatedAt = Date.now();
     this._queueChatWrite(chatId, chat);
 
@@ -1593,9 +1720,9 @@ export class StateGraph extends EventEmitter {
    * @returns {void}
    */
   replaceChatMessages(chatId, messages, receipt = null) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat) return;
-    chat.messages = messages;
+    chat.messages = cloneValue(messages);
     chat.updatedAt = Date.now();
     this._queueChatWrite(chatId, chat, receipt);
 
@@ -1615,9 +1742,9 @@ export class StateGraph extends EventEmitter {
    * @returns {object|null} the stored event, or null when the chat is unknown or nothing changed
    */
   appendChatEvent(chatId, event, options = {}) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat) return null;
-    let stored = storeChatEvent(chat, event, options);
+    let stored = storeChatEvent(chat, cloneValue(event), options);
     if (!stored) return null;
     chat.updatedAt = Date.now();
     this._queueChatWrite(chatId, chat);
@@ -1626,11 +1753,11 @@ export class StateGraph extends EventEmitter {
       path: `chats/${chatId}`,
       value: this._chatMetadata(chat, this.get(`chats/${chatId}`) || {}),
     }], 'chat-event');
-    return stored.message;
+    return cloneValue(stored.message);
   }
 
   appendChatProjectTransactions(chatId, transactions) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat || !Array.isArray(transactions) || transactions.length === 0) return [];
 
     let existing = Array.isArray(chat.projectTransactions) ? chat.projectTransactions : [];
@@ -1641,7 +1768,7 @@ export class StateGraph extends EventEmitter {
       let key = `${transaction.targetProject || ''}:${transaction.id}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      nextTransactions.push(transaction);
+      nextTransactions.push(cloneValue(transaction));
     }
 
     if (nextTransactions.length === 0) return [];
@@ -1655,7 +1782,7 @@ export class StateGraph extends EventEmitter {
       updatedAt: chat.updatedAt,
     }}], 'chat');
 
-    return nextTransactions;
+    return cloneValue(nextTransactions);
   }
 
   _mergeChatFile(chatId, updates = {}) {
@@ -1663,7 +1790,6 @@ export class StateGraph extends EventEmitter {
     if (!chat) return null;
     Object.assign(chat, updates, { updatedAt: Date.now() });
     this._queueChatWrite(chatId, chat);
-    return chat;
   }
 
   getChatGoal(goalId) {
@@ -1940,7 +2066,10 @@ export class StateGraph extends EventEmitter {
 
   // Delete a chat (graph + file).
   deleteChat(chatId, source = 'system') {
-    this.commit([{ op: 'delete', path: `chats/${chatId}` }], source);
+    this.commit([
+      { op: 'delete', path: `chats/${chatId}` },
+      ...(this.get(`chatAccess/${chatId}`) ? [{ op: 'delete', path: `chatAccess/${chatId}` }] : []),
+    ], source);
     this._queueChatDelete(chatId);
   }
 
@@ -2097,6 +2226,14 @@ export class StateGraph extends EventEmitter {
 let _instance = null;
 
 /**
+ * The StateGraph of this process when one exists; never creates one.
+ * @returns {StateGraph|null}
+ */
+export function existingStateGraph() {
+  return _instance;
+}
+
+/**
  * Get or create the global StateGraph instance.
  * @returns {StateGraph}
  */
@@ -2119,8 +2256,10 @@ export function getStateGraph() {
     }
 
     process.on('beforeExit', () => _instance.flush());
-    process.on('SIGINT', () => { _instance.flush(); process.exit(0); });
-    process.on('SIGTERM', () => { _instance.flush(); process.exit(0); });
+    // Synchronous and independent of other listeners: a handler that calls process.exit() first still flushes here.
+    process.on('exit', () => _instance.flush());
+    process.on('SIGINT', () => process.exit(0));
+    process.on('SIGTERM', () => process.exit(0));
   }
   return _instance;
 }

@@ -2,7 +2,7 @@ import path from 'node:path';
 
 import { prepareManagedLayout } from './managed-folders.js';
 import { resolveManagedLayout } from './layout.js';
-import { readScanSettings } from './settings.js';
+import { workspaceRootFor } from './settings.js';
 
 /**
  * @typedef {object} DeliverablesFolder where audited result files are kept
@@ -18,11 +18,8 @@ import { readScanSettings } from './settings.js';
  * @returns {string|null} null when the settings name no root
  */
 export function deliverablesRoot(stateGraph, repoRoot) {
-  let { roots } = readScanSettings(stateGraph);
-  let repo = path.resolve(repoRoot);
-  let containing = roots.filter(root => repo.startsWith(root + path.sep)).sort((a, b) => b.length - a.length)[0];
   let { projectsRoot } = stateGraph.getSettings();
-  return containing ?? roots[0] ?? (path.isAbsolute(projectsRoot || '') ? path.resolve(projectsRoot) : null);
+  return workspaceRootFor(stateGraph, repoRoot) ?? (path.isAbsolute(projectsRoot || '') ? path.resolve(projectsRoot) : null);
 }
 
 /**

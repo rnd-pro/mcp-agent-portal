@@ -72,6 +72,7 @@ import { getAgentList } from './adapters/index.js';
 import { readConfig } from './config-store.js';
 import { pluginServices } from './plugins/plugin-services.js';
 import { googleIdsIn } from './google-workspace/agent-scope.js';
+import { trustedLinks, withLinkedFiles } from './google-workspace/linked-files.js';
 import { resolveTaskScope } from './google-workspace/task-scope.js';
 import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
@@ -161,6 +162,9 @@ import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provid
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
 import { readDirRefusal } from '../../packages/agent-pool-mcp/src/runner/read-dirs.js';
+import {
+  checkedFolders, currentHandedFolders, folderCheckText, mayHandOver, pinHandedFolders, projectArtifactsFolder, settleHandedFolders,
+} from './workflow-read-folders.js';
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { stageProtocolForRoutes } from './resource-policy/executor-capabilities.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
@@ -212,7 +216,9 @@ import {
 import {
   auditOutputLines, declaredOutputs, freeOutputsDir, keepOutputs, keptOutputsBlock, pinOutputs, redeclaredOutputs,
 } from './workflow-card-outputs.js';
+import { holdsRepository, isCardFolder } from './card-worktree-location.js';
 import { deliverablesRoot } from './workspace-lifecycle/deliverables.js';
+import { readScanSettings, workspaceRootFor } from './workspace-lifecycle/settings.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { cardStopRefusal, guardStop, refuseStop, stoppableTasks } from './server/task-stop-scope.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
@@ -235,6 +241,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'rootConvergenceBreached', 'rootDecision', 'countedUnder', 'dependencyDecision', 'humanAnswer',
   'workRevisedAt', 'enteredColumn', 'enteredColumnAt', 'plan', 'auditPlan',
   'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist', 'outputs', 'reportedOutcome',
+  'readFolders',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -462,13 +469,18 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-function getCollection(stateGraph, path) {
+// Live stored namespace: read-only. Copy only the records a caller keeps (see clone).
+function collectionView(stateGraph, path) {
   let value = stateGraph.get(path);
   if (value === undefined || value === null) return {};
   if (typeof value !== 'object' || Array.isArray(value)) {
     throw new Error(`Workflow StateGraph namespace "${path}" must be an object.`);
   }
-  return clone(value);
+  return value;
+}
+
+function getCollection(stateGraph, path) {
+  return clone(collectionView(stateGraph, path));
 }
 
 function textOrNull(value) {
@@ -752,8 +764,9 @@ function checkedSkillSelections(board, value) {
  * The task a run preparation receives: the card's title, acceptance and input revision as they are now, and its
  * consultation settings, the task layer of its consultation modes (task-scope.js).
  * @param {object} card
+ * @param {(cardId: string) => any} cardOf
  */
-function cardWorkItem(card) {
+function cardWorkItem(card, cardOf) {
   return {
     id: card.id,
     title: card.title,
@@ -762,6 +775,7 @@ function cardWorkItem(card) {
     inputRevision: card.metadata?.tracker?.revision ?? null,
     consultation: card.metadata?.consultation ?? null,
     commitDecisionPending: Boolean(card.metadata?.commitDecisionPending),
+    linkedFiles: trustedLinks(card, cardOf),
   };
 }
 
@@ -1203,6 +1217,10 @@ export function createWorkflowBoardService(opts = {}) {
       ?? projectRoot;
   }
 
+  function cardArtifactsFolder(card) {
+    return projectArtifactsFolder(stateGraph, resolveRepoForProject(card.projectId) ?? cardBaseRepo(card));
+  }
+
   function orchestratorKeyOf(card) {
     let project = {
       projectId: card.projectId,
@@ -1295,8 +1313,8 @@ export function createWorkflowBoardService(opts = {}) {
   // Provision (or reuse) a worktree for a card about to run a file-mutating stage. Returns the worktree
   // record, or null when isolation does not apply (non-autonomous, non-git, or a non-mutating stage).
   // A provision failure is recorded on the card and prevents dispatch into the shared tree.
-  // Where a card's worktrees live for a given base repo: the injectable service root for the project
-  // repo (so the unit harness can redirect it), else that repo's own .git-local root.
+  // Where a card's worktrees live for a given base repo when no workspace root is configured: the injectable
+  // service root for the project repo (so the unit harness can redirect it), else that repo's own folder.
   function worktreeRootFor(repoRoot) {
     return repoRoot === projectRoot ? worktreeRoot : cardWorktreeRoot(repoRoot);
   }
@@ -1316,6 +1334,8 @@ export function createWorkflowBoardService(opts = {}) {
     let prov = await worktreeOps.provisionWorktree({
       repoRoot,
       worktreeRoot: worktreeRootFor(repoRoot),
+      projectsRoot: workspaceRootFor(stateGraph, repoRoot),
+      recordedPath: existing?.path ?? null,
       cardId: card.id,
       owner: worktreeOwner,
       existingBranch: existing?.branch ?? null,
@@ -1325,7 +1345,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!prov.ok) {
       persistCardMetadata(card, (m) => { m.worktreeError = { reason: prov.error, at: now() }; });
       onReconcileTickError(new Error(`worktree provision failed for ${card.id}: ${prov.error}`), board?.id);
-      throw new Error(`Cannot start workflow card ${card.id} without its required Git worktree: ${prov.error}. Check Git hooks and worktree permissions, then retry.`);
+      throw new Error(`Cannot start workflow card ${card.id} without its required Git worktree. Check the reason, Git hooks and worktree permissions, then retry. Reason: ${prov.error}`);
     }
     let record = {
       path: prov.path,
@@ -1391,10 +1411,19 @@ export function createWorkflowBoardService(opts = {}) {
     return false;
   }
 
-  // Whether an open dependent card, or a pause or a question to the owner on the card or its root, holds a finished card.
+  // The copies of other cards link to their base repository, which may itself be the worktree of a card.
+  function isBaseOfCards(worktreePath) {
+    if (!worktreePath) return false;
+    let bases = Object.values(getCollection(stateGraph, 'workflowCards')).map(card => cardWorktree(card)?.repoRoot);
+    return holdsRepository(worktreePath, new Set(bases.filter(Boolean)));
+  }
+
+  // Whether an open dependent card, a copy cut from its worktree, or a pause or a question to the owner on the card or
+  // its root, holds a finished card.
   function finishedCardIsHeld(card) {
     let rootId = rootIdOf(card);
-    return hasOpenDependent(card.id, rootId) || [...new Set([card.id, rootId])].some((id) => {
+    let copy = cardWorktree(card);
+    return (copy && isBaseOfCards(copy.path)) || hasOpenDependent(card.id, rootId) || [...new Set([card.id, rootId])].some((id) => {
       let escalation = stateGraph.get(`workflowCards/${id}`)?.metadata?.escalation;
       return heldByPause(id) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human');
     });
@@ -1476,12 +1505,19 @@ export function createWorkflowBoardService(opts = {}) {
       });
       removed.push({ cardId: card.id, branch: wt.branch });
     }
-    let isLive = cardId => hasOpenDependent(cardId) || mayOwnWorktree(stateGraph.get(`workflowCards/${cardId}`), isRunning);
+    // A name that had to be shortened does not give the card id back.
+    let isLive = (cardId, worktreePath) => {
+      let card = stateGraph.get(`workflowCards/${cardId}`)
+        ?? Object.values(getCollection(stateGraph, 'workflowCards')).find(item => isCardFolder(item.id, worktreePath));
+      return isBaseOfCards(worktreePath) || hasOpenDependent(card?.id ?? cardId) || mayOwnWorktree(card, isRunning);
+    };
+    let projectsRoots = readScanSettings(stateGraph).roots;
     let reaped = [];
     if (await repoIsGit(projectRoot)) {
       reaped = await worktreeOps.reapOrphanWorktrees({
         repoRoot: projectRoot,
         worktreeRoot,
+        projectsRoots,
         isLive,
         owner: worktreeOwner,
         reapUnmarked: false,
@@ -1497,6 +1533,7 @@ export function createWorkflowBoardService(opts = {}) {
         reaped.push(...await worktreeOps.reapOrphanWorktrees({
           repoRoot,
           worktreeRoot: cardWorktreeRoot(repoRoot),
+          projectsRoots,
           isLive,
           owner: worktreeOwner,
           reapUnmarked: false,
@@ -2013,6 +2050,11 @@ export function createWorkflowBoardService(opts = {}) {
       scrubbedInput = { ...scrubbedInput };
       delete scrubbedInput.modelAuthorization;
     }
+    let handsFolders = input.readFolders !== undefined;
+    if (handsFolders && !write.handedFolders) {
+      deniedRights = [...deniedRights, 'readFolders'];
+      handsFolders = false;
+    }
     let parentOfNew = !current && parentCardId && principal.kind === 'agent' ? stateGraph.get(`workflowCards/${parentCardId}`) : null;
     if (parentOfNew) scrubbedInput = { ...scrubbedInput, automation: agentChildAutomation(scrubbedInput, parentOfNew) };
 
@@ -2047,6 +2089,9 @@ export function createWorkflowBoardService(opts = {}) {
         delete merged.metadata[field];
       }
     }
+    if (handsFolders) {
+      merged.metadata.readFolders = write.handedFolders.map(folder => ({ path: folder, by: write.caller.name ?? null, at: ts }));
+    }
     if (write.stamp) {
       let approvalDenied = deniedRights.includes('modelAuthorization');
       let ownerAuthorized = claimsApproval && !approvalDenied;
@@ -2058,6 +2103,7 @@ export function createWorkflowBoardService(opts = {}) {
         );
       }
     }
+    if (handsFolders) merged.metadata.callerStamps = { ...merged.metadata.callerStamps, readFolders: callerStamp(write.caller, ts) };
     // The inbox carries the answers of the owner: no agent edits it.
     if (principal.kind === 'agent') {
       if (current?.metadata?.returns === undefined) delete merged.metadata.returns;
@@ -2097,6 +2143,13 @@ export function createWorkflowBoardService(opts = {}) {
       createdAt: current?.createdAt ?? ts,
       updatedAt: ts,
     });
+    let stamps = withLinkedFiles(card.metadata.callerStamps, {
+      ...write,
+      current,
+      card,
+      parent: !current && parentCardId ? stateGraph.get(`workflowCards/${parentCardId}`) : null,
+    }, stateGraph);
+    if (stamps) card.metadata.callerStamps = stamps;
     let trusted = daemonWrite || principal.kind === 'human';
     for (let [key, id] of [['rootCardId', rootStampFor(card, current, trusted)], ['countedUnder', countedUnderFor(card, current, trusted)]]) {
       if (id) card.metadata[key] = id;
@@ -2466,6 +2519,13 @@ export function createWorkflowBoardService(opts = {}) {
   // The runs as stored, without a copy: callers only read them.
   function storedRuns() {
     return Object.values(stateGraph.get('workflowRuns') ?? {});
+  }
+
+  // The live runs of one card in start order, without a copy: filter() returns a new array, so sorting it never reorders storage.
+  function storedRunsOf(cardId) {
+    return storedRuns()
+      .filter(run => run.cardId === cardId)
+      .sort(compareRuns);
   }
 
   function verifiedRunForTask(taskId) {
@@ -6337,12 +6397,13 @@ export function createWorkflowBoardService(opts = {}) {
     let cardId = textOrNull(filter.cardId ?? filter.card_id);
     let eventTypes = new Set(textArray(filter.eventTypes ?? filter.event_types));
     let limit = resolveLimit(filter.limit);
-    return Object.values(getCollection(stateGraph, 'workflowTransitions'))
+    return Object.values(collectionView(stateGraph, 'workflowTransitions'))
       .filter(event => !boardId || event.boardId === boardId)
       .filter(event => !cardId || event.cardId === cardId)
       .filter(event => !eventTypes.size || eventTypes.has(event.eventType ?? 'transition'))
       .sort(compareEvents)
-      .slice(-limit);
+      .slice(-limit)
+      .map(clone);
   }
 
   function wantsCompactProjection(filter = {}) {
@@ -6425,7 +6486,7 @@ export function createWorkflowBoardService(opts = {}) {
     let scope = projectionScope(filter);
     let cards = scopedWorkflowCards(board, scope);
     let cardIds = new Set(cards.map(card => card.id));
-    let runs = Object.values(getCollection(stateGraph, 'workflowRuns'))
+    let runs = Object.values(collectionView(stateGraph, 'workflowRuns'))
       .filter(run => cardIds.has(run.cardId))
       .filter(run => !run.boardId || run.boardId === board.id);
     let includeEvents = filter.includeEvents ?? filter.include_events;
@@ -6903,15 +6964,17 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  // These collections are cloned on read. Index them once per projection, before filtering by chat
-  // and goal, so a root's realization still includes siblings outside the displayed conversation.
+  // Runs and transitions are read through a live view; only the records kept for the projection are copied. Index
+  // them once per projection, before filtering by chat and goal, so a root's realization still includes siblings
+  // outside the displayed conversation.
   function indexProjection(boardId, cards) {
     let byCard = new Map(cards.map(card => [card.id, { runs: [], events: [], entry: null }]));
-    for (let run of Object.values(getCollection(stateGraph, 'workflowRuns'))) {
-      byCard.get(run.cardId)?.runs.push(run);
+    for (let run of Object.values(collectionView(stateGraph, 'workflowRuns'))) {
+      if (byCard.has(run.cardId)) byCard.get(run.cardId).runs.push(clone(run));
     }
-    let events = Object.values(getCollection(stateGraph, 'workflowTransitions'))
-      .filter(event => event.boardId === boardId);
+    let events = Object.values(collectionView(stateGraph, 'workflowTransitions'))
+      .filter(event => event.boardId === boardId)
+      .map(clone);
     for (let event of events) byCard.get(event.cardId)?.events.push(event);
     let queueEntries = listQueueEntries(boardId);
     for (let entry of queueEntries) {
@@ -6926,10 +6989,11 @@ export function createWorkflowBoardService(opts = {}) {
     // Internal coordination records (decomposition join barriers) are not board cards; only the board's
     // own recovery and reconcile passes read them through the projection (`includeInternal`).
     let includeInternal = filter.includeInternal === true;
-    let storedCards = Object.values(getCollection(stateGraph, 'workflowCards'))
+    let storedCards = Object.values(collectionView(stateGraph, 'workflowCards'))
       .filter(card => card.boardId === board.id)
       .filter(card => !projectId || card.projectId === projectId)
       .filter(card => includeInternal || !isInternalOperationCard(card))
+      .map(clone)
       .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id));
     let { byCard, events, queueEntries } = indexProjection(board.id, storedCards);
     let persistedBoardCards = storedCards.map(card => ({
@@ -7309,10 +7373,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function getRunsForCard(cardId) {
-    return storedRuns()
-      .filter(run => run.cardId === cardId)
-      .map(clone)
-      .sort(compareRuns);
+    return storedRunsOf(cardId).map(clone);
   }
 
   function runtimeStatusForTaskId(runtimeTasks, taskId) {
@@ -9063,7 +9124,7 @@ export function createWorkflowBoardService(opts = {}) {
     for (let card of workCards()) {
       if (card.boardId !== board.id || card.columnId === laneId) continue;
       if (classifier.isTerminal(card.columnId)) continue;
-      if (getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
+      if (storedRuns().some(run => run.cardId === card.id && RUNNING_RUN_STATUSES.has(run.status))) continue;
       let state = card.metadata?.escalation ? normalizeWorkflowEscalationState(card.metadata.escalation) : null;
       if (!state || state.kind !== 'needs_human' || state.humanEscalated) continue;
       // A worker's or auditor's needs_human (raised before only the orchestrator could ask) is a decision
@@ -9249,7 +9310,7 @@ export function createWorkflowBoardService(opts = {}) {
       .filter(Boolean).join(' — ');
     let eventId = `${byAgent ? AGENT_REPLY_PREFIX : 'reply-'}${crypto.createHash('sha256').update(`${card.id}:${comment.id}`).digest('hex').slice(0, 24)}`;
     if (replyId) {
-      let previous = Object.values(getCollection(stateGraph, 'workflowTransitions')).find(event =>
+      let previous = Object.values(collectionView(stateGraph, 'workflowTransitions')).find(event =>
         event.cardId === card.id && event.sideEffects?.some(effect =>
           effect.type === 'comment' && effect.commentId === commentId));
       if (previous) {
@@ -9425,7 +9486,7 @@ export function createWorkflowBoardService(opts = {}) {
     let preserveAcknowledgments = () => {
       let cleanup = [];
       for (let admissionId of acknowledgedIds) {
-        if (getRunsForCard(card.id).some(run =>
+        if (storedRuns().some(run => run.cardId === card.id &&
           RUNNING_RUN_STATUSES.has(run.status) && run.admissionId === admissionId)) continue;
         let admissionPath = `workflowAdmissions/${admissionId}`;
         let index = paths.indexOf(admissionPath);
@@ -9521,11 +9582,14 @@ export function createWorkflowBoardService(opts = {}) {
     // Cards whose paused stage reached its safe checkpoint and was resumed: queued again to continue.
     let suspendedResumes = [];
     // Read-only stage runs that end in this pass: their checkout is compared with its pin first.
-    let readOnlyRuns = Object.values(getCollection(stateGraph, 'workflowRuns'))
-      .filter(run => run.readOnlyCheck?.before && RUNNING_RUN_STATUSES.has(run.status));
-    let readOnlyResults = readOnlyRuns.length
-      ? await settleReadOnlyChecks(readOnlyRuns, run => TERMINAL_RUN_STATUSES.has(workflowRunStatusFromRuntime(run, runtimeTasks)))
-      : new Map();
+    let runningRuns = test => Object.values(collectionView(stateGraph, 'workflowRuns'))
+      .filter(run => test(run) && RUNNING_RUN_STATUSES.has(run.status))
+      .map(clone);
+    let ending = run => TERMINAL_RUN_STATUSES.has(workflowRunStatusFromRuntime(run, runtimeTasks));
+    let readOnlyRuns = runningRuns(run => run.readOnlyCheck?.before);
+    let readOnlyResults = readOnlyRuns.length ? await settleReadOnlyChecks(readOnlyRuns, ending) : new Map();
+    let folderRuns = runningRuns(run => run.folderCheck);
+    let folderResults = folderRuns.length ? await settleHandedFolders(folderRuns, ending) : new Map();
 
     for (let card of workCards()) {
       if (card.boardId !== board.id) continue;
@@ -9879,6 +9943,7 @@ export function createWorkflowBoardService(opts = {}) {
             ...run.readOnlyCheck,
             ...readOnlyResult,
           } : run.readOnlyCheck,
+          folderCheck: folderResults.get(run.id) ?? run.folderCheck,
           routeCheck: runtimeRouteCheck(run, runtimeTasks) ?? run.routeCheck,
           routing: runtimeBillingRoute(run, runtimeTasks) ?? run.routing,
           effortCheck: runtimeEffortCheck(run, runtimeTasks) ?? run.effortCheck,
@@ -10374,7 +10439,8 @@ export function createWorkflowBoardService(opts = {}) {
             ? `Workflow run ${run.id} settled by completed decomposition after runtime task status ${nextStatus}.`
             : readOnlyResult?.changed
               ? `Workflow run ${run.id} of a read-only stage changed its checkout (${run.readOnlyCheck.before} -> ${readOnlyResult.after ?? 'unknown'}), so it failed.`
-              : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`,
+              : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`
+                + folderCheckText(folderResults.get(run.id)),
           status: 'accepted',
           sideEffects: [{
             type: 'runtime_reconcile',
@@ -10653,18 +10719,12 @@ export function createWorkflowBoardService(opts = {}) {
     }
   }
 
-  function deriveRecoveryCard(card, currentNow) {
-    let runs = getRunsForCard(card.id);
-    let lease = clone(stateGraph.get(`workflowLeases/${card.id}`) ?? null);
+  // The recovery flags of a card from its live records; reads only, never copies. Shared by the flag
+  // scan of getRecoveryState and by deriveRecoveryCard, so both apply one rule set.
+  function recoveryFlagsOf(card, lease, runs, currentNow) {
     let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
     if (pausedRecoveryFlags(card, flags, runs)) {
-      return {
-        ...card,
-        checks: getChecks(card.id),
-        runs,
-        lease,
-        recoveryFlags: [...flags].filter(flag => normalizeRecoveryFlags([flag]).length > 0),
-      };
+      return [...flags].filter(flag => normalizeRecoveryFlags([flag]).length > 0);
     }
     if (card.blockers.length > 0) flags.add('blocked');
     if (lease?.leaseExpiresAt && Number(lease.leaseExpiresAt) < currentNow) {
@@ -10676,21 +10736,68 @@ export function createWorkflowBoardService(opts = {}) {
     if (runs.some(run => run.status === 'recovering')) {
       flags.add('recovering');
     }
+    return [...flags].filter(flag => normalizeRecoveryFlags([flag]).length > 0);
+  }
+
+  function deriveRecoveryCard(card, currentNow) {
+    let runs = getRunsForCard(card.id);
+    let lease = clone(stateGraph.get(`workflowLeases/${card.id}`) ?? null);
     return {
       ...card,
       checks: getChecks(card.id),
       runs,
       lease,
-      recoveryFlags: [...flags].filter(flag => normalizeRecoveryFlags([flag]).length > 0),
+      recoveryFlags: recoveryFlagsOf(card, lease, runs, currentNow),
     };
   }
 
+  // Ids of the stored cards in the scope of a projection, in projection order; no card is copied.
+  function scopedStoredCardIds(boardId, filter = {}) {
+    let { projectId, goalId, chatId } = projectionScope(filter);
+    return Object.values(collectionView(stateGraph, 'workflowCards'))
+      .filter(card => card.boardId === boardId)
+      .filter(card => !projectId || card.projectId === projectId)
+      .filter(card => !goalId || card.entityRefs?.goalId === goalId)
+      .filter(card => !chatId || card.entityRefs?.chatId === chatId)
+      .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id))
+      .map(card => card.id);
+  }
+
   function getRecoveryState(filter = {}) {
+    let currentNow = now();
+    if (!wantsCardlessCompactProjection(filter)) {
+      ensureWorkflowSchemaMigrated();
+      let board = ensureBoard(filter.boardId ?? filter.board_id ?? DEFAULT_WORKFLOW_BOARD_ID);
+      let activeColumnIds = activeRecoveryColumnIds(board);
+      let activeColumnIdSet = new Set(activeColumnIds);
+      let runsByCard = new Map();
+      for (let run of storedRuns()) {
+        let runs = runsByCard.get(run.cardId) ?? [];
+        runs.push(run);
+        runsByCard.set(run.cardId, runs);
+      }
+      let flagged = scopedStoredCardIds(board.id, filter).some(cardId => {
+        let card = stateGraph.get(`workflowCards/${cardId}`);
+        if (!activeColumnIdSet.has(card.columnId)) return false;
+        let lease = stateGraph.get(`workflowLeases/${cardId}`) ?? null;
+        return recoveryFlagsOf(card, lease, runsByCard.get(cardId) ?? [], currentNow).length > 0;
+      });
+      if (!flagged) {
+        return {
+          schema: 'workflow-recovery/v1',
+          boardId: board.id,
+          scope: projectionScope(filter),
+          activeColumnIds,
+          cards: [],
+          summary: recoverySummary([]),
+          checkedAt: currentNow,
+        };
+      }
+    }
     let projection = getBoardProjection({
       ...filter,
       includeInternal: true,
     });
-    let currentNow = now();
     let activeColumnIds = activeRecoveryColumnIds(projection.board);
     let activeColumnIdSet = new Set(activeColumnIds);
     let cards = projection.cards
@@ -10799,10 +10906,15 @@ export function createWorkflowBoardService(opts = {}) {
     // A new work item without a project (a tracker task, an intake without one) belongs to the
     // registered project of the repository it runs in, the board's project root when it names none.
     let cardId = textOrNull(args.id ?? args.cardId ?? args.card_id);
-    if (!(cardId && stateGraph.get(`workflowCards/${cardId}`))) args = withRegistryProject(args, projectRoot);
+    let stored = cardId ? stateGraph.get(`workflowCards/${cardId}`) : null;
+    if (!stored) args = withRegistryProject(args, projectRoot);
+    let caller = stampCaller(principal, context);
     let result = createOrUpdateCard(args, principal, {
       stamp: true,
-      caller: stampCaller(principal, context),
+      caller,
+      handedFolders: handsFolders(args, caller) ? await checkedFolders(args.readFolders, cardArtifactsFolder({ ...stored, ...args })) : null,
+      textSource: context.textSource,
+      input: args,
       rolePatch: args.metadata?.roleChoice,
     });
     if (result.ok === false) return result;
@@ -10890,7 +11002,17 @@ export function createWorkflowBoardService(opts = {}) {
     }
   }
 
-  function updateWorkItem(args = {}, context = {}) {
+  function handsFolders(input, caller) {
+    return input.readFolders !== undefined && mayHandOver(caller);
+  }
+
+  /**
+   * @param {object} args
+   * @param {object} context
+   * @param {string[]|null} [handedFolders] the checked `readFolders` of the patch
+   * @returns {any} the result, or a promise of it when the patch hands folders over: their check waits for the file system
+   */
+  function updateWorkItem(args = {}, context = {}, handedFolders = null) {
     let principal = resolvePrincipal(context);
     args = withoutPrototypeKeys(args);
     let cardId = normalizeCardId(args);
@@ -10916,6 +11038,11 @@ export function createWorkflowBoardService(opts = {}) {
     let { skillSelections: skillPatch, skill_selections: skillPatchSnake, ...fieldPatch } = withCanonicalRights(patch);
     delete fieldPatch.columnId;
     delete fieldPatch.column_id;
+    let caller = stampCaller(principal, context);
+    if (!handedFolders && handsFolders(patch, caller)) {
+      return checkedFolders(patch.readFolders, cardArtifactsFolder({ ...current, ...fieldPatch }))
+        .then(folders => updateWorkItem(args, context, folders));
+    }
     let patchesExecuteRole = Boolean(fieldPatch.metadata?.roleChoice?.execute);
     if (fieldPatch.metadata?.roleChoice !== undefined) {
       fieldPatch.metadata = {
@@ -10965,7 +11092,10 @@ export function createWorkflowBoardService(opts = {}) {
       checks: args.checks,
     }, principal, {
       stamp: true,
-      caller: stampCaller(principal, context),
+      caller,
+      handedFolders,
+      textSource: context.textSource,
+      input: patch,
       rolePatch: patch.metadata?.roleChoice,
     });
     if (result.ok === false) return result;
@@ -11084,15 +11214,17 @@ export function createWorkflowBoardService(opts = {}) {
       }
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
       for (let field of [...SERVICE_OWNED_CARD_METADATA, 'executedBy', 'mainRequest']) delete metadata[field];
+      let handOver = projectId === parent.projectId ? parent.metadata?.callerStamps?.readFolders : null;
+      if (handOver) metadata.readFolders = clone(parent.metadata.readFolders);
       if (principal.kind === 'agent') delete metadata.returns;
-      metadata.callerStamps = nextCallerStamps({ createdBy: callerStamp(childCaller, ts) }, {
+      metadata.callerStamps = nextCallerStamps({ createdBy: callerStamp(childCaller, ts), ...(handOver ? { readFolders: handOver } : {}) }, {
         caller: childCaller,
         at: ts,
         rolePatch: asObject(item.metadata).roleChoice,
         ownerAuthorized: claimed && mayApprove,
         claim: claimed && !mayApprove ? (childCaller ?? {}) : null,
       });
-      return normalizeWorkflowCardInput({
+      let child = normalizeWorkflowCardInput({
         ...item,
         id,
         boardId: parent.boardId,
@@ -11123,6 +11255,8 @@ export function createWorkflowBoardService(opts = {}) {
         createdAt: ts,
         updatedAt: ts,
       });
+      child.metadata.callerStamps = withLinkedFiles(child.metadata.callerStamps, { caller: childCaller, card: child, parent }, stateGraph);
+      return child;
     });
     let { refusal } = cardOrdering({
       args,
@@ -11797,9 +11931,10 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function activeRunForCard(cardId) {
-    return getRunsForCard(cardId)
+    let run = storedRunsOf(cardId)
       .reverse()
-      .find(run => RUNNING_RUN_STATUSES.has(run.status)) || null;
+      .find(item => RUNNING_RUN_STATUSES.has(item.status));
+    return run ? clone(run) : null;
   }
 
   function ensureLease(card, args, runId, actor, currentNow) {
@@ -11888,7 +12023,7 @@ export function createWorkflowBoardService(opts = {}) {
   // metadata.rootCardId, so they prove nothing here.
   function recordedLinks() {
     let links = new Map();
-    for (let event of Object.values(getCollection(stateGraph, 'workflowTransitions'))) {
+    for (let event of Object.values(collectionView(stateGraph, 'workflowTransitions'))) {
       if (event.eventType !== 'decomposition') continue;
       for (let effect of event.sideEffects ?? []) {
         if (effect.type !== 'child_card_created') continue;
@@ -11938,7 +12073,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function ownerGuidanceOf(card) {
-    return ownerGuidanceText(card, () => Object.values(getCollection(stateGraph, 'workflowTransitions')));
+    return ownerGuidanceText(card, () => Object.values(collectionView(stateGraph, 'workflowTransitions')));
   }
 
   function buildWorkItemPrompt(card, args = {}) {
@@ -12768,7 +12903,7 @@ export function createWorkflowBoardService(opts = {}) {
       agent_slug: desiredAgent,
       context_mode: args.context_mode === 'off' ? 'off' : 'auto',
       ...workItemRoutingArgs(card, routedStage),
-      work_item: cardWorkItem(card),
+      work_item: cardWorkItem(card, id => stateGraph.get(`workflowCards/${id}`)),
       ...(fallbackPrompt ? { fallback_prompt: fallbackPrompt } : {}),
     };
     // The orchestrator runs in the project checkout and reviews the files earlier runs left in the card worktree.
@@ -12778,6 +12913,8 @@ export function createWorkflowBoardService(opts = {}) {
     for (let dir of [reviewDir, ...cardsWithOutputs(card).flatMap(item => item.metadata.outputs?.dir ?? [])]) {
       if (dir && !readDirRefusal(dir) && (await fs.stat(dir).catch(() => null))?.isDirectory()) readDirs.push(dir);
     }
+    let handedFolders = await currentHandedFolders(card.metadata, cardArtifactsFolder(card));
+    readDirs = [...new Set([...readDirs, ...handedFolders.paths])];
     if (readDirs.length) delegateArgs.read_dirs = readDirs;
     let selectedSkills = [...new Set([
       ...textArray(args.selected_skills ?? args.selectedSkills),
@@ -12800,6 +12937,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (requestedReadOnly) delegateArgs.read_only = true;
     // A read-only stage's checkout is pinned now and compared when the run ends (workflow-read-only-check.js).
     let readOnlyCheck = readOnly ? await pinReadOnlyCheckout(delegateArgs.cwd) : null;
+    let folderCheck = await pinHandedFolders(handedFolders.paths);
     // D2.1 (parent side): the board declares the server-assigned slug for the spawned task so the
     // portal's connection→{taskId, serverAssignedSlug} principal map can be established when the
     // agent's MCP connection initializes. The per-task SECRET that makes this unforgeable is minted
@@ -12830,6 +12968,7 @@ export function createWorkflowBoardService(opts = {}) {
       authorization: card.modelAuthorization,
       stateGraph,
       orchestration,
+      handedFolders,
       ...(projectSession && projectSession.record.key !== MAIN_SCOPE ? {
         resolveStagePrompt: async resolved => {
           let routes = resolved.route ? [resolved.route]
@@ -12929,6 +13068,7 @@ export function createWorkflowBoardService(opts = {}) {
       auditRevision: taskId ? auditRevision : null,
       projectOrchestrator: projectSession?.record.key ?? null,
       readOnlyCheck: taskId ? readOnlyCheck : null,
+      folderCheck: taskId ? folderCheck : null,
       workingDir: cwd,
       sessionContinuity,
     };
@@ -12959,7 +13099,7 @@ export function createWorkflowBoardService(opts = {}) {
       let card = stateGraph.get(`workflowCards/${id}`);
       return card && !isInternalOperationCard(card) && !isDiscussionCard(card) ? card : null;
     },
-    runs: () => Object.values(getCollection(stateGraph, 'workflowRuns')),
+    runs: () => Object.values(collectionView(stateGraph, 'workflowRuns')),
     leaseOf: cardId => stateGraph.get(`workflowLeases/${cardId}`),
     hasActiveRun: cardId => Boolean(activeRunForCard(cardId)),
     isHeld: heldByPause,
@@ -12967,8 +13107,8 @@ export function createWorkflowBoardService(opts = {}) {
     orchestratorKeyOf,
     columnAction: (card, columnId) => cardColumnAction(ensureBoard(card.boardId), { columnId }),
     waitsForOwner,
-    endedBySplit: run => run.status === 'completed' && getRunsForCard(run.cardId).at(-1)?.id === run.id
-      && Object.values(getCollection(stateGraph, 'workflowTransitions')).some(event => event.eventType === 'decomposition'
+    endedBySplit: run => run.status === 'completed' && storedRunsOf(run.cardId).at(-1)?.id === run.id
+      && Object.values(collectionView(stateGraph, 'workflowTransitions')).some(event => event.eventType === 'decomposition'
         && event.cardId === run.cardId && event.fromColumnId !== event.toColumnId && event.createdAt === run.completedAt),
     isRunTask,
     now,
@@ -13257,9 +13397,9 @@ export function createWorkflowBoardService(opts = {}) {
 
   // The running turn of a project orchestrator session, other than `exceptRunId`, or null.
   function runningProjectOrchestratorTurn(key, exceptRunId) {
-    return Object.values(getCollection(stateGraph, 'workflowRuns'))
+    return clone(Object.values(collectionView(stateGraph, 'workflowRuns'))
       .find(other => other.projectOrchestrator === key && other.id !== exceptRunId && RUNNING_RUN_STATUSES.has(other.status))
-      ?? null;
+      ?? null);
   }
 
   // The refused route of a failed delegation: Agent Pool's routing refusal, or a terminal admission
@@ -13824,6 +13964,7 @@ export function createWorkflowBoardService(opts = {}) {
       technicalContext: technicalContextSummary(delegated.technicalContext) ?? run.technicalContext,
       projectOrchestrator: delegated.projectOrchestrator ?? null,
       readOnlyCheck: delegated.readOnlyCheck ?? run.readOnlyCheck,
+      folderCheck: delegated.folderCheck ?? run.folderCheck,
       auditRevision: delegated.auditRevision ?? run.auditRevision,
       sessionChatId: delegated.chatId ?? storedRun?.sessionChatId ?? run.sessionChatId ?? null,
       workingDir: delegated.workingDir ?? run.workingDir,
@@ -14010,7 +14151,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   function requestCheckpointTick() {
     let tasks;
-    for (let run of Object.values(getCollection(stateGraph, 'workflowRuns'))) {
+    for (let run of Object.values(collectionView(stateGraph, 'workflowRuns'))) {
       if (!run?.suspension || !RUNNING_RUN_STATUSES.has(run.status)) continue;
       tasks ??= readStateGraphRuntimeTasks();
       if (!runtimeSuspension(run, tasks)) continue;
@@ -14742,7 +14883,7 @@ export function createWorkflowBoardService(opts = {}) {
   function derivePersistentRecoveryFlags(board, card, runtimeTasks, currentNow) {
     let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
     let lease = clone(stateGraph.get(`workflowLeases/${card.id}`) ?? null);
-    let runs = getRunsForCard(card.id);
+    let runs = storedRunsOf(card.id);
     let taskIds = uniqueArray([
       ...card.entityRefs.taskIds,
       ...runs.flatMap(run => run.taskIds),
@@ -14797,20 +14938,22 @@ export function createWorkflowBoardService(opts = {}) {
     let dependencyRelease = ['stopped', 'maintenance'].includes(board.mode)
       ? { ok: true, boardId: board.id, skipped: true, reason: `board_mode_${board.mode}` }
       : releaseDependencies(board.id);
-    let projection = getBoardProjection({
-      ...args,
-      includeInternal: true,
+    ensureWorkflowSchemaMigrated();
+    board = ensureBoard(args.boardId ?? args.board_id ?? DEFAULT_WORKFLOW_BOARD_ID);
+    let activeColumnIds = new Set(activeRecoveryColumnIds(board));
+    let candidateIds = scopedStoredCardIds(board.id, args).filter(cardId => {
+      let card = stateGraph.get(`workflowCards/${cardId}`);
+      return activeColumnIds.has(card.columnId) && !isDiscussionCard(card);
     });
     let runtimeTasks = await readRuntimeTasks(context);
     let currentNow = now();
     let reconciled = [];
     let ops = [];
-    let activeColumnIds = new Set(activeRecoveryColumnIds(projection.board));
 
-    for (let card of projection.cards.filter(item => activeColumnIds.has(item.columnId) && !isDiscussionCard(item))) {
-      let current = getCard(card.id);
-      let flags = derivePersistentRecoveryFlags(projection.board, current, runtimeTasks, currentNow);
-      let runs = getRunsForCard(current.id);
+    for (let cardId of candidateIds) {
+      let current = getCard(cardId);
+      let flags = derivePersistentRecoveryFlags(board, current, runtimeTasks, currentNow);
+      let runs = storedRunsOf(current.id);
       let latestRun = runs[runs.length - 1] ?? null;
       if (latestRun && TERMINAL_RUN_STATUSES.has(latestRun.status) && current.blockers.length === 0) {
         flags = flags.filter(flag => flag !== 'blocked' && flag !== 'needs_resume' && flag !== 'recovering');
@@ -14852,7 +14995,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
 
     if (ops.length) {
-      let result = gate('daemon.bookkeeping', principal, { boardId: projection.board.id });
+      let result = gate('daemon.bookkeeping', principal, { boardId: board.id });
       if (result.ok) stateGraph.commit(ops, sourceForPrincipal(principal));
     }
     return {
@@ -16076,7 +16219,7 @@ export function createWorkflowBoardService(opts = {}) {
             read_only: true,
             context_mode: 'auto',
             admission_project: card.projectId ?? null,
-            work_item: cardWorkItem(card),
+            work_item: cardWorkItem(card, id => stateGraph.get(`workflowCards/${id}`)),
           }, {
             source: WORKFLOW_SOURCE,
             approvalRole: stageApprovalRole(columnAutomation(board, columnIdByAction(board, 'audit')), { agent }),
