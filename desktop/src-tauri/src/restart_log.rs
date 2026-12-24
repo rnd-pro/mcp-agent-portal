@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The time in UTC, as `2026-01-31T23:59:58Z`.
-fn utc(seconds: u64) -> String {
+pub fn utc(seconds: u64) -> String {
     let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
     // The civil date of a day count, with years that start in March so that a leap day ends its year.
     let shifted = days + 719_468;
