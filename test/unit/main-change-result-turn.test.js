@@ -240,6 +240,24 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     });
   }
 
+  it('starts that turn also when the turn of another card took the result from the inbox', async () => {
+    await restIn('commit-publish');
+    let before = turns();
+    apply();
+    await harness.finish('task', UNDECIDED);
+    harness.patchCard('task', { recoveryFlags: ['blocked'] }, { returns: [waitingReturn('found-1', 'A child found something.')] });
+    report('restart', 'done');
+    await harness.task('other');
+    await harness.finish('other', UNDECIDED);
+    await harness.tick();
+    assert.deepEqual(harness.service.orchestration.inboxes.pending('main'), []);
+    assert.equal(turns(), before, 'paused');
+    harness.patchCard('task', { recoveryFlags: [] });
+    await harness.tick();
+    assert.equal(turns(), before + 1);
+    for (let text of ['A child found something.', CHANGE]) assert.ok(prompt().includes(text), text);
+  });
+
   it('starts no further turn after another backend start', async () => {
     apply();
     await harness.finish('task', UNDECIDED);
