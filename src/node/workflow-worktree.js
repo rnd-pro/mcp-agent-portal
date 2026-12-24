@@ -516,18 +516,36 @@ export async function branchAheadOfBase({ repoRoot, branch, baseRef }) {
   return { ok: true, count: Number(res.stdout.trim()) || 0 };
 }
 
-// The remote-tracking branch of a base branch as it was last fetched. A repository without a remote has only its own branch.
-async function fetchedBaseRef({ repoRoot, baseRef }) {
+// The remote-tracking branches that prove a merge, as they were last fetched: the one the base branch follows, the one
+// of the same name, and the default branch of the remote. The base checkout may stay on an old branch while finished
+// work reaches the default one. A repository without a remote has only its own branch.
+async function fetchedBaseRefs({ repoRoot, baseRef }) {
   let base = baseRef ?? await resolveBaseRef(repoRoot);
   let remotes = await plainGit(['remote'], repoRoot);
-  if (!base || !remotes.ok) return null;
-  if (!remotes.stdout.trim()) return base;
-  let upstream = await plainGit(['for-each-ref', '--format=%(upstream)', `refs/heads/${base}`], repoRoot);
-  let candidates = [upstream.stdout.trim(), `refs/remotes/origin/${base}`];
-  for (let ref of candidates.filter(name => name.startsWith('refs/remotes/'))) {
-    if ((await plainGit(['rev-parse', '--verify', '--quiet', ref], repoRoot)).ok) return ref;
+  if (!base || !remotes.ok) return [];
+  if (!remotes.stdout.trim()) return [base];
+  let followed = await plainGit(['for-each-ref', '--format=%(upstream) %(upstream:remotename)', `refs/heads/${base}`], repoRoot);
+  let [upstream = '', remote = ''] = followed.stdout.trim().split(' ');
+  let origin = remote && remote !== '.' ? remote : 'origin';
+  let main = await plainGit(['symbolic-ref', '--quiet', `refs/remotes/${origin}/HEAD`], repoRoot);
+  let found = [];
+  for (let ref of new Set([upstream, `refs/remotes/origin/${base}`, main.stdout.trim()])) {
+    if (!ref.startsWith('refs/remotes/')) continue;
+    if ((await plainGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], repoRoot)).ok) found.push(ref);
   }
-  return null;
+  return found;
+}
+
+// Why the commits of the branch do not count as merged, or null when one of the bases has them all.
+async function unmergedWork({ repoRoot, branch, bases }) {
+  let failure = null;
+  for (let baseRef of bases) {
+    let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef });
+    if (ahead.ok && ahead.count === 0) return null;
+    if (!ahead.ok) failure ??= ahead.detail;
+  }
+  if (failure) return { code: 'unreadable', detail: failure };
+  return { code: 'unmerged', detail: `its branch has commits not merged into ${bases.join(' or ')}` };
 }
 
 // The merge commit on the base ref that brought the branch tip in, or null when there is none (the
@@ -595,7 +613,7 @@ export async function mergeWorktree({ repoRoot, branch, baseRef, message, approv
 }
 
 // The work of the checkout itself a removal would lose (uncommitted changes, commits not on the base), or null.
-async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner, adminDir }) {
+async function heldWorkOf({ repoRoot, worktreePath, branch, bases, owner, adminDir }) {
   if (!adminDir || await readOwnerMarker(adminDir) !== owner) {
     return { code: 'ownership', detail: 'the worktree owner is missing or different' };
   }
@@ -612,10 +630,8 @@ async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner, admi
   if (await fs.access(cardWorktreeRoot(worktreePath)).then(() => true, error => error.code !== 'ENOENT')) {
     return { code: 'nested', detail: 'it holds worktrees or result files of other cards' };
   }
-  let base = baseRef ?? await resolveBaseRef(repoRoot);
-  let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef: base });
-  if (!ahead.ok) return { code: 'unreadable', detail: ahead.detail };
-  if (ahead.count > 0) return { code: 'unmerged', detail: `its branch has commits not merged into ${base}` };
+  let unmerged = await unmergedWork({ repoRoot, branch, bases });
+  if (unmerged) return unmerged;
   let left = await plainGit([
     'rev-list', '--max-count=1', ...await headCommits(worktreePath), '--not', '--branches', '--tags', '--remotes',
   ], worktreePath, { timeout: 30_000, keepShallow: true });
@@ -645,7 +661,7 @@ async function examineWorktree(worktree) {
  * @param {string|null} [params.branch]
  * @param {string|null} [params.baseRef]
  * @param {string|null} [params.owner] installation that provisioned the checkout
- * @param {boolean} [params.published] remove it only when the fetched branch of the base has its commits
+ * @param {boolean} [params.published] remove it only when a fetched branch of the base has its commits
  * @param {{ dir?: string, files?: { path: string, sha256: string }[] }|null} [params.keptOutputs] result files already copied
  * @param {() => boolean} [params.mayRemove] asked directly before the removal, after the checks took their time
  * @returns {Promise<{ok: boolean, removed: boolean, kept: boolean, path: string|null,
@@ -664,9 +680,10 @@ export async function removeWorktree({
     return keep({ code: 'unreadable', detail: 'cannot access the checkout' });
   }
   if (await isInEvidence(repoRoot, worktreePath)) return keep({ code: 'evidence', detail: 'it is in the folder of kept result files' });
-  let base = published ? await fetchedBaseRef({ repoRoot, baseRef }) : baseRef;
-  if (published && !base) return keep({ code: 'unmerged', detail: 'its base has no branch fetched from a remote' });
-  let worktree = { repoRoot, worktreePath, branch, baseRef: base, owner, keptOutputs };
+  let bases = await fetchedBaseRefs({ repoRoot, baseRef });
+  if (published && !bases.length) return keep({ code: 'unmerged', detail: 'its base has no branch fetched from a remote' });
+  if (!published) bases = [...new Set([baseRef ?? await resolveBaseRef(repoRoot), ...bases])];
+  let worktree = { repoRoot, worktreePath, branch, bases, owner, keptOutputs };
   let { held, force } = await examineWorktree(worktree);
   // The checks take a while, and Git itself does not ask about ignored files.
   if (!held) ({ held, force } = await examineWorktree(worktree));
