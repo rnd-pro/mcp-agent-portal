@@ -422,10 +422,9 @@ export async function storedToolResult(result, tool, folder) {
   await store.takeBinaries(binaries);
   while (store.length > INLINE_TEXT && await store.takeLargest());
   if (store.length > INLINE_TEXT) await store.takeAll();
-  let { structuredContent: _structuredContent, ...rest } = result;
   let note = store.note();
-  return {
-    ...rest,
+  let answer = {
+    ...result,
     content: [
       ...store.content.map(part => part.contentItem()),
       ...(note ? [{
@@ -433,8 +432,8 @@ export async function storedToolResult(result, tool, folder) {
         text: note,
       }] : []),
     ],
-    ...(store.structured ? {
-      structuredContent: store.structured.structured(),
-    } : {}),
   };
+  if (store.structured) answer.structuredContent = store.structured.structured();
+  else delete answer.structuredContent;
+  return answer;
 }

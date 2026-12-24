@@ -240,15 +240,12 @@ describe('large and binary tool results', () => {
     assert.deepEqual(files(), []);
   });
 
-  it('lie in folders of the owner alone; the folders above keep their mode', async () => {
-    let project = path.dirname(folder.dir);
-    fs.mkdirSync(project, {
-      recursive: true,
-      mode: 0o755,
-    });
-    await storedToolResult(textResult('word '.repeat(INLINE_TEXT)), 'logs_read', folder);
+  it('lie in folders of the owner alone; the folders above have the usual mode', async () => {
     let mode = dir => fs.statSync(dir).mode & 0o777;
-    assert.deepEqual([project, folder.dir, path.join(folder.dir, 'tools')].map(mode), [0o755, 0o700, 0o700]);
+    let usual = path.join(root, 'usual');
+    fs.mkdirSync(usual);
+    await storedToolResult(textResult('word '.repeat(INLINE_TEXT)), 'logs_read', folder);
+    assert.deepEqual([path.dirname(folder.dir), folder.dir, path.join(folder.dir, 'tools')].map(mode), [mode(usual), 0o700, 0o700]);
     fs.chmodSync(folder.dir, 0o750);
     await storedToolResult(textResult('other '.repeat(INLINE_TEXT)), 'logs_read', folder);
     assert.equal(mode(folder.dir), 0o750, 'an existing folder');
@@ -615,6 +612,7 @@ describe('a Google file above a limit', () => {
       ['The file (25 MB) exceeds the 10 MB limit.', '10 MB'],
       ['The file size exceeded 25 MB', 'not stated in its answer'],
       ['File size exceeds the limit of 1,048,576 bytes', 'not stated in its answer'],
+      ['File size exceeds the 25 MB limit; the maximum size is 10 MB', 'not stated in its answer'],
       ['Response too large.', 'not stated in its answer'],
     ]) assert.ok(sizeRefusal(message)?.includes(`Limit: ${limit}.`), message);
   });
