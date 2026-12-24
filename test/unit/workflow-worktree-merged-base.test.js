@@ -98,6 +98,12 @@ describe('work merged on the remote while the base checkout follows an old branc
     assert.equal((await remove()).code, 'unmerged');
   });
 
+  it('does not take a local branch the base follows for a merge', async () => {
+    git(repoRoot, 'branch', '-q', 'local-main', wt.branch);
+    git(repoRoot, 'branch', '-q', '--set-upstream-to=local-main');
+    assert.equal((await remove()).code, 'unmerged');
+  });
+
   it('keeps the copy when its work is only on another branch of the remote', async () => {
     setDefaultBranch();
     git(wt.path, 'push', '-q', 'origin', 'HEAD:review');

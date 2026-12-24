@@ -7,7 +7,7 @@ import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js
 import { gitlinksOf } from './workflow-commit-submodules.js';
 import { fileSha256 } from './runtime-continuity/desktop-candidate-manifest.js';
 import { isAncestor } from './workflow-submodule-history.js';
-import { headCommits, hiddenChange, statusLines } from './worktree-changes.js';
+import { hiddenChange, statusLines, unreferencedCommit } from './worktree-changes.js';
 import { submoduleWork } from './worktree-submodules.js';
 import { deliverablesFolder, prepareDeliverables } from './workspace-lifecycle/deliverables.js';
 import { resolveManagedLayout, resolveWorktreePath } from './workspace-lifecycle/layout.js';
@@ -20,8 +20,19 @@ import {
   managedCopyNames,
   sanitizeToken,
 } from './card-worktree-location.js';
+import {
+  markWorktree,
+  missingFolderAbove,
+  readBaseMarker,
+  readOwnerMarker,
+  readWorktreeOwner,
+  removeStaleRecord,
+  staleRecordHold,
+  worktreeAdminDir,
+} from './card-worktree-record.js';
 
 export { cardWorktreeRoot } from './card-worktree-location.js';
+export { readWorktreeOwner } from './card-worktree-record.js';
 export { isGitRepo } from './git-command.js';
 export {
   cardMergeMessage,
@@ -292,35 +303,6 @@ async function excludeWorktreeRoot(repoRoot, worktreeRoot) {
   await excludeInWorktree(repoRoot, `/${relative.split(path.sep).join('/')}/`);
 }
 
-const OWNER_MARKER = 'agent-portal-owner';
-
-// The worktree's own git admin dir (`<repo>/.git/worktrees/<name>`): never part of any checkout, so an
-// owner marker there cannot be committed or seen by the card's run.
-async function worktreeAdminDir(worktreePath) {
-  let res = await git(['rev-parse', '--absolute-git-dir'], worktreePath, { timeout: 5000 });
-  return res.ok ? res.stdout.trim() || null : null;
-}
-
-async function markWorktreeOwner(worktreePath, owner) {
-  let adminDir = await worktreeAdminDir(worktreePath);
-  if (!adminDir) return;
-  await fs.writeFile(path.join(adminDir, OWNER_MARKER), `${owner}\n`).catch(() => {});
-}
-
-async function readOwnerMarker(adminDir) {
-  if (!adminDir) return null;
-  let owner = await fs.readFile(path.join(adminDir, OWNER_MARKER), 'utf-8').catch(() => '');
-  return owner.trim() || null;
-}
-
-/**
- * @param {string} worktreePath
- * @returns {Promise<string|null>} the installation that provisioned the checkout, if marked
- */
-export async function readWorktreeOwner(worktreePath) {
-  return readOwnerMarker(await worktreeAdminDir(worktreePath));
-}
-
 /**
  * Create a card branch and checkout, or reuse the same installation's checkout.
  * @param {object} params
@@ -377,8 +359,17 @@ export async function provisionWorktree({
     if (existing.branch !== branch) {
       return { ok: false, error: `worktree ${existing.path} is on ${existing.branch ?? 'a detached HEAD'}, expected ${branch}` };
     }
-    let onDisk = await fs.stat(existing.path).catch(() => null);
-    if (onDisk?.isDirectory()) {
+  }
+  let knownPath = existing?.path ?? recordedPath;
+  let missing = knownPath && await missingFolderAbove(knownPath);
+  if (missing) {
+    return {
+      ok: false,
+      error: `${missing} is not available, and the card has its worktree there (${knownPath}). Connect or restore it. If its worktrees are really gone, create the folder ${path.dirname(knownPath)} and retry`,
+    };
+  }
+  if (existing) {
+    if (await fs.lstat(existing.path).then(() => true, error => error.code !== 'ENOENT')) {
       if (!await isCheckoutOf(repoRoot, existing.path, branch)) {
         return { ok: false, error: `${existing.path} is not the checkout of ${branch}` };
       }
@@ -392,11 +383,12 @@ export async function provisionWorktree({
       let baseSha = heldBaseSha ?? await forkPoint(existing.path, repoHead);
       await linkNodeModules(repoRoot, existing.path);
       let submoduleNotices = await initSubmodules(repoRoot, existing.path, branch);
+      if (owner) await markWorktree(existing.path, { owner, repoRoot, baseRef });
       await excludeWorktreeRoot(repoRoot, path.dirname(existing.path));
       return { ok: true, path: await realpathOrResolve(existing.path), branch, baseRef, baseSha, reused: true, submoduleNotices };
     }
-    // Registered but the directory is gone — prune the stale admin record before recreating.
-    await git(['worktree', 'prune'], repoRoot, { timeout: 10_000 });
+    let hold = await staleRecordHold({ repoRoot, worktreePath: existing.path, owner });
+    if (hold) return { ok: false, error: hold };
   }
 
   let baseRef = await resolveBaseRef(repoRoot);
@@ -415,6 +407,9 @@ export async function provisionWorktree({
   if (branch !== neutralBranch && !hasBranch) {
     return { ok: false, error: 'legacy card branch does not exist' };
   }
+  // Only now, when nothing else can refuse the new worktree.
+  let kept = existing && await removeStaleRecord(repoRoot, existing.path);
+  if (kept) return { ok: false, error: kept };
   let add = hasBranch
     ? await git(['worktree', 'add', worktreePath, branch], repoRoot)
     : await git(['worktree', 'add', '-b', branch, worktreePath, baseRef], repoRoot);
@@ -422,7 +417,7 @@ export async function provisionWorktree({
     return { ok: false, error: `git worktree add failed: ${(add.stderr || add.stdout || '').trim()}` };
   }
   await excludeWorktreeRoot(repoRoot, path.dirname(worktreePath));
-  if (owner) await markWorktreeOwner(worktreePath, owner);
+  if (owner) await markWorktree(worktreePath, { owner, repoRoot, baseRef });
   await linkNodeModules(repoRoot, worktreePath);
   let submoduleNotices = await initSubmodules(repoRoot, worktreePath, branch);
   return { ok: true, path: await realpathOrResolve(worktreePath), branch, baseRef, baseSha, reused: false, submoduleNotices };
@@ -645,11 +640,7 @@ async function heldWorkOf({ repoRoot, worktreePath, branch, bases, owner, adminD
   }
   let unmerged = await unmergedWork({ repoRoot, branch, bases });
   if (unmerged) return unmerged;
-  let left = await plainGit([
-    'rev-list', '--max-count=1', ...await headCommits(worktreePath), '--not', '--branches', '--tags', '--remotes',
-  ], worktreePath, { timeout: 30_000, keepShallow: true });
-  if (!left.ok) return { code: 'unreadable', detail: `cannot check the commits made in it: ${left.stderr.trim()}` };
-  let commit = left.stdout.trim();
+  let commit = await unreferencedCommit(worktreePath);
   return commit ? { code: 'unreferenced', detail: `commit ${commit.slice(0, 12)} was made in it and is on no branch or tag` } : null;
 }
 
@@ -689,6 +680,8 @@ export async function removeWorktree({
   try {
     await fs.access(worktreePath);
   } catch (error) {
+    let missing = await missingFolderAbove(worktreePath);
+    if (missing) return keep({ code: 'unreadable', detail: `${missing} is not available, so the checkout cannot be checked` });
     if (error.code === 'ENOENT') return removed;
     return keep({ code: 'unreadable', detail: 'cannot access the checkout' });
   }
@@ -709,7 +702,8 @@ export async function removeWorktree({
 }
 
 /**
- * Remove inactive card checkouts under the folders for card copies while preserving their branches.
+ * Remove inactive card checkouts under the folders for card copies while preserving their branches. Each is judged by the
+ * checkout and ref it was cut from: every checkout of the repository lists them all.
  * @param {object} params
  * @param {string} params.repoRoot
  * @param {string} params.worktreeRoot
@@ -728,24 +722,33 @@ export async function reapOrphanWorktrees({
 }) {
   let prefix = `${branchPrefix}/`;
   let removed = [];
-  let copyRoots = worktreeRoot
+  let [ownRoot, ...sharedRoots] = worktreeRoot
     ? await Promise.all([worktreeRoot, ...await managedCardRoots(repoRoot, projectsRoots)].map(realpathOrResolve))
-    : null;
+    : [];
   for (let wt of await listWorktrees(repoRoot)) {
     if (!wt.branch || !wt.branch.startsWith(prefix)) continue;
     // Only reap worktrees we provisioned under one of the folders for card copies.
-    if (copyRoots) {
-      let real = await realpathOrResolve(wt.path);
-      if (!copyRoots.some(root => real === root || real.startsWith(root + path.sep))) continue;
-    }
+    let real = await realpathOrResolve(wt.path);
+    let isBelow = root => real === root || real.startsWith(root + path.sep);
+    let isShared = sharedRoots.some(isBelow);
+    if (ownRoot && !isBelow(ownRoot) && !isShared) continue;
     let suffix = wt.branch.slice(prefix.length);
     let pathId = path.basename(wt.path);
     let cardId = branchFor(branchPrefix, pathId) === wt.branch ? pathId : suffix;
     if (isLive(cardId, wt.path) || skip?.(wt.path)) continue;
-    let marked = await readWorktreeOwner(wt.path);
+    let adminDir = await worktreeAdminDir(wt.path);
+    let marked = await readOwnerMarker(adminDir);
     if (marked ? marked !== owner : !reapUnmarked) continue;
+    let base = await readBaseMarker(adminDir);
+    // In the folder of one repository its checkout is the base; in the shared one it may be any checkout.
+    if (!base && isShared) continue;
     let result = await removeWorktree({
-      repoRoot, worktreePath: wt.path, branch: wt.branch, owner: marked, mayRemove: () => !isLive(cardId, wt.path),
+      repoRoot: base?.repoRoot ?? repoRoot,
+      baseRef: base?.baseRef ?? null,
+      worktreePath: wt.path,
+      branch: wt.branch,
+      owner: marked,
+      mayRemove: () => !isLive(cardId, wt.path),
     });
     if (result.code === 'changed') continue;
     if (result.kept) {

@@ -1,0 +1,226 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { cardWorktreeRoot, commitWorktree, provisionWorktree, removeWorktree } from '../../src/node/workflow-worktree.js';
+import { prepareConfiguredRoots, startWorkspaceReconciler } from '../../src/node/workspace-lifecycle/runtime.js';
+import { normalizeLifecycleSettings } from '../../src/node/workspace-lifecycle/settings.js';
+
+const GIT_IDENTITY = [
+  '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'protocol.file.allow=always',
+];
+
+function git(cwd, ...args) {
+  return execFileSync('git', [...GIT_IDENTITY, ...args], { cwd, encoding: 'utf8' }).trim();
+}
+
+function commit(cwd, message) {
+  git(cwd, 'commit', '-q', '--allow-empty', '-m', message);
+  return git(cwd, 'rev-parse', 'HEAD');
+}
+
+function createRepository(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, 'init', '-q', '-b', 'main');
+  commit(dir, 'init');
+  return dir;
+}
+
+// A workspace root can be on a volume that is not connected now.
+describe('card copies on a workspace root that is missing', () => {
+  let dir;
+  let repoRoot;
+  let volume;
+
+  beforeEach(() => {
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'card-missing-root-')));
+    volume = path.join(dir, 'volume');
+    fs.mkdirSync(volume);
+    let library = createRepository(path.join(dir, 'library'));
+    repoRoot = createRepository(path.join(dir, 'shop'));
+    git(repoRoot, 'submodule', '--quiet', 'add', library, 'packages/library');
+    git(repoRoot, 'commit', '-q', '-m', 'chore: add library');
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function provision(cardId, options = {}) {
+    return provisionWorktree({
+      repoRoot, worktreeRoot: cardWorktreeRoot(repoRoot), cardId, owner: 'board-test', projectsRoot: volume, ...options,
+    });
+  }
+
+  function disconnect() {
+    fs.renameSync(volume, `${volume}-off`);
+  }
+
+  function connect() {
+    fs.renameSync(`${volume}-off`, volume);
+  }
+
+  function records() {
+    return git(repoRoot, 'worktree', 'list', '--porcelain');
+  }
+
+  async function assertRefused(options) {
+    let before = records();
+    let started = await provision('first', options);
+    assert.equal(started.ok, false);
+    assert.ok(started.error.includes(volume), started.error);
+    assert.equal(fs.existsSync(volume), false);
+    assert.equal(records(), before);
+  }
+
+  it('leaves the records of all copies on it alone', async () => {
+    let first = await provision('first');
+    let second = await provision('second');
+    let submodule = path.join(second.path, 'packages/library');
+    let unpublished = commit(submodule, 'feat: only here');
+    let byHand = path.join(volume, 'by-hand');
+    git(repoRoot, 'worktree', 'add', '-q', '--detach', byHand);
+    let detached = commit(byHand, 'feat: by hand');
+    disconnect();
+    await assertRefused();
+    connect();
+    assert.equal(git(submodule, 'rev-parse', 'HEAD'), unpublished);
+    assert.equal(git(byHand, 'rev-parse', 'HEAD'), detached);
+    assert.equal((await provision('first')).path, first.path);
+  });
+
+  it('does not start elsewhere when the root is no longer configured', async () => {
+    let wip = path.join((await provision('first')).path, 'wip.txt');
+    fs.writeFileSync(wip, 'work');
+    disconnect();
+    let other = path.join(dir, 'other');
+    fs.mkdirSync(other);
+    await assertRefused({ projectsRoot: other });
+    await assertRefused({ projectsRoot: null });
+    connect();
+    assert.equal((await provision('first', { projectsRoot: other })).reused, true);
+    assert.equal(fs.readFileSync(wip, 'utf8'), 'work');
+  });
+
+  it('does not start anew when Git lost the record as well', async () => {
+    let { path: recordedPath } = await provision('first');
+    disconnect();
+    git(repoRoot, 'worktree', 'prune');
+    await assertRefused({ recordedPath, projectsRoot: null });
+  });
+
+  it('takes an empty folder in place of the root for a missing one', async () => {
+    let { path: recordedPath } = await provision('first');
+    disconnect();
+    fs.mkdirSync(volume);
+    let before = records();
+    let started = await provision('first', { recordedPath });
+    assert.equal(started.ok, false);
+    assert.equal(records(), before);
+  });
+
+  it('does not count its copy as removed', async () => {
+    let first = await provision('first');
+    disconnect();
+    let result = await removeWorktree({
+      repoRoot, worktreePath: first.path, branch: first.branch, baseRef: first.baseRef, owner: 'board-test',
+    });
+    assert.equal(result.kept, true);
+    assert.ok(result.detail.includes(volume), result.detail);
+    assert.equal((await commitWorktree({ worktreePath: first.path, repoRoot, baseRef: 'main', cardId: 'first' })).committed, false);
+  });
+
+  it('is not created by a lifecycle pass, which goes on with the other roots', async (t) => {
+    let other = path.join(dir, 'other');
+    fs.mkdirSync(other);
+    disconnect();
+    let settings = normalizeLifecycleSettings({ roots: [volume, other] });
+    let prepared = await prepareConfiguredRoots(settings);
+    assert.equal(fs.existsSync(volume), false);
+    assert.ok(prepared.find(entry => entry.root === volume).error.includes(volume));
+    assert.ok(fs.existsSync(path.join(other, '.agent-workspaces/worktrees')));
+
+    let report = t.mock.method(console, 'error', () => {});
+    let reconciled = new Promise((resolve) => {
+      let stop = startWorkspaceReconciler({ reconcile: async () => resolve(() => stop()) }, () => settings, new EventEmitter());
+    });
+    (await reconciled)();
+    assert.ok(report.mock.calls.some(call => String(call.arguments[0]).includes(volume)));
+    assert.equal(fs.existsSync(volume), false);
+  });
+
+  describe('when only the copy is gone', () => {
+    let copy;
+
+    beforeEach(async () => {
+      copy = await provision('first');
+    });
+
+    function dropFolder() {
+      fs.rmSync(copy.path, { recursive: true, force: true });
+    }
+
+    it('replaces its record and no other', async () => {
+      let second = await provision('second');
+      let lost = path.join(dir, 'lost');
+      git(repoRoot, 'worktree', 'add', '-q', '--detach', lost);
+      fs.renameSync(lost, `${lost}-off`);
+      dropFolder();
+      let again = await provision('first');
+      assert.equal(again.ok, true, again.error);
+      assert.equal(again.reused, false);
+      assert.equal(again.path, copy.path);
+      assert.ok(records().includes(`worktree ${lost}\n`));
+      assert.ok(fs.existsSync(second.path));
+    });
+
+    it('recovers a copy of a repository whose whole folder for copies was deleted', async () => {
+      let old = await provision('old', { projectsRoot: null });
+      fs.rmSync(cardWorktreeRoot(repoRoot), { recursive: true, force: true });
+      assert.equal((await provision('old', { projectsRoot: null })).path, old.path);
+    });
+
+    it('keeps the record while the configured root is missing', async () => {
+      dropFolder();
+      let before = records();
+      assert.equal((await provision('first', { projectsRoot: path.join(dir, 'gone') })).ok, false);
+      assert.equal(records(), before);
+    });
+
+    it('refuses while the record has a submodule commit that is nowhere else', async () => {
+      let submodule = path.join(copy.path, 'packages/library');
+      let only = commit(submodule, 'feat: only here');
+      dropFolder();
+      let before = records();
+      let refused = await provision('first');
+      assert.equal(refused.ok, false);
+      assert.match(refused.error, new RegExp(`packages/library.*${only.slice(0, 12)}`));
+      assert.equal(records(), before);
+      execFileSync('/bin/sh', ['-c', refused.error.slice(refused.error.indexOf('git --git-dir'))], { stdio: 'ignore' });
+      assert.equal((await provision('first')).ok, true);
+    });
+
+    it('refuses while the record has a detached commit that is on no branch', async () => {
+      git(copy.path, 'checkout', '-q', '--detach');
+      let only = commit(copy.path, 'feat: detached');
+      git(copy.path, 'checkout', '-q', copy.branch);
+      dropFolder();
+      let refused = await provision('first');
+      assert.equal(refused.ok, false);
+      assert.match(refused.error, new RegExp(only.slice(0, 12)));
+      git(repoRoot, 'branch', 'rescued', only);
+      assert.equal((await provision('first')).ok, true);
+    });
+
+    it('refuses the record of another installation', async () => {
+      dropFolder();
+      let before = records();
+      assert.match((await provision('first', { owner: 'other-board' })).error, /ownership/);
+      assert.equal(records(), before);
+    });
+  });
+});

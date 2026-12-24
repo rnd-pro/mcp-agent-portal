@@ -80,11 +80,25 @@ export async function hiddenChange(checkout) {
 /**
  * The commits the HEAD of a checkout was on. One made on a detached HEAD belongs to no branch.
  * @param {string} checkout
+ * @param {(args: string[]) => ReturnType<typeof plainGit>} [run]
  * @returns {Promise<string[]>}
  */
-export async function headCommits(checkout) {
-  let head = await plainGit(['rev-parse', '--verify', 'HEAD'], checkout);
-  let log = await plainGit(['reflog', 'show', '--format=%H', 'HEAD', '--'], checkout);
+export async function headCommits(checkout, run = args => plainGit(args, checkout)) {
+  let head = await run(['rev-parse', '--verify', 'HEAD']);
+  let log = await run(['reflog', 'show', '--format=%H', 'HEAD', '--']);
   if (!head.ok || !log.ok) throw new Error(`cannot read the HEAD of ${checkout}`);
   return [...new Set([head.stdout.trim(), ...log.stdout.split('\n').filter(Boolean)])];
+}
+
+/**
+ * A commit the HEAD of a worktree was on that no branch, tag or fetched branch has.
+ * @param {string} dir the worktree, or its Git admin dir
+ * @returns {Promise<string|null>}
+ */
+export async function unreferencedCommit(dir) {
+  let left = await plainGit([
+    'rev-list', '--max-count=1', ...await headCommits(dir), '--not', '--branches', '--tags', '--remotes',
+  ], dir, { timeout: 30_000, keepShallow: true });
+  if (!left.ok) throw new Error(`cannot check the commits made in it: ${left.stderr.trim()}`);
+  return left.stdout.trim() || null;
 }

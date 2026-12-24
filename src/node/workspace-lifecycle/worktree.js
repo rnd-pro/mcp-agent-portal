@@ -24,9 +24,6 @@ async function linkBelow(projectsRoot, dir) {
  */
 export async function prepareWorktreePath({ projectsRoot, projectId, taskId }) {
   let worktreePath = resolveWorktreePath(resolveManagedLayout(projectsRoot), projectId, taskId);
-  if (!(await fs.stat(projectsRoot).catch(() => null))?.isDirectory()) {
-    throw new Error(`Projects root "${projectsRoot}" is not a folder. Check the workspace settings`);
-  }
   let link = await linkBelow(projectsRoot, path.dirname(worktreePath));
   if (link) throw new Error(`Managed folder "${link}" is a link. Replace it with a folder, or set the other place as the root`);
   if (await fs.lstat(worktreePath).catch(() => null)) {

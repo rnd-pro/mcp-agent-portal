@@ -282,3 +282,37 @@ export async function submoduleWork({ worktreePath, adminDir, repoRoot, keptOutp
     return { initialized: true, held: { code: 'submodules', detail: `the submodules cannot be checked: ${error.message}` } };
   }
 }
+
+/**
+ * What the submodule repositories in the Git record of a worktree hold that the base checkout does not have, when the
+ * folder of the worktree is gone.
+ * @param {{ worktreePath: string, adminDir: string, repoRoot: string }} input
+ * @returns {Promise<string|null>}
+ */
+export async function storedSubmoduleWork({ worktreePath, adminDir, repoRoot }) {
+  let modulesDir = path.join(adminDir, 'modules');
+  let isAbsent = await fs.lstat(modulesDir).then(() => false, error => error.code === 'ENOENT');
+  if (isAbsent) return null;
+  for (let store of await repositoriesIn(modulesDir)) {
+    // Its setting names the lost checkout as the work tree, where Git cannot start.
+    let run = args => plainGit([`--git-dir=${store}`, `--work-tree=${store}`, ...args], store);
+    let setting = await run(['config', '--get', 'core.worktree']);
+    let name = path.relative(worktreePath, path.resolve(store, setting.stdout.trim()));
+    let users = await fs.readdir(path.join(store, 'worktrees')).catch(() => []);
+    if (users.length) return `submodule ${name} has other worktrees, its repository is ${store}`;
+    let listed = await run(['for-each-ref', '--format=%(refname) %(objectname)']);
+    if (!listed.ok) throw new Error(`cannot read the refs of ${store}`);
+    let refs = parts(listed, '\n').filter(line => !line.startsWith('refs/remotes/'));
+    if (refs.some(line => line.startsWith('refs/stash '))) return `submodule ${name} has a stash, its repository is ${store}`;
+    for (let commit of new Set([...await headCommits(store, run), ...refs.map(line => line.split(' ')[1])])) {
+      let base = path.join(repoRoot, name);
+      let left = await plainGit(['rev-list', '--max-count=1', commit, '--not', '--all'], base, {
+        timeout: 30_000, keepShallow: true,
+      });
+      if (!left.ok || left.stdout.trim()) {
+        return `submodule ${name} has commit ${commit}, which no branch of ${base} has. To save it: git --git-dir="${store}" --work-tree="${store}" push "${base}" ${commit}:refs/heads/rescued-${commit.slice(0, 12)}`;
+      }
+    }
+  }
+  return null;
+}
