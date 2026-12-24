@@ -6,6 +6,7 @@ import { restartRight } from './restart-right.js';
 import { rolesSkillsRight } from './roles-skills-right.js';
 import { settingsRight } from './settings-right.js';
 import { updateRight } from './update-right.js';
+import { workflowRight } from './workflow-right.js';
 
 /**
  * @typedef {import('../server/principal.js').classifyCaller} ClassifyCaller
@@ -44,6 +45,7 @@ const HANDLERS = Object.freeze({
   [MAIN_RIGHT.UPDATE]: updateRight,
   [MAIN_RIGHT.SETTINGS]: settingsRight,
   [MAIN_RIGHT.ROLES_SKILLS]: rolesSkillsRight,
+  [MAIN_RIGHT.WORKFLOW]: workflowRight,
 });
 
 const previews = new Map();
@@ -94,12 +96,6 @@ function dropExpired(now) {
   }
 }
 
-function handlerOf(right) {
-  let handler = Object.hasOwn(HANDLERS, right) ? HANDLERS[right] : null;
-  if (!handler) throw new RightRefusal('not_available', 'This right is not available');
-  return handler;
-}
-
 /**
  * Preview one change. Nothing is changed; the answer holds the one-use id that `apply` needs.
  * @param {RightDeps} deps
@@ -111,7 +107,7 @@ export function previewRight(deps, args) {
   let { right, ...input } = args;
   return answered(deps, { action: 'preview', target: `right.${right}` }, async () => {
     let { undo, undoNote } = rightSpecOf(right);
-    let { target, change, before = null, after = null, notes = {} } = await handlerOf(right).preview(deps, input);
+    let { target, change, before = null, after = null, notes = {} } = await HANDLERS[right].preview(deps, input);
     let now = Date.now();
     dropExpired(now);
     let previewId = randomUUID();
@@ -200,7 +196,7 @@ export function applyPreview(deps, args) {
       journalRight(sg, caller, { action: 'apply', target: entry.target, result: 'failed', reason: 'error' });
     };
     try {
-      await handlerOf(entry.right).apply(deps, entry, { announce, fail });
+      await HANDLERS[entry.right].apply(deps, entry, { announce, fail });
     } catch (error) {
       if (record) saveRecord(sg, { ...record, failed: true });
       throw error;
@@ -228,7 +224,7 @@ export function undoRecord(deps, args) {
   return answered(deps, { action: 'undo', target: record?.target ?? 'record' }, async () => {
     if (!record) throw new RightRefusal('unknown_record', 'No applied change with this id');
     if (record.undoneBy) throw new RightRefusal('already_undone', 'This change was already undone');
-    let handler = handlerOf(record.right);
+    let handler = HANDLERS[record.right];
     if (!handler.undo) throw new RightRefusal('no_undo', rightSpecOf(record.right).undoNote);
     await handler.undo(deps, record);
     let undone = recordOf(caller, 'undo', { ...record, before: record.after, after: record.before });
