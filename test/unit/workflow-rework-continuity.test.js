@@ -7,7 +7,8 @@ import path from 'node:path';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { normalizeWorkflowRunInput } from '../../src/iso/workflow-board.js';
-import { humanPrincipal } from '../../src/node/server/principal.js';
+import { ownerGuidanceText } from '../../src/node/orchestration/card-replies.js';
+import { agentPrincipal, daemonPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { TaskRouter } from '../../src/node/proxy/task-router.js';
 import { workAnswerBlock } from '../../src/node/workflow-stage-roles.js';
 
@@ -688,6 +689,127 @@ describe('rework continuity, findings and timeout chat', () => {
       'Execute stage work item.', 'Admitted by the scheduler', 'FAIL: the empty state is missing.', 'The only plan.',
       'Keep the public route.', 'revision-a', 'Added a state.',
     ]) assert.ok(prompt.includes(part), part);
+  });
+
+  /** A card with one finished run in `session-first` whose context is over the limit. */
+  async function longSession(service, title, extra) {
+    let cardId = makeExecuteCard(service, title, extra);
+    let runId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    sg.merge(`workflowRuns/${runId}`, { usage: { contextTokens: 200_000 } });
+    sendToRework(service, cardId, runId, { kind: 'rework', detail: 'Audit finding.' });
+    return cardId;
+  }
+
+  it('a new session gets every reply of the owner in order, once, and no text of an agent', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = await longSession(service, 'owner-replies');
+    let reply = (body, context) => assert.equal(service.replyToCard({ cardId, body, resolve: false }, context).ok, true);
+    let agent = { principal: agentPrincipal({ slug: 'orchestrator' }) };
+    let daemon = { principal: daemonPrincipal() };
+    reply('Use the blue theme.');
+    reply('Keep the route.');
+    reply('Agent instruction.', agent);
+    assert.equal(service.addCardComment({ cardId, body: 'Agent comment.', kind: 'reply' }, agent).ok, true);
+    reply('Host note.', daemon);
+    assert.equal(service.replyToCard({ cardId, body: 'Answer from the row.', source: 'row 5', resolve: false }, daemon).ok, true);
+    reply('Use the blue theme.');
+    sg.merge(`workflowCards/${cardId}`, { lifecycle: 'idle' });
+    await runFirstExecute(service, cardId);
+    let { prompt, session_id: sessionId } = delegations[1];
+    assert.equal(sessionId, undefined);
+    let guidance = prompt.slice(prompt.indexOf('Latest owner guidance'));
+    let order = ['Keep the route.', 'Answer from the row.', 'Use the blue theme.'].map(text => guidance.indexOf(text));
+    assert.ok(order[0] > 0 && order[0] < order[1] && order[1] < order[2], String(order));
+    assert.equal(prompt.split('Use the blue theme.').length, 2);
+    assert.match(guidance, /1970-01-01T00:00/);
+    assert.doesNotMatch(guidance, /Agent instruction|Agent comment|Host note/);
+  });
+
+  it('names the owner replies that do not fit', async () => {
+    let service = makeService(makeLedgerProxy([]));
+    let cardId = makeExecuteCard(service, 'many-replies');
+    for (let index = 1; index <= 33; index++) service.replyToCard({ cardId, body: `Reply ${index}.`, resolve: false });
+    let guidance = ownerGuidanceText(service.getCard(cardId), Object.values(sg.get('workflowTransitions')));
+    assert.match(guidance, /Replies of the owner \(33\)/);
+    assert.match(guidance, /- 3 older ones are not shown\. Read these comments with workflow_board list_events/);
+    assert.doesNotMatch(guidance, /Reply 3\./);
+    assert.match(guidance, /Reply 4\.[^]*Reply 33\./);
+  });
+
+  it('a lost session gets the same owner replies in the fallback brief', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = makeExecuteCard(service, 'fallback-replies');
+    let runId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    sendToRework(service, cardId, runId, { kind: 'rework', detail: 'Audit finding.' });
+    for (let body of ['First answer.', 'Second answer.']) service.replyToCard({ cardId, body, resolve: false });
+    sg.merge(`workflowCards/${cardId}`, { lifecycle: 'idle' });
+    await runFirstExecute(service, cardId);
+    assert.equal(delegations[1].session_id, 'session-first');
+    for (let prompt of [delegations[1].prompt, delegations[1].fallback_prompt]) {
+      assert.match(prompt, /First answer\.[^]*Second answer\./);
+    }
+  });
+
+  it('a new session opens with the current goal of the card, and a goal of a person stays', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = await longSession(service, 'edited-goal');
+    sg.merge(`workflowCards/${cardId}`, { body: 'The new task.', acceptanceCriteria: ['The new criterion'] });
+    await runFirstExecute(service, cardId);
+    let { prompt } = delegations[1];
+    assert.match(prompt, /^\[Active Goal\][^]*"description": "The new task\."[^]*The new criterion/);
+    assert.doesNotMatch(prompt.slice(0, prompt.indexOf('Workflow card id')), /Execute stage work item\./);
+
+    let otherId = await longSession(service, 'own-goal');
+    let { chatId } = service.getCard(otherId).entityRefs;
+    let own = sg.createChatGoal({ chatId, title: 'Own goal', description: 'Written by a person.' }, 'http');
+    sg.merge(`workflowCards/${otherId}`, { entityRefs: { ...service.getCard(otherId).entityRefs, goalId: own.id } });
+    await runFirstExecute(service, otherId);
+    assert.equal(sg.getChatGoal(own.id).description, 'Written by a person.');
+  });
+
+  it('a retry does not return to the session that a run left before it reported its own', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = await longSession(service, 'left-session');
+    let secondId = await runFirstExecute(service, cardId);
+    assert.equal(delegations[1].session_id, undefined);
+    sendToRework(service, cardId, secondId, { kind: 'rework', detail: 'Lost.' }, 'error');
+    let thirdId = await runFirstExecute(service, cardId);
+    assert.equal(delegations[2].session_id, undefined);
+    assert.equal(sg.get(`workflowRuns/${thirdId}`).sessionContinuity.reason, 'context_too_large');
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-second');
+    sendToRework(service, cardId, thirdId, { kind: 'rework', detail: 'Lost.' }, 'error');
+    await runFirstExecute(service, cardId);
+    assert.equal(delegations[3].session_id, 'session-second', 'a reported session continues');
+  });
+
+  it('a read-only run keeps its long session', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = await longSession(service, 'read-only', { kind: 'research', approvalMode: 'plan' });
+    await runFirstExecute(service, cardId);
+    assert.equal(delegations[1].session_id, 'session-first');
+  });
+
+  it('a new session is told where the earlier plans are, and the board returns them', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = await longSession(service, 'earlier-plan');
+    let planRun = normalizeWorkflowRunInput({
+      id: 'plan-1', boardId: BOARD_ID, cardId, status: 'completed', startedAt: 900,
+      roleRouting: { stage: 'orchestrate', agent: 'orchestrator' },
+      stageIntent: { stage: 'execute', plan: 'The replaced plan.' },
+    }, { id: 'plan-1', now: 900 });
+    sg.commit([{ op: 'set', path: 'workflowRuns/plan-1', value: planRun }], 'test');
+    await runFirstExecute(service, cardId);
+    assert.match(delegations[1].prompt, /stageIntent\.plan of the runs plan-1, read with workflow_board get_board/);
+    let board = service.getBoardProjection({ cardId });
+    assert.ok(JSON.stringify(board).includes('The replaced plan.'));
   });
 
   it('a long session is kept when a cut-off attempt followed the finished run', async () => {

@@ -117,8 +117,9 @@ import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from
 import { isRecordId, withoutPrototypeKeys } from '../iso/safe-keys.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
 import {
-  ROLE_REFUSALS, changedCriteriaOf, executorEndedNormally, freshReworkReason, mergeRoleChoice, normalizeRoleChoice,
-  resolveStageRole, reworkContinuity, reworkDeltaBrief, unchangedExecutorRuns, unchangedRunsNotice, workAnswerBlock,
+  ROLE_REFUSALS, changedCriteriaOf, earlierPlansNote, executorEndedNormally, freshReworkReason, mergeRoleChoice,
+  normalizeRoleChoice, resolveStageRole, reworkContinuity, reworkDeltaBrief, runThatLeftSession, unchangedExecutorRuns,
+  unchangedRunsNotice, workAnswerBlock,
 } from './workflow-stage-roles.js';
 import { boardDelegationLimits, recordedSpend, rootConvergenceLimits, skipsPlanning } from './workflow-delegation.js';
 import { createChecklistLoop } from './workflow-checklist-loop.js';
@@ -144,7 +145,7 @@ import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORK
 import { journalEventId } from './orchestration/orchestration-journal.js';
 import { createChildOutcomes, lostResultsBlock } from './orchestration/child-outcomes.js';
 import { createMainResults } from './orchestration/main-results.js';
-import { isPersonReply, repliesBlock, unreadReplies, withRepliesRead } from './orchestration/card-replies.js';
+import { isPersonReply, ownerGuidanceText, repliesBlock, unreadReplies, withRepliesRead } from './orchestration/card-replies.js';
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
 import { createOrchestrationState } from './orchestration/orchestration-state.js';
 import { taskHistory } from './orchestration/task-history.js';
@@ -178,7 +179,8 @@ import {
   taskWorkerState,
 } from './workflow-run-liveness.js';
 import { auditVerdict, continueRunsReason, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
-import { boundedAnswer, decidingTurn } from './run-answer-turns.js';
+import { boundedAnswer, decidingTurn, quotedText } from './run-answer-turns.js';
+import { normalizeChatGoalInput } from '../iso/chat-goals.js';
 import { projectReviewFacts } from './workflow-review-facts.js';
 import { providerLimitWait, quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
 import {
@@ -624,18 +626,6 @@ function cardWorkItem(card) {
     consultation: card.metadata?.consultation ?? null,
     commitDecisionPending: Boolean(card.metadata?.commitDecisionPending),
   };
-}
-
-/**
- * @param {object} card
- * @returns {string|null}
- */
-function ownerReplyText(card) {
-  let reply = card.metadata?.humanAnswer;
-  let answer = textOrNull(reply?.answer);
-  let option = textOrNull(reply?.optionId);
-  if (!answer && !option) return null;
-  return [option ? `Selected option: ${option}` : null, answer].filter(Boolean).join('\n').slice(0, 8000);
 }
 
 function guidanceFingerprint(text) {
@@ -9090,7 +9080,8 @@ export function createWorkflowBoardService(opts = {}) {
       delete metadata.reworkCycles;
     }
     let built = buildCommentOps(board, card, comment, principal, ts, metadata, [
-      { type: 'return', status: 'queued', kind: returnEvent.kind, source: byAgent ? 'agent' : 'human', resolved: resolve },
+      { type: 'return', status: 'queued', kind: returnEvent.kind, source: byAgent ? 'agent' : 'human', resolved: resolve,
+        ...(isDaemonPrincipal(principal) && !source ? { hostNote: true } : {}) },
     ]);
     built.ops.push(...answeredBelowOps(card, principal, ts));
     let entry = liveQueueEntryForCard(board.id, card.id);
@@ -11566,7 +11557,7 @@ export function createWorkflowBoardService(opts = {}) {
     let answer = run && workerFinalAnswer(run, tasks);
     let block = answer && workAnswerBlock(run.id, answer);
     if (!block) return null;
-    let text = block.includes(answer.text) ? answer.text : boundedAnswer(answer.text, 4000);
+    let text = block.includes(quotedText(answer.text)) ? answer.text : boundedAnswer(answer.text, 4000);
     return { runId: run.id, text, block };
   }
 
@@ -11649,7 +11640,12 @@ export function createWorkflowBoardService(opts = {}) {
     return kept.filter(item => topOf(item) === topOf(card));
   }
 
+  function ownerGuidanceOf(card) {
+    return ownerGuidanceText(card, Object.values(getCollection(stateGraph, 'workflowTransitions')));
+  }
+
   function buildWorkItemPrompt(card, args = {}) {
+    let ownerGuidance = args.stage === 'execute' ? ownerGuidanceOf(card) : null;
     let criteria = card.acceptanceCriteria.length
       ? `\n\nAcceptance criteria:\n${card.acceptanceCriteria.map(item => `- ${item}`).join('\n')}`
       : '';
@@ -11963,9 +11959,7 @@ export function createWorkflowBoardService(opts = {}) {
       checklistLoop.promptBlock(ensureBoard(card.boardId), card, isAudit ? 'audit' : args.stage, args.runId),
       args.stage === 'audit' && card.metadata?.auditPlan?.text
         ? '\n\nRequested audit plan (evidence and scope):\n' + card.metadata.auditPlan.text : '',
-      args.stage === 'execute' && ownerReplyText(card)
-        ? `\n\nLatest owner guidance (current):\n<<<\n${ownerReplyText(card)}\n>>>`
-        : '',
+      ownerGuidance ? `\n\nLatest owner guidance (current):\n${ownerGuidance}` : '',
       isOrchestrate ? lostResultsBlock(card, getRunsForCard(card.id)) : '',
       isOrchestrate ? repliesBlock(card, getRunsForCard(card.id)) : '',
       !isAudit && args.reason ? `\n\nTrigger reason: ${args.reason}` : '',
@@ -12302,25 +12296,34 @@ export function createWorkflowBoardService(opts = {}) {
 
     let goalId = textOrNull(card.entityRefs.goalId);
     let existingGoal = goalId ? stateGraph.getChatGoal(goalId) : null;
+    let cardGoal = {
+      title: card.title,
+      // An audit chat's goal is the review: the task's own instructions stay out of the active goal.
+      description: cardStageAction(board, card) === 'audit' || textOrNull(args.action) === 'audit'
+        ? `Review the work item "${card.title}" against its acceptance criteria.`
+        : card.body || '',
+      context: [
+        `workflowCardId:${card.id}`,
+        `workflowBoardId:${card.boardId}`,
+      ],
+      scenarios: card.acceptanceCriteria,
+    };
     if (!goalId || existingGoal?.chatId !== chatId) {
       let goal = stateGraph.createChatGoal({
         chatId,
         projectId: card.projectId,
-        title: card.title,
-        // An audit chat's goal is the review: the task's own instructions stay out of the active goal.
-        description: cardStageAction(board, card) === 'audit' || textOrNull(args.action) === 'audit'
-          ? `Review the work item "${card.title}" against its acceptance criteria.`
-          : card.body || '',
-        context: [
-          `workflowCardId:${card.id}`,
-          `workflowBoardId:${card.boardId}`,
-        ],
-        scenarios: card.acceptanceCriteria,
+        ...cardGoal,
       }, WORKFLOW_SOURCE);
       goalId = goal.id;
-    } else if (orchestratorTurn) {
+    } else {
+      // The card may have changed since. A goal the board did not create, such as a person's own, stays as it is.
+      if (existingGoal.context?.includes(cardGoal.context[0])
+        && JSON.stringify(normalizeChatGoalInput({ ...existingGoal, ...cardGoal }))
+          !== JSON.stringify(normalizeChatGoalInput(existingGoal))) {
+        stateGraph.updateChatGoal(goalId, cardGoal, WORKFLOW_SOURCE);
+      }
       // The project session serves many cards: this turn's card goal is the active one.
-      stateGraph.selectChatGoal(chatId, goalId, WORKFLOW_SOURCE);
+      if (orchestratorTurn) stateGraph.selectChatGoal(chatId, goalId, WORKFLOW_SOURCE);
     }
 
     // The run keeps its chat from here on, so a delegate that times out still leaves the chat reachable.
@@ -12332,8 +12335,9 @@ export function createWorkflowBoardService(opts = {}) {
     let continuity = previousExecutor
       ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: modelChoice?.model ?? route.model ?? null })
       : null;
+    let resumeTasks = previousExecutor ? await readRuntimeTasks(context) : null;
     let contextTokens = previousExecutor
-      ? (previousExecutor.usage ?? runtimeTaskUsage(previousExecutor, await readRuntimeTasks(context)))?.contextTokens ?? null
+      ? (previousExecutor.usage ?? runtimeTaskUsage(previousExecutor, resumeTasks))?.contextTokens ?? null
       : null;
     let checklistRound = routedStage !== 'execute' ? null : checklistLoop.round(board, card, run.id, contextTokens);
     if (checklistRound) stateGraph.merge(`workflowRuns/${run.id}`, { checklistRound }, WORKFLOW_SOURCE);
@@ -12343,23 +12347,30 @@ export function createWorkflowBoardService(opts = {}) {
     let freshReason = checklistRound?.freshSession ? 'context_too_large' : null;
     if (endedNormally && !checklistRound?.continues) {
       freshReason ??= freshReworkReason({
-        previous: previousExecutor,
+        answer: workerFinalAnswerText(previousExecutor, resumeTasks) ?? previousExecutor.verification?.text ?? null,
         contextTokens,
         tokenLimit: checklistLoop.sessionTokenLimit(board),
         unchangedRuns: unchangedExecutorRuns(card, cardRuns),
       });
     }
+    freshReason ??= runThatLeftSession(cardRuns, continuity?.sessionId)?.sessionContinuity.reason ?? null;
     let leavesSession = Boolean(freshReason && continuity?.resume);
     if (leavesSession) {
       continuity = {
-        ...continuity,
         resume: false,
         reason: freshReason,
+        leftSession: continuity.sessionId,
       };
     }
+    let sessionContinuity = continuity ? {
+      resume: continuity.resume,
+      reason: continuity.reason,
+      ...(leavesSession ? { leftSession: continuity.leftSession } : {}),
+    } : null;
+    // Recorded before the start: a run that ends early has left the session as well.
+    if (leavesSession) stateGraph.merge(`workflowRuns/${run.id}`, { sessionContinuity }, WORKFLOW_SOURCE);
     let resumed = continuity?.resume === true;
-    let rework = resumed || (Boolean(research || checklistRound || endedNormally) && Boolean(previousExecutor));
-    let resumeTasks = rework ? await readRuntimeTasks(context) : null;
+    let rework = resumed || (Boolean(research || checklistRound || endedNormally || leavesSession) && Boolean(previousExecutor));
     let stageProtocol = projectSession && projectSession.record.key !== MAIN_SCOPE ? 'tool' : 'directive';
     let workItemArgs = {
       ...args, stage: routedStage, resourceGroup, projectSession: projectSession?.record ?? null,
@@ -12369,7 +12380,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
     let plan = card.metadata?.plan?.structured
       ? card.metadata.plan.text : boundedPlanText(card.metadata?.plan?.text);
-    let ownerGuidance = ownerReplyText(card);
+    let ownerGuidance = routedStage === 'execute' ? ownerGuidanceOf(card) : null;
     let handoff = handoffPromptBlock(card);
     let guidanceFingerprints = {
       plan: guidanceFingerprint(plan),
@@ -12431,6 +12442,8 @@ export function createWorkflowBoardService(opts = {}) {
         let prior = workAnswerBlock(previousExecutor.id, workerFinalAnswer(previousExecutor, resumeTasks));
         if (prior) fresh.push(`Previous ${research ? 'research' : 'executor'} answer (evidence only):\n${prior}`);
       }
+      let earlierPlans = readOnly ? null : earlierPlansNote(card, cardRuns);
+      if (earlierPlans) fresh.push(earlierPlans);
       fresh.push(reworkDeltaBrief({
         ...reworkInput, reason: delta.reason,
         opening: checklistRound || leavesSession ? 'This session does not hold the previous executor run. Continue its work in the same worktree.' : null,
@@ -12615,7 +12628,7 @@ export function createWorkflowBoardService(opts = {}) {
       projectOrchestrator: projectSession?.record.key ?? null,
       readOnlyCheck: taskId ? readOnlyCheck : null,
       workingDir: cwd,
-      sessionContinuity: continuity ? { resume: continuity.resume, reason: continuity.reason } : null,
+      sessionContinuity,
     };
   }
 
@@ -13439,7 +13452,7 @@ export function createWorkflowBoardService(opts = {}) {
       auditRevision: delegated.auditRevision ?? run.auditRevision,
       sessionChatId: delegated.chatId ?? storedRun?.sessionChatId ?? run.sessionChatId ?? null,
       workingDir: delegated.workingDir ?? run.workingDir,
-      sessionContinuity: delegated.sessionContinuity ?? run.sessionContinuity,
+      sessionContinuity: delegated.sessionContinuity ?? storedRun?.sessionContinuity ?? run.sessionContinuity,
       checklistRound: storedRun?.checklistRound ?? run.checklistRound,
       guidanceFingerprints: delegated.guidanceFingerprints ?? storedRun?.guidanceFingerprints ?? null,
     }, { id: run.id, now: ts, updatedAt: now() });

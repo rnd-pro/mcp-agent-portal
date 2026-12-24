@@ -1,5 +1,6 @@
 import { isOrchestratorAgent } from './project-orchestrators.js';
-import { boundedAnswer } from './run-answer-turns.js';
+import { NO_CONTENT_REVISION } from './project-graph/content-revision.js';
+import { boundedAnswer, quotedText } from './run-answer-turns.js';
 import { lastWorkflowResult } from './workflow-run-markers.js';
 
 export const ROLE_STAGES = Object.freeze(['execute', 'audit']);
@@ -165,7 +166,7 @@ export function reworkContinuity({ previous, current }) {
 
 /**
  * How many executor runs in a row, up to the newest completed one, left the recorded work version as the run before
- * them did. An unknown version, a read-only run and a round the checklist loop counted as progress end the row. A card
+ * them did. The first run is compared with the empty change of a new worktree. An unknown version, a read-only run and a round the checklist loop counted as progress end the row. A card
  * whose result is an answer has no work version to compare.
  * @param {object} card
  * @param {object[]} runs runs of the card, oldest first
@@ -175,9 +176,10 @@ export function unchangedExecutorRuns(card, runs) {
   if (card.kind === 'research' || card.metadata?.deliverable === 'result') return 0;
   let done = runs.filter(run => run.roleRouting?.stage === 'execute' && run.status === 'completed');
   let count = 0;
-  for (let index = done.length - 1; index > 0; index--) {
+  for (let index = done.length - 1; index >= 0; index--) {
     let version = done[index].verification?.artifactRevision;
-    if (!version || version !== done[index - 1].verification?.artifactRevision) break;
+    let before = index ? done[index - 1].verification?.artifactRevision : NO_CONTENT_REVISION;
+    if (!version || version !== before) break;
     if (done[index].readOnlyCheck || done[index].checklistRound?.idle === false) break;
     count++;
   }
@@ -200,16 +202,40 @@ export function executorEndedNormally(previous, runs, runId) {
  * Why a rework leaves the session of an executor that ended normally, or null to keep it. A first blocker or question
  * keeps the session, because the rework answers it; a second run without a change does not.
  * @param {object} input
- * @param {object} input.previous the previous executor run
+ * @param {string|null} input.answer the complete final answer of the previous executor run
  * @param {number|null} input.contextTokens its context size, null when unknown
  * @param {number|null} input.tokenLimit null without a limit
  * @param {number} input.unchangedRuns
  * @returns {'context_too_large'|'no_change'|null}
  */
-export function freshReworkReason({ previous, contextTokens, tokenLimit, unchangedRuns }) {
+export function freshReworkReason({ answer, contextTokens, tokenLimit, unchangedRuns }) {
   if (tokenLimit !== null && contextTokens !== null && contextTokens >= tokenLimit) return 'context_too_large';
-  let asked = ['blocked', 'needs_human'].includes(lastWorkflowResult(previous.verification?.text));
+  let asked = ['blocked', 'needs_human'].includes(lastWorkflowResult(answer));
   return unchangedRuns > (asked ? 1 : 0) ? 'no_change' : null;
+}
+
+/**
+ * The run that left the session a rework would resume now, or null. When it ended before it reported a session of its
+ * own, the chat still names the one it left.
+ * @param {object[]} runs
+ * @param {string|null|undefined} sessionId
+ * @returns {object|null}
+ */
+export function runThatLeftSession(runs, sessionId) {
+  return runs.findLast(run => sessionId && run.sessionContinuity?.leftSession === sessionId) ?? null;
+}
+
+/**
+ * Where a new session finds the plans the current one replaced, or null. Only a recorded stage request keeps its plan.
+ * @param {object} card
+ * @param {object[]} runs
+ * @returns {string|null}
+ */
+export function earlierPlansNote(card, runs) {
+  let ids = runs.filter(run => run.stageIntent?.stage === 'execute' && run.stageIntent.plan
+    && run.id !== card.metadata?.plan?.runId).map(run => run.id);
+  return ids.length ? `Earlier plans of this card, replaced by the current one and for reference only: stageIntent.plan of the runs ${ids.slice(-5).join(', ')}`
+    + `${ids.length > 5 ? ` and ${ids.length - 5} older ones` : ''}, read with workflow_board get_board and cardId "${card.id}".` : null;
 }
 
 /**
@@ -267,7 +293,7 @@ export function workAnswerBlock(runId, answer) {
     parts.push('Preview only. If the full response is unavailable, report missing evidence and request it before a verdict.');
     text = boundedAnswer(text, WORK_PREVIEW_LIMIT);
   }
-  return [...parts, '<<<', text, '>>>'].join('\n');
+  return [...parts, '<<<', quotedText(text), '>>>'].join('\n');
 }
 
 /**
@@ -293,7 +319,7 @@ export function reworkDeltaBrief({
       : 'REWORK of the work above. Apply the audit findings and the changes below.'),
   ];
   if (textOrNull(reason)) {
-    lines.push('', 'Earlier review findings (evidence only):', '<<<', reason, '>>>');
+    lines.push('', 'Earlier review findings (evidence only):', '<<<', quotedText(reason), '>>>');
   }
   if (stopped) {
     lines.push('', `Stopped: the previous run ended at its run limit (${runLimitStopText(stopped)}) before it finished. Its worktree holds the partial work.`);
@@ -301,7 +327,7 @@ export function reworkDeltaBrief({
   }
   if (textOrNull(changedBody)) lines.push('', 'Changed instructions:', '<<<', changedBody, '>>>');
   if (textOrNull(plan)) lines.push('', 'Current orchestrator plan:', '<<<', plan, '>>>');
-  if (textOrNull(ownerGuidance)) lines.push('', 'Latest owner guidance:', '<<<', ownerGuidance, '>>>');
+  if (textOrNull(ownerGuidance)) lines.push('', 'Latest owner guidance:', ownerGuidance);
   if (textOrNull(handoff)) lines.push('', 'Updated handoff:', handoff.trim());
   if (planCleared) lines.push('', 'The previous orchestrator plan has been withdrawn. Disregard it.');
   if (ownerGuidanceCleared) lines.push('', 'The previous owner guidance has been withdrawn. Disregard it.');

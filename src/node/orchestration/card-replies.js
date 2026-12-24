@@ -1,6 +1,7 @@
 // The replies on a card that no orchestrator turn has read. A reply is consumed once its turn is queued, but only a turn
 // that really started has read it: until then every orchestrate prompt lists it.
 import { isCardReply } from '../../iso/workflow-board.js';
+import { quotedText } from '../run-answer-turns.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { isOrchestratorRun } from '../workflow-orchestrator-return.js';
 
@@ -69,8 +70,71 @@ export function withRepliesRead(card, read, runId, at) {
   });
 }
 
+// Newer texts keep their full length first; a cut or left out one is named, and `where` says how to read it.
+function replyEntries(replies, where) {
+  let older = replies.slice(0, -LIST_LIMIT);
+  let left = TOTAL_LIMIT;
+  let entries = replies.slice(-LIST_LIMIT).reverse().map(({ id, by, at, text }) => {
+    let kept = text.slice(0, Math.max(EXCERPT_LIMIT, Math.min(REPLY_LIMIT, left)));
+    left -= kept.length;
+    let cut = kept.length < text.length
+      ? `\n[Cut: ${kept.length} of ${text.length} characters. Read comment ${id} with ${where}.]` : '';
+    return `- ${by ?? 'unknown'}, ${new Date(at).toISOString()}:\n<<<\n${quotedText(kept)}\n>>>${cut}`;
+  }).reverse();
+  return [
+    ...(older.length
+      ? [`- ${older.length} older ones are not shown. Read these comments with ${where}: ${older.map(reply => reply.id).join(', ')}`]
+      : []),
+    ...entries,
+  ];
+}
+
 /**
- * Prompt block with the unread replies. Newer ones keep their full text first; a cut or left out one is named.
+ * Every reply of the owner on a card, oldest first, or null when the card holds no owner answer. The board events
+ * record who replied; the comments on the card can be edited by an agent. A repeated text is listed once, by its newest
+ * reply.
+ * @param {object} card
+ * @param {object[]} events board events
+ * @returns {string|null}
+ */
+export function ownerGuidanceText(card, events) {
+  let answer = card.metadata?.humanAnswer;
+  let textOf = ({ optionId, body }) => [optionId ? `Selected option: ${optionId}` : null, body].filter(Boolean).join('\n');
+  if (!answer || !textOf({ optionId: answer.optionId, body: answer.answer })) return null;
+  let replies = events.filter(event => event.cardId === card.id && event.eventType === 'comment'
+    && event.createdAt >= card.createdAt).flatMap(event => {
+    let effects = event.sideEffects ?? [];
+    let comment = effects.find(effect => effect.type === 'comment');
+    let reply = effects.find(effect => effect.type === 'return');
+    return comment && reply ? [{
+      id: comment.commentId,
+      by: comment.author,
+      at: event.createdAt,
+      text: textOf(comment),
+      owner: reply.source === 'human' && !reply.hostNote,
+    }] : [];
+  }).sort((a, b) => a.at - b.at);
+  // The answer of a card whose event is not there.
+  if (!replies.some(reply => reply.id === answer.commentId)) {
+    replies.push({
+      id: answer.commentId,
+      by: answer.by,
+      at: answer.at ?? card.updatedAt,
+      text: textOf({ optionId: answer.optionId, body: answer.answer }),
+      owner: true,
+    });
+  }
+  let owned = replies.filter(reply => reply.owner);
+  let shown = owned.filter((reply, index) => !owned.slice(index + 1).some(later => later.text === reply.text));
+  if (!shown.length) return null;
+  return [
+    `Replies of the owner (${shown.length}), oldest first. All of them apply; where they disagree, the newer one counts:`,
+    ...replyEntries(shown, `workflow_board list_events with cardId "${card.id}", eventTypes ["comment"] and limit 200`),
+  ].join('\n');
+}
+
+/**
+ * Prompt block with the unread replies.
  * @param {object} card
  * @param {object[]} runs
  * @returns {string}
@@ -78,24 +142,15 @@ export function withRepliesRead(card, read, runId, at) {
 export function repliesBlock(card, runs) {
   let replies = unreadReplies(card, runs);
   if (!replies.length) return '';
-  let shown = replies.slice(-LIST_LIMIT);
-  let older = replies.slice(0, -LIST_LIMIT);
-  let left = TOTAL_LIMIT;
-  let where = `workflow_board get_board with cardId "${card.id}"`;
-  let entries = [...shown].reverse().map(reply => {
-    let text = reply.detail ?? '';
-    let kept = text.slice(0, Math.max(EXCERPT_LIMIT, Math.min(REPLY_LIMIT, left)));
-    left -= kept.length;
-    let cut = kept.length < text.length
-      ? `\n[Cut: ${kept.length} of ${text.length} characters. Read comment ${reply.payload.commentId} with ${where}.]` : '';
-    return `- ${reply.raisedBy ?? 'unknown'}, ${new Date(reply.raisedAt).toISOString()}:\n<<<\n${kept}\n>>>${cut}`;
-  }).reverse();
   return [
     '',
     '',
     `Replies on this card that no turn has read (${replies.length}), oldest first. Act on every one; where they disagree, the newer one counts:`,
-    older.length
-      ? `- ${older.length} older ones are not shown. Read these comments with ${where}: ${older.map(reply => reply.payload.commentId).join(', ')}` : '',
-    ...entries,
-  ].filter((line, index) => index < 2 || line).join('\n');
+    ...replyEntries(replies.map(reply => ({
+      id: reply.payload.commentId,
+      by: reply.raisedBy,
+      at: reply.raisedAt,
+      text: reply.detail ?? '',
+    })), `workflow_board get_board with cardId "${card.id}"`),
+  ].join('\n');
 }

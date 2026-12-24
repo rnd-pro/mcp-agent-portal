@@ -181,9 +181,25 @@ describe('checklist loop sessions, counters and switch', () => {
     changeWork('first');
     await stop(`First part.\n${DONE}`);
     await rework('Plan two.');
-    await stop('ESCALATION_KIND: insufficient_context\nESCALATION_DETAIL: Which port?\nWORKFLOW_RESULT: blocked');
+    await stop(`${'Report. '.repeat(750)}\nESCALATION_KIND: insufficient_context\nESCALATION_DETAIL: Which port?\nWORKFLOW_RESULT: blocked`);
     board.harness.clock.value += 3_600_000;
     await rework('Use port 8080.');
+    assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
+  });
+
+  it('notices a first executor run that changed nothing', async () => {
+    await assigned(['one'], null);
+    await stop(`Not starting.\n${DONE}`);
+    await rework('Plan two.');
+    assert.equal(board.harness.runOf(CARD).sessionContinuity.reason, 'no_change');
+  });
+
+  it('keeps the session of an automatic continuation after a round without a change', async () => {
+    await assigned(['one', 'two']);
+    changeWork('first');
+    await stop(`ITEM C1: DONE - ok\n${DONE}`);
+    await stop(`Nothing yet.\n${DONE}`);
+    assert.equal(runs('execute').length, 3);
     assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
   });
 
