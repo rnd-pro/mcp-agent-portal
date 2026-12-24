@@ -1,58 +1,22 @@
-// Large and binary parts of a tool result become files of the calling run's card; the answer names path, size, type and
-// checksum in their place. A part that cannot be stored stays in the answer.
-import { isUtf8 } from 'node:buffer';
+// Large parts of a tool result, and binary ones of any size, become files of the calling run's card; the answer names
+// path, size, type and checksum in their place. A part that cannot be stored stays in the answer.
 import { isDeepStrictEqual } from 'node:util';
 
 import { taskScopeOf } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
 import { STORED_FILE_MEGABYTES, tooLargeText } from '../too-large.js';
 import { RESULT_KINDS, storeResult } from '../workspace-lifecycle/stored-results.js';
+import { binaryOf, typeOf } from './binary-strings.js';
 
 /** Characters of one result an agent gets as text: about 10,000 tokens, as much as the Portal puts into a run's context. */
 export const INLINE_TEXT = 40_000;
 const LONG_FIELD = 4_000;
-const BINARY_FIELD = 1_000;
 const INLINE_IMAGE_BYTES = 1024 * 1024;
 const TEXT_START = 2_000;
 const FIELD_START = 300;
 // About what stands in the answer for a stored field.
 const STORED_FIELD = 700;
 const STORED_TEXT = TEXT_START + 200;
-const MIME_LINE = 60;
 const LISTED_FILES = 20;
-const SIGNATURE_BYTES = 16;
-const SIGNATURES = [
-  {
-    pattern: /^%PDF-/,
-    type: 'application/pdf',
-  },
-  {
-    pattern: /^PK\x03\x04/,
-    type: 'application/zip',
-  },
-  {
-    pattern: /^\x89PNG\r\n/,
-    type: 'image/png',
-  },
-  {
-    pattern: /^\xff\xd8\xff/,
-    type: 'image/jpeg',
-  },
-  {
-    pattern: /^GIF8[79]a/,
-    type: 'image/gif',
-  },
-  {
-    pattern: /^RIFF[^]{4}WEBP/,
-    type: 'image/webp',
-  },
-  {
-    // Gzip, an older office file, MP4, WAV and MP3.
-    pattern: /^(?:\x1f\x8b\x08|\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1|[^]{4}ftyp|RIFF[^]{4}WAVE|ID3[\x02-\x04])/,
-    type: 'application/octet-stream',
-  },
-];
-// A field of such a type usually holds the text itself.
-const TEXT_TYPE = /^text\/|[/+](?:json|xml|yaml|x-yaml|javascript|markdown|svg)\b/;
 // A string of a valid JSON text, with the colon behind it when it is a key.
 const JSON_STRING = /"[^"\\]*(?:\\.[^"\\]*)*"(\s*:)?/g;
 
@@ -94,50 +58,6 @@ export function callerResultsFolder(context, folderOf) {
  */
 export function withoutOutputSchemas(tools) {
   return tools.map(({ outputSchema: _outputSchema, ...tool }) => tool);
-}
-
-// The bytes of a string that can be base64: one string, the lines of a MIME part, or URL-safe.
-function base64Bytes(text) {
-  if (text.length < BINARY_FIELD) return null;
-  let lines = text.trimEnd().split(/\r?\n/);
-  let width = lines[0].length;
-  if (lines.length > 1 && (width < MIME_LINE || width % 4
-    || lines.some((line, index) => (index < lines.length - 1 ? line.length !== width : line.length > width)))) return null;
-  let joined = lines.join('');
-  if (/^[0-9a-f]+$/i.test(joined)) return null;
-  let standard = joined.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(joined);
-  let urlSafe = () => joined.replace(/={1,2}$/, '').length % 4 !== 1 && /^[\w-]+={0,2}$/.test(joined);
-  return standard || urlSafe() ? Buffer.from(joined, 'base64') : null;
-}
-
-function isReadable(bytes) {
-  return isUtf8(bytes) && !bytes.some(byte => byte < 9 || (byte > 13 && byte < 32));
-}
-
-// Whether the object that holds a string says that it is binary data.
-function saysBinary(key, owner) {
-  if (/base64|blob|bytes/i.test(key ?? '')) return true;
-  if (!/^(?:content|contents|data|body)$/i.test(key ?? '')) return false;
-  let type = typeOf(owner);
-  return /^base64$/i.test(owner?.encoding ?? '') || Boolean(type && !TEXT_TYPE.test(type));
-}
-
-// Names, paths and lists of checksums use the characters of base64 too. So a string counts as binary only when its
-// object says so, or when it decodes to a known kind of file or to readable text.
-function binaryOf(text, key = null, owner = null) {
-  let bytes = base64Bytes(text);
-  if (!bytes) return null;
-  let start = bytes.toString('latin1', 0, SIGNATURE_BYTES);
-  let known = SIGNATURES.find(({ pattern }) => pattern.test(start))?.type ?? (isReadable(bytes) ? 'text/plain' : null);
-  return known || saysBinary(key, owner) ? {
-    bytes,
-    type: typeOf(owner) ?? known ?? 'application/octet-stream',
-  } : null;
-}
-
-function typeOf(owner) {
-  let type = owner?.mimeType ?? owner?.mime_type ?? owner?.contentType;
-  return typeof type === 'string' && /^[\w.+-]+\/[\w.+-]+$/.test(type) ? type.toLowerCase() : null;
 }
 
 function parsed(text) {
@@ -193,6 +113,7 @@ class Part {
       if (texts.has(this.text)) this.standsFor(texts.get(this.text));
       return;
     }
+    let shortest = Math.min(...[...texts.keys()].map(text => text.length));
     let found = false;
     eachString(this.value, (string) => {
       found ||= texts.has(string);
@@ -200,7 +121,7 @@ class Part {
     if (!found) return;
     try {
       this.text = this.text.replace(JSON_STRING, (literal, colon) => {
-        if (colon || literal.length < BINARY_FIELD) return literal;
+        if (colon || literal.length < shortest + 2) return literal;
         let next = texts.get(JSON.parse(literal));
         return next === undefined ? literal : JSON.stringify(next);
       });

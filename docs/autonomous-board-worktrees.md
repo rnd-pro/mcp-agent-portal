@@ -240,10 +240,12 @@ The host stores what does not fit into an agent's context in
 the delivered files, because that one is opened as a whole to every card of the task. Without a projects
 root it lies below the evidence folder of the base repo in the same way.
 
-- `tools/`: binary parts of a tool result (from 1000 characters of base64 that its object names as binary, or
-  that decodes to a known file kind or readable text; an image up to 1 MB
-  stays in the answer), and of an answer above 40,000 characters in all, structured content included, its
-  largest texts first until the rest fits. The agent gets path, size, type and SHA-256 in their place. A JSON text
+- `tools/`: binary parts of a tool result (base64 of any size that its object names as binary or that decodes to a
+  known file kind, and from 1000 characters on also base64 of readable text; an MCP image item up to 1 MB stays in the
+  answer), and of an answer above 40,000 characters in all, structured content included, its
+  largest texts first until the rest fits. Below 1000 characters a string that only its object names as binary has to be
+  standard base64 with padding or at least 24 characters long, and a field named as a checksum, id or token stays, as
+  does the text of a Google document: these can be words and hashes. The agent gets path, size, type and SHA-256 in their place. A JSON text
   that is stored whole is the original byte for byte; where only some fields are stored, nothing else in it
   changes. Structured content that only repeats a text is left out. This holds for a run of a working role on a card with Claude Code, the only provider that
   can be given a folder to read. MAIN, audits, consultations, other providers and a chat without a card get the
