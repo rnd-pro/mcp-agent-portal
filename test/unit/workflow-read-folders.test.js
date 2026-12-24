@@ -156,4 +156,58 @@ describe('folders handed over to a card', () => {
     assert.deepEqual(paths(harness.card('child-shop')), paths(harness.card('top')));
     assert.equal(paths(harness.card('child-docs')), undefined);
   });
+
+  it('written under an older version without a record of who handed them over are not passed, and reported', async () => {
+    handOver([folder]);
+    let { callerStamps, ...metadata } = harness.card('a').metadata;
+    assert.equal(callerStamps.readFolders.type, CALLER_TYPE.OWNER_PAGE);
+    for (let readFolders of [undefined, { type: CALLER_TYPE.AGENT_RUN }]) {
+      let card = harness.card('a');
+      harness.sg.commit([{
+        op: 'set',
+        path: 'workflowCards/a',
+        value: {
+          ...card,
+          metadata: {
+            ...metadata,
+            callerStamps: {
+              readFolders,
+            },
+          },
+        },
+      }], 'test');
+      let call = await start();
+      assert.equal(call.read_dirs, undefined);
+      assert.deepEqual(harness.runOf('a').preparation.scope.tools.warnings.map(warning => warning.code), ['folder_refused']);
+    }
+  });
+
+  it('that change during a run by whatever way are reported on the card', async () => {
+    fs.mkdirSync(path.join(folder, 'notes'));
+    let file = path.join(folder, 'notes', 'plan.txt');
+    fs.writeFileSync(file, 'one');
+    handOver([folder]);
+    let reasons = () => Object.values(harness.sg.get('workflowTransitions')).filter(event => event.cardId === 'a').map(event => event.reason).join('\n');
+    await start();
+    assert.equal(harness.runOf('a').folderCheck.changed, null);
+    await harness.finish('a', 'Done.\nWORKFLOW_RESULT: completed');
+    assert.deepEqual(harness.runOf('a').folderCheck.changed, []);
+    assert.doesNotMatch(reasons(), /handed over for reading changed/);
+    let { atime, mtime } = fs.statSync(file);
+    for (let change of [
+      () => {
+        fs.writeFileSync(file, 'two');
+        fs.utimesSync(file, atime, mtime);
+      },
+      () => fs.rmSync(folder, { recursive: true }),
+    ]) {
+      harness.patchCard('a', { columnId: 'in-progress', lifecycle: 'idle' });
+      await start();
+      assert.equal(harness.runOf('a').folderCheck.changed, null);
+      change();
+      await harness.finish('a', 'Done.\nWORKFLOW_RESULT: completed');
+      assert.deepEqual(harness.runOf('a').folderCheck.changed, [fs.existsSync(folder) ? fs.realpathSync.native(folder) : path.join(fs.realpathSync.native(artifacts), 'research')]);
+      assert.match(reasons(), /handed over for reading changed during the run: .*research/);
+    }
+  });
 });

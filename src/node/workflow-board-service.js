@@ -161,7 +161,9 @@ import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provid
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
 import { readDirRefusal } from '../../packages/agent-pool-mcp/src/runner/read-dirs.js';
-import { currentHandedFolders, handedFolderRecord, projectArtifactsFolder } from './workflow-read-folders.js';
+import {
+  currentHandedFolders, handedFolderRecord, mayHandOver, pinHandedFolders, projectArtifactsFolder, settleHandedFolders,
+} from './workflow-read-folders.js';
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { stageProtocolForRoutes } from './resource-policy/executor-capabilities.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
@@ -754,9 +756,9 @@ function checkedSkillSelections(board, value) {
  * The task a run preparation receives: the card's title, acceptance and input revision as they are now, and its
  * consultation settings, the task layer of its consultation modes (task-scope.js).
  * @param {object} card
+ * @param {(cardId: string) => any} cardOf
  */
 function cardWorkItem(card, cardOf) {
- * @param {(cardId: string) => any} cardOf
   return {
     id: card.id,
     title: card.title,
@@ -765,9 +767,9 @@ function cardWorkItem(card, cardOf) {
     inputRevision: card.metadata?.tracker?.revision ?? null,
     consultation: card.metadata?.consultation ?? null,
     commitDecisionPending: Boolean(card.metadata?.commitDecisionPending),
+    linkedFiles: trustedLinks(card, cardOf),
   };
 }
-    linkedFiles: trustedLinks(card, cardOf),
 
 function guidanceFingerprint(text) {
   return text ? crypto.createHash('sha256').update(text).digest('hex') : null;
@@ -2021,7 +2023,7 @@ export function createWorkflowBoardService(opts = {}) {
       delete scrubbedInput.modelAuthorization;
     }
     let handsFolders = input.readFolders !== undefined;
-    if (handsFolders && !['owner_page', 'daemon'].includes(write.caller?.type)) {
+    if (handsFolders && !mayHandOver(write.caller)) {
       deniedRights = [...deniedRights, 'readFolders'];
       handsFolders = false;
     }
@@ -2076,6 +2078,7 @@ export function createWorkflowBoardService(opts = {}) {
         );
       }
     }
+    if (handsFolders) merged.metadata.callerStamps = { ...merged.metadata.callerStamps, readFolders: callerStamp(write.caller, ts) };
     // The inbox carries the answers of the owner: no agent edits it.
     if (principal.kind === 'agent') {
       if (current?.metadata?.returns === undefined) delete merged.metadata.returns;
@@ -2115,9 +2118,6 @@ export function createWorkflowBoardService(opts = {}) {
       createdAt: current?.createdAt ?? ts,
       updatedAt: ts,
     });
-    let trusted = daemonWrite || principal.kind === 'human';
-    for (let [key, id] of [['rootCardId', rootStampFor(card, current, trusted)], ['countedUnder', countedUnderFor(card, current, trusted)]]) {
-      if (id) card.metadata[key] = id;
     let stamps = withLinkedFiles(card.metadata.callerStamps, {
       ...write,
       current,
@@ -2125,6 +2125,9 @@ export function createWorkflowBoardService(opts = {}) {
       parent: !current && parentCardId ? stateGraph.get(`workflowCards/${parentCardId}`) : null,
     }, stateGraph);
     if (stamps) card.metadata.callerStamps = stamps;
+    let trusted = daemonWrite || principal.kind === 'human';
+    for (let [key, id] of [['rootCardId', rootStampFor(card, current, trusted)], ['countedUnder', countedUnderFor(card, current, trusted)]]) {
+      if (id) card.metadata[key] = id;
       else delete card.metadata[key];
     }
     // A corrected card may start again.
@@ -9534,9 +9537,11 @@ export function createWorkflowBoardService(opts = {}) {
     // Read-only stage runs that end in this pass: their checkout is compared with its pin first.
     let readOnlyRuns = Object.values(getCollection(stateGraph, 'workflowRuns'))
       .filter(run => run.readOnlyCheck?.before && RUNNING_RUN_STATUSES.has(run.status));
-    let readOnlyResults = readOnlyRuns.length
-      ? await settleReadOnlyChecks(readOnlyRuns, run => TERMINAL_RUN_STATUSES.has(workflowRunStatusFromRuntime(run, runtimeTasks)))
-      : new Map();
+    let ending = run => TERMINAL_RUN_STATUSES.has(workflowRunStatusFromRuntime(run, runtimeTasks));
+    let readOnlyResults = readOnlyRuns.length ? await settleReadOnlyChecks(readOnlyRuns, ending) : new Map();
+    let folderRuns = Object.values(getCollection(stateGraph, 'workflowRuns'))
+      .filter(run => run.folderCheck && RUNNING_RUN_STATUSES.has(run.status));
+    let folderResults = folderRuns.length ? await settleHandedFolders(folderRuns, ending) : new Map();
 
     for (let card of workCards()) {
       if (card.boardId !== board.id) continue;
@@ -9890,6 +9895,7 @@ export function createWorkflowBoardService(opts = {}) {
             ...run.readOnlyCheck,
             ...readOnlyResult,
           } : run.readOnlyCheck,
+          folderCheck: folderResults.get(run.id) ?? run.folderCheck,
           routeCheck: runtimeRouteCheck(run, runtimeTasks) ?? run.routeCheck,
           routing: runtimeBillingRoute(run, runtimeTasks) ?? run.routing,
           effortCheck: runtimeEffortCheck(run, runtimeTasks) ?? run.effortCheck,
@@ -10372,6 +10378,7 @@ export function createWorkflowBoardService(opts = {}) {
         }
 
         let eventId = nextId(makeId, 'runtime');
+        let changedFolders = folderResults.get(run.id)?.changed ?? [];
         let event = normalizeWorkflowTransitionEvent({
           id: eventId,
           eventType: 'runtime',
@@ -10385,7 +10392,8 @@ export function createWorkflowBoardService(opts = {}) {
             ? `Workflow run ${run.id} settled by completed decomposition after runtime task status ${nextStatus}.`
             : readOnlyResult?.changed
               ? `Workflow run ${run.id} of a read-only stage changed its checkout (${run.readOnlyCheck.before} -> ${readOnlyResult.after ?? 'unknown'}), so it failed.`
-              : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`,
+              : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`
+                + (changedFolders.length ? ` Folders handed over for reading changed during the run: ${changedFolders.join(', ')}.` : ''),
           status: 'accepted',
           sideEffects: [{
             type: 'runtime_reconcile',
@@ -10814,6 +10822,8 @@ export function createWorkflowBoardService(opts = {}) {
     let result = createOrUpdateCard(args, principal, {
       stamp: true,
       caller: stampCaller(principal, context),
+      textSource: context.textSource,
+      input: args,
       rolePatch: args.metadata?.roleChoice,
     });
     if (result.ok === false) return result;
@@ -10822,8 +10832,6 @@ export function createWorkflowBoardService(opts = {}) {
     return {
       ok: true,
       ...result,
-      textSource: context.textSource,
-      input: args,
       card: orchestration.ok ? (orchestration.result?.card ?? result.card) : result.card,
       orchestration,
       sideEffects: orchestration.sideEffects || [],
@@ -10979,6 +10987,8 @@ export function createWorkflowBoardService(opts = {}) {
     }, principal, {
       stamp: true,
       caller: stampCaller(principal, context),
+      textSource: context.textSource,
+      input: patch,
       rolePatch: patch.metadata?.roleChoice,
     });
     if (result.ok === false) return result;
@@ -10987,8 +10997,6 @@ export function createWorkflowBoardService(opts = {}) {
 
   function childItemsFromArgs(args = {}) {
     let value = args.childItems ?? args.child_items ?? args.children ?? args.items ?? args.subtasks;
-      textSource: context.textSource,
-      input: patch,
     if (!Array.isArray(value) || value.length === 0) {
       throw new Error('Workflow decomposition requires a non-empty childItems array.');
     }
@@ -11099,9 +11107,10 @@ export function createWorkflowBoardService(opts = {}) {
       }
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
       for (let field of [...SERVICE_OWNED_CARD_METADATA, 'executedBy', 'mainRequest']) delete metadata[field];
-      if (parent.metadata?.readFolders && projectId === parent.projectId) metadata.readFolders = clone(parent.metadata.readFolders);
+      let handOver = projectId === parent.projectId ? parent.metadata?.callerStamps?.readFolders : null;
+      if (handOver) metadata.readFolders = clone(parent.metadata.readFolders);
       if (principal.kind === 'agent') delete metadata.returns;
-      metadata.callerStamps = nextCallerStamps({ createdBy: callerStamp(childCaller, ts) }, {
+      metadata.callerStamps = nextCallerStamps({ createdBy: callerStamp(childCaller, ts), ...(handOver ? { readFolders: handOver } : {}) }, {
         caller: childCaller,
         at: ts,
         rolePatch: asObject(item.metadata).roleChoice,
@@ -11139,6 +11148,8 @@ export function createWorkflowBoardService(opts = {}) {
         createdAt: ts,
         updatedAt: ts,
       });
+      child.metadata.callerStamps = withLinkedFiles(child.metadata.callerStamps, { caller: childCaller, card: child, parent }, stateGraph);
+      return child;
     });
     let { refusal } = cardOrdering({
       args,
@@ -11148,8 +11159,6 @@ export function createWorkflowBoardService(opts = {}) {
       principal,
     }, cardOrderingDeps);
     if (refusal) return { ok: false, reason: 'card_ordering_refused', detail: refusal, cardId };
-      child.metadata.callerStamps = withLinkedFiles(child.metadata.callerStamps, { caller: childCaller, card: child, parent }, stateGraph);
-      return child;
     // Processed-idea close: the parent's own work is the decomposition. Once it has spawned children,
     // auto-close it to the terminal column (resolved by automation.action, never a hardcoded id) so it
     // leaves the active lanes instead of lingering. Opt-out via board automation; only when children
@@ -12794,7 +12803,7 @@ export function createWorkflowBoardService(opts = {}) {
     for (let dir of [reviewDir, ...cardsWithOutputs(card).flatMap(item => item.metadata.outputs?.dir ?? [])]) {
       if (dir && !readDirRefusal(dir) && (await fs.stat(dir).catch(() => null))?.isDirectory()) readDirs.push(dir);
     }
-    let handedFolders = currentHandedFolders(card.metadata?.readFolders, cardArtifactsFolder(card));
+    let handedFolders = currentHandedFolders(card.metadata, cardArtifactsFolder(card));
     readDirs = [...new Set([...readDirs, ...handedFolders.paths])];
     if (readDirs.length) delegateArgs.read_dirs = readDirs;
     let selectedSkills = [...new Set([
@@ -12818,6 +12827,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (requestedReadOnly) delegateArgs.read_only = true;
     // A read-only stage's checkout is pinned now and compared when the run ends (workflow-read-only-check.js).
     let readOnlyCheck = readOnly ? await pinReadOnlyCheckout(delegateArgs.cwd) : null;
+    let folderCheck = await pinHandedFolders(handedFolders.paths);
     // D2.1 (parent side): the board declares the server-assigned slug for the spawned task so the
     // portal's connection→{taskId, serverAssignedSlug} principal map can be established when the
     // agent's MCP connection initializes. The per-task SECRET that makes this unforgeable is minted
@@ -12948,6 +12958,7 @@ export function createWorkflowBoardService(opts = {}) {
       auditRevision: taskId ? auditRevision : null,
       projectOrchestrator: projectSession?.record.key ?? null,
       readOnlyCheck: taskId ? readOnlyCheck : null,
+      folderCheck: taskId ? folderCheck : null,
       workingDir: cwd,
       sessionContinuity,
     };
@@ -13834,6 +13845,7 @@ export function createWorkflowBoardService(opts = {}) {
       technicalContext: technicalContextSummary(delegated.technicalContext) ?? run.technicalContext,
       projectOrchestrator: delegated.projectOrchestrator ?? null,
       readOnlyCheck: delegated.readOnlyCheck ?? run.readOnlyCheck,
+      folderCheck: delegated.folderCheck ?? run.folderCheck,
       auditRevision: delegated.auditRevision ?? run.auditRevision,
       sessionChatId: delegated.chatId ?? storedRun?.sessionChatId ?? run.sessionChatId ?? null,
       workingDir: delegated.workingDir ?? run.workingDir,
