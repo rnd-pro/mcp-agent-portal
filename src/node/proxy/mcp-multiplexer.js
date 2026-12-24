@@ -22,6 +22,8 @@ import { journalInternalToolRefusal } from '../server/caller-audit.js';
 import { childToolAction } from '../server/caller-actions.js';
 import { verifiedToolContext } from '../server/agent-identity-resolver.js';
 import { getStateGraph } from '../state-graph.js';
+import { assertGraphCallPath } from '../project-graph/project-scoped-args.js';
+import { readScanSettings } from '../workspace-lifecycle/settings.js';
 import {
   internalMcpToolBlockedResult,
   isInternalMcpToolName,
@@ -1056,6 +1058,8 @@ export class MCPMultiplexer {
           await this._sendRoutedCall(msg, realToolName, realArgs, headerless);
           return;
         }
+
+        assertGraphCallPath(entry.server, realArgs, () => readScanSettings(getStateGraph()));
 
         // Proxy the call to the child server
         let internalId = this.nextInternalId++;

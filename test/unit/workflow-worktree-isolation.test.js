@@ -200,6 +200,28 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(delegateArgs.prompt.includes(baseFile), false, 'prompt does not hand the worker a base-tree edit target');
   });
 
+  it('provisions in the configured workspace root, and names the copy the card had', async () => {
+    autonomous();
+    let inputs = [];
+    let { provisionWorktree } = stub;
+    stub.provisionWorktree = (input) => {
+      inputs.push(input);
+      return provisionWorktree(input);
+    };
+    createCard('exec-plain', 'in-progress');
+    await service.orchestrateWorkItem({ cardId: 'exec-plain', force: true });
+    let outer = path.dirname(tmpDir);
+    sg.setSettings({ workspaceLifecycle: { roots: [path.join(outer, 'other-projects'), outer] } }, 'test');
+    createCard('exec-managed', 'in-progress');
+    await service.orchestrateWorkItem({ cardId: 'exec-managed', force: true });
+    await service.orchestrateWorkItem({ cardId: 'exec-managed', force: true });
+    assert.deepEqual(inputs.slice(0, 2).map(input => [input.cardId, input.projectsRoot, input.recordedPath]), [
+      ['exec-plain', null, null],
+      ['exec-managed', outer, null],
+    ]);
+    assert.equal(inputs.at(-1).recordedPath, '/wt/exec-managed');
+  });
+
   it('records submodule work that provisioning set aside on the card', async () => {
     autonomous();
     let provisionWorktree = stub.provisionWorktree;
@@ -233,6 +255,17 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.match(service.getCard('exec-fail').metadata.worktreeError.reason, /hook rejected branch/);
     assert.equal(result.run.status, 'failed');
     assert.match(JSON.stringify(result), /required Git worktree|hook rejected branch/);
+  });
+
+  it('ends the message with the reason, so that a command in it can be copied', async () => {
+    autonomous();
+    let command = "git push '/base' 'abc:refs/heads/rescued-abc'";
+    stub.provisionWorktree = async () => ({ ok: false, error: `work is left. To save it:\n${command}` });
+    createCard('exec-fail', 'in-progress', { files: ['src/x.js'] });
+    let result = await service.orchestrateWorkItem({ cardId: 'exec-fail', force: true });
+    let messages = JSON.stringify(result).split('required Git worktree').slice(1);
+    assert.ok(messages.length);
+    for (let message of messages) assert.ok(message.split(command)[1]?.startsWith('"'), message.slice(0, 300));
   });
 
   it('allows pure read-only dispatch without provisioning a worktree', async () => {

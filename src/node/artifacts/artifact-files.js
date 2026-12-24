@@ -11,19 +11,21 @@ import { resolveManagedLayout } from '../workspace-lifecycle/layout.js';
 import { readScanSettings } from '../workspace-lifecycle/settings.js';
 
 /**
- * The folders a listed file may be in: the artifacts folder of every projects root in the settings, and the card
- * worktrees and kept files below every registered project.
+ * The folders a listed file may be in: the artifacts folder of every projects root in the settings, the managed worktrees
+ * of the workspace roots, and the card worktrees and kept files below every registered project.
  * @param {{ stateGraph: any, projectRoot: string }} context
  * @returns {string[]}
  */
 export function artifactRoots({ stateGraph, projectRoot }) {
   let projectsRoot = stateGraph.getSettings().projectsRoot;
+  let workspaceRoots = allManagedRoots(readScanSettings(stateGraph));
   let managed = [
-    ...allManagedRoots(readScanSettings(stateGraph)),
+    ...workspaceRoots,
     ...(path.isAbsolute(projectsRoot || '') ? [path.resolve(projectsRoot)] : []),
   ];
   return [
     ...managed.map(root => resolveManagedLayout(root).artifacts),
+    ...workspaceRoots.map(root => resolveManagedLayout(root).worktrees),
     ...knownProjectRoots({ stateGraph, projectRoot }).map(cardWorktreeRoot),
   ];
 }

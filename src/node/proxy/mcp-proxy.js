@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { AdapterPool } from '../adapters/pool.js';
 import { PluginLoader } from '../plugins/plugin-loader.js';
 import { getStateGraph } from '../state-graph.js';
+import { assertGraphCallPath } from '../project-graph/project-scoped-args.js';
+import { readScanSettings } from '../workspace-lifecycle/settings.js';
 import { startTrackerRows } from '../improvement-proposals/tracker-rows-service.js';
 import { getWorkflowBoardService } from '../workflow-board-service.js';
 import { logTrajectory } from '../mlops/flywheel.js';
@@ -827,6 +829,7 @@ export class MCPProxyManager {
       if (!s || !s.process) {
         return reject(serverNotRunning(serverName, s));
       }
+      if (method === 'tools/call') assertGraphCallPath(serverName, params?.arguments, () => readScanSettings(getStateGraph()));
       let id = this.nextRequestId++;
       let startTime = Date.now();
       let key = `${serverName}:${id}`;

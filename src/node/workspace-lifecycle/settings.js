@@ -86,3 +86,17 @@ export function readScanSettings(stateGraph) {
     return { roots: [], overrides: [] };
   }
 }
+
+/**
+ * The configured workspace root for a repository: the one that contains it, else the first one.
+ *
+ * @param {{ getSettings: () => { workspaceLifecycle?: unknown } }} stateGraph
+ * @param {string} repoRoot
+ * @returns {string|null} null when no root is configured
+ */
+export function workspaceRootFor(stateGraph, repoRoot) {
+  let { roots } = readScanSettings(stateGraph);
+  let repo = path.resolve(repoRoot);
+  let containing = roots.filter(root => repo.startsWith(root + path.sep)).sort((a, b) => b.length - a.length)[0];
+  return containing ?? roots[0] ?? null;
+}

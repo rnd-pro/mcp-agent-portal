@@ -12,10 +12,12 @@ import { readLedgerFile } from '../../../packages/agent-pool-mcp/src/operations/
 import { BUILT_IN_PROFILES } from '../../../packages/agent-pool-mcp/src/operations/profiles.js';
 import { readTaskResult } from '../../../packages/agent-pool-mcp/src/runner/result-store.js';
 import { attributeBrowsers, rootState, runOwnerOfProcess } from './attribution.js';
+import { backendMemoryReaders, readBackendMemory } from './backend-memory.js';
 import { reportFailure } from './failure.js';
 import { pausedRunsOf } from './paused-run-binding.js';
 import { pausedRunItems } from './paused-runs.js';
 import { createRuntimeSampler } from './sampler.js';
+import { existingStateGraph } from '../state-graph.js';
 import { taskOwnerOf } from './task-binding.js';
 import {
   reading,
@@ -205,7 +207,7 @@ function appGroup(identity, status, at) {
  * @param {object} input
  * @returns {RuntimeSnapshot}
  */
-function assembleSnapshot({ sample, failure, slots, operations, attribution, identityFailure = null, paused, app, at }) {
+function assembleSnapshot({ sample, failure, slots, operations, attribution, identityFailure = null, paused, app, backend, at }) {
   let sampledAt = sample?.readAt ?? null;
   let missing = failure ?? 'not sampled yet';
   let signal = (value, unit) => reading(value?.value ?? null, unit, sampledAt, value?.missing ?? missing);
@@ -301,6 +303,7 @@ function assembleSnapshot({ sample, failure, slots, operations, attribution, ide
       otherProjects: 0,
     },
     app,
+    backend,
     scope: { kind: 'main' },
   };
 }
@@ -325,6 +328,7 @@ export function createRuntimeSnapshotService({
   now = () => Date.now(),
   taskOwner = () => null,
   pausedRuns = () => [],
+  backendReaders = () => backendMemoryReaders(null),
 } = {}) {
   let records = null;
   let persisted = '[]';
@@ -361,6 +365,10 @@ export function createRuntimeSnapshotService({
     } catch (error) {
       joinFailure = `${reportFailure('reading not processed', error)} at ${clock(now())}`;
     }
+  }
+
+  function backend(at) {
+    return readBackendMemory(backendReaders(), at, (error, what) => reportFailure(`${what} not readable`, error));
   }
 
   // A failure here leaves the readings of the computer and of the other groups as they are.
@@ -432,6 +440,7 @@ export function createRuntimeSnapshotService({
       identityFailure,
       paused,
       app: appGroup(identity(), appStatus(), at),
+      backend: backend(at),
       at,
     });
     let joinMs = performance.now() - joinStart;
@@ -473,6 +482,7 @@ export function createRuntimeSnapshotService({
         operations: [],
         attribution: null,
         app: appGroup(identity(), appStatus(), now()),
+        backend: backend(now()),
         at: now(),
       });
     },
@@ -495,4 +505,8 @@ export function createRuntimeSnapshotService({
   };
 }
 
-export const runtimeSnapshot = createRuntimeSnapshotService({ taskOwner: taskOwnerOf, pausedRuns: pausedRunsOf });
+export const runtimeSnapshot = createRuntimeSnapshotService({
+  taskOwner: taskOwnerOf,
+  pausedRuns: pausedRunsOf,
+  backendReaders: () => backendMemoryReaders(existingStateGraph()),
+});

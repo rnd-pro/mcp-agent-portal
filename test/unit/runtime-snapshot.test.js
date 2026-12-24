@@ -452,7 +452,7 @@ describe('runtime snapshot', () => {
     let service = serviceWith(fakeSampler());
     let snapshot = { ...service.current(), browsers: { ...service.current().browsers, items } };
     let text = renderRuntimeSnapshotText(snapshot, T);
-    assert.ok(text.split('\n').length <= 16, `text has ${text.split('\n').length} lines`);
+    assert.ok(text.split('\n').length <= 17, `text has ${text.split('\n').length} lines`);
     assert.match(text, /\+6 more, see get_orchestrator_status/);
     assert.match(text, /Lists give no permission to stop anything/);
     assert.doesNotMatch(text, /(?<!never )safe to stop/);

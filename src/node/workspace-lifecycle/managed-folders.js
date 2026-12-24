@@ -6,8 +6,15 @@ import { MANAGED_BUCKETS, MANAGED_DIR_NAME, resolveManagedLayout } from './layou
 
 const EXCLUDE_LINE = `/${MANAGED_DIR_NAME}/`;
 
+// Not recursive: a missing root may be on a volume that is not connected, and a folder in its place would hide that.
+async function makeFolder(dir) {
+  await fs.mkdir(dir).catch((error) => {
+    if (error.code !== 'EEXIST') throw error;
+  });
+}
+
 /**
- * Creates the managed buckets of a projects root and, when that root is itself a Git repository, excludes
+ * Creates the managed buckets of an existing projects root and, when that root is itself a Git repository, excludes
  * the managed folder through the repository's local exclude file. A shared `.gitignore` is never edited.
  *
  * @param {string} projectsRoot
@@ -15,7 +22,10 @@ const EXCLUDE_LINE = `/${MANAGED_DIR_NAME}/`;
  */
 export async function prepareManagedLayout(projectsRoot) {
   let layout = resolveManagedLayout(projectsRoot);
-  await Promise.all(Object.values(MANAGED_BUCKETS).map(bucket => fs.mkdir(path.join(layout.root, bucket), { recursive: true })));
+  await makeFolder(layout.root).catch((error) => {
+    throw new Error(`Projects root "${projectsRoot}" cannot be used (${error.code}). Connect its volume or check the workspace settings`);
+  });
+  await Promise.all(Object.values(MANAGED_BUCKETS).map(bucket => makeFolder(path.join(layout.root, bucket))));
   let exclusion = await excludeLocally(path.resolve(projectsRoot));
   return { layout, exclusion };
 }
