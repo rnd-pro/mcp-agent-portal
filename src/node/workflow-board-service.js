@@ -490,6 +490,27 @@ function withoutRouteFields(args = {}) {
   return Object.fromEntries(Object.entries(args).filter(([key]) => !ROUTE_ARG_KEYS.includes(key)));
 }
 
+// What the server decides about a run it starts. The task ids resolve a caller to its run (verifiedRunForTask), the
+// lease owner separates an executor from its reviewer, the admission id names a slot of Agent Pool, and the action
+// selects the stage the run guard enforces.
+const RUN_IDENTITY_KEYS = Object.freeze([
+  'taskIds',
+  'task_ids',
+  'runId',
+  'run_id',
+  'leaseOwner',
+  'lease_owner',
+  'admissionId',
+  'admission_id',
+  'action',
+]);
+
+/** The arguments of a start without the fields an agent run may not supply. Owner and internal calls keep them. */
+function startArgsFor(principal, args = {}) {
+  if (principal.kind !== 'agent') return args;
+  return Object.fromEntries(Object.entries(args).filter(([key]) => !RUN_IDENTITY_KEYS.includes(key)));
+}
+
 function routeFieldsOf(args = {}) {
   return {
     approval_mode: textOrNull(args.approval_mode) ?? textOrNull(args.approvalMode),
@@ -6156,6 +6177,7 @@ export function createWorkflowBoardService(opts = {}) {
   // shape mirrors the legacy orchestrate result so existing callers keep reading
   // `orchestration.result.{card,run,lease}` and `orchestration.agent`.
   async function maybeAutoOrchestrateCard(board, card, args = {}, context = {}) {
+    args = startArgsFor(resolvePrincipal(context), args);
     let candidate = autoOrchestrationCandidate(board, card, args);
     if (!candidate.ok) {
       return {
@@ -13507,6 +13529,11 @@ export function createWorkflowBoardService(opts = {}) {
     return null;
   }
 
+  // The start a caller asks for. The admission pass calls orchestrateWorkItem itself, with its own admission id.
+  function requestOrchestration(args = {}, context = {}) {
+    return orchestrateWorkItem(startArgsFor(resolvePrincipal(context), args), context);
+  }
+
   async function orchestrateWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
@@ -15852,7 +15879,7 @@ export function createWorkflowBoardService(opts = {}) {
     deleteWorkItem,
     claimWorkItem,
     releaseWorkItem,
-    orchestrateWorkItem,
+    orchestrateWorkItem: requestOrchestration,
     buildWorkItemPrompt,
     prepareWorkItemPrompt,
     enqueueWorkItem,
