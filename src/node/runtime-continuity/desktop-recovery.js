@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 
+import { takeHelperLock } from './desktop-helper-lock.js';
 import { processState, waitStopped } from './desktop-process.js';
 
 /**
@@ -368,10 +369,9 @@ export async function runDesktopRecovery(stateDir, recover) {
   if (['committed', 'rolled_back', 'cancelled'].includes(record.phase)) {
     throw new Error('The handover has already ended.');
   }
-  let lock = path.join(record.workDir, 'helper.lock');
-  let fd = fs.openSync(lock, 'wx', 0o600);
-  fs.writeFileSync(fd, String(process.pid));
-  fs.closeSync(fd);
+  let { release, removed, holder } = takeHelperLock(record.workDir);
+  if (removed) process.stderr.write(`[desktop recovery] Removed the lock of an ended helper: ${removed.text}\n`);
+  if (!release) throw new Error(`Another helper works on this handover, or its end is not proven: ${holder?.text ?? 'lock in use'}`);
   try {
     let current = readHandover(stateDir);
     if (!current || current.stateDir !== stateDir || current.id !== record.id || current.workDir !== record.workDir
@@ -453,6 +453,6 @@ export async function runDesktopRecovery(stateDir, recover) {
       throw error;
     }
   } finally {
-    fs.unlinkSync(lock);
+    release();
   }
 }

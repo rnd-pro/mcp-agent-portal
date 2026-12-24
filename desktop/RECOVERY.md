@@ -52,9 +52,11 @@ The notification remains in MAIN's durable inbox while MAIN is unavailable.
 If the helper gives up while it still waits for the desktop to exit (about 30 s), nothing was replaced: the
 running backend cancels the handover and accepts work again.
 
-If the backend ends during the drain, nothing was replaced either: the app starts it again, and the next
-healthy backend of the same commit cancels the handover. It does not while the former backend may still run
-or while `helper.lock` exists.
+If the backend ends during the drain, nothing was replaced either: the next healthy backend cancels the
+handover, also when a person has installed another version in the meantime. It does not while the former
+backend may still run, while a helper may still hold `helper.lock`, or when the snapshot, the previous or the
+failed app of this handover exists. The log names what keeps the handover open. A version without this check
+does not end it: start a newer one with the same state directory.
 
 If the helper is interrupted later, close the desktop and ensure no helper is still running. Read
 `<state>/runtime-continuity/desktop-handover.json` for the work directory and phase. From the
@@ -64,8 +66,10 @@ copied runtime, invoke the following with the actual absolute paths.
 <work-directory>/node <work-directory>/desktop-helper.js <state-directory> recover
 ```
 
-Recovery refuses a committed or completed handover. If a crashed helper left `helper.lock`,
-confirm its recorded PID is no longer running before removing that lock file. Keep the snapshot,
+Recovery refuses a committed or completed handover. `helper.lock` records the PID, start time and name of its
+process. The recovery and the backend remove a lock whose process is proven gone, and name any other with its
+path and age. If the end cannot be proven (a lock of an earlier version holds only the PID, or the process
+table cannot be read), confirm that no `desktop-helper.js` runs before removing that file. Keep the snapshot,
 quarantines and both bundles until recovery and the health gate finish. An incomplete snapshot
 cannot be used to restore state. If recovery reports conflicting or damaged artifacts, preserve them
 for operator review. Never restore an old snapshot over a committed installation.

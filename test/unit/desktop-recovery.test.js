@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { processState, waitStopped } from '../../src/node/runtime-continuity/desktop-process.js';
+import { handoverFile, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
 import { HELPER_FILES } from '../../src/node/runtime-continuity/desktop-handover.js';
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 
@@ -83,5 +84,25 @@ describe('process check of the desktop update helper', () => {
       env,
     });
     assert.match(helper.stderr, /No matching desktop handover/);
+
+    let stateDir = path.join(tmpDir, 'state');
+    let workDir = path.join(tmpDir, 'work');
+    let lock = path.join(workDir, 'helper.lock');
+    fs.mkdirSync(workDir);
+    writeDurable(handoverFile(stateDir), { id: 'change-1', stateDir, workDir, phase: 'snapshotting', previousBundle: workDir });
+    let recover = (holder) => {
+      fs.writeFileSync(lock, JSON.stringify(holder));
+      let { stderr } = spawnSync(process.execPath, [path.join(tmpDir, 'desktop-helper.js'), stateDir, 'recover'], {
+        encoding: 'utf8',
+        env,
+      });
+      return [stderr, fs.existsSync(lock)];
+    };
+    let [refused, kept] = recover(identity);
+    assert.match(refused, /Another helper works on this handover.*helper\.lock \(PID \d+, 0 min old\)/);
+    assert.equal(kept, true);
+    let [went, left] = recover({ ...identity, startedAt: identity.startedAt - 60_000 });
+    assert.match(went, /Removed the lock of an ended helper[^]*No complete snapshot/);
+    assert.equal(left, false);
   });
 });
