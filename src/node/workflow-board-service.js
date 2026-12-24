@@ -13695,7 +13695,8 @@ export function createWorkflowBoardService(opts = {}) {
     return last === 'pause';
   }
 
-  function resumeWorkItem(args = {}, context = {}) {
+  // `liftedAbove`: the pause was lifted on a card above, so a blocker of the card's own still holds it.
+  function resumeWorkItem(args = {}, context = {}, { liftedAbove = false } = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
     let resumeGate = gate(
@@ -13716,6 +13717,11 @@ export function createWorkflowBoardService(opts = {}) {
     let keptPauses = pausesAfterResume(card, liftedReason);
     let lifted = new Set([liftedReason, ...cardPauses(card).filter(reason => !keptPauses.includes(reason))]);
     let blockers = card.blockers.filter(blocker => !lifted.has(blocker));
+    let clearedFlags = [
+      ...(liftedAbove && blockers.length ? [] : ['blocked']),
+      'needs_resume',
+      'recovering',
+    ];
     // Another pause on this card or above it keeps its runs paused until that one is lifted too.
     let stillPaused = pauseOver({ ...card, blockers });
     let pausedRuns = stillPaused ? [] : getRunsForCard(card.id).filter(item => item.status === 'paused');
@@ -13750,7 +13756,7 @@ export function createWorkflowBoardService(opts = {}) {
       ...card,
       blockers,
       recoveryFlags: stillPaused ? card.recoveryFlags : [...new Set([
-        ...normalizeRecoveryFlags(card.recoveryFlags).filter(flag => flag !== 'blocked' && flag !== 'needs_resume' && flag !== 'recovering'),
+        ...normalizeRecoveryFlags(card.recoveryFlags).filter(flag => !clearedFlags.includes(flag)),
         ...(run ? ['recovering'] : []),
       ])],
       metadata: { ...asObject(card.metadata), pauseReasons: keptPauses },
@@ -13812,7 +13818,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!stillPaused) {
       for (let below of allCardsBelow(card.id, { open: true })) {
         if ((hasPausedRun(below.id) || lastControlWasPause(below.id)) && !pauseOver(below)) {
-          resumeWorkItem({ cardId: below.id, reason: liftedReason }, context);
+          resumeWorkItem({ cardId: below.id, reason: liftedReason }, context, { liftedAbove: true });
         }
       }
     }

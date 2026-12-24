@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { deriveWorkflowWaiting } from '../../src/iso/workflow-board.js';
 import { emptyCheckpoint, foldEvent, nextSafeAction } from '../../src/node/orchestration/checkpoint-fold.js';
 import { TRACKER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
+import { journalEvents } from '../../src/node/orchestration/orchestration-journal.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -254,5 +255,153 @@ describe('one run per card across pause, lease expiry and resume', () => {
     await service.reconcileWorkflowRecovery({ boardId: board.id });
     await service.drainWorkflowQueue(board.id, {});
     assert.equal(liveRuns(service, card.id).length, 1, 'exactly one live run after resume');
+  });
+
+  const PAUSE_REASON = 'Owner hold.';
+  const VENDOR_BLOCKER = 'Waiting for the vendor.';
+
+  // The child waits past the ready column, whose own gate refuses a card with a blocker.
+  function boardWithChild(childBlockers = []) {
+    let service = makeService();
+    service.updateWorkflowBoard({ patch: { mode: 'autonomous', automation: { globalParallelLimit: 999 } }, actor: 'test', reason: 'test' });
+    service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { parallelLimit: 999 } }, actor: 'test', reason: 'test' });
+    let board = service.ensureBoard();
+    let common = {
+      body: 'Schedulable work item.',
+      projectId: 'agent-portal-pause',
+      domain: 'backend',
+      owner: 'orchestrator',
+      assignedAgent: 'backend-engineer',
+      resourceGroup: 'impl',
+      acceptanceCriteria: ['Admitted by the scheduler'],
+      actor: 'test',
+    };
+    let parent = service.createOrUpdateCard({
+      ...common,
+      title: 'Parent card',
+      columnId: 'backlog',
+    }).card;
+    let child = service.createOrUpdateCard({
+      ...common,
+      title: 'Child card',
+      columnId: 'in-progress',
+      parentCardId: parent.id,
+      blockers: childBlockers,
+    }).card;
+    service.enqueueWorkItem(board, service.getCard(child.id), {});
+    return {
+      service,
+      board,
+      parentId: parent.id,
+      childId: child.id,
+    };
+  }
+
+  async function pauseBoth({ service, parentId, childId }) {
+    for (let cardId of [parentId, childId]) {
+      await service.controlWorkItem({
+        cardId,
+        action: 'pause',
+        reason: PAUSE_REASON,
+      });
+    }
+  }
+
+  // The child is resumed while its parent still holds it, so the parent's resume is what lets it continue.
+  function resumeChildThenParent({ service, parentId, childId }) {
+    for (let cardId of [childId, parentId]) {
+      service.resumeWorkItem({
+        cardId,
+        reason: PAUSE_REASON,
+      });
+    }
+  }
+
+  function chainStatus(cardId) {
+    let checkpoint = emptyCheckpoint('project-a');
+    let context = {
+      ...foldContext(),
+      card: id => ({
+        id,
+        projectId: 'project-a',
+        title: 'Card',
+      }),
+    };
+    for (let event of journalEvents(sg)) foldEvent(checkpoint, event, context);
+    return checkpoint.chains[cardId]?.status;
+  }
+
+  function resumeEvents(cardId) {
+    return journalEvents(sg).filter(event => event.cardId === cardId
+      && event.sideEffects.some(effect => effect.control === 'resume'));
+  }
+
+  it('keeps a queued child held by its own blocker when the pause of its parent is lifted', async () => {
+    let tree = boardWithChild([VENDOR_BLOCKER]);
+    let { service, board, childId } = tree;
+    await pauseBoth(tree);
+    assert.equal(chainStatus(childId), 'paused');
+    resumeChildThenParent(tree);
+    await service.drainWorkflowQueue(board.id, {});
+
+    assert.deepEqual(workRuns(service, childId).map(run => run.status), [], 'no run starts');
+    let child = service.getCard(childId);
+    assert.deepEqual(child.blockers, [VENDOR_BLOCKER]);
+    assert.deepEqual(child.recoveryFlags, ['blocked']);
+    assert.equal(child.lifecycle, 'queued');
+    assert.equal(resumeEvents(childId).length, 1);
+    assert.equal(chainStatus(childId), 'open', 'the checkpoint does not keep the lifted pause');
+  });
+
+  it('starts a queued child without other blockers once when the pause of its parent is lifted', async () => {
+    let tree = boardWithChild();
+    let { service, board, childId } = tree;
+    await pauseBoth(tree);
+    resumeChildThenParent(tree);
+    await service.drainWorkflowQueue(board.id, {});
+    await service.drainWorkflowQueue(board.id, {});
+
+    assert.equal(workRuns(service, childId).length, 1);
+    assert.equal(resumeEvents(childId).length, 1);
+    assert.equal(chainStatus(childId), 'open');
+  });
+
+  for (let blockers of [[], [VENDOR_BLOCKER]]) {
+    it(`continues the paused run of a child once ${blockers.length ? 'and keeps its other blocker' : 'without other blockers'}`, async () => {
+      let tree = boardWithChild();
+      let { service, board, childId } = tree;
+      await service.drainWorkflowQueue(board.id, {});
+      let [run] = liveRuns(service, childId);
+      service.updateWorkItem({
+        cardId: childId,
+        patch: {
+          blockers,
+        },
+      });
+      await pauseBoth(tree);
+      resumeChildThenParent(tree);
+      await service.drainWorkflowQueue(board.id, {});
+
+      assert.deepEqual(workRuns(service, childId).map(item => [item.id, item.status]), [[run.id, 'running']]);
+      let child = service.getCard(childId);
+      assert.deepEqual(child.blockers, blockers);
+      assert.deepEqual(child.recoveryFlags, blockers.length ? ['blocked'] : []);
+      assert.equal(resumeEvents(childId).length, 1);
+    });
+  }
+
+  it('clears the hold of a card with another blocker when the card itself is resumed', async () => {
+    let { service, childId } = boardWithChild([VENDOR_BLOCKER]);
+    await service.controlWorkItem({
+      cardId: childId,
+      action: 'pause',
+      reason: PAUSE_REASON,
+    });
+    let { card } = service.resumeWorkItem({
+      cardId: childId,
+      reason: PAUSE_REASON,
+    });
+    assert.deepEqual(card.blockers, [VENDOR_BLOCKER]);
+    assert.deepEqual(card.recoveryFlags, []);
   });
 });
