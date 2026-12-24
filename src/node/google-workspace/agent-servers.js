@@ -1,5 +1,6 @@
 import { EXPECTED_REVISION_ARGUMENT, fileIdsOf, isLinkedOnlyRoute, isWorkingRoute } from './agent-scope.js';
 import { toolResultValue } from './mcp-client.js';
+import { sizeRefusal } from './size-refusals.js';
 import { agentToolName } from './workspace-service.js';
 
 /** `_meta` key under which the hub passes the calling agent's route to an in-process server. */
@@ -40,6 +41,15 @@ function withRevisionArgument(tool) {
       },
     },
   };
+}
+
+// A refusal because of size says who refused, the limit and the way that is open.
+function withSizeRefusal(result, args) {
+  if (!result?.isError) return result;
+  let text = sizeRefusal((result.content ?? []).map(item => item?.text ?? '').join('\n'), {
+    fileId: fileIdsOf(args)[0],
+  });
+  return text ? errorResult(text, 'too_large') : result;
 }
 
 /**
@@ -175,10 +185,15 @@ export function createAgentServer(service, product, { scope = null, readBack = n
       let toolName = name.slice(prefix.length);
       try {
         let route = params._meta?.[AGENT_ROUTE_META];
-        if (scope && (scope.enabled || isWorkingRoute(route) || isLinkedOnlyRoute(route))) return await scopedCall(toolName, params);
-        return await client.callToolRaw(toolName, params.arguments ?? {});
+        let scoped = scope && (scope.enabled || isWorkingRoute(route) || isLinkedOnlyRoute(route));
+        let result = scoped ? await scopedCall(toolName, params) : await client.callToolRaw(toolName, params.arguments ?? {});
+        return withSizeRefusal(result, params.arguments ?? {});
       } catch (error) {
-        return errorResult(error.message);
+        let refusal = sizeRefusal(error.message, {
+          fileId: fileIdsOf(params.arguments ?? {})[0],
+          status: error.status,
+        });
+        return errorResult(refusal ?? error.message, refusal ? 'too_large' : null);
       }
     },
   };

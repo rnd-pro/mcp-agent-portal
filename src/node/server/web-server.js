@@ -33,6 +33,7 @@ import {
   refusedToolResult,
   splitMcpHealthStatus,
 } from '../proxy/mcp-tool-visibility.js';
+import { callerResultsFolder, storedToolResult, withoutOutputSchemas } from '../proxy/stored-tool-results.js';
 import { toolCatalogOf } from '../proxy/tool-catalog.js';
 import { recordCreatedChat } from '../orchestration/chat-access.js';
 import {
@@ -365,7 +366,8 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     // Lazy-create with live tools from proxy manager
     mcpHttpHandler = createMcpHttpHandler({
       getTools: async (context) => {
-        return callableTools(await _collectAllTools(proxyManager), context);
+        let tools = callableTools(await _collectAllTools(proxyManager), context);
+        return _resultsFolder(proxyManager, context) ? withoutOutputSchemas(tools) : tools;
       },
       onToolCall: async (name, args, options) => {
         return _routeToolCall(proxyManager, name, args, { ...options, projectRoot });
@@ -603,8 +605,13 @@ async function _collectAllTools(proxyManager) {
   return [...withProposalActions(META_TOOLS), ...catalog.entries().map(({ tool }) => tool)];
 }
 
+function _resultsFolder(proxyManager, context) {
+  return callerResultsFolder(context, proxyManager.workflowBoardService?.resultsFolderOf);
+}
+
 /**
- * Route a tool call to the correct child MCP server.
+ * Route a tool call to the correct child MCP server. Large and binary parts of its result become files of the calling
+ * run's card.
  * @param {MCPProxyManager} proxyManager
  * @param {string} toolName
  * @param {object} args
@@ -614,6 +621,11 @@ async function _collectAllTools(proxyManager) {
  * @returns {Promise<object>}
  */
 export async function _routeToolCall(proxyManager, toolName, args, options = {}) {
+  let result = await _toolResult(proxyManager, toolName, args, options);
+  return storedToolResult(result, toolName, _resultsFolder(proxyManager, options.context));
+}
+
+async function _toolResult(proxyManager, toolName, args, options) {
   let refusal = hubToolRefusal(toolName, options.context);
   if (refusal) return refusedToolResult(refusal);
   if (META_TOOLS.some(t => t.name === toolName)) {

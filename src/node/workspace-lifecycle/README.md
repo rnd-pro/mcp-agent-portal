@@ -10,7 +10,8 @@ Managed, disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`workt
 - `registry.js`: the record of environments the Portal created. Only registered entries can ever be acted on; a path alone never proves ownership.
 - `inventory.js`: read-only facts for a git copy (branch, unique commits, dirty, untracked, ignored, size, owner marker) with an `uncertainty` list.
 - `protection.js`: the ordered rules that keep an entry (original, shared cache, pinned, lease, process, dependents, unclear owner, status not Done, reproducible review preview, unverified outcome, unpublished work).
-- `deliverables.js`: where the audited [result files of a card](../../../docs/autonomous-board-worktrees.md#output-files-outside-git) are kept, `artifacts/<repository folder>/<card>/`. No cleanup takes anything from `artifacts/`.
+- `deliverables.js`: where the audited [result files of a card](../../../docs/autonomous-board-worktrees.md#output-files-outside-git) are kept, `artifacts/<repository folder>/<card>/`. No cleanup takes anything from it.
+- `stored-results.js`: large tool results and full run reports of a card, `artifacts/<repository folder>/<card>+results/{tools,reports}/`. Tool results are removed after 30 days, reports stay.
 - `quarantine.js`: moves a safe previews directory into `trash/` with a content digest; restore and purge re-verify the digest.
 - `service.js`: inventory, dry run, quarantine, restore, purge and the single `reconcile` pass used on task completion, startup and the periodic timer. Every action re-evaluates the entry from the live filesystem, leases and card status first.
 - `runtime.js`: wires the service to the state graph, the Agent Pool lease ledger and git.
