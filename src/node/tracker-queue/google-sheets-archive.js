@@ -126,12 +126,12 @@ function columnFilling(grid, headerRow) {
       if (left === index) continue;
       let top = row;
       while (isFilled(grid[top]?.[index])) top -= 1;
-      // An array may show nothing in some of its cells.
+      // An array may show nothing in some of its cells. A formula to the left explains the cell only when none stands
+      // above it.
       let source = top;
       while (source > 0 && !grid[source]?.[index]?.userEnteredValue) source -= 1;
-      if (spills({ formula: formulaOf(grid[source]?.[index]) })) return `${columnLetter(index + 1)}${source + 1}`;
-      // A formula to the left explains the cell only when none stands above it.
-      if (isFormula(grid[top]?.[index]) || (top < row - 1 && !isFormula(values[left]))) return `${columnLetter(index + 1)}${top + 1}`;
+      if (isFormula(grid[source]?.[index])) return `${columnLetter(index + 1)}${source + 1}`;
+      if (top < row - 1 && !isFormula(values[left])) return `${columnLetter(index + 1)}${top + 1}`;
     }
   }
   return null;
@@ -236,6 +236,7 @@ export function createSheetArchive({ transport, sheet, historySheet, headerRow }
      */
     async moveRow({ stored, read, source, savedRow, target }) {
       if (source) await assertUnchanged(source, read);
+      let written = stored.map(cell => cellInRow(cell, savedRow, target.row));
       // As wide as both tabs are: a text that somebody writes beside the header right now comes along and is seen.
       let width = Math.max(stored.length, Math.min(source?.columns ?? 0, target.columns ?? 0));
       let area = ({ sheetId, row }) => ({
@@ -271,7 +272,9 @@ export function createSheetArchive({ transport, sheet, historySheet, headerRow }
               },
             },
           ] : [
-            cellsWrite(target.sheetId, target.row, stored.map(cell => cellInRow(cell, savedRow, target.row)), WRITTEN_PARTS),
+            // Without text runs the first write clears the link of a whole cell, so the format comes after it.
+            cellsWrite(target.sheetId, target.row, written, WRITTEN_PARTS.filter(part => part !== 'userEnteredFormat')),
+            cellsWrite(target.sheetId, target.row, written, ['userEnteredFormat']),
           ]),
         ]);
       } catch (error) {

@@ -23,7 +23,7 @@ const HOLDING_STATES = new Set([
 ]);
 
 const textOf = (fields, name) => String(fields[name] ?? '').trim();
-const plainNumber = value => String(value ?? '').trim().replace(/^#/, '');
+export const plainNumber = value => String(value ?? '').trim().replace(/^#/, '');
 
 /**
  * @param {Record<string, string>|string[]} texts
