@@ -1396,7 +1396,7 @@ export function createWorkflowBoardService(opts = {}) {
   // The copies of other cards link to their base repository, which may itself be the worktree of a card.
   function isBaseOfCards(worktreePath) {
     return Object.values(getCollection(stateGraph, 'workflowCards'))
-      .some(card => cardWorktree(card)?.repoRoot === worktreePath);
+      .some(card => Boolean(worktreePath) && cardWorktree(card)?.repoRoot === worktreePath);
   }
 
   // Whether an open dependent card, a copy cut from its worktree, or a pause or a question to the owner on the card or
