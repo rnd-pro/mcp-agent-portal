@@ -1,3 +1,6 @@
+import { taskScopeOf } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
+import { refusedTool, toolRefusalText } from '../../../packages/agent-pool-mcp/src/runner/tool-record.js';
+
 export const INTERNAL_MCP_TOOL_SERVERS = new Set(['agent-pool']);
 
 export const INTERNAL_MCP_TOOL_NAMES = new Set([
@@ -56,6 +59,44 @@ export function isInternalMcpToolName(name = '') {
 
 export function filterPublicMcpTools(tools = []) {
   return tools.filter(tool => !isInternalMcpToolName(tool?.name));
+}
+
+// The tool record of a working role's run (resource-policy/tool-record.js); no other caller is bound by one here.
+function bindingRecord(context) {
+  let scope = context?.verifiedSlug ? taskScopeOf(context.verifiedScope) : null;
+  return scope?.working ? scope.tools : null;
+}
+
+/**
+ * The hub's tools without those the calling run cannot call.
+ * @param {any[]} tools
+ * @param {{verifiedSlug?: string, verifiedScope?: object}} [context] the verified caller
+ * @returns {any[]}
+ */
+export function callableTools(tools, context) {
+  let record = bindingRecord(context);
+  return record ? tools.filter(tool => !refusedTool(record, tool.name)) : tools;
+}
+
+/**
+ * Why the hub refuses a tool to the calling run by its tool record, or null.
+ * @param {string} name
+ * @param {{verifiedSlug?: string, verifiedScope?: object}} [context] the verified caller
+ * @returns {string|null}
+ */
+export function hubToolRefusal(name, context) {
+  let refused = refusedTool(bindingRecord(context), name);
+  return refused ? `[Portal tools] ${toolRefusalText(name, refused)}` : null;
+}
+
+export function refusedToolResult(reason) {
+  return {
+    content: [{
+      type: 'text',
+      text: reason,
+    }],
+    isError: true,
+  };
 }
 
 export function splitMcpHealthStatus(health = {}) {

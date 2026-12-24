@@ -418,6 +418,8 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   // intake (src/node/team-memory/run-preparation.js).
   let { preparation, refusal: preparationRefusal } = await prepareDelegationContext(sg, next, {
     ...options,
+    connectedTools: options.connectedTools ?? proxyManager?.connectedTools ?? null,
+    toolMode: toolName.endsWith('_readonly') ? 'plan' : null,
     contextChatId,
     contextChat,
     projectId,

@@ -9,11 +9,17 @@
 // - write: products a role may write, narrowed by the project entry; unverified callers never write;
 // - revisionGuard: an authorized write names the revision it was based on (`expectedRevision`), is refused
 //   on a newer revision, and is read back after it ran.
+// - The metadata and download tools reach only linked files whose link has a trusted source (linked-files.js), whatever
+//   the lists allow and also with the scope off, in every verified run and chat except MAIN, audits and consultations.
+// A working role (every stage run except those three) is held tighter: denied files stay denied while the scope is off,
+// and an enabled scope with nothing in its lists refuses every file, search and list.
 // The product permission (`permissions.agents`) stays the ceiling: the scope only narrows it.
 
 // The task tracker ids come from the same reader Agent Pool's run guard denies them with.
 export { trackerSpreadsheetIds } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
+export { googleIdsIn } from './google-links.js';
 import { taskScopeOf } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
+import { linkedIds, trustedLinks } from './linked-files.js';
 
 const FILE_ARGUMENTS = [
   'documentId',
@@ -23,9 +29,16 @@ const FILE_ARGUMENTS = [
   'parentId',
 ];
 const MAX_ANCESTRY_DEPTH = 12;
-// Google file and folder links: /d/<id> of Docs, Sheets, Slides and Drive files, /folders/<id>, ?id=<id>.
-const GOOGLE_LINK = /https:\/\/(?:docs|drive|sheets)\.google\.com\/[^\s)"'<>]*?(?:\/d\/|\/folders\/|[?&]id=)([A-Za-z0-9_-]{20,})/g;
 export const EXPECTED_REVISION_ARGUMENT = 'expectedRevision';
+
+// The arguments of the Drive tools a run may use on the released files of its task and on no others. Another argument could
+// name a second file, so it refuses the call.
+const LINKED_FILE_ARGUMENTS = Object.freeze({
+  get_file_metadata: ['fileId', 'excludeContentSnippets'],
+  download_file_content: ['fileId', 'exportMimeType'],
+});
+export const LINKED_FILE_TOOLS = Object.freeze(Object.keys(LINKED_FILE_ARGUMENTS));
+const NON_WORKING_STAGES = new Set(['audit', 'consult']);
 
 /**
  * @typedef {object} AgentRoute
@@ -39,15 +52,69 @@ export const EXPECTED_REVISION_ARGUMENT = 'expectedRevision';
  * @property {{files: string[], folders: string[]}} [allow] the resolved scope's allow lists
  * @property {string[]} [write] the resolved scope's write grant
  * @property {string[]} [deny] the resolved scope's denied files
+ * @property {boolean} [working] the resolved scope belongs to a working role
+ * @property {boolean|null} [linkedOnly] LINKED_FILE_TOOLS reach only `releasedFiles`
+ * @property {string[]} [releasedFiles] the `taskFiles` whose link has a trusted source
  */
 
 /**
- * Google file and folder ids linked in a text.
- * @param {string} text
- * @returns {string[]}
+ * Whether a route belongs to a working role: a resolved scope says so itself, a route the hub derived is judged by its stage.
+ * @param {AgentRoute|null|undefined} route
+ * @returns {boolean}
  */
-export function googleIdsIn(text) {
-  return [...new Set([...String(text ?? '').matchAll(GOOGLE_LINK)].map(match => match[1]))];
+export function isWorkingRoute(route) {
+  if (!route?.verified) return false;
+  if (route.schema) return route.working === true;
+  return Boolean(route.stage) && !NON_WORKING_STAGES.has(route.stage);
+}
+
+/**
+ * Whether LINKED_FILE_TOOLS reach only the released files of the route's task. A route without a statement of its own (an
+ * older scope, a route the hub derived) is judged by its stage.
+ * @param {AgentRoute|null|undefined} route
+ * @returns {boolean}
+ */
+export function isLinkedOnlyRoute(route) {
+  if (!route?.verified) return false;
+  if (typeof route.linkedOnly === 'boolean') return route.linkedOnly;
+  return !NON_WORKING_STAGES.has(route.stage);
+}
+
+/**
+ * Whether the allow lists of a resolved scope apply.
+ * @param {{allow: {files: string[], folders: string[]}}} scope
+ * @returns {boolean}
+ */
+export function isRestricted({ allow }) {
+  return allow.files.length > 0 || allow.folders.length > 0;
+}
+
+/**
+ * Why a Google tool is refused for a route whatever file a call names, or null.
+ * @param {{product: string, tool: string, readOnly: boolean}} call
+ * @param {{enabled: boolean, working: boolean, linkedOnly: boolean, releasedFiles: string[], restricted: boolean, write: Set<string>}} access
+ * @returns {{reason: string, message: string}|null}
+ */
+export function googleToolRefusal({ product, tool, readOnly }, { enabled, working, linkedOnly, releasedFiles, restricted, write }) {
+  if (enabled && !readOnly && !write.has(product)) {
+    return {
+      reason: 'write_not_granted',
+      message: `it writes, and there is no ${product} write grant (agentScope roles and projects)`,
+    };
+  }
+  if (linkedOnly && product === 'drive' && LINKED_FILE_TOOLS.includes(tool) && !releasedFiles.length) {
+    return {
+      reason: 'nothing_linked',
+      message: 'it reaches only files linked in the task by a trusted source, and there is none',
+    };
+  }
+  if (working && enabled && !restricted) {
+    return {
+      reason: 'empty_scope',
+      message: 'no file or folder is allowed for the role or project, and the task links to none',
+    };
+  }
+  return null;
 }
 
 function idList(value) {
@@ -156,7 +223,7 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
         files: new Set(route.allow.files),
         folders: new Set(route.allow.folders),
         write: new Set(route.write ?? []),
-        restricted: route.allow.files.length > 0 || route.allow.folders.length > 0,
+        restricted: isRestricted(route),
       };
     }
     let role = route?.verified && route.role ? scope.roles[route.role] : null;
@@ -213,7 +280,10 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
      * @returns {Promise<{ reason: string, message: string } | null>}
      */
     async authorize({ product, tool, args, readOnly }, route) {
-      if (!scope.enabled) return null;
+      let working = isWorkingRoute(route);
+      let linkedOnly = isLinkedOnlyRoute(route);
+      let onlyLinked = linkedOnly && product === 'drive' && LINKED_FILE_TOOLS.includes(tool);
+      if (!scope.enabled && !working && !onlyLinked) return null;
       let ids = fileIdsOf(args);
       let denied = ids.find(id => scope.deny.has(id) || route?.deny?.includes(id));
       if (denied) {
@@ -223,12 +293,41 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
         };
       }
       let routeGrant = grant(route);
-      if (!readOnly && !routeGrant.write.has(product)) {
+      let releasedFiles = idList(route?.releasedFiles);
+      let refusal = googleToolRefusal({
+        product,
+        tool,
+        readOnly,
+      }, {
+        enabled: scope.enabled,
+        working,
+        linkedOnly,
+        releasedFiles,
+        restricted: routeGrant.restricted,
+        write: routeGrant.write,
+      });
+      if (refusal) {
         return {
-          reason: 'write_not_granted',
-          message: `Google ${product} ${tool} writes, and ${routeLabel(route)} has no ${product} write grant (agentScope roles and projects).`,
+          reason: refusal.reason,
+          message: `Google ${product} ${tool} is refused for ${routeLabel(route)}: ${refusal.message}.`,
         };
       }
+      if (onlyLinked) {
+        let unknown = Object.keys(args ?? {}).find(name => !LINKED_FILE_ARGUMENTS[tool].includes(name));
+        if (unknown) {
+          return {
+            reason: 'unknown_argument',
+            message: `Google ${product} ${tool} is refused for ${routeLabel(route)}: it takes only ${LINKED_FILE_ARGUMENTS[tool].join(', ')}, not ${unknown}.`,
+          };
+        }
+        let unlinked = ids.find(id => !releasedFiles.includes(id));
+        if (ids.length && !unlinked) return null;
+        return {
+          reason: 'not_linked',
+          message: `Google ${product} ${tool}${unlinked ? ` on ${unlinked}` : ''} is refused for ${routeLabel(route)}: it reaches only files linked in the task by a trusted source.`,
+        };
+      }
+      if (!scope.enabled) return null;
       for (let id of ids) {
         if (!await withinAllow(id, routeGrant)) {
           return {
@@ -248,7 +347,7 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
      * @returns {{ value: any, removed: number }}
      */
     filterListing(value, route) {
-      if (!scope.enabled) {
+      if (!scope.enabled && !isWorkingRoute(route)) {
         return {
           value,
           removed: 0,
@@ -260,7 +359,7 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
         let id = typeof item?.id === 'string' ? item.id : null;
         if (!id) return true;
         if (scope.deny.has(id) || route?.deny?.includes(id)) return false;
-        if (!routeGrant.restricted || routeGrant.files.has(id)) return true;
+        if (!scope.enabled || !routeGrant.restricted || routeGrant.files.has(id)) return true;
         let itemParents = [
           ...idList(item.parents),
           ...idList([item.parentId]),
@@ -360,10 +459,7 @@ export function callerRoute(context = {}, stateGraph = null) {
     role,
     stage: run?.routing?.stage ?? task?.preparation?.stage ?? null,
     projectId: task?.projectId ?? null,
-    taskFiles: card ? googleIdsIn([
-      card.title,
-      card.body,
-      ...(Array.isArray(card.acceptanceCriteria) ? card.acceptanceCriteria : []),
-    ].join('\n')) : [],
+    taskFiles: linkedIds(card),
+    releasedFiles: trustedLinks(card, id => stateGraph.get(`workflowCards/${id}`)),
   };
 }

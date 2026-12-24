@@ -184,7 +184,7 @@ export function createWorkflowBoardRoutes(ctx = {}) {
         let body = await parseBody(req);
         let service = resolveService();
         await service.assertKnownExecuteRole?.(body);
-        let result = service.updateWorkItem(body, mutationContext(req));
+        let result = await service.updateWorkItem(body, mutationContext(req));
         json(res, { ok: true, ...result });
       } catch (error) {
         routeError(res, error);

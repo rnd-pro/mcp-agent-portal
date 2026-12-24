@@ -8,6 +8,7 @@ const PRIVATE_ROOTS = new Set([
   'improvementProposals',
   'improvementProposalCalls',
   'improvementProposalRows',
+  'chatAccess',
 ]);
 
 /**

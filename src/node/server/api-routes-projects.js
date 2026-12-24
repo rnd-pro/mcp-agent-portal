@@ -14,7 +14,9 @@ import { chatWindow } from '../orchestration/chat-window.js';
 import { mainDiagnosticContext } from '../orchestration/main-diagnostics.js';
 import { hasPageHeaders, localPageWriteRefusal } from './network-auth.js';
 import { localOwnerPage, runCallerAction } from './caller-audit.js';
-import { resolveRequestCaller } from './agent-identity-resolver.js';
+import { resolveRequestCaller, verifiedRequestContext } from './agent-identity-resolver.js';
+import { recordCreatedChat } from '../orchestration/chat-access.js';
+import { CALLER_TYPE } from './principal.js';
 import { guardChatLimits, requestedChatLimits } from './chat-limit-guard.js';
 import { processHistory } from '../orchestration/process-history.js';
 import { chatSummaries } from '../orchestration/chat-summaries.js';
@@ -496,14 +498,16 @@ export function createProjectRoutes(deps = {}) {
       try {
         let opts = await parseBody(req);
         let sg = getGraph();
+        let context = verifiedRequestContext(req, { ownPage: localOwnerPage });
         let chatLimit = guardChatLimits({
           sg,
-          caller: resolveRequestCaller(req, { ownPage: localOwnerPage }),
+          caller: context.caller,
           projectId: opts.project_id ?? opts.projectId ?? null,
           requested: requestedChatLimits(opts),
         });
         if (chatLimit) return json(res, { error: chatLimit.error, refusal: chatLimit.refusal }, 403);
         let result = sg.createChat(opts, 'http');
+        recordCreatedChat(sg, result.id, context);
         let chat = sg.getChat(result.id);
         if (chat) broadcastChatCreated(chat);
         json(res, { ok: true, id: result.id, ...(cycle ? { control: sg.sessionControl(result.id) } : {}) });
@@ -636,9 +640,13 @@ export function createProjectRoutes(deps = {}) {
         if (!id) return json(res, { error: 'Missing id' }, 400);
         let sg = getGraph();
         let stored = sg.getChat(id) ?? {};
+        let caller = resolveRequestCaller(req, { ownPage: localOwnerPage });
+        if (updates.parentChatId !== undefined && caller.type !== CALLER_TYPE.OWNER_PAGE) {
+          return json(res, { error: 'Only the owner page changes the parent of a chat.' }, 403);
+        }
         let chatLimit = guardChatLimits({
           sg,
-          caller: resolveRequestCaller(req, { ownPage: localOwnerPage }),
+          caller,
           projectId: stored.projectId ?? null,
           chatId: id,
           stored,
