@@ -68,6 +68,9 @@ Before a card's first file-mutating run is dispatched, the board provisions
   set. If only the worktree itself is gone, its Git record is replaced, and no other. A record with
   commits that are on no branch, or submodule commits found nowhere else, stops the run too. The
   message ends with a command that saves such a submodule commit.
+  When the base checkout does not have the submodule, the commit is kept in the base repo under
+  `refs/rescued/`, and the next worktree takes its pinned commit from there. Not covered: ignored
+  files in a folder that comes back during the replacement, and two starts of one card at the same moment.
 - Git itself can drop the record of a missing worktree: `git gc` does so at once when the files of
   the record are older than `gc.worktreePruneExpire` (three months by default).
 - The worktree's git admin dir gets an owner marker naming the installation (a

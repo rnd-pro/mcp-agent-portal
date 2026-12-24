@@ -288,15 +288,6 @@ export async function submoduleWork({ worktreePath, adminDir, repoRoot, keptOutp
   }
 }
 
-// The commit of a submodule that the worktree started with, so it came from elsewhere. Later pins may be the card's own.
-async function firstPin(repoRoot, adminDir, name) {
-  let log = await fs.readFile(path.join(adminDir, 'logs/HEAD'), 'utf8').catch(() => '');
-  // Without the entry of its creation the log was shortened, and the first commit is not known.
-  let [, start] = log.match(/^0+ ([0-9a-f]+) /) ?? [];
-  let pin = start ? await plainGit(['rev-parse', '--verify', '--quiet', `${start}:${name}`], repoRoot) : null;
-  return pin?.ok ? [pin.stdout.trim()] : [];
-}
-
 // Other repositories on this computer that may have the commits: the base checkout, where a saved commit may be as well,
 // its submodule, and those the submodule was fetched from.
 async function localSources(run, base, repoRoot) {
@@ -311,12 +302,14 @@ async function hasCommit(dir, commit) {
 }
 
 // The submodule of the base checkout takes the commit as a branch. Without one the base repository itself keeps it, under
-// a ref that is neither a branch nor pushed by default: that needs no network.
+// a ref that is neither a branch nor pushed by default: that needs no network. Git refuses a push from a shallow clone to
+// a repository without its history, so that is fetched first.
 async function rescueCommand({ store, base, repoRoot, commit }) {
   let hasBase = await exists(path.join(base, '.git'));
   let ref = `${hasBase ? 'refs/heads/rescued-' : 'refs/rescued/'}${commit.slice(0, 12)}`;
-  let args = [`--git-dir=${store}`, `--work-tree=${store}`, 'push', hasBase ? base : repoRoot, `${commit}:${ref}`];
-  return `git ${args.map(escapeShellArg).join(' ')}`;
+  let command = (...args) => `git ${[`--git-dir=${store}`, `--work-tree=${store}`, ...args].map(escapeShellArg).join(' ')}`;
+  let push = command('push', hasBase ? base : repoRoot, `${commit}:${ref}`);
+  return await exists(path.join(store, 'shallow')) ? `${command('fetch', '--unshallow')}; ${push}` : push;
 }
 
 /**
@@ -340,9 +333,9 @@ export async function storedSubmoduleWork({ worktreePath, adminDir, repoRoot }) 
     if (refs.some(line => line.startsWith('refs/stash '))) return `submodule ${name} has a stash, its repository is ${store}`;
     let base = path.join(repoRoot, name);
     let sources = await localSources(run, base, repoRoot);
-    let known = [...await firstPin(repoRoot, adminDir, name), ...await publishedRefs(run)];
+    let published = await publishedRefs(run);
     for (let commit of new Set([...await headCommits(store, run), ...refs.map(line => line.split(' ')[1])])) {
-      let left = await run(['rev-list', '--max-count=1', commit, '--not', ...known], { timeout: 30_000, keepShallow: true });
+      let left = await run(['rev-list', '--max-count=1', commit, '--not', ...published], { timeout: 30_000, keepShallow: true });
       if (left.ok && !left.stdout.trim()) continue;
       let found = await Promise.all(sources.map(dir => hasCommit(dir, commit)));
       if (found.includes(true)) continue;

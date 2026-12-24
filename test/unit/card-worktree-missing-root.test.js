@@ -211,6 +211,23 @@ describe('card copies on a workspace root that is missing', () => {
       assert.match(refused.error, new RegExp(`packages/library.*${only.slice(0, 12)}`));
       assert.equal(records(), before);
       runAdvice(refused);
+      let base = path.join(repoRoot, 'packages/library');
+      assert.equal(git(base, 'rev-parse', `refs/heads/rescued-${only.slice(0, 12)}`), only);
+      assert.equal(git(repoRoot, 'for-each-ref', 'refs/rescued'), '');
+      assert.equal((await provision('first')).ok, true);
+    });
+
+    it('refuses again when the branch that saved the commit was deleted', async () => {
+      let only = commit(path.join(copy.path, 'packages/library'), 'feat: only here');
+      git(copy.path, 'add', 'packages/library');
+      git(copy.path, 'commit', '-q', '-m', 'chore: move library');
+      dropFolder();
+      runAdvice(await provision('first'));
+      assert.equal((await provision('first')).ok, true);
+      assert.equal(git(path.join(copy.path, 'packages/library'), 'rev-parse', 'HEAD'), only);
+      git(path.join(repoRoot, 'packages/library'), 'branch', '-q', '-D', `rescued-${only.slice(0, 12)}`);
+      dropFolder();
+      runAdvice(await provision('first'));
       assert.equal((await provision('first')).ok, true);
     });
 
@@ -232,9 +249,25 @@ describe('card copies on a workspace root that is missing', () => {
 
       beforeEach(() => {
         library = path.join(dir, 'library');
+        dropBase();
+      });
+
+      function dropBase() {
         git(repoRoot, 'submodule', '--quiet', 'deinit', '-f', 'packages/library');
         fs.rmSync(path.join(repoRoot, '.git/modules'), { recursive: true, force: true });
-      });
+      }
+
+      async function assertRescued(only) {
+        let refused = await provision('second');
+        assert.equal(refused.ok, false);
+        assert.ok(refused.error.includes(only), refused.error);
+        runAdvice(refused);
+        assert.equal(git(repoRoot, 'rev-parse', `refs/rescued/${only.slice(0, 12)}`), only);
+        let again = await provision('second');
+        assert.equal(again.ok, true, again.error);
+        assert.equal(git(path.join(again.path, 'packages/library'), 'rev-parse', 'HEAD'), only);
+        assert.equal(git(again.path, 'status', '--porcelain'), '');
+      }
 
       async function provisionSecond() {
         copy = await provision('second');
@@ -250,7 +283,7 @@ describe('card copies on a workspace root that is missing', () => {
         assert.equal(again.ok, true, again.error);
       });
 
-      it('recovers when no branch has the pinned commit', async () => {
+      it('refuses for a pinned commit that no branch has', async () => {
         git(library, 'checkout', '-q', '-b', 'short');
         let pin = commit(library, 'feat: pinned');
         git(library, 'checkout', '-q', 'main');
@@ -259,8 +292,43 @@ describe('card copies on a workspace root that is missing', () => {
         git(repoRoot, 'commit', '-q', '-m', 'chore: move library');
         assert.equal(git(await provisionSecond(), 'rev-parse', 'HEAD'), pin);
         dropFolder();
-        let again = await provision('second');
-        assert.equal(again.ok, true, again.error);
+        await assertRescued(pin);
+      });
+
+      it('refuses for the pinned commit when the submodule of the base checkout that had it is gone', async () => {
+        let base = path.join(repoRoot, 'packages/library');
+        git(repoRoot, 'submodule', '--quiet', 'update', '--init');
+        let pin = commit(base, 'feat: only in the base');
+        git(repoRoot, 'add', 'packages/library');
+        git(repoRoot, 'commit', '-q', '-m', 'chore: move library');
+        assert.equal(git(await provisionSecond(), 'rev-parse', 'HEAD'), pin);
+        dropBase();
+        dropFolder();
+        await assertRescued(pin);
+      });
+
+      it('refuses for a commit on the branch of a remote that is only a folder without it', async () => {
+        let submodule = await provisionSecond();
+        let only = commit(submodule, 'feat: only here');
+        git(submodule, 'update-ref', 'refs/remotes/origin/work', only);
+        dropFolder();
+        assert.ok((await provision('second')).error?.includes(only));
+      });
+
+      it('saves a commit of a shallow submodule', async () => {
+        commit(library, 'feat: more');
+        let submodule = await provisionSecond();
+        let store = git(submodule, 'rev-parse', '--absolute-git-dir');
+        git(submodule, 'fetch', '-q', '--depth', '1', `file://${library}`, 'main');
+        git(submodule, 'checkout', '-q', '--detach', 'FETCH_HEAD');
+        git(submodule, 'config', 'remote.origin.url', `file://${library}`);
+        assert.ok(fs.existsSync(path.join(store, 'shallow')));
+        let only = commit(submodule, 'feat: only here');
+        git(copy.path, 'add', 'packages/library');
+        git(copy.path, 'commit', '-q', '-m', 'chore: move library');
+        dropFolder();
+        await assertRescued(only);
+        assert.equal(git(repoRoot, 'rev-parse', '--is-shallow-repository'), 'false');
       });
 
       it('recovers when a fetched branch of the real remote has the commit', async () => {
@@ -280,12 +348,7 @@ describe('card copies on a workspace root that is missing', () => {
         git(copy.path, 'add', 'packages/library');
         git(copy.path, 'commit', '-q', '-m', 'chore: move library');
         dropFolder();
-        let refused = await provision('second');
-        assert.equal(refused.ok, false);
-        assert.ok(refused.error.includes(only), refused.error);
-        runAdvice(refused);
-        assert.equal(git(repoRoot, 'cat-file', '-t', only), 'commit');
-        assert.equal((await provision('second')).ok, true);
+        await assertRescued(only);
       });
     });
 

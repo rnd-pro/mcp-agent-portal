@@ -254,6 +254,21 @@ async function setAsideUnmerged({ dir, subPath, held, start, pin }, branch) {
   return notices;
 }
 
+// A pinned commit that was saved from a lost worktree may be only in the base repository, under refs/rescued.
+async function fetchRescuedPins(repoRoot, worktreePath, states) {
+  let rescued = await plainGit(['for-each-ref', '--count=1', 'refs/rescued'], repoRoot);
+  if (!rescued.stdout.trim()) return false;
+  let found = false;
+  for (let { dir, subPath } of states) {
+    if (!await fs.access(path.join(dir, '.git')).then(() => true, () => false)) continue;
+    let pin = (await plainGit(['rev-parse', '--verify', '--quiet', `:${subPath}`], worktreePath)).stdout.trim();
+    if (!pin || (await plainGit(['cat-file', '-e', `${pin}^{commit}`], dir)).ok) continue;
+    let fetched = await git(['-c', 'uploadpack.allowAnySHA1InWant=true', 'fetch', '-q', '--no-tags', repoRoot, pin], dir);
+    found ||= fetched.ok;
+  }
+  return found;
+}
+
 // A fresh worktree checks out gitlinks as empty directories: without their submodules a card whose
 // tests import a submodule path fails ERR_MODULE_NOT_FOUND, pushing workers into copy-in workarounds
 // that then leak into the auto-commit. Each submodule is cloned from the base checkout's own submodule
@@ -283,13 +298,15 @@ async function initSubmodules(repoRoot, worktreePath, branch) {
   let states = await Promise.all(indexed.paths.map(subPath => submoduleState(worktreePath, subPath, branch)));
   let toUpdate = states.filter(state => !state.keep);
   if (!toUpdate.length) return [];
-  await git(
+  let update = () => git(
     [
       '-c', 'protocol.file.allow=always', '-c', 'uploadpack.allowAnySHA1InWant=true',
       ...urlOverrides, 'submodule', 'update', '--init', '--recursive', '--', ...toUpdate.map(state => state.subPath),
     ],
     worktreePath, { timeout: 300_000 },
   );
+  let updated = await update();
+  if (!updated.ok && await fetchRescuedPins(repoRoot, worktreePath, toUpdate)) await update();
   let notices = [];
   for (let state of toUpdate) notices.push(...await setAsideUnmerged(state, branch));
   return notices;
