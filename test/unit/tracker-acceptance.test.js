@@ -16,7 +16,7 @@ const STATUS_EVENTS = {
   cancel: ['rejected', 'cancelled'],
 };
 
-function fixture({ status = 'Done', stage = 'Waiting for owner review', notification, entry = {}, writeError = null } = {}) {
+function fixture({ status = 'Done', stage = 'Waiting for owner review', notification, entry = {}, writeError = null, assignee = 'w1' } = {}) {
   let row = {
     status,
     fields: {
@@ -27,6 +27,7 @@ function fixture({ status = 'Done', stage = 'Waiting for owner review', notifica
     },
     claim: null,
     taskId: 'T-1',
+    assignee,
   };
   let writes = [];
   let journalEntry = {
@@ -60,7 +61,7 @@ function fixture({ status = 'Done', stage = 'Waiting for owner review', notifica
       Object.assign(row.fields, Object.fromEntries(Object.entries(patch).map(([k, v]) => [{ stage: 'Stage', notification: 'Notification' }[k] ?? k, v])));
     },
     snapshotPatch: () => ({ 'Last Update': 'now' }),
-    assignedHere: () => true,
+    assignedHere: task => task.assignee === 'w1',
     now: () => 5,
   });
   return {
@@ -127,7 +128,7 @@ describe('owner acceptance on the row', () => {
     assert.equal(journal.get('T-1').shown.stage, 'Done');
   });
 
-  it('does nothing for an open claim, a foreign task or a direct Done entry', async () => {
+  it('does nothing for an open claim or a direct Done entry', async () => {
     let claimed = fixture();
     claimed.row.claim = { token: 't' };
     assert.equal(await claimed.display.show(claimed.row), null);
@@ -135,5 +136,13 @@ describe('owner acceptance on the row', () => {
     let direct = fixture({ entry: { shown: { progress: 100, stage: 'Done' } } });
     assert.equal(await direct.display.show(direct.row), null);
     assert.deepEqual(direct.writes, []);
+  });
+
+  it('leaves the row and the journal of a task that another agent holds now', async () => {
+    let { row, writes, display, journal } = fixture({ assignee: 'w2' });
+    assert.equal(await display.show(row), null);
+    assert.deepEqual(writes, []);
+    assert.equal(row.fields.Stage, 'Waiting for owner review');
+    assert.equal(journal.get('T-1').shown.stage, 'Waiting for owner review');
   });
 });
