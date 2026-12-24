@@ -6960,10 +6960,10 @@ export function createWorkflowBoardService(opts = {}) {
     return (projection?.cards ?? []).flatMap(card => card.runs ?? []);
   }
 
-  function compactBoardProjection(projection, runtimeState = {}) {
+  function compactBoardProjection(projection, runtimeState = {}, onlyCardId = null) {
     let successColumnIds = successTerminalColumnIds(projection.board);
     let cards = projection.cards
-      .filter(card => isCompactRelevantCard(card, successColumnIds))
+      .filter(card => (onlyCardId ? card.id === onlyCardId : isCompactRelevantCard(card, successColumnIds)))
       .slice(-COMPACT_CARD_LIMIT)
       .map(compactWorkflowCard);
     let activeColumnIds = new Set(activeRecoveryColumnIds(projection.board));
@@ -7205,7 +7205,7 @@ export function createWorkflowBoardService(opts = {}) {
       version: stateGraph.version,
     };
     if (wantsCompactProjection(filter)) {
-      return compactBoardProjection(projection, { tasks: runtimeTasks });
+      return compactBoardProjection(projection, { tasks: runtimeTasks }, filter.onlyCardId);
     }
     return wantsFaceProjection(filter) ? faceBoardProjection(projection) : projection;
   }
@@ -7345,7 +7345,7 @@ export function createWorkflowBoardService(opts = {}) {
         systemLoad: runtimeState.systemLoad,
         loadError: runtimeState.loadError,
         runtime: compactRuntimeSummary(runtimeState.tasks),
-      });
+      }, filter.onlyCardId);
     }
     // getBoardProjection already applied the face truncation when cardView=face rode the filter
     // through; only the host load read above is added for the board header.
@@ -10971,13 +10971,52 @@ export function createWorkflowBoardService(opts = {}) {
     return commitDefinedBoard(board, principal);
   }
 
+  // The stored card a board read names, within the board and scope it names. The refusal does not tell whether the card
+  // exists elsewhere.
+  function cardInScope(args) {
+    let id = textOrNull(args.cardId);
+    let card = id && isRecordId(id) ? stateGraph.get(`workflowCards/${id}`) : null;
+    let boardId = textOrNull(args.boardId);
+    let { projectId, goalId, chatId } = projectionScope(args);
+    let inScope = card && !isInternalOperationCard(card)
+      && (!boardId || card.boardId === boardId)
+      && (!projectId || card.projectId === projectId)
+      && (!goalId || card.entityRefs?.goalId === goalId)
+      && (!chatId || card.entityRefs?.chatId === chatId);
+    if (inScope) return card;
+    throw new Error(`Workflow card not found${boardId || projectId || goalId || chatId ? ' in the named board or scope' : ''}: ${id}`);
+  }
+
+  // A board projection with one card only. Its counts, queue and load stay those of the board.
+  function oneCardProjection(projection, cardId) {
+    return {
+      ...projection,
+      scope: {
+        ...projection.scope,
+        cardId,
+      },
+      columns: projection.columns.map(({ cards: _cards, ...column }) => column),
+      cards: projection.cards.filter(card => card.id === cardId),
+      events: projection.events.filter(event => event.cardId === cardId),
+    };
+  }
+
   async function getWorkflowBoard(args = {}, context = {}) {
+    let card = args.cardId ? cardInScope(args) : null;
+    if (card) {
+      args = {
+        ...args,
+        boardId: card.boardId,
+        onlyCardId: card.id,
+      };
+    }
     let projection = args.includeRuntime
       ? await getBoardProjectionWithRuntime(args, context)
       : await getBoardProjectionWithSeed(args);
-    let card = args.cardId && stateGraph.get(`workflowCards/${args.cardId}`);
+    if (card) projection = oneCardProjection(projection, card.id);
     let principal = resolvePrincipal(context);
-    let scoped = card && card.boardId === projection.boardId && args.projectId && card.projectId === args.projectId;
+    // The evidence needs the project of the card by name; a card without one has none to name.
+    let scoped = card && (textOrNull(args.projectId) ?? null) === (card.projectId ?? null);
     let reader = scoped && context.verifiedTaskId && getRunsForCard(card.id).some(run =>
       RUNNING_RUN_STATUSES.has(run.status) && run.taskIds?.includes(context.verifiedTaskId)
       && run.roleRouting?.agent === principal.id && ['orchestrate', 'audit'].includes(run.roleRouting?.stage));
@@ -12260,7 +12299,7 @@ export function createWorkflowBoardService(opts = {}) {
         auditEvidenceBlock(evidence),
         ...auditOutputLines(args.outputs),
         `- Refresh scoped evidence with workflow_board get_board for cardId=${card.id}`
-          + ` and projectId=${card.projectId} before deciding the verdict.`,
+          + `${card.projectId ? ` and projectId=${card.projectId}` : ''} before deciding the verdict.`,
         '- Verify the work against every acceptance criterion and the relevant hygiene requirements.',
         '- Judge documentation and JSDoc as part of the audit. '
           + 'A demonstrated defect or real failure affects the verdict.',
@@ -12591,7 +12630,7 @@ export function createWorkflowBoardService(opts = {}) {
     let refresh = card.metadata?.testingDecision?.mode === 'none' ? ''
       : ' If evidence is stale, refresh '
         + `workflow_board get_board with boardId=${card.boardId}, `
-        + `projectId=${card.projectId}, cardId=${card.id}`
+        + `${card.projectId ? `projectId=${card.projectId}, ` : ''}cardId=${card.id}`
         + ' before choosing the next step.';
     return '\n\nReturn evidence. Findings with no matching artifact and scope are history only. '
       + 'Text parts with answerOffset refer to slices of latestExecutor.answer. '
