@@ -5,6 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { claudeRunGuard, decideToolUse } from '../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
+import { normalizeWorkflowRunInput } from '../../src/iso/workflow-board.js';
+import { OWNER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
+import { prepareDelegationContext } from '../../src/node/team-memory/delegation-context.js';
 import { closeBoards, openBoard, projectTurn } from './fixtures/card-ordering-board.js';
 import { initAuditRepository } from './support/audit-repository.js';
 
@@ -12,6 +15,7 @@ const TABLE = '| Check | Result |\n| --- | --- |\n'.concat('| a step of the revi
 const DEFECT = 'Defect W1: the default entries are lost on a restart.';
 const LONG_REPORT = `${TABLE}\n${DEFECT}\n\nWORKFLOW_RESULT: failed`;
 
+const FINISHED = 500;
 const COLUMNS = {
   orchestrate: 'ready',
   execute: 'in-progress',
@@ -196,25 +200,127 @@ describe('the reports an orchestrator gets', () => {
     }
   });
 
+  it('give MAIN neither stored results nor full reports', async () => {
+    report('task', 'audit', LONG_REPORT);
+    report('a', 'audit', LONG_REPORT);
+    harness.patchCard('task', {
+      columnId: 'ready',
+      lifecycle: 'idle',
+    });
+    let before = harness.pool.calls.length;
+    let result = await harness.service.orchestrateWorkItem({
+      cardId: 'task',
+      force: true,
+    });
+    assert.equal(harness.pool.calls.length, before + 1, JSON.stringify(result.sideEffects));
+    assert.equal(harness.runOf('task').projectOrchestrator, 'main');
+    let call = harness.pool.calls.at(-1);
+    assert.equal(call.access_scope.working, false);
+    assert.equal((call.read_dirs ?? []).some(dir => dir.includes('+results')), false);
+    assert.equal(call.prompt.includes('fullReport'), false);
+    assert.equal(fs.existsSync(folderOf('task')) || fs.existsSync(folderOf('a')), false);
+  });
+
+  it('come with the card\'s folder only on a provider that can be given one', async () => {
+    for (let [provider, given] of [['claude', true], ['codex', false]]) {
+      let args = {
+        stage: 'execute',
+        route: {
+          provider,
+        },
+      };
+      await prepareDelegationContext(harness.sg, args, {
+        source: 'workflow_board',
+        contextChatId: null,
+        contextChat: null,
+        projectId: 'shop',
+        teamMemory: null,
+        workspace: null,
+        config: {},
+        resultsFolder: {
+          dir: folderOf('a'),
+          reports: [],
+        },
+      });
+      assert.equal(args.access_scope.folders?.some(folder => folder.path === folderOf('a')) ?? false, given, provider);
+    }
+  });
+
   describe('and the cleanup of tool results', () => {
     let finishedAt = id => harness.service.resultsFolderOf('a').finishedAt(`${id}+results`);
     let place = (id, columnId, metadata) => harness.patchCard(id, {
       columnId,
       lifecycle: 'idle',
     }, {
-      enteredColumnAt: 4000,
+      enteredColumnAt: FINISHED,
       ...metadata,
     });
 
     it('count a card as finished only when it is done, rejected or deleted', () => {
-      for (let [columnId, expected] of [['done', 4000], ['rejected', 4000], ['ready', null], ['in-progress', null], ['quality-audit', null], ['backlog', null]]) {
+      for (let [columnId, expected] of [['done', FINISHED], ['rejected', FINISHED], ['ready', null], ['in-progress', null], ['quality-audit', null], ['backlog', null]]) {
         place('b', columnId);
         assert.equal(finishedAt('b'), expected, columnId);
       }
-      place('b', 'in-progress', {
-        paused: true,
+    });
+
+    describe('count a finished card as open', () => {
+      let question = {
+        escalation: {
+          kind: 'needs_human',
+          detail: 'Which colour?',
+        },
+      };
+      let paused = {
+        blockers: [OWNER_PAUSE_REASON],
+      };
+      let flagged = {
+        recoveryFlags: ['blocked'],
+      };
+      // `leaf` lies below `middle`, `middle` below `top`.
+      beforeEach(() => {
+        for (let [id, parentCardId] of [['top', null], ['middle', 'top'], ['leaf', 'middle']]) {
+          harness.readyCard(id, {
+            projectId: 'shop',
+            ...(parentCardId ? {
+              parentCardId,
+            } : {}),
+          });
+          place(id, 'done');
+        }
+        assert.equal(harness.card('leaf').metadata.rootCardId, 'top');
+        assert.equal(finishedAt('leaf'), FINISHED);
       });
-      assert.equal(finishedAt('b'), null, 'a paused card');
+
+      for (let id of ['leaf', 'middle', 'top']) {
+        for (let [name, patch, metadata] of [
+          ['a pause by the owner', paused, {}],
+          ['the blocked flag', flagged, {}],
+          ['an open question to the owner', {}, question],
+        ]) {
+          it(`while ${name} holds ${id === 'leaf' ? 'it' : `the ${id} card above it`}`, () => {
+            harness.patchCard(id, patch, metadata);
+            assert.equal(finishedAt('leaf'), null);
+          });
+        }
+      }
+
+      it('while a run works on it', () => {
+        let run = report('leaf', 'execute', 'Going on.');
+        assert.equal(finishedAt('leaf'), FINISHED);
+        harness.sg.merge(`workflowRuns/${run}`, {
+          status: 'running',
+        }, 'test');
+        assert.equal(finishedAt('leaf'), null);
+      });
+
+      it('while the time it was finished is not in the past', () => {
+        for (let at of [0, -1, harness.clock.value + 1_000_000]) {
+          place('leaf', 'done', {
+            enteredColumnAt: at,
+          });
+          assert.equal(finishedAt('leaf'), null, String(at));
+        }
+      });
     });
 
     it('count a deleted card from its deletion, and not at all when the time was not recorded', () => {
@@ -227,6 +333,7 @@ describe('the reports an orchestrator gets', () => {
       let { deletedCard } = harness.sg.get(`workflowRuns/${run}`);
       assert.ok(deletedCard.deletedAt >= before);
       assert.equal(finishedAt('b'), deletedCard.deletedAt);
+      assert.equal(normalizeWorkflowRunInput(harness.sg.get(`workflowRuns/${run}`)).deletedCard.deletedAt, deletedCard.deletedAt, 'kept when a run is loaded or written again');
       harness.sg.merge(`workflowRuns/${run}`, {
         deletedCard: {
           ...deletedCard,

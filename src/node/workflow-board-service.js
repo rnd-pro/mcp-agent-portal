@@ -1232,16 +1232,19 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // When the card of a results folder was closed or deleted. Different ids can give one folder name: every card of that
-  // name counts, and one that is open or whose state is unknown makes it null.
+  // name counts, and one that is open, held or running, or whose state or time is unknown, makes it null.
   function resultsFinishedAt(folderName) {
     let isNamed = id => resultsFolderName(sanitizeToken(id)).toLowerCase() === folderName.toLowerCase();
     let cards = Object.values(stateGraph.get('workflowCards') ?? {});
     let known = new Set(cards.map(card => card.id));
+    let isOver = card => closedAs(card) && !activeRunForCard(card.id) && !finishedCardIsHeld(card)
+      && !cardsAbove(card, rootIdOf(card)).some(waitsForOwnerOrPause);
     let times = [
-      ...cards.filter(card => isNamed(card.id)).map(card => (closedAs(card) ? card.metadata?.enteredColumnAt : null)),
+      ...cards.filter(card => isNamed(card.id)).map(card => (isOver(card) ? card.metadata?.enteredColumnAt : null)),
       ...storedRuns().filter(run => !known.has(run.cardId) && isNamed(run.cardId)).map(run => run.deletedCard?.deletedAt),
     ];
-    return times.length && times.every(Number.isFinite) ? Math.max(...times) : null;
+    let ts = now();
+    return times.length && times.every(at => Number.isFinite(at) && at > 0 && at <= ts) ? Math.max(...times) : null;
   }
 
   function orchestratorKeyOf(card) {
@@ -1440,15 +1443,18 @@ export function createWorkflowBoardService(opts = {}) {
     return holdsRepository(worktreePath, new Set(bases.filter(Boolean)));
   }
 
+  function waitsForOwnerOrPause(cardId) {
+    let escalation = stateGraph.get(`workflowCards/${cardId}`)?.metadata?.escalation;
+    return heldByPause(cardId) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human');
+  }
+
   // Whether an open dependent card, a copy cut from its worktree, or a pause or a question to the owner on the card or
   // its root, holds a finished card.
   function finishedCardIsHeld(card) {
     let rootId = rootIdOf(card);
     let copy = cardWorktree(card);
-    return (copy && isBaseOfCards(copy.path)) || hasOpenDependent(card.id, rootId) || [...new Set([card.id, rootId])].some((id) => {
-      let escalation = stateGraph.get(`workflowCards/${id}`)?.metadata?.escalation;
-      return heldByPause(id) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human');
-    });
+    return (copy && isBaseOfCards(copy.path)) || hasOpenDependent(card.id, rootId)
+      || [...new Set([card.id, rootId])].some(waitsForOwnerOrPause);
   }
 
   function withoutOutputsHold(worktree) {
