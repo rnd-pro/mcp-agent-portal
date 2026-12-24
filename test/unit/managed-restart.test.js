@@ -168,6 +168,18 @@ describe('managed restart', () => {
     assert.equal(service.refusal(), null);
   });
 
+  it('delivers the result of the last restart before a new one replaces its record', async () => {
+    let last = await requested(restart());
+    let seen = [];
+    let reportLast = () => { seen.push(readManagedRestart(stateDir).id); };
+    await requested(restart({ reportLast }));
+    assert.deepEqual(seen, [last.id]);
+    let kept = readManagedRestart(stateDir).id;
+    let answer = restart({ reportLast() { throw new Error('disk full'); } }).start({ actor: 'owner' });
+    assert.deepEqual([answer.ok, answer.reason], [false, 'last_result_unreported']);
+    assert.deepEqual([readManagedRestart(stateDir).id, admissionHold()], [kept, null]);
+  });
+
   it('starts its successor itself only without a desktop app', async () => {
     let calls = 0;
     let record = await requested(restart({

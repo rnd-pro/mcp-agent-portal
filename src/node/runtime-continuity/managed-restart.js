@@ -10,12 +10,12 @@ import { supervisorPid } from '../server/desktop-service.js';
 import { admissionHold } from './admission-hold.js';
 import { writeDurable } from './desktop-recovery.js';
 import { continuityDir, readGeneration } from './generation.js';
+import { untilRecorded } from './record-retry.js';
 import { processState } from './release-launch.js';
 
 export const DRAIN_DEADLINE_MS = 5 * 60_000;
 const STOP_DEADLINE_MS = 15_000;
 const HEALTH_DEADLINE_MS = 60_000;
-const RECORD_RETRY_MS = 1000;
 const TERMINAL_PHASES = new Set([
   'done',
   'cancelled',
@@ -46,6 +46,7 @@ const REFUSALS = Object.freeze({
   desktop_handover_in_progress: 'An app update is in progress.',
   activation_in_progress: 'A runtime activation is in progress.',
   runtime_drain_active: 'The runtime is already drained.',
+  last_result_unreported: 'The result of the last restart could not be reported yet. Try again.',
 });
 
 /**
@@ -83,6 +84,7 @@ export function readManagedRestart(stateDir) {
  * @param {() => number} [options.now]
  * @param {number} [options.stopDeadlineMs] how long the starter has to stop this process
  * @param {number} [options.recordRetryMs]
+ * @param {() => void} [options.reportLast] delivers the result of the last restart, whose record a new one replaces
  */
 export function createManagedRestart({
   stateDir,
@@ -94,7 +96,8 @@ export function createManagedRestart({
   env = process.env,
   now = Date.now,
   stopDeadlineMs = STOP_DEADLINE_MS,
-  recordRetryMs = RECORD_RETRY_MS,
+  recordRetryMs,
+  reportLast = () => {},
 }) {
   function open() {
     let record = readManagedRestart(stateDir);
@@ -124,15 +127,10 @@ export function createManagedRestart({
   // written, the request to stop is still open, so the hold stays too.
   async function giveUp(record, drainId, phase, reason) {
     console.error(`[managed-restart] ${record.id} ${phase}: ${reason}`);
-    for (let attempt = 1, recorded = false; !recorded; attempt += 1) {
-      try {
-        advance(record, { phase, reason });
-        recorded = true;
-      } catch (error) {
-        if (attempt === 1) console.error(`[managed-restart] ${record.id} not recorded as ${phase}, trying again:`, error.message);
-        await new Promise(resolve => setTimeout(resolve, recordRetryMs));
-      }
-    }
+    await untilRecorded(() => advance(record, { phase, reason }), {
+      label: `[managed-restart] ${record.id} ${phase}`,
+      retryMs: recordRetryMs,
+    });
     if (drain.active?.id === drainId) await drain.release();
   }
 
@@ -194,6 +192,16 @@ export function createManagedRestart({
     start({ actor, taskId = null, id = randomUUID(), authorization = null, deadlineMs = DRAIN_DEADLINE_MS, onNotRestarted }) {
       let refused = refusal();
       if (refused) return { ok: false, ...refused };
+      try {
+        reportLast();
+      } catch (error) {
+        console.error('[managed-restart] last result not reported:', error.message);
+        return {
+          ok: false,
+          reason: 'last_result_unreported',
+          message: REFUSALS.last_result_unreported,
+        };
+      }
       let { commit, generation, process: backend } = identity();
       let at = now();
       /** @type {RestartRecord} */
