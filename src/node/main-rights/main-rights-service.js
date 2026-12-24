@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 
 import { recordCallerAction } from '../server/caller-audit.js';
-import { MAIN_RIGHT, RightRefusal, rightSpecOf } from './rights.js';
+import { MAIN_RIGHT, RightRefusal, rightSpecOf, storedRecord } from './rights.js';
 import { restartRight } from './restart-right.js';
+import { rolesSkillsRight } from './roles-skills-right.js';
 import { settingsRight } from './settings-right.js';
 import { updateRight } from './update-right.js';
 
@@ -42,6 +43,7 @@ const HANDLERS = Object.freeze({
   [MAIN_RIGHT.RESTART]: restartRight,
   [MAIN_RIGHT.UPDATE]: updateRight,
   [MAIN_RIGHT.SETTINGS]: settingsRight,
+  [MAIN_RIGHT.ROLES_SKILLS]: rolesSkillsRight,
 });
 
 const previews = new Map();
@@ -209,8 +211,7 @@ export function applyPreview(deps, args) {
 }
 
 function appliedRecord(sg, recordId) {
-  let records = sg.get(MAIN_RIGHTS_STATE_PATH) ?? {};
-  let record = typeof recordId === 'string' && Object.hasOwn(records, recordId) ? records[recordId] : null;
+  let record = storedRecord(sg, MAIN_RIGHTS_STATE_PATH, recordId);
   return record?.action === 'apply' && !record.failed ? record : null;
 }
 

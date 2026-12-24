@@ -111,3 +111,15 @@ export function fieldsOf(action, right) {
 export function rightsView() {
   return Object.entries(MAIN_RIGHTS).map(([right, spec]) => ({ right, ...spec }));
 }
+
+/**
+ * A stored record by an id from a caller, or null. Prototype names and paths are no ids.
+ * @param {any} sg state graph
+ * @param {string} collection
+ * @param {unknown} id
+ * @returns {any}
+ */
+export function storedRecord(sg, collection, id) {
+  let records = sg.get(collection) ?? {};
+  return typeof id === 'string' && Object.hasOwn(records, id) ? records[id] : null;
+}

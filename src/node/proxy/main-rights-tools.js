@@ -70,7 +70,7 @@ function assertMain(context) {
 
 function assertFields(action, args) {
   let allowed = fieldsOf(action, args.right);
-  let unknown = Object.keys(args).filter(field => field !== 'action' && !allowed.includes(field));
+  let unknown = Object.keys(args).filter(field => !allowed.includes(field));
   if (unknown.length > 0) throw new RightRefusal('field_not_allowed', `Fields not allowed here: ${unknown.join(', ')}`);
 }
 
@@ -83,18 +83,17 @@ function assertFields(action, args) {
  * @returns {Promise<object>} MCP tool result
  */
 export async function handleMainRightsTool(sg, args, context = {}, runtime = {}) {
-  let input = args ?? {};
+  let { action, ...input } = args ?? {};
   let caller = freshCallerOf(context);
-  let handler = typeof input.action === 'string' && Object.hasOwn(ACTION_HANDLERS, input.action)
-    ? ACTION_HANDLERS[input.action] : null;
+  let handler = typeof action === 'string' && Object.hasOwn(ACTION_HANDLERS, action) ? ACTION_HANDLERS[action] : null;
   try {
     assertMain(context);
     if (!handler) throw new RightRefusal('unknown_action', `Unknown action. Actions: ${Object.keys(ACTION_HANDLERS).join(', ')}`);
-    assertFields(input.action, input);
+    assertFields(action, input);
   } catch (error) {
     if (!(error instanceof RightRefusal)) throw error;
     journalRight(sg, caller, {
-      action: handler ? input.action : 'invalid',
+      action: handler ? action : 'invalid',
       target: 'main_rights',
       result: 'refused',
       reason: error.code,
