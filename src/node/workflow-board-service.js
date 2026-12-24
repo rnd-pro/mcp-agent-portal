@@ -10896,16 +10896,20 @@ export function createWorkflowBoardService(opts = {}) {
     return commitDefinedBoard(board, principal);
   }
 
-  // The stored card a board read names, within the board and scope it names.
+  // The stored card a board read names, within the board and scope it names. The refusal does not tell whether the card
+  // exists elsewhere.
   function cardInScope(args) {
-    let card = getCard(args.cardId);
-    let scope = projectionScope(args);
-    let inScope = card.boardId === (textOrNull(args.boardId) ?? card.boardId)
-      && (!scope.projectId || card.projectId === scope.projectId)
-      && (!scope.goalId || card.entityRefs?.goalId === scope.goalId)
-      && (!scope.chatId || card.entityRefs?.chatId === scope.chatId);
-    if (!inScope || isInternalOperationCard(card)) throw new Error(`Workflow card not found: ${card.id}`);
-    return card;
+    let id = textOrNull(args.cardId);
+    let card = id && isRecordId(id) ? stateGraph.get(`workflowCards/${id}`) : null;
+    let boardId = textOrNull(args.boardId);
+    let { projectId, goalId, chatId } = projectionScope(args);
+    let inScope = card && !isInternalOperationCard(card)
+      && (!boardId || card.boardId === boardId)
+      && (!projectId || card.projectId === projectId)
+      && (!goalId || card.entityRefs?.goalId === goalId)
+      && (!chatId || card.entityRefs?.chatId === chatId);
+    if (inScope) return card;
+    throw new Error(`Workflow card not found${boardId || projectId || goalId || chatId ? ' in the named board or scope' : ''}: ${id}`);
   }
 
   // A board projection with one card only. Its counts, queue and load stay those of the board.
@@ -10936,7 +10940,8 @@ export function createWorkflowBoardService(opts = {}) {
       : await getBoardProjectionWithSeed(args);
     if (card) projection = oneCardProjection(projection, card.id);
     let principal = resolvePrincipal(context);
-    let scoped = card && card.boardId === projection.boardId && args.projectId && card.projectId === args.projectId;
+    // The evidence needs the project of the card by name; a card without one has none to name.
+    let scoped = card && (textOrNull(args.projectId) ?? null) === (card.projectId ?? null);
     let reader = scoped && context.verifiedTaskId && getRunsForCard(card.id).some(run =>
       RUNNING_RUN_STATUSES.has(run.status) && run.taskIds?.includes(context.verifiedTaskId)
       && run.roleRouting?.agent === principal.id && ['orchestrate', 'audit'].includes(run.roleRouting?.stage));

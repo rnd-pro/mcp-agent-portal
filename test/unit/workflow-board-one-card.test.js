@@ -130,6 +130,8 @@ describe('get_board with a card id', () => {
     for (let args of [
       { cardId: 'missing' },
       { cardId: 'third' },
+      { cardId: 'missing', projectId: 'shop' },
+      { cardId: ' ' },
       { cardId: 'wanted', projectId: 'another-project' },
       { cardId: 'wanted', goalId: 'another-goal' },
       { cardId: 'wanted', chatId: 'another-chat' },
@@ -137,7 +139,8 @@ describe('get_board with a card id', () => {
     ]) {
       let { answer, text, payload } = await call(args);
       assert.equal(answer.isError, true, JSON.stringify(args));
-      assert.match(payload.error, new RegExp(`Workflow card not found: ${args.cardId}`));
+      let named = Object.keys(args).length > 1;
+      assert.ok(payload.error.endsWith(`Workflow card not found${named ? ' in the named board or scope' : ''}: ${args.cardId.trim() || null}`), payload.error);
       assert.doesNotMatch(text, /Text of/);
     }
   });
@@ -150,6 +153,43 @@ describe('get_board with a card id', () => {
     let { payload } = await call({ cardId: 'wanted' });
     assert.equal(payload.result.projection.boardId, 'other-board');
     assert.deepEqual(payload.result.projection.cards.map(card => card.id), ['wanted']);
+  });
+
+  it('gives the evidence of a card without a project to its running reader only', async () => {
+    harness.patchCard('wanted', {
+      projectId: null,
+    });
+    for (let id of ['wanted', 'second']) {
+      harness.sg.commit([{
+        op: 'set',
+        path: `workflowRuns/audit-${id}`,
+        value: {
+          id: `audit-${id}`,
+          cardId: id,
+          boardId: harness.board.id,
+          status: 'running',
+          taskIds: [`task-${id}`],
+          roleRouting: {
+            stage: 'audit',
+            agent: 'code-reviewer',
+          },
+          createdAt: 2,
+        },
+      }], 'test');
+    }
+    let evidence = async (cardId, verifiedSlug, verifiedTaskId, args = {}) => (await call({
+      cardId,
+      ...args,
+    }, {
+      verifiedSlug,
+      verifiedTaskId,
+    })).payload.result.executionEvidence;
+    assert.equal((await evidence('wanted', 'code-reviewer', 'task-wanted')).cardId, 'wanted');
+    assert.equal(await evidence('wanted', 'code-reviewer', 'task-second'), undefined, 'the run of another card');
+    assert.equal(await evidence('wanted', 'backend-engineer', 'task-wanted'), undefined, 'another role');
+    assert.equal(await evidence('wanted', undefined, undefined), undefined, 'no verified caller');
+    assert.equal(await evidence('second', 'code-reviewer', 'task-second'), undefined, 'a card with a project that is not named');
+    assert.equal((await evidence('second', 'code-reviewer', 'task-second', { projectId: 'shop' })).cardId, 'second');
   });
 
   it('leaves the answer without a card id as it was', async () => {
