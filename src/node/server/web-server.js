@@ -38,6 +38,7 @@ import { createAnthropicGatewayHandler } from './anthropic-gateway.js';
 import { createNetworkAccessStatus, getNetworkAccessConfig, resolveRequestedPort } from './network-access.js';
 import { createNetworkAuthController } from './network-auth.js';
 import { createPortalMux } from '../proxy/portal-mux.js';
+import { runtimeSnapshot } from '../runtime-snapshot/index.js';
 import { workspaceView } from '../workspace-view.js';
 import { hostFeed } from '../host-feed.js';
 import { processFeed } from '../process-feed.js';
@@ -514,6 +515,16 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     socket.destroy();
   });
 
+  function stopRuntimeSnapshot() {
+    process.off('exit', stopRuntimeSnapshot);
+    try {
+      runtimeSnapshot.stop();
+    } catch (error) {
+      // The rest of the shutdown goes on.
+      console.error(`[portal] The runtime snapshot did not stop: ${error.message}`);
+    }
+  }
+
   let stopWorkspaceReconciler = () => {};
   let servicesStarted = false;
   function startBackgroundServices() {
@@ -538,6 +549,9 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     );
     // Fire-and-forget: populate OpenCode model cache
     discoverOpenCodeModels().catch(() => {});
+    runtimeSnapshot.start();
+    server.once('close', stopRuntimeSnapshot);
+    process.once('exit', stopRuntimeSnapshot);
   }
   server.listen(requestedPort, networkAccess.bindHost, startBackgroundServices);
 
