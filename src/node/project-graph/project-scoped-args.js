@@ -28,3 +28,18 @@ export function resolveProjectScopedToolParams(params, projectDirFor, scanSettin
     },
   };
 }
+
+/**
+ * Refuses an agent's Project Graph call that names a card copy or another managed path: the shared server indexes
+ * projects only.
+ * @param {string} serverName
+ * @param {any} args - the arguments of a `tools/call`
+ * @param {() => { roots: string[], overrides: { root: string }[] }} readScan - read only for a Project Graph call
+ * @returns {void}
+ */
+export function assertGraphCallPath(serverName, args, readScan) {
+  if (serverName !== 'project-graph' || typeof args?.path !== 'string') return;
+  // Only the relative path itself is judged: the root it applies to is chosen by the Portal, not by the caller.
+  assertNotManagedPath(path.resolve(path.sep, args.path), readScan(),
+    'index (run the Project Graph command line inside the checkout instead)');
+}
