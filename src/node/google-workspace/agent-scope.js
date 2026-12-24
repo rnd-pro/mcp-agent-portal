@@ -9,6 +9,9 @@
 // - write: products a role may write, narrowed by the project entry; unverified callers never write;
 // - revisionGuard: an authorized write names the revision it was based on (`expectedRevision`), is refused
 //   on a newer revision, and is read back after it ran.
+// A working role (every stage run except MAIN, audits and consultations) is held tighter: denied files stay denied while
+// the scope is off, an enabled scope with nothing in its lists refuses every file, search and list, and the metadata and
+// download tools reach only the files its task links to, whatever the lists allow.
 // The product permission (`permissions.agents`) stays the ceiling: the scope only narrows it.
 
 // The task tracker ids come from the same reader Agent Pool's run guard denies them with.
@@ -27,6 +30,13 @@ const MAX_ANCESTRY_DEPTH = 12;
 const GOOGLE_LINK = /https:\/\/(?:docs|drive|sheets)\.google\.com\/[^\s)"'<>]*?(?:\/d\/|\/folders\/|[?&]id=)([A-Za-z0-9_-]{20,})/g;
 export const EXPECTED_REVISION_ARGUMENT = 'expectedRevision';
 
+// Drive tools a working role may use on the files its task links to and on no others.
+export const LINKED_FILE_TOOLS = Object.freeze([
+  'get_file_metadata',
+  'download_file_content',
+]);
+const NON_WORKING_STAGES = new Set(['audit', 'consult']);
+
 /**
  * @typedef {object} AgentRoute
  * @property {boolean} verified the caller presented a valid per-task secret
@@ -39,7 +49,48 @@ export const EXPECTED_REVISION_ARGUMENT = 'expectedRevision';
  * @property {{files: string[], folders: string[]}} [allow] the resolved scope's allow lists
  * @property {string[]} [write] the resolved scope's write grant
  * @property {string[]} [deny] the resolved scope's denied files
+ * @property {boolean} [working] the resolved scope belongs to a working role
  */
+
+/**
+ * Whether a route belongs to a working role: a resolved scope says so itself, a route the hub derived is judged by its stage.
+ * @param {AgentRoute|null|undefined} route
+ * @returns {boolean}
+ */
+export function isWorkingRoute(route) {
+  if (!route?.verified) return false;
+  if (route.schema) return route.working === true;
+  return Boolean(route.stage) && !NON_WORKING_STAGES.has(route.stage);
+}
+
+/**
+ * Why a Google tool is refused for a route whatever file a call names, or null.
+ * @param {{product: string, tool: string, readOnly: boolean}} call
+ * @param {{enabled: boolean, working: boolean, taskFiles: string[], restricted: boolean, write: Set<string>}} access
+ * @returns {{reason: string, message: string}|null}
+ */
+export function googleToolRefusal({ product, tool, readOnly }, { enabled, working, taskFiles, restricted, write }) {
+  if (enabled && !readOnly && !write.has(product)) {
+    return {
+      reason: 'write_not_granted',
+      message: `it writes, and there is no ${product} write grant (agentScope roles and projects)`,
+    };
+  }
+  if (!working) return null;
+  if (product === 'drive' && LINKED_FILE_TOOLS.includes(tool) && !taskFiles.length) {
+    return {
+      reason: 'nothing_linked',
+      message: 'it reaches only files linked in the task, and the task links to none',
+    };
+  }
+  if (enabled && !restricted) {
+    return {
+      reason: 'empty_scope',
+      message: 'no file or folder is allowed for the role or project, and the task links to none',
+    };
+  }
+  return null;
+}
 
 /**
  * Google file and folder ids linked in a text.
@@ -213,7 +264,8 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
      * @returns {Promise<{ reason: string, message: string } | null>}
      */
     async authorize({ product, tool, args, readOnly }, route) {
-      if (!scope.enabled) return null;
+      let working = isWorkingRoute(route);
+      if (!scope.enabled && !working) return null;
       let ids = fileIdsOf(args);
       let denied = ids.find(id => scope.deny.has(id) || route?.deny?.includes(id));
       if (denied) {
@@ -223,12 +275,33 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
         };
       }
       let routeGrant = grant(route);
-      if (!readOnly && !routeGrant.write.has(product)) {
+      let taskFiles = idList(route?.taskFiles);
+      let refusal = googleToolRefusal({
+        product,
+        tool,
+        readOnly,
+      }, {
+        enabled: scope.enabled,
+        working,
+        taskFiles,
+        restricted: routeGrant.restricted,
+        write: routeGrant.write,
+      });
+      if (refusal) {
         return {
-          reason: 'write_not_granted',
-          message: `Google ${product} ${tool} writes, and ${routeLabel(route)} has no ${product} write grant (agentScope roles and projects).`,
+          reason: refusal.reason,
+          message: `Google ${product} ${tool} is refused for ${routeLabel(route)}: ${refusal.message}.`,
         };
       }
+      if (working && product === 'drive' && LINKED_FILE_TOOLS.includes(tool)) {
+        let unlinked = ids.find(id => !taskFiles.includes(id));
+        if (ids.length && !unlinked) return null;
+        return {
+          reason: 'not_linked',
+          message: `Google ${product} ${tool}${unlinked ? ` on ${unlinked}` : ''} is refused for ${routeLabel(route)}: it reaches only files linked in the task.`,
+        };
+      }
+      if (!scope.enabled) return null;
       for (let id of ids) {
         if (!await withinAllow(id, routeGrant)) {
           return {
@@ -248,7 +321,7 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
      * @returns {{ value: any, removed: number }}
      */
     filterListing(value, route) {
-      if (!scope.enabled) {
+      if (!scope.enabled && !isWorkingRoute(route)) {
         return {
           value,
           removed: 0,
@@ -260,7 +333,7 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
         let id = typeof item?.id === 'string' ? item.id : null;
         if (!id) return true;
         if (scope.deny.has(id) || route?.deny?.includes(id)) return false;
-        if (!routeGrant.restricted || routeGrant.files.has(id)) return true;
+        if (!scope.enabled || !routeGrant.restricted || routeGrant.files.has(id)) return true;
         let itemParents = [
           ...idList(item.parents),
           ...idList([item.parentId]),

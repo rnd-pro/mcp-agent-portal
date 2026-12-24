@@ -1,4 +1,4 @@
-import { EXPECTED_REVISION_ARGUMENT, fileIdsOf } from './agent-scope.js';
+import { EXPECTED_REVISION_ARGUMENT, fileIdsOf, isWorkingRoute } from './agent-scope.js';
 import { toolResultValue } from './mcp-client.js';
 import { agentToolName } from './workspace-service.js';
 
@@ -76,7 +76,8 @@ function scopedListing(result, scope, route) {
  * server's tools the agents' permission allows, named `google_<product>_<tool>`, each call forwarded with this
  * installation's Google sign-in. Without a sign-in it lists no tools and a call answers with the reason.
  * With an enabled agent scope (agent-scope.js) every call is checked against the calling route the hub
- * passes in `_meta`, listings are filtered, and authorized writes are revision-guarded and read back.
+ * passes in `_meta`, listings are filtered, and authorized writes are revision-guarded and read back. The calls of a
+ * working role are checked with the scope off too.
  * @param {ReturnType<import('./workspace-service.js').createWorkspaceService>} service
  * @param {import('./permissions.js').WorkspaceProduct} product
  * @param {object} [options]
@@ -108,7 +109,7 @@ export function createAgentServer(service, product, { scope = null, readBack = n
     if (readOnly) return scopedListing(await client.callToolRaw(toolName, args), scope, route);
 
     let target = fileIdsOf(args)[0] ?? null;
-    if (!target || !scope.revisionGuard) return client.callToolRaw(toolName, args);
+    if (!target || !scope.enabled || !scope.revisionGuard) return client.callToolRaw(toolName, args);
     let stale = await scope.checkRevision(target, expected);
     if (stale) return errorResult(`[Portal write guard] ${stale.message}`, stale.reason);
     let result = await client.callToolRaw(toolName, args);
@@ -173,7 +174,7 @@ export function createAgentServer(service, product, { scope = null, readBack = n
       if (!name.startsWith(prefix)) throw new Error(`Unknown tool ${name}.`);
       let toolName = name.slice(prefix.length);
       try {
-        if (scope?.enabled) return await scopedCall(toolName, params);
+        if (scope && (scope.enabled || isWorkingRoute(params._meta?.[AGENT_ROUTE_META]))) return await scopedCall(toolName, params);
         return await client.callToolRaw(toolName, params.arguments ?? {});
       } catch (error) {
         return errorResult(error.message);
