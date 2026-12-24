@@ -39,6 +39,8 @@ import { withFileLock, writeJsonAtomic } from '../ops/file-lock.js';
  * @property {(patch: Record<string, import('./tracker-rows.js').TrackerCellValue>, idField: string) =>
  *   Promise<{ rowKey: string, created: boolean }>} [appendRow] adds a row below the last one, unless a row already
  *   holds the patch's `idField` value; writes the patched fields only
+ * @property {{ by: string|null, headerRow: number } & Partial<ReturnType<typeof import('./google-sheets-archive.js').createSheetArchive>>} [archive]
+ *   moves one row to the history tab and back; `by` names the installation whose queue does so on its own
  * @property {boolean} [nativeValues] `updateRow` takes typed progress and time values and stores them natively;
  *   any other source gets text
  * @property {boolean} [fixedFields] every row lists every field the source can store (a sheet's header);

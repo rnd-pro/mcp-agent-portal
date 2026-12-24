@@ -1,4 +1,5 @@
-import { sheetCellValue } from './google-sheets-values.js';
+import { createSheetArchive } from './google-sheets-archive.js';
+import { sheetCellValue, spills } from './google-sheets-values.js';
 import { columnLetter, createMcpSheetsTransport, createRestSheetsTransport, isRefused, quoteSheet } from './google-sheets-transports.js';
 import { createWriteCheck, displacedReport, holdsOwnRow, judgeWrite } from './row-check.js';
 import { assertRowGuard, registerTaskSourceType, RowChangedError, RowDisplacedError, WriteUnconfirmedError } from './task-sources.js';
@@ -20,6 +21,8 @@ const REFUSED_CODES = new Set([
  * @property {string} sheet tab name
  * @property {string} [historySheet] tab the owner moves finished rows to, with the same header ('' for none). Without
  *   this setting a tab named `History` counts once it was read with a task ID column.
+ * @property {string} [archiveBy] the installation whose queue moves finished rows to the history tab (default: none);
+ *   needs `access` `rest`
  * @property {number} [headerRow] row of the column headers (default 1); task rows follow it
  * @property {'mcp' | 'rest'} [access] the official Sheets MCP server (metered daily quota) or the Sheets REST API;
  *   both use the Google Workspace plugin's sign-in. Default `rest`, which keeps the MCP daily quota for agents.
@@ -45,10 +48,6 @@ export function rangeStart(range) {
   };
 }
 
-// A formula that fills the cells below or beside it; a value written into them breaks it.
-const SPILLING_FORMULA = /\b(ARRAYFORMULA|BYROW|FILTER|IMPORTRANGE|MAKEARRAY|MAP|QUERY|SCAN|SEQUENCE|SORT|UNIQUE)\s*\(/i;
-const QUOTED_TEXT = /"[^"]*"/g;
-const spills = cell => Boolean(cell?.formula) && SPILLING_FORMULA.test(cell.formula.replace(QUOTED_TEXT, ''));
 // Someone put a value in the cell. An unticked checkbox reads as false on rows nobody has filled.
 const isFilled = cell => cell?.value !== undefined && cell.value !== false && String(cell.value).trim() !== '';
 
@@ -390,6 +389,17 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     } : {}),
 
     updateRow: (rowKey, patch, guard, identity) => writeRow(sheet, rowKey, patch, guard, identity),
+
+    archive: {
+      by: config.archiveBy ?? null,
+      headerRow,
+      ...(transport.readSheets && historySheet && historySheet !== sheet ? createSheetArchive({
+        transport,
+        sheet,
+        historySheet,
+        headerRow,
+      }) : {}),
+    },
 
     ...(transport.readCells ? { appendRow } : {}),
   };

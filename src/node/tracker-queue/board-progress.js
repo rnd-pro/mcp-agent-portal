@@ -230,6 +230,19 @@ function resultAnswer(card) {
 }
 
 /**
+ * Whether nothing is left to do or to accept on a card or below it.
+ * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
+ * @param {Record<string, any>} card
+ * @returns {boolean}
+ */
+export function cardRests(service, card) {
+  let board = service.ensureBoard(card.boardId);
+  let column = board.columns?.find(item => item.id === card.columnId);
+  return !boardProgress(service, card, board, column).report && !service.pendingResult(card)
+    && ![card, ...service.descendantCardsOf(card.id)].some(item => cardStatus(service, item, column).active);
+}
+
+/**
  * What a tracker row says about the card that does its work: the progress while it is open, then the result.
  * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
  * @param {Record<string, any>} card

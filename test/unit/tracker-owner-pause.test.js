@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
@@ -16,6 +17,7 @@ import { createTrackerQueueRoutes } from '../../src/node/server/routes/tracker-q
 
 const PAUSE_ROUTE = 'POST /api/tracker-queue/pause';
 const RESUME_ROUTE = 'POST /api/tracker-queue/resume';
+const RESTORE_ROUTE = 'POST /api/tracker-queue/restore';
 
 function fakeDispatcher(statuses = new Map()) {
   return {
@@ -465,5 +467,33 @@ describe('tracker queue owner pause on the plugin and its routes', () => {
     routes[RESUME_ROUTE](request('same-origin'), resumed);
     assert.equal(resumed.statusCode, 200);
     assert.equal(resumed.body.queue.ownerPause, null);
+  });
+
+  it('restores an archived row only for the portal page on this machine', async () => {
+    let restore = createTrackerQueueRoutes()[RESTORE_ROUTE];
+    async function answer(site) {
+      let { socket, headers } = request(site);
+      let req = Object.assign(Readable.from(['{"taskId":"T-1"}']), {
+        socket,
+        headers: {
+          ...headers,
+          'content-type': 'application/json',
+        },
+      });
+      let res = fakeResponse();
+      await restore(req, res);
+      return res;
+    }
+    assert.equal((await answer('same-origin')).statusCode, 409);
+    await startPlugin(writeRows([]));
+    await waitFor(() => plugin.queueStatus().lastPoll);
+    assert.equal((await answer('cross-site')).statusCode, 403);
+    assert.equal((await answer()).statusCode, 403, 'a program without a page');
+    let { statusCode, body } = await answer('same-origin');
+    assert.equal(statusCode, 409);
+    assert.deepEqual(body, {
+      ok: false,
+      reason: 'archive_unsupported',
+    });
   });
 });

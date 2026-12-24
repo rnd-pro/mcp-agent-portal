@@ -34,10 +34,10 @@ export function resultEvidence(task, patch, resultFields) {
  * @param {import('./tracker-queue.js').TrackerDispatcher} context.dispatcher
  * @param {import('./tracker-rows.js').TrackerFieldMap} context.fields
  * @param {{ done: Record<string, string>, failed: Record<string, string> }} context.patches
- * @param {{ cancel: string[], done: string[] }} context.statusEvents lower case
+ * @param {{ pause: string[], cancel: string[], done: string[] }} context.statusEvents lower case
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {(entry: object, state: string, result: object, options: object) => Promise<void>} context.complete
- * @param {(entry: JournalEntry, task: TrackerTask, kind: 'cancellation'|'completion', result: object) => Promise<JournalEntry>} context.applyOwnerStatus
+ * @param {(entry: JournalEntry, task: TrackerTask, kind: 'cancellation'|'completion'|'pause', result: object) => Promise<JournalEntry>} context.applyOwnerStatus
  * @param {(reason: string, message: string, taskId?: string) => void} context.alert
  */
 export function createArchivedTasks({ dispatcher, fields, patches, statusEvents, journal, complete, applyOwnerStatus, alert }) {
@@ -79,7 +79,24 @@ export function createArchivedTasks({ dispatcher, fields, patches, statusEvents,
     return true;
   }
 
+  /**
+   * Reports an active task whose only row is on the history tab without ending it. A pause status there still pauses it.
+   * @param {JournalEntry} entry
+   * @param {TrackerTask} task
+   * @param {object} result
+   * @returns {Promise<JournalEntry>}
+   */
+  async function keepOpen(entry, task, result) {
+    alert('history_open_task', `Task ${entry.taskId} is still open, but its only row is on the history tab with status "${task.status}". Move the row back to the task tab, or set a done or cancel status.`, entry.taskId);
+    let pauses = statusEvents.pause.includes(task.status.toLowerCase()) && !entry.paused && dispatcher.applyEvent;
+    if (!pauses || entry.state !== 'running') return entry;
+    let paused = await applyOwnerStatus(entry, task, 'pause', result);
+    journal.put(paused);
+    return paused;
+  }
+
   return {
     close,
+    keepOpen,
   };
 }

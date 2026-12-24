@@ -25,6 +25,8 @@ let running = false;
 /** @type {Promise<void>|null} */
 let polling = null;
 let tickNow = null;
+/** @type {ReturnType<typeof createTrackerQueue>|null} */
+let activeQueue = null;
 /** @type {{ since: number, message: string } | null} */
 let authRequired = null;
 /** @type {{ sourceId: string, owner: string, boardId: string | null } | null} */
@@ -55,9 +57,11 @@ export function queueAuthState() {
 }
 
 /**
- * What the workflow board shows about the queue: the auth state, what it watches, the last poll and the last writes
+ * What the workflow board shows about the queue: the auth state, what it watches, the last poll, the finished rows
+ * that archiving leaves on the task tab, and the last writes
  * that hit another row (their earlier texts are in the app log only).
  * @returns {ReturnType<typeof queueAuthState> & { watching: typeof watching, lastPoll: typeof lastPoll, lastClaim: typeof lastClaim, ownerPause: typeof ownerPause,
+ *   archive: import('../../tracker-queue/row-archive.js').ArchiveStatus | null,
  *   displacedWrites: import('../../tracker-queue/displaced-writes.js').DisplacedWrite[] }}
  */
 export function queueStatus() {
@@ -69,6 +73,7 @@ export function queueStatus() {
     intakePaused,
     ownerPause,
     refused,
+    archive: activeQueue?.archiveStatus() ?? null,
     displacedWrites: readDisplacedWrites(path.join(portalStateDir(), 'tracker-queue')),
   };
 }
@@ -103,6 +108,15 @@ export function resumeOwnerIntake() {
   writeOwnerPause(ownerPauseDir, null);
   ownerPause = null;
   tickNow?.();
+}
+
+/**
+ * Undo one automatic move of a row to the history tab.
+ * @param {string} taskId
+ */
+export function restoreArchivedRow(taskId) {
+  requireRunningQueue();
+  return activeQueue.restoreArchived(taskId);
 }
 
 /**
@@ -344,6 +358,7 @@ export async function init(portalAPI, config, scope) {
     return result;
   });
   registerRedelivery(source.id, args => queue.redeliver(args));
+  activeQueue = queue;
   running = true;
   watching = {
     sourceId: source.id,
@@ -367,6 +382,7 @@ export async function destroy() {
   if (timer) clearTimeout(timer);
   timer = null;
   tickNow = null;
+  activeQueue = null;
   authRequired = null;
   watching = null;
   lastPoll = null;

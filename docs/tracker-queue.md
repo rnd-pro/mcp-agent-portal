@@ -96,7 +96,8 @@ Built in:
   "sheet": "<tab name>",
   "historySheet": "History",
   "headerRow": 1,
-  "access": "rest"
+  "access": "rest",
+  "archiveBy": "<installation id, see Automatic archiving>"
 }
 ```
 
@@ -124,7 +125,7 @@ With `artifacts` set, the queue lists the shared results of each task in that co
 
 ### History tab
 
-Move finished rows to a second tab with the same header row to keep the task tab short. Move whole rows (cut and paste, or a script); the queue does not move rows itself.
+Move finished rows to a second tab with the same header row to keep the task tab short. Move whole rows (cut and paste, or a script), or let the queue do it; see [Automatic archiving](#automatic-archiving).
 
 - Rows on the history tab are Done or Rejected. A rejected row keeps its status and moves under the same rules as a done one: back up first, nothing may still need the row, and its task ID and number stay taken. It needs no finish date and no full progress, but no work may be running for it.
 
@@ -134,7 +135,7 @@ Move finished rows to a second tab with the same header row to keep the task tab
 - Without the setting, a tab named `History` counts from the first time it is read with a task ID column; the queue remembers that in its state folder. Until then a spreadsheet without the tab, or with an unrelated tab of that name, works as before.
 - A history tab that is configured or was used before must stay. When it is renamed or deleted, no task is started (`history_missing`) until it is back or `historySheet` names another tab, or `""` for none. While it cannot be read or lacks the task ID column, no task is started either (`history_unreadable`). Both raise an alert each time they begin; running tasks go on and write their results.
 - Move a row only after its task has finished: a running task whose row is gone has no row for its result.
-- When the row of a running or waiting task is moved nevertheless with a cancel or done status (`statusEvents`), the next poll cancels or completes the task as on the task tab, without writing to the sheet. A task with rows on both tabs, or twice on the history tab, is not ended by them and raises `history_conflict`. While the history tab cannot be read, a task without a row stays open.
+- When the row of a running or waiting task is moved nevertheless with a cancel or done status (`statusEvents`), the next poll cancels or completes the task as on the task tab, without writing to the sheet. With any other status the task stays open and raises `history_open_task`; a pause status also pauses it until the row is back on the task tab. A task with rows on both tabs, or twice on the history tab, is not ended by them and raises `history_conflict`. While the history tab cannot be read, a task without a row stays open.
 - When the row of an unconfirmed result was moved, the queue looks for the written text on the history tab and closes the task by the status of the row. For a result it only reads there; one that is missing raises `write_dropped`, unless the row is rejected.
 
 ### Row check
@@ -150,6 +151,28 @@ A finding is raised once, when two polls about 30 seconds apart see it with the 
 An alert names the Task ID, Task #, title, status, tab and row of up to five rows for each finding and counts the others. Lost tasks found in the same poll share one alert, which names the first ones, those of the task tab before at most five archived ones, and counts the rest. For an archived task it gives the Task ID, Task # and last row, since no title is stored. Titles are cut at 120 characters everywhere. The app log records, for each finding, these fields and the description of all rows concerned, cut at 4000 characters. The file `<source>.row-memory.json` in the queue state directory keeps the Task # of each known Task ID, its row on the history tab, and its row, title, status and description when it was last seen on the task tab (also when it is on both), together with the findings already raised. No other column is stored. The file is private and written only when it changes. A lost task is remembered until its row is back.
 
 The check cannot recognise a row that was lost before the first poll saw it. A row without a Task ID is checked only against the Task # rule.
+
+### Automatic archiving
+
+`archiveBy` in the source settings turns it on for one installation: the queue whose installation id it names (the part after `@` in `queue.watching.owner` of `GET /api/tracker-queue/status`) moves finished rows to the history tab at the end of its polls. It is off by default, needs `access` `rest`, and calls no model.
+
+- A row moves when its status is `Done` with a finish date and 100 % progress, or `Rejected`, which keeps its status and needs neither. Rows with any other status stay, and so do rows without a task ID or a numeric task number and the rows of Portal's improvement proposals.
+- Nothing may still need the row: no question or decision waiting in the notification, no unconfirmed or unsent result, no open card and no running work. A context field that ends with a question mark keeps the row unless this queue's last run has read that text: a question that the owner adds to a finished row without a new status shows nowhere else. The row must also be unchanged in two polls in a row; the text that the queue writes in the [Artifacts column](#artifacts-column) is no change. While a write to the sheet is not confirmed, no row moves.
+- Rows of other agents follow the same rules. Another machine's board cannot be seen from here, so a claim text in any column keeps the row, also an expired one.
+- `queue.archive.held` in `GET /api/tracker-queue/status` lists the finished rows that stay, each with its reason.
+- One row moves per poll, the lowest number first, into the order of the task numbers on the history tab. One request inserts, copies and deletes, and Google applies it whole or not at all. Both tabs are read again before and after it, the row itself once more directly before it, and the texts, formulas, formats, validation, notes and smart chips of the row are compared. Of a formula only the formula counts, since its shown value may change by itself.
+- `archive_blocked` means that nothing was moved. A row that cannot move is left out until it changes: a formula of another cell fills it, or its own formula reads more than its own row, the header row and fixed cells or whole columns of another tab. Archiving as a whole waits while the header rows of the tabs differ, the history tab is missing, an ID or number is there twice, an array formula fills a column of a tab, or a row of the task tab has text or a note beside the header columns.
+- Sheets deletes by row number, so a row that somebody shifts at the moment of the move can make another row move instead. `archive_stopped` reports this and any other difference, and names the rows. Nothing more is moved on its own, also after a restart. Bring the named row back as below, then remove `archiveBy`, let the queue poll once, and set it again.
+- Not recognised: a formula that reads other rows through a function (`OFFSET`, `INDIRECT`, `INDEX` with `ROW()`), and an array whose cells below its formula are all empty at the moment. Keep both out of the task and history tabs.
+- Google offers no write that depends on the state of a row, so a change in the instant between the last look and the move is only found afterwards. A changed text, formula, format, validation or smart chip of the row, and a text beside the header columns, moves along and raises `archive_stopped`. A note written in that instant, in the row or beside the header, is lost without any sign, and so is a text in a column that the other tab does not have: the move counts as done, and a restore answers `ok`. This holds in both directions. Only the version history of the spreadsheet has the lost text.
+- `archive_failed` is an error such as a lost connection. The next poll first checks whether the move was stored, also when the setting is off by then.
+
+To bring a row back, send `POST /api/tracker-queue/restore` with the JSON body `{ "taskId": "<task ID>" }` from a page of the portal on this machine. For a row without a task ID use the name from the alert, `#<number>` or `row:<code>`. Any other request is refused, and no agent tool offers it.
+
+- The row moves back as it is on the history tab, with changes made there, by the same checked move. When somebody edits or shifts it at that moment, it is read again, up to three times. It is archived again only after it changed.
+- When a shift made a restore take another row, `archive_stopped` names that row. The same request with its name takes it back to the history tab with its own notes; then restore the intended row again.
+- Otherwise nothing is changed while the task has a row on the task tab or several on the history tab.
+- Only a row that is on neither tab is written from its backup. Before each move the queue saves all rows of the tab it deletes from, with values, formulas, formats, validation, notes and smart chips, in `<source key>-archive-backup` in its state folder. Once the move is compared, only the moved row stays there, for 90 days. The backup is on this machine only and holds no comments; the version history of the spreadsheet covers those.
 
 ### Cell values
 
@@ -188,6 +211,7 @@ A start status starts a task or continues it on its card. The start statuses are
 - The card of a task is recognised by the source and task ids stored in the card's tracker metadata, the card id made from the task id, or a card id in the row's session field. A title is never used. When no card, several cards or a card of another task is found, no card is created: the row is set to `Waiting for user` (or the configured waiting status) and its notification says what to do. Write the id of the right card in the session field, or clear the start date to start a new card, and set the start status again.
 - Without a mapped `startedAt`, a session id on the row marks a started task (unless the session shares its column with the output).
 - A task assigned back to this worker continues on its card with the row's current text. If the card waits for its owner's decision, a start status counts as the answer.
+- A status or edit that the board refuses raises `event_failed` and holds only its own task; the next poll tries it again.
 - A status alone answers a waiting task only when it is a start status that the queue does not write itself. It counts once, also when the text did not change. Any other status, such as `In progress`, `Blocked` or `On hold`, makes the row show the question and its waiting status again. No status answers the question about an unknown project. `Paused` always pauses, also when `statusEvents.pause` does not name it.
 - The owner has answered a question when the row's input holds a line it did not hold when the question was shown, or when the owner sets a start status. All input fields are compared together, without regard to whitespace or order, and lines are counted: a repeated `Yes.` is an answer to a second question. An edit that only removes or reorders lines is none: the row gets no receipt and shows the question again. The comparison input is kept as hashes in the journal; a question the row has not shown yet cannot be answered. A text for a question that an older build showed goes to the task's card. Columns the queue writes are never input.
 - An answer always carries the text the row holds at the delivery, with the row and revision it comes from. Text the owner took back is therefore gone, and corrected or moved text arrives. The new lines are listed for the reader only. The task's card gets the answer. If exactly one open card below asks, and the task's card does not ask itself, that card gets it too and its orchestrator continues. When several ask, the notification says how to name one: a new line that starts with the card's id or its title from the notification, and a colon. A new line that names a card of the task which asks nothing, also a closed one, releases no other card. A start status without new text also answers a card that an older line names. Otherwise only the task's card gets the text, with the list of the cards that still wait, and the row shows their questions again. Only cards that `decompose` created below the task's card, in their original project, get an answer. An edit of the row while it shows work in progress reaches the card that asks in the same way. A repeated event with the same text finds the same cards; a changed text is decided again. A paused card gets no answer until its pause ends, also when it is paused on its own. The text is information for the orchestrator; the board derives no permission from it.

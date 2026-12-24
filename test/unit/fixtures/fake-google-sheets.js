@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 
+import { createFakeRowMoves } from './fake-row-moves.js';
+
 const TOKEN_URI = 'https://oauth2.googleapis.com/token';
 const SHEETS_PREFIX = 'https://sheets.googleapis.com/v4/spreadsheets/';
 const MCP_HOSTS = [
@@ -107,15 +109,14 @@ export function formula(text, shown = '', error = undefined) {
 }
 
 /**
- * A cell with a format or a validation rule of its own.
- * @param {string|number} value
- * @param {{ format?: object, validation?: object }} rules
+ * A cell with a format, a validation rule, a note or smart chips of its own.
+ * @param {string|number|object} value
+ * @param {{ format?: object, validation?: object, note?: string, chipRuns?: object[], textFormatRuns?: object[] }} rules
  */
-export function ruled(value, { format, validation }) {
+export function ruled(value, rules) {
   return {
     value,
-    format,
-    validation,
+    ...rules,
   };
 }
 
@@ -212,10 +213,27 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
   function displayed(value, index) {
     if (typeof value === 'boolean') return String(value).toUpperCase();
     if (value?.shown !== undefined) return value.shown;
-    if (value?.value !== undefined) return value.value;
+    if (value?.value !== undefined) return displayed(value.value, index);
     if (typeof value !== 'number') return value ?? '';
     let format = DISPLAY[formats[state.grid[0]?.[index]]];
     return format ? format(value) : String(value);
+  }
+
+  let rowMoves = createFakeRowMoves({
+    state,
+    sheet,
+    sheetId: SHEET_ID,
+    displayed,
+  });
+
+  function moveRows(requests) {
+    editOnce('beforeNextWrite');
+    rowMoves.write(requests);
+    state.writes.push({
+      access: 'rest',
+      moved: true,
+    });
+    editOnce('afterNextWrite');
   }
 
   function displayedRow(row) {
@@ -613,6 +631,17 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
       });
     }
     if (init.method === 'GET' && url.pathname === `/v4/spreadsheets/${spreadsheetId}`) {
+      if (rowMoves.handlesRead(url.searchParams)) {
+        try {
+          return respond(200, rowMoves.read(url.searchParams.getAll('ranges')));
+        } catch (error) {
+          return respond(400, {
+            error: {
+              message: error.message,
+            },
+          });
+        }
+      }
       if (url.searchParams.has('ranges')) return respond(200, readGrid(url.searchParams));
       return respond(200, {
         properties: {
@@ -622,7 +651,9 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
       });
     }
     if (init.method === 'POST' && url.pathname === `/v4/spreadsheets/${spreadsheetId}:batchUpdate`) {
-      let [{ insertDimension }, { updateCells }] = JSON.parse(init.body).requests;
+      let { requests } = JSON.parse(init.body);
+      if (rowMoves.handlesWrite(requests)) return storeWrite(() => moveRows(requests));
+      let [{ insertDimension }, { updateCells }] = requests;
       return storeWrite(() => insertRow(insertDimension, updateCells));
     }
     let rest = url.pathname.slice(`/v4/spreadsheets/${spreadsheetId}/`.length);

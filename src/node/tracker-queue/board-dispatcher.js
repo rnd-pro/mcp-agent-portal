@@ -1,6 +1,6 @@
 import { createTaskArtifacts } from '../artifacts/artifact-index.js';
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
-import { cardReport } from './board-progress.js';
+import { cardReport, cardRests } from './board-progress.js';
 import { createRowProjects } from './row-project.js';
 import { trackerGroup } from '../resource-policy/execution-groups.js';
 import { daemonPrincipal } from '../server/principal.js';
@@ -428,6 +428,7 @@ export function createBoardDispatcher(options) {
         problem,
       };
     },
+    rests: sessionId => cardRests(service, service.getCard(sessionId)),
     async start(task) {
       let { card: existing, problem } = heldCard(task, task.cardId);
       if (!problem && !existing && task.cardId) problem = `Card ${task.cardId} of this task no longer exists.`;

@@ -41,6 +41,19 @@ export function runReport(value) {
 }
 
 /**
+ * @param {PollResult} result
+ * @param {{ taskId: string, rowKey: string }} task
+ * @param {string} reason
+ */
+export function skip(result, { taskId, rowKey }, reason) {
+  result.skipped.push({
+    taskId,
+    rowKey,
+    reason,
+  });
+}
+
+/**
  * @param {boolean} [busy]
  * @returns {PollResult}
  */
