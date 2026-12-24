@@ -10,6 +10,7 @@ import {
 import { cardOutputsFolder } from '../../src/node/workflow-worktree.js';
 import { closeBoards, HUMAN, openBoard } from './fixtures/card-ordering-board.js';
 import { initAuditRepository } from './support/audit-repository.js';
+import { otherReadDirs } from './support/read-dirs.js';
 
 const OWNER = {
   ...HUMAN,
@@ -73,8 +74,8 @@ describe('folders handed over to a card', () => {
     assert.deepEqual(paths(harness.card('a')), [real]);
     assert.equal(harness.card('a').metadata.readFolders[0].by, 'owner');
     let call = await start();
-    assert.deepEqual(call.read_dirs, [real]);
-    assert.deepEqual(call.access_scope.folders, [{
+    assert.deepEqual(otherReadDirs(call), [real]);
+    assert.deepEqual(call.access_scope.folders.filter(item => item.handedOver), [{
       path: real,
       handedOver: true,
     }]);
@@ -124,8 +125,8 @@ describe('folders handed over to a card', () => {
     }, OWNER);
     assert.equal(paths(harness.card('a')), undefined);
     let call = await start();
-    assert.equal(call.read_dirs, undefined);
-    assert.deepEqual(call.access_scope.folders ?? [], []);
+    assert.deepEqual(otherReadDirs(call), []);
+    assert.equal(call.access_scope.folders.some(item => item.handedOver), false);
   });
 
   it('are checked again at the start: a folder replaced by a link is dropped and reported', async () => {
@@ -133,7 +134,7 @@ describe('folders handed over to a card', () => {
     fs.rmdirSync(folder);
     fs.symlinkSync(path.join(harness.dir, 'docs'), folder);
     let call = await start();
-    assert.equal(call.read_dirs, undefined);
+    assert.deepEqual(otherReadDirs(call), []);
     assert.deepEqual(call.access_scope.tools.warnings.map(item => item.code), ['folder_refused']);
   });
 
@@ -183,7 +184,7 @@ describe('folders handed over to a card', () => {
         },
       }], 'test');
       let call = await start();
-      assert.equal(call.read_dirs, undefined);
+      assert.deepEqual(otherReadDirs(call), []);
       assert.deepEqual(harness.runOf('a').preparation.scope.tools.warnings.map(warning => warning.code), ['folder_refused']);
     }
   });

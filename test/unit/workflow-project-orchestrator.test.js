@@ -19,6 +19,7 @@ import {
 import { createMcpHttpHandler } from '../../src/node/proxy/mcp-http-handler.js';
 import { _routeToolCall } from '../../src/node/server/web-server.js';
 import { TaskSecretStore } from '../../packages/agent-pool-mcp/src/runner/task-secret-store.js';
+import { otherReadDirs } from './support/read-dirs.js';
 
 // An Agent Pool stub: every delegate starts a task and answers with the route the Portal resolved, as the
 // real pool records it after its launch check (plus the policy sub-agent model and the orchestrate-only guard).
@@ -476,7 +477,7 @@ describe('project orchestrator sessions', () => {
     let call = pool.calls.at(-1);
     assert.equal(call.stage, 'orchestrate');
     assert.equal(call.cwd, tmpDir);
-    assert.deepEqual(call.read_dirs, [worktreePath]);
+    assert.deepEqual(otherReadDirs(call), [worktreePath]);
     assert.equal(Object.hasOwn(call, 'include_dirs'), false);
   });
 
@@ -495,7 +496,7 @@ describe('project orchestrator sessions', () => {
       await service.orchestrateWorkItem({ cardId, force: true });
       let call = pool.calls.at(-1);
       stages.push(call.stage);
-      assert.equal(Object.hasOwn(call, 'read_dirs'), false, cardId);
+      assert.deepEqual(otherReadDirs(call), [], cardId);
       assert.equal(Object.hasOwn(call, 'include_dirs'), false, cardId);
     }
     assert.deepEqual(stages, ['orchestrate', 'orchestrate', 'execute']);

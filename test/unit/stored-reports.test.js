@@ -1,0 +1,198 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { claudeRunGuard, decideToolUse } from '../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
+import { closeBoards, openBoard, projectTurn } from './fixtures/card-ordering-board.js';
+import { initAuditRepository } from './support/audit-repository.js';
+
+const TABLE = '| Check | Result |\n| --- | --- |\n'.concat('| a step of the review | as expected |\n'.repeat(300));
+const DEFECT = 'Defect W1: the default entries are lost on a restart.';
+const LONG_REPORT = `${TABLE}\n${DEFECT}\n\nWORKFLOW_RESULT: failed`;
+
+const COLUMNS = {
+  orchestrate: 'ready',
+  execute: 'in-progress',
+  audit: 'quality-audit',
+};
+
+describe('the reports an orchestrator gets', () => {
+  let harness;
+  let artifacts;
+
+  beforeEach(async () => {
+    harness = openBoard();
+    for (let id of ['shop', 'docs']) initAuditRepository(path.join(harness.dir, id));
+    harness.sg.setSettings({
+      projectsRoot: harness.dir,
+    });
+    artifacts = path.join(harness.dir, '.agent-workspaces', 'artifacts');
+    // `a`, `b` in shop and `other` in docs are siblings below MAIN's task; an orchestrator turn runs on `a`.
+    await projectTurn(harness);
+    let split = await harness.call('a', {
+      action: 'decompose',
+      cardId: 'a',
+      childColumnId: 'backlog',
+      childItems: [{
+        id: 'a-child',
+        title: 'Part of a',
+        projectId: 'shop',
+        owner: 'orchestrator',
+        acceptanceCriteria: ['Done'],
+        domain: 'backend',
+      }],
+    });
+    assert.equal(split.ok, true, JSON.stringify(split));
+    await harness.finish('a', 'WAIT_FOR: a-child | the part\nWORKFLOW_RESULT: completed');
+  });
+
+  afterEach(closeBoards);
+
+  function report(cardId, stage, text) {
+    let { sg, clock } = harness;
+    let chat = sg.createChat({
+      name: `${stage} ${cardId}`,
+    }, 'test');
+    let taskId = `task-${stage}-${cardId}`;
+    sg.appendChatMessage(chat.id, {
+      role: 'agent',
+      taskId,
+      text,
+    });
+    let at = clock.value++;
+    let id = `run-${stage}-${cardId}`;
+    sg.commit([
+      {
+        op: 'set',
+        path: `workflowRuns/${id}`,
+        value: {
+          id,
+          cardId,
+          boardId: harness.board.id,
+          status: 'completed',
+          taskIds: [taskId],
+          sessionChatId: chat.id,
+          roleRouting: {
+            stage,
+          },
+          startedAt: at,
+          completedAt: at,
+          updatedAt: at,
+        },
+      },
+    ], 'test');
+    return id;
+  }
+
+  // A split card closes; here it goes on in the column of the given stage.
+  async function turn(stage = 'orchestrate') {
+    let running = harness.runOf('a');
+    if (running?.status === 'running') await harness.finish('a', 'WORKFLOW_RESULT: completed');
+    harness.patchCard('a', {
+      columnId: COLUMNS[stage],
+      lifecycle: 'idle',
+    });
+    let before = harness.pool.calls.length;
+    let result = await harness.service.orchestrateWorkItem({
+      cardId: 'a',
+      force: true,
+    });
+    assert.equal(harness.pool.calls.length, before + 1, JSON.stringify(result.sideEffects));
+    let call = harness.pool.calls.at(-1);
+    assert.equal(call.stage, stage);
+    return call;
+  }
+
+  let folderOf = (cardId, project = 'shop') => path.join(artifacts, project, `${cardId}+results`);
+
+  it('name the full copy of its own card\'s cut report, which holds what the cut lost', async () => {
+    let run = report('a', 'audit', LONG_REPORT);
+    let call = await turn();
+    let file = path.join(folderOf('a'), 'reports', `audit-${run}.md`);
+    assert.equal(fs.readFileSync(file, 'utf8'), LONG_REPORT);
+    for (let part of [file, crypto.createHash('sha256').update(LONG_REPORT).digest('hex'), 'read the file in fullReport']) assert.ok(call.prompt.includes(part), part);
+    assert.ok(call.read_dirs.includes(path.dirname(file)));
+  });
+
+  it('hold a short start and the full report of a card below, and leave a report under the limit whole', async () => {
+    let audit = report('a-child', 'audit', LONG_REPORT);
+    report('a-child', 'execute', 'All done.\nWORKFLOW_RESULT: completed');
+    let call = await turn();
+    let line = call.prompt.split('\n').find(item => item.startsWith('{') && item.includes(audit));
+    let entry = JSON.parse(line);
+    assert.deepEqual([entry.card, entry.stage, entry.verdict, entry.characters], ['a-child', 'audit', 'fail', LONG_REPORT.length]);
+    assert.ok(entry.start.length <= 400);
+    assert.equal(fs.readFileSync(entry.fullReport.path, 'utf8'), LONG_REPORT);
+    assert.match(call.prompt, /"start":"All done\./);
+    assert.ok(call.read_dirs.includes(path.dirname(entry.fullReport.path)));
+    assert.equal(call.read_dirs.includes(folderOf('a-child')), false, 'not the tool results of the card below');
+  });
+
+  it('never include a sibling, a card of another project or a card that only claims to lie below', async () => {
+    for (let id of ['b', 'other', 'task']) report(id, 'execute', LONG_REPORT);
+    harness.patchCard('b', {
+      parentCardId: 'a',
+    }, {
+      rootCardId: 'a',
+    });
+    let call = await turn();
+    assert.equal(call.prompt.includes(DEFECT), false);
+    for (let [id, project] of [['b', 'shop'], ['other', 'docs'], ['task', 'shop']]) {
+      assert.equal(call.prompt.includes(`run-execute-${id}`), false, id);
+      assert.equal(fs.existsSync(folderOf(id, project)), false, id);
+      assert.equal(call.read_dirs?.some(dir => dir.startsWith(folderOf(id, project))) ?? false, false, id);
+    }
+  });
+
+  it('are held for reading only, and a link out of them is refused', async () => {
+    report('a-child', 'audit', LONG_REPORT);
+    let call = await turn();
+    let reports = path.join(folderOf('a-child'), 'reports');
+    let real = fs.realpathSync.native(reports);
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+      provider: 'claude',
+      scope: {
+        ...call.access_scope,
+        folders: call.access_scope.folders.map(folder => ({
+          ...folder,
+          path: folder.path === reports ? real : folder.path,
+        })),
+      },
+    });
+    let decide = (tool, file) => decideToolUse({
+      tool_name: tool,
+      tool_input: {
+        file_path: file,
+      },
+      cwd: harness.dir,
+    }, guard);
+    fs.writeFileSync(path.join(harness.dir, 'private.txt'), 'x');
+    fs.symlinkSync(path.join(harness.dir, 'private.txt'), path.join(reports, 'link.md'));
+    assert.equal(decide('Read', path.join(real, fs.readdirSync(reports).find(name => name.startsWith('audit')))), null);
+    assert.ok(decide('Read', path.join(real, 'link.md')));
+    assert.ok(decide('Write', path.join(real, 'new.md')));
+  });
+
+  it('say why a full copy is missing, and the turn starts all the same', async (t) => {
+    report('a', 'audit', LONG_REPORT);
+    report('a-child', 'audit', LONG_REPORT);
+    t.mock.method(fs.promises, 'writeFile', async () => {
+      throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+    });
+    let call = await turn();
+    assert.equal(call.prompt.match(/"notStored":"the disk is full"/g).length, 2);
+  });
+
+  it('give a working run its own card\'s folder, and an audit none', async () => {
+    let own = folderOf('a');
+    assert.ok((await turn()).access_scope.folders.some(folder => folder.path === own && folder.handedOver));
+    for (let [stage, readable] of [['execute', true], ['audit', false]]) {
+      let call = await turn(stage);
+      assert.equal(call.access_scope.folders?.some(folder => folder.path === own) ?? false, readable, stage);
+      assert.equal(call.read_dirs?.includes(own) ?? false, readable, stage);
+    }
+  });
+});

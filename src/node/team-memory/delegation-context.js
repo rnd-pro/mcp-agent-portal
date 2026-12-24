@@ -12,6 +12,7 @@ import { resolveTaskScope, taskScopeSummary, withRunAccess } from '../google-wor
 import { delegatingGrant, intakeCapabilityGrant } from '../resource-policy/capability-grant.js';
 import { accessNotes, deriveToolRecord, readCatalog } from '../resource-policy/tool-record.js';
 import { isWorkingChat } from '../orchestration/chat-access.js';
+import { READ_DIRS_PROVIDER, readDirRefusal } from '../../../packages/agent-pool-mcp/src/runner/read-dirs.js';
 import { toolEntries } from '../../../packages/agent-pool-mcp/src/runner/tool-record.js';
 import { prepareRunContext } from './run-preparation.js';
 import { cloudTeamMemory } from './team-memory-agents.js';
@@ -50,14 +51,25 @@ function runLimits(stateGraph, args, { contextChatId, contextChat, source }) {
   };
 }
 
+// Whether every provider that may run the task can be given a folder to read.
+function appliesReadDirs({ route, resource_group_routes: routes }) {
+  let providers = (route ? [route] : (routes ?? []).map(entry => entry.route)).map(item => item?.provider);
+  return providers.length > 0 && providers.every(provider => provider === READ_DIRS_PROVIDER);
+}
+
 /**
  * The scope of a run with its tool record and readable folders.
  * @param {import('../google-workspace/task-scope.js').TaskScope} scope
  * @param {object} args
  * @param {object} options
  */
-async function scopeWithAccess(scope, args, { connectedTools = null, toolMode = null, handedFolders = null }) {
-  let handed = new Set(handedFolders?.paths);
+async function scopeWithAccess(scope, args, { connectedTools = null, toolMode = null, handedFolders = null, resultsFolder = null }) {
+  // An orchestrator only reads, so the files of its card are held like handed-over ones.
+  let handed = new Set([...handedFolders?.paths ?? [], ...scope.stage === 'orchestrate' ? resultsFolder?.reports ?? [] : []]);
+  if (resultsFolder && scope.working && appliesReadDirs(args) && !readDirRefusal(resultsFolder.dir)) {
+    args.read_dirs = [...new Set([...args.read_dirs ?? [], resultsFolder.dir])];
+    if (scope.stage === 'orchestrate') handed.add(resultsFolder.dir);
+  }
   return withRunAccess(scope, {
     tools: deriveToolRecord(args, {
       scope,
@@ -114,6 +126,8 @@ function googleGrantOf(workspace) {
  * @param {(() => Promise<import('../resource-policy/tool-record.js').Catalog>)|null} [options.connectedTools] the hub's catalog, for the tool record
  * @param {string|null} [options.toolMode] `plan` when the read-only delegate tool was called
  * @param {{paths: string[], refused: string[]}|null} [options.handedFolders] folders the board handed over to the card
+ * @param {{dir: string, reports: string[]}|null} [options.resultsFolder] the folder of the card's own stored results, and the
+ *   report folders among `read_dirs` of an orchestrator
  * @returns {Promise<{ preparation: object, refusal: { reason: string, message: string }|null }>}
  */
 export async function prepareDelegationContext(stateGraph, args, options) {
