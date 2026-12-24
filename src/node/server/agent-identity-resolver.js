@@ -102,8 +102,9 @@ export function _resetVerifiedSlugCache() {
 let verifiedRunLookup = () => null;
 
 /**
- * Wire the live-run lookup of the workflow board: verified task id to {runId, cardId, main}, or null.
- * @param {(taskId: string) => {runId: string, cardId: string, main: boolean}|null} lookup
+ * Wire the live-run lookup of the workflow board: verified task id to {runId, cardId, main, mainTurn}, or null.
+ * `main` is any live run on a card of MAIN, `mainTurn` only MAIN's own orchestrator turn.
+ * @param {(taskId: string) => {runId: string, cardId: string, main: boolean, mainTurn?: boolean}|null} lookup
  */
 export function setVerifiedRunLookup(lookup) {
   verifiedRunLookup = lookup;
@@ -178,13 +179,18 @@ export function resolveRequestCaller(req, deps = {}) {
   });
 }
 
+// A card of MAIN can also hold other runs. The named rights belong to MAIN's own orchestrator turn alone.
+function mainTurnOnly(caller) {
+  return caller.main ? { ...caller, main: verifiedRunOf(caller.taskId)?.mainTurn === true } : caller;
+}
+
 /**
  * Tool-call context of a presented per-task secret, shared by every MCP transport: the verified slug, task id and
  * scope, and the caller. The WebSocket path passes fresh: true so that a revoked or expired secret, or a run that
- * has ended, is seen on the next call.
+ * has ended, is seen on the next call. `freshCaller` reads both again and is MAIN only for MAIN's own turn.
  * @param {string|undefined|null} taskSecret plaintext secret, absent when no header was presented
  * @param {object} [deps] see callerFromTaskSecret; fresh bypasses the positive cache
- * @returns {{verifiedSlug?: string, verifiedTaskId?: string, verifiedScope?: object, caller: ReturnType<typeof classifyCaller>}}
+ * @returns {{verifiedSlug?: string, verifiedTaskId?: string, verifiedScope?: object, caller: ReturnType<typeof classifyCaller>, freshCaller: () => ReturnType<typeof classifyCaller>}}
  */
 export function verifiedToolContext(taskSecret, deps = {}) {
   let binding = resolveVerifiedBinding(taskSecret, { fresh: deps.fresh });
@@ -193,5 +199,6 @@ export function verifiedToolContext(taskSecret, deps = {}) {
     verifiedTaskId: binding?.taskId || undefined,
     verifiedScope: binding?.scope || undefined,
     caller: callerFromTaskSecret(taskSecret, deps),
+    freshCaller: () => mainTurnOnly(callerFromTaskSecret(taskSecret, { ...deps, fresh: true })),
   };
 }

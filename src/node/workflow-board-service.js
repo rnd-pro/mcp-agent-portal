@@ -2453,6 +2453,7 @@ export function createWorkflowBoardService(opts = {}) {
       runId: run.id,
       cardId: run.cardId,
       main: Boolean(card && isMainCard(card)),
+      mainTurn: Boolean(card && isMainCard(card) && run.projectOrchestrator === MAIN_SCOPE),
       limits: board && card ? parentLimits(board, card) : null,
     };
   }

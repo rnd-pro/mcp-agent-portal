@@ -1,0 +1,241 @@
+import { randomUUID } from 'node:crypto';
+
+import { recordCallerAction } from '../server/caller-audit.js';
+import { MAIN_RIGHT, RightRefusal, rightSpecOf } from './rights.js';
+import { settingsRight } from './settings-right.js';
+
+/**
+ * @typedef {import('../server/principal.js').classifyCaller} ClassifyCaller
+ *
+ * @typedef {object} RightDeps
+ * @property {any} sg state graph
+ * @property {ReturnType<ClassifyCaller>} caller the verified MAIN caller
+ * @property {() => void} assertMain throws when the caller is no longer the verified MAIN run
+ * @property {any} context verified tool context of the call
+ * @property {any} runtime server functions the rights use (proxy/main-rights-tools.js)
+ *
+ * @typedef {object} RightChange
+ * @property {string} target journal name of the changed thing, never a value
+ * @property {any} change what is changed, from checked arguments only
+ * @property {any} [before]
+ * @property {any} [after]
+ * @property {Record<string, any>} [notes] facts shown in the preview
+ *
+ * @typedef {object} RightHandler
+ * @property {(deps: RightDeps, args: any) => RightChange|Promise<RightChange>} preview changes nothing
+ * @property {(deps: RightDeps, change: RightChange, announce: () => void) => unknown} apply `announce` writes the
+ *   journal row and the history entry; a handler whose action ends the process calls it first
+ * @property {(deps: RightDeps, record: RightChange) => unknown} [undo] absent when the right has no undo
+ */
+
+export const MAIN_RIGHTS_STATE_PATH = 'mainRights';
+export const PREVIEW_TTL_MS = 5 * 60 * 1000;
+
+const SOURCE = 'main-rights';
+const HISTORY_VIEW_LIMIT = 50;
+
+/** @type {Readonly<Record<string, RightHandler>>} */
+const HANDLERS = Object.freeze({
+  [MAIN_RIGHT.SETTINGS]: settingsRight,
+});
+
+const previews = new Map();
+
+/**
+ * Drop every pending preview (tests). No previewId survives a process.
+ * @returns {void}
+ */
+export function resetPendingPreviews() {
+  previews.clear();
+}
+
+/**
+ * Journal one step of a right: names and a reason code, never a value or a request text.
+ * @param {any} sg state graph
+ * @param {ReturnType<ClassifyCaller>} caller
+ * @param {{action: string, target: string, result: 'accepted'|'refused'|'failed', reason?: string|null}} row
+ * @returns {void}
+ */
+export function journalRight(sg, caller, { action, target, result, reason = null }) {
+  recordCallerAction(sg, { caller, action: `main_right.${action}`, target, result, reason });
+}
+
+/**
+ * Run one step and turn a refusal or an error into an answer with one journal row.
+ * @param {RightDeps} deps
+ * @param {{action: string, target: string}} step
+ * @param {() => Promise<object>} work
+ * @returns {Promise<object>}
+ */
+async function answered({ sg, caller }, step, work) {
+  try {
+    return await work();
+  } catch (error) {
+    let refused = error instanceof RightRefusal;
+    journalRight(sg, caller, {
+      ...step,
+      result: refused ? 'refused' : 'failed',
+      reason: refused ? error.code : 'error',
+    });
+    return { ok: false, error: error.message };
+  }
+}
+
+function dropExpired(now) {
+  for (let [id, entry] of previews) {
+    if (now > entry.expiresAt) previews.delete(id);
+  }
+}
+
+function handlerOf(right) {
+  let handler = Object.hasOwn(HANDLERS, right) ? HANDLERS[right] : null;
+  if (!handler) throw new RightRefusal('not_available', 'This right is not available');
+  return handler;
+}
+
+/**
+ * Preview one change. Nothing is changed; the answer holds the one-use id that `apply` needs.
+ * @param {RightDeps} deps
+ * @param {{right: string}} args arguments with the fields of the right only
+ * @returns {Promise<object>}
+ */
+export function previewRight(deps, args) {
+  let { sg, caller } = deps;
+  let { right, ...input } = args;
+  return answered(deps, { action: 'preview', target: `right.${right}` }, async () => {
+    let { undo, undoNote } = rightSpecOf(right);
+    let { target, change, before = null, after = null, notes = {} } = await handlerOf(right).preview(deps, input);
+    let now = Date.now();
+    dropExpired(now);
+    let previewId = randomUUID();
+    let expiresAt = now + PREVIEW_TTL_MS;
+    previews.set(previewId, {
+      right,
+      target,
+      change,
+      before,
+      after,
+      taskId: caller.taskId,
+      expiresAt,
+    });
+    journalRight(sg, caller, { action: 'preview', target, result: 'accepted' });
+    return {
+      ok: true,
+      right,
+      target,
+      change,
+      before,
+      after,
+      ...notes,
+      undo,
+      undoNote,
+      previewId,
+      expiresAt: new Date(expiresAt).toISOString(),
+    };
+  });
+}
+
+function saveRecord(sg, record) {
+  sg.commit([
+    {
+      op: 'set',
+      path: `${MAIN_RIGHTS_STATE_PATH}/${record.id}`,
+      value: record,
+    },
+  ], SOURCE, { durable: true });
+}
+
+function recordOf(caller, action, { right, target, change, before, after }) {
+  return {
+    id: randomUUID(),
+    right,
+    action,
+    target,
+    change,
+    before,
+    after,
+    taskId: caller.taskId,
+    undoneBy: null,
+    failed: false,
+    at: new Date().toISOString(),
+  };
+}
+
+function takePreview(caller, previewId) {
+  let entry = typeof previewId === 'string' ? previews.get(previewId) : undefined;
+  if (!entry) return { refusal: new RightRefusal('unknown_preview', 'No pending preview with this id (unknown, used, or never issued)') };
+  previews.delete(previewId);
+  if (entry.taskId !== caller.taskId) return { entry, refusal: new RightRefusal('foreign_preview', 'The preview belongs to another run') };
+  if (Date.now() > entry.expiresAt) return { entry, refusal: new RightRefusal('expired_preview', 'The preview has expired; preview again') };
+  return { entry, refusal: null };
+}
+
+/**
+ * Apply one pending preview. The preview is consumed on the first call, is bound to the MAIN task that made it and
+ * expires; the handler applies only what the preview showed.
+ * @param {RightDeps} deps
+ * @param {{previewId?: unknown}} args
+ * @returns {Promise<object>}
+ */
+export function applyPreview(deps, args) {
+  let { sg, caller } = deps;
+  let { entry, refusal } = takePreview(caller, args.previewId);
+  return answered(deps, { action: 'apply', target: entry?.target ?? 'preview' }, async () => {
+    if (refusal) throw refusal;
+    let record = null;
+    let announce = () => {
+      record = recordOf(caller, 'apply', entry);
+      saveRecord(sg, record);
+      journalRight(sg, caller, { action: 'apply', target: entry.target, result: 'accepted' });
+    };
+    try {
+      await handlerOf(entry.right).apply(deps, entry, announce);
+    } catch (error) {
+      if (record) saveRecord(sg, { ...record, failed: true });
+      throw error;
+    }
+    if (!record) announce();
+    return { ok: true, recordId: record.id, right: entry.right, target: entry.target, after: entry.after };
+  });
+}
+
+function appliedRecord(sg, recordId) {
+  let records = sg.get(MAIN_RIGHTS_STATE_PATH) ?? {};
+  let record = typeof recordId === 'string' && Object.hasOwn(records, recordId) ? records[recordId] : null;
+  return record?.action === 'apply' && !record.failed ? record : null;
+}
+
+/**
+ * Undo an applied change. Refused when the record is not an applied change, was already undone, its right has no undo,
+ * or the current value is no longer the value the change set.
+ * @param {RightDeps} deps
+ * @param {{recordId?: unknown}} args
+ * @returns {Promise<object>}
+ */
+export function undoRecord(deps, args) {
+  let { sg, caller } = deps;
+  let record = appliedRecord(sg, args.recordId);
+  return answered(deps, { action: 'undo', target: record?.target ?? 'record' }, async () => {
+    if (!record) throw new RightRefusal('unknown_record', 'No applied change with this id');
+    if (record.undoneBy) throw new RightRefusal('already_undone', 'This change was already undone');
+    let handler = handlerOf(record.right);
+    if (!handler.undo) throw new RightRefusal('no_undo', rightSpecOf(record.right).undoNote);
+    await handler.undo(deps, record);
+    let undone = recordOf(caller, 'undo', { ...record, before: record.after, after: record.before });
+    saveRecord(sg, undone);
+    saveRecord(sg, { ...record, undoneBy: undone.id });
+    journalRight(sg, caller, { action: 'undo', target: record.target, result: 'accepted' });
+    return { ok: true, recordId: undone.id, right: record.right, target: record.target, after: record.before };
+  });
+}
+
+/**
+ * The latest applied and undone changes, newest last.
+ * @param {any} sg state graph
+ * @returns {object[]}
+ */
+export function rightsHistory(sg) {
+  return Object.values(sg.get(MAIN_RIGHTS_STATE_PATH) ?? {})
+    .sort((a, b) => String(a.at).localeCompare(String(b.at)))
+    .slice(-HISTORY_VIEW_LIMIT);
+}

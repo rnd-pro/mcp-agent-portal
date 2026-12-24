@@ -8,6 +8,7 @@ const LIMIT_STATE_PATHS = [
   'orchestrationMain',
   'projectOrchestrators',
   'tasks',
+  'mainRights',
 ];
 
 const LIMIT_STATE_ROOT_PREFIX = 'workflow';

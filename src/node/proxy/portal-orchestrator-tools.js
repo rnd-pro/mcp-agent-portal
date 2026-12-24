@@ -11,6 +11,7 @@ import { runtimeStatusView } from '../runtime-snapshot/status-view.js';
 import { answerTurns, boundedAnswer } from '../run-answer-turns.js';
 import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
+import { MAIN_RIGHTS_TOOL, handleMainRightsTool } from './main-rights-tools.js';
 import { guardChatLimits, requestedChatLimits } from '../server/chat-limit-guard.js';
 import {
   WORKFLOW_BOARD_TOOLS,
@@ -200,6 +201,7 @@ export const ORCHESTRATOR_META_TOOLS = [
       },
     },
   },
+  MAIN_RIGHTS_TOOL,
   ...WORKFLOW_BOARD_TOOLS,
   ...GIT_CHANGES_TOOLS,
   ...CONSULTATION_TOOLS,
@@ -1185,6 +1187,10 @@ export async function handlePortalOrchestratorTool(
 ) {
   if (!isPortalOrchestratorTool(toolName)) {
     return errorResult(`Unknown Agent Portal orchestrator tool: ${toolName}`);
+  }
+
+  if (toolName === MAIN_RIGHTS_TOOL.name) {
+    return handleMainRightsTool(await getStateGraph(options), args, options.context);
   }
 
   if (isConsultationTool(toolName)) {
