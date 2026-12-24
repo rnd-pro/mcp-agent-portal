@@ -6,6 +6,7 @@ export const PAUSED_STAGE = 'Paused by owner';
 export const DONE_STAGE = 'Done';
 export const RELEASED_STAGE = 'Released';
 export const CANCELLED_STAGE = 'Cancelled';
+export const REVIEW_WAIT_STAGE = 'Waiting for owner review';
 
 const QUEUE_STAGES = new Set([
   CLAIMED_STAGE,
@@ -13,6 +14,7 @@ const QUEUE_STAGES = new Set([
   DONE_STAGE,
   RELEASED_STAGE,
   CANCELLED_STAGE,
+  REVIEW_WAIT_STAGE,
 ]);
 const QUEUE_STAGE_LINE = /^(?:Waiting|Failed): |: waiting for the orchestrator$/;
 

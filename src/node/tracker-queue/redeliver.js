@@ -1,4 +1,5 @@
 import { inputSnapshot } from './input-revision.js';
+import { endStageOf, withReviewLine } from './review-stage.js';
 import { commitIdPatch, fillTemplate, findTask, mappedPatch } from './tracker-rows.js';
 import { tryFileLock } from '../ops/file-lock.js';
 
@@ -27,7 +28,7 @@ import { tryFileLock } from '../ops/file-lock.js';
  */
 export function createRedeliver(deps) {
   let { journal, lockPath, lockStaleMs, readTasks, writeRow, finishedPatch, snapshotPatch } = deps;
-  let { donePatch, fields, notifications, now, owner, dispatcher, assignedHere, inputFields } = deps;
+  let { donePatch, fields, notifications, now, owner, dispatcher, assignedHere, inputFields, endAwaitsReview = false } = deps;
   async function redeliver({ taskId, sessionId, output = null, commitId }) {
     let release = tryFileLock(lockPath, { staleMs: lockStaleMs });
     if (!release) return { ok: false, reason: 'busy' };
@@ -51,10 +52,11 @@ export function createRedeliver(deps) {
       if (fields.session !== fields.output && task.sessionId && task.sessionId !== sessionId) {
         return { ok: false, reason: 'session_changed' };
       }
-      let message = commitId
-        ? 'Commit: ' + commitId
-        : fillTemplate(notifications.done, { taskId, owner, sessionId, reason: output ?? '' });
-      let shown = { progress: 100, stage: 'Done' };
+      let commitNote = commitId ? 'Commit: ' + commitId : undefined;
+      let message = endAwaitsReview
+        ? withReviewLine(notifications.review, commitNote)
+        : commitNote ?? fillTemplate(notifications.done, { taskId, owner, sessionId, reason: output ?? '' });
+      let shown = { progress: 100, stage: endStageOf(endAwaitsReview) };
       let next = { ...entry, state: 'done', redelivered: true, shown, updatedAt: now() };
       delete next.reason;
       let delivery = {

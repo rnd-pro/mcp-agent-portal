@@ -222,7 +222,8 @@ test('a corrected delivery writes the full answer and commit exactly once', asyn
   assert.equal((await queue.redeliver(input)).idempotent, true);
   assert.equal(writes.length, before + 1);
   assert.equal(row()['Git commit ID'], input.commitId);
-  assert.equal(row()['Notification message'], 'Commit: ' + input.commitId);
+  // The review line now precedes the commit note: the end status Ready for Review waits for the owner.
+  assert.equal(row()['Notification message'], 'Work finished; waits for the owner\'s review.\nCommit: ' + input.commitId);
   assert.equal(row()['Output Context'], input.output);
   assert.equal(row()['Current status'], 'Ready for Review');
 });

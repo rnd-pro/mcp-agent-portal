@@ -3,6 +3,8 @@
 import crypto from 'node:crypto';
 
 import { rowContent, rowDifference } from './google-sheets-archive.js';
+import { outcomeOf } from './acceptance-patch.js';
+import { REVIEW_WAIT_STAGE } from './owner-stage.js';
 import { isMirrorTaskId } from './mirror-rows.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
@@ -42,9 +44,13 @@ export function rowHash(texts) {
  * @param {import('./tracker-queue.js').TrackerDispatcher} context.dispatcher
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {(task: TrackerTask) => string} context.inputFingerprint
+ * @param {{ done: string[], cancel: string[] }} context.statusEvents
+ * @param {(task: TrackerTask) => boolean} context.assignedHere
  */
 export function createArchiveRules(context) {
-  let { fields, numberField, questionFields, notifications, dispatcher, journal, inputFingerprint } = context;
+  let {
+    fields, numberField, questionFields, notifications, dispatcher, journal, inputFingerprint, statusEvents, assignedHere,
+  } = context;
   let waitingTexts = [notifications.waiting, notifications.decision]
     .map(template => template.split('{')[0].trim())
     .filter(Boolean);
@@ -68,10 +74,20 @@ export function createArchiveRules(context) {
     return null;
   }
 
+  // The owner's acceptance is shown on the row before the row moves. An acceptance this queue can show waits here
+  // until the next poll shows it; the row's status must be one the queue reads as an acceptance, else nothing waits.
+  function acceptanceHolds(task, entry) {
+    if (!['done', 'cancelled'].includes(entry?.state) || entry.shown?.stage !== REVIEW_WAIT_STAGE) return null;
+    if (!outcomeOf(task.status, statusEvents) || !assignedHere(task)) return null;
+    return 'the owner\'s acceptance is not shown on the row yet';
+  }
+
   function workHolds(task) {
     let entry = journal.get(task.taskId);
     if (HOLDING_STATES.has(entry?.state)) return 'this queue still works on it';
     if (entry?.delivery || journal.openWrite(task.taskId)) return 'a write to the row is not confirmed';
+    let pending = acceptanceHolds(task, entry);
+    if (pending) return pending;
     let { card = null, problem = null } = dispatcher.locate?.(task, entry?.sessionId) ?? {};
     if (problem) return problem;
     if (card && !(dispatcher.rests?.(card.sessionId) ?? card.closed)) return 'its card is open or still works';

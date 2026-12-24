@@ -5,6 +5,7 @@ import fs from 'node:fs';
 
 import { writeJsonAtomic } from '../ops/file-lock.js';
 import { isMirrorTaskId } from './mirror-rows.js';
+import { stateDisagreement, stateRulesOf } from './row-state.js';
 
 const CONFIRM_MS = 30_000;
 const DESCRIPTION_LIMIT = 4000;
@@ -34,6 +35,8 @@ const ALERT_LIMIT = 3000;
  * @property {string} title
  * @property {string} status
  * @property {string} description
+ * @property {string} stage the stage column of the row
+ * @property {string} message the notification column of the row
  */
 
 function trimmed(value) {
@@ -78,6 +81,8 @@ function rowOf(task, tab, id, identity, fields) {
     title: clipped(task.fields[fields.title], TITLE_LIMIT),
     status: trimmed(task.fields[fields.status]),
     description: trimmed(task.fields[fields.description]).slice(0, DESCRIPTION_LIMIT),
+    stage: trimmed(task.fields[fields.stage]),
+    message: trimmed(task.fields[fields.notification]),
   };
 }
 
@@ -139,6 +144,23 @@ function duplicateFindings(rows) {
       rows: group,
     }));
   return [...numbers, ...ids];
+}
+
+// A working-tab row whose status, stage and message disagree. Reported by Task ID; nothing is written to the row.
+function stateFindings(rows, stateRules) {
+  if (!stateRules) return [];
+  return rows.filter(row => row.tab === 'working' && row.id).flatMap(row => {
+    let classes = stateDisagreement(row, stateRules);
+    if (!classes) return [];
+    return [{
+      key: `state:${row.id}`,
+      reason: 'row_state_disagrees',
+      taskId: row.id,
+      members: classes,
+      message: `Task ${clipped(row.id, LABEL_LIMIT)} on working tab row ${row.rowKey} has status "${clipped(row.status, LABEL_LIMIT)}", stage "${clipped(row.stage, LABEL_LIMIT)}" and message "${clipped(row.message, LABEL_LIMIT)}", which disagree. Nothing was changed.`,
+      rows: [row],
+    }];
+  });
 }
 
 function lastTab(entry) {
@@ -221,8 +243,8 @@ function noteGone(memory, rows) {
   }
 }
 
-function findingsOf(memory, { rows, judgeLost }) {
-  let findings = duplicateFindings(rows);
+function findingsOf(memory, { rows, judgeLost }, stateRules) {
+  let findings = [...duplicateFindings(rows), ...stateFindings(rows, stateRules)];
   if (judgeLost) {
     noteGone(memory, rows);
     findings.push(...lostFindings(memory, rows));
@@ -337,7 +359,8 @@ function raise(findings, alert) {
  * @param {() => number} options.now
  * @param {(reason: string) => void} [options.assertCurrent] throws when the queue's runtime fence has moved on
  */
-export function createRowCheck({ filePath, identity, fields, alert, now, assertCurrent }) {
+export function createRowCheck({ filePath, identity, fields, rowStates, alert, now, assertCurrent }) {
+  let stateRules = rowStates ? stateRulesOf({ fields, ...rowStates }) : null;
   let memory = null;
   let saved = '';
   let pending = new Map();
@@ -366,7 +389,7 @@ export function createRowCheck({ filePath, identity, fields, alert, now, assertC
     check(listing) {
       let state = load();
       let read = readListing(listing, identity, fields);
-      let findings = findingsOf(state, read);
+      let findings = findingsOf(state, read, stateRules);
       if (read.judgeLost) {
         let versions = new Set(findings.map(versionOf));
         for (let version of [...pending.keys()]) if (!versions.has(version)) pending.delete(version);

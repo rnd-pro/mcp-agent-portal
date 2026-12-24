@@ -4,6 +4,7 @@
 import { isDeepStrictEqual } from 'node:util';
 
 import { CANCELLED_STAGE, CLAIMED_STAGE, DONE_STAGE, PAUSED_STAGE, RELEASED_STAGE } from './owner-stage.js';
+import { endStageOf, withReviewLine } from './review-stage.js';
 import { resultEvidence } from './archived-tasks.js';
 import { rowGuard } from './tracker-claim.js';
 import { rowReceipt } from './tracker-continuity.js';
@@ -84,6 +85,7 @@ function progressPatch(source, fields, shown, previous = {}) {
  */
 export function createRowWriter(context) {
   let { source, fields, owner, journal, patches, notifications, dateFormat, leaseTtlMs, alert, onDelivered, now } = context;
+  let endAwaitsReview = Boolean(context.endAwaitsReview);
 
   // `options.repeat`: the caller records the patch as shown, so an unconfirmed or displaced write is repeated later.
   async function writeRow(task, patch, options) {
@@ -156,23 +158,26 @@ export function createRowWriter(context) {
     await complete({ ...original, answeredKey: delivery.answeredKey ?? original.answeredKey }, delivery.state, result, {
       output: delivery.outputField ? task.fields[delivery.outputField] : null,
       delivered: true,
-      shown: delivery.state === 'done' ? { progress: 100, stage: DONE_STAGE } : entry.shown,
+      shown: delivery.state === 'done' ? { progress: 100, stage: endStageOf(Boolean(delivery.review)) } : entry.shown,
     });
     return 'done';
   }
 
   async function finish(entry, task, state, reason, result, report = {}) {
+    let awaits = state === 'done' && endAwaitsReview;
     let shown = state === 'done'
-      ? { progress: 100, stage: DONE_STAGE }
+      ? { progress: 100, stage: endStageOf(awaits) }
       : { progress: entry.shown?.progress, stage: `Failed: ${reason ?? report.reason ?? 'run failed'}` };
     let ownsClaim = task && task.claim?.token === entry.token;
     if (ownsClaim) {
-      let message = report.notification ?? fillTemplate(notifications[state], {
-        taskId: entry.taskId,
-        owner,
-        sessionId: entry.sessionId ?? '',
-        reason: reason ?? 'run failed',
-      });
+      let message = awaits
+        ? withReviewLine(notifications.review, report.notification)
+        : report.notification ?? fillTemplate(notifications[state], {
+          taskId: entry.taskId,
+          owner,
+          sessionId: entry.sessionId ?? '',
+          reason: reason ?? 'run failed',
+        });
       // An answer of the last turn that no poll has shown yet goes to the row with the result.
       let answer = isNewAnswer(entry, report.answer) ? report.answer : null;
       let answeredKey = answer?.key ?? entry.answeredKey;
@@ -194,6 +199,7 @@ export function createRowWriter(context) {
         ...entry,
         delivery: {
           state,
+          ...(awaits ? { review: true } : {}),
           answeredKey,
           before: rowReceipt(task, fields, deliveryFields),
           receipt: rowReceipt(task, fields, deliveryFields, patch),

@@ -25,6 +25,7 @@ import crypto from 'node:crypto';
 /** @type {Record<string, string>} */
 export const DEFAULT_NOTIFICATIONS = {
   done: 'Done by {owner}: {sessionId}',
+  review: 'Work finished; waits for the owner\'s review.',
   failed: 'Failed: {reason}',
   waiting: 'Waiting: {reason}',
   decision: 'Needs decision: {reason}',

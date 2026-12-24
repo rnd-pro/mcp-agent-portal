@@ -245,7 +245,7 @@ export function createTrackerRows(deps) {
     await source.appendRow({
       [columns.id]: record.taskId,
       ...patchOf(content, columns, tools),
-    }, columns.id);
+    }, columns.id, tools.identity?.number);
   }
 
   async function updateRow(state, record, content, row, tools) {

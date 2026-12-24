@@ -46,9 +46,9 @@ export function fencedSource(source, fence) {
       },
     } : {}),
     ...(source.appendRow ? {
-      async appendRow(patch, idField) {
+      async appendRow(patch, idField, numberField) {
         fence.assertCurrent('add a tracker row');
-        return source.appendRow(patch, idField);
+        return source.appendRow(patch, idField, numberField);
       },
     } : {}),
     ...(source.compareAndSet ? {
