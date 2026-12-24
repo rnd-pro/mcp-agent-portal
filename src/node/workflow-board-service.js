@@ -78,7 +78,7 @@ import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-wor
 import {
   baseHead,
   branchAheadOfBase,
-  cardEvidenceDir,
+  cardOutputsFolder,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
@@ -199,8 +199,9 @@ import {
   EXECUTOR_SAFETY_BLOCK, OUTPUT_FILES_PLAN_RULE, OUTPUT_FILES_RULE, TESTING_MODES, testingDecisionBlock,
 } from './workflow-stage-prompt.js';
 import {
-  auditOutputLines, declaredOutputs, keepOutputs, keptOutputsBlock, pinOutputs,
+  auditOutputLines, declaredOutputs, freeOutputsDir, keepOutputs, keptOutputsBlock, pinOutputs, redeclaredOutputs,
 } from './workflow-card-outputs.js';
+import { deliverablesRoot } from './workspace-lifecycle/deliverables.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
 
@@ -1268,6 +1269,31 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  function withoutOutputsHold(worktree) {
+    if (worktree?.retained?.code !== 'outputs') return worktree;
+    let { retained, ...released } = worktree;
+    return released;
+  }
+
+  // Result files that could not be kept when the card closed are tried again: the folder may be readable now. A hold
+  // without files left to copy is over.
+  async function keepOutputsLate(card, wt, isRunning) {
+    let { paths, runId } = card.metadata.outputs ?? {};
+    let { outputs, problem } = paths?.length ? await keepCardOutputs(card, wt, now()) : {};
+    if (problem) keptWorktrees.set(wt.path, now());
+    let latest = stateGraph.get(`workflowCards/${card.id}`);
+    if (latest?.columnId !== card.columnId || isRunning(card.id) || latest.metadata?.outputs?.runId !== runId) return;
+    if (problem && problem === latest.metadata.worktree?.retained?.detail) return;
+    persistCardMetadata(card, (m) => {
+      if (problem) {
+        m.worktree = { ...m.worktree, retained: { ...m.worktree.retained, detail: problem } };
+        return;
+      }
+      m.worktree = withoutOutputsHold(m.worktree);
+      if (outputs) m.outputs = outputs;
+    });
+  }
+
   // Reclaim this installation's finished and orphaned checkouts. Keep branches and active runs.
   async function reconcileWorktreeCleanup(board) {
     if (!worktreeIsolationEnabled(board)) return { removed: [], reaped: [] };
@@ -1282,6 +1308,10 @@ export function createWorkflowBoardService(opts = {}) {
       let wt = cardWorktree(card);
       if (!wt || !classifier.isTerminal(card.columnId) || isRunning(card.id) || finishedCardIsHeld(card)) continue;
       let delivered = card.columnId === closeColumnId;
+      if (delivered && wt.retained?.code === 'outputs' && !recentlyKept(wt.path) && ++deliveredChecks <= DELIVERED_CHECKS_PER_PASS) {
+        await keepOutputsLate(card, wt, isRunning);
+        continue;
+      }
       if (delivered && !deliveryIsClosed(card, isRunning)) continue;
       // AU14: only the worktree is removed. The card branch stays (a discarded card's branch holds
       // unmerged commits a human may want to inspect; a merged card's branch is the record of its work).
@@ -8371,31 +8401,55 @@ export function createWorkflowBoardService(opts = {}) {
       && Number(item.startedAt) >= finishedAt);
   }
 
+  // Copies the declared output files of a card out of its worktree, exactly as the audit that passed saw them.
+  async function keepCardOutputs(card, wt, at) {
+    let { paths, passed, runId, earlier } = card.metadata.outputs;
+    let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
+    let projectsRoot = deliverablesRoot(stateGraph, repoRoot);
+    let folder = cardOutputsFolder(repoRoot, card.id, projectsRoot);
+    try {
+      let dir = await freeOutputsDir(folder.dir, passed);
+      let { files, problem } = await keepOutputs({
+        root: wt.path,
+        base: folder.base,
+        dir,
+        names: paths,
+        pinned: passed,
+        copy: (names, hashOf) => worktreeOps.preserveCardEvidence({
+          dir, projectsRoot, worktreePath: wt.path, paths: names, hashOf,
+        }),
+      });
+      if (problem) return { problem };
+      return {
+        outputs: {
+          dir,
+          files,
+          runId,
+          auditRunId: passed.auditRunId,
+          keptAt: at,
+          ...(earlier?.length ? { earlier } : {}),
+        },
+      };
+    } catch (error) {
+      return { problem: `output files cannot be kept: ${error.message}` };
+    }
+  }
+
   // A closing card whose worktree holds nothing to publish gives it up; any other worktree is preserved. The declared
   // output files are copied first, and a file that cannot be kept as audited keeps the worktree.
   async function releaseUnchangedWorktree(card, at) {
     let wt = cardWorktree(card);
     if (!wt) return card;
     let metadata = { ...asObject(card.metadata) };
-    let declared = metadata.outputs?.paths ?? [];
-    if (declared.length) {
-      let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
-      let dir = cardEvidenceDir(repoRoot, card.id);
-      let { files, problem } = await keepOutputs({
-        root: wt.path,
-        dir,
-        names: declared,
-        pinned: metadata.outputs.passed,
-        copy: (paths, hashOf) => worktreeOps.preserveCardEvidence({
-          repoRoot, cardId: card.id, worktreePath: wt.path, paths, hashOf,
-        }),
-      }).catch(error => ({ files: [], problem: `output files cannot be kept: ${error.message}` }));
+    if (metadata.outputs?.paths?.length) {
+      let { outputs, problem } = await keepCardOutputs(card, wt, at);
       if (problem) {
         let held = { code: 'outputs', detail: problem, path: wt.path, branch: wt.branch };
         return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, held, at) };
       }
-      metadata.outputs = { dir, files };
+      metadata.outputs = outputs;
     }
+    metadata.worktree = withoutOutputsHold(metadata.worktree);
     // The cleanup of a later pass removes the worktree of a held card, once nothing holds it.
     if (finishedCardIsHeld(card) || await cardNeedsPublish(card)) return { ...card, metadata };
     let result = await removeCardWorktree({ ...card, metadata }, wt, { mayRemove: () => !finishedCardIsHeld(card) });
@@ -9706,7 +9760,7 @@ export function createWorkflowBoardService(opts = {}) {
         if (loop) nextMetadata = { ...asObject(nextMetadata), checklist: loop.checklist };
         let outputs = terminal && cardWorktree(latestCard) && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute'
           ? declaredOutputs(workerFinalAnswerText(run, runtimeTasks)) : [];
-        if (outputs.length) nextMetadata = { ...asObject(nextMetadata), outputs: { paths: outputs, runId: run.id } };
+        if (outputs.length) nextMetadata = { ...asObject(nextMetadata), outputs: redeclaredOutputs(latestCard.metadata?.outputs, outputs, run.id) };
         let auditRequested = loop?.next === 'audit'
           || requestedStage === 'audit' && canStartAudit(board, run, latestCard);
         let stage = handoffColumnId ? 'execute' : auditRequested ? 'audit' : null;

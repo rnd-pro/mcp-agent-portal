@@ -14,7 +14,7 @@ const PAYLOAD_DIR = 'payload';
 /**
  * @param {{
  *   source: string,
- *   layout: { previews: string, artifacts: string, trash: string },
+ *   layout: { previews: string, trash: string },
  *   entryId: string,
  *   now: number,
  *   retentionMs: number
@@ -23,9 +23,8 @@ const PAYLOAD_DIR = 'payload';
  */
 export async function quarantinePath({ source, layout, entryId, now, retentionMs }) {
   let resolved = path.resolve(source);
-  let inBucket = [layout.previews, layout.artifacts].some(bucket => resolved.startsWith(bucket + path.sep));
-  if (!inBucket) {
-    return { ok: false, error: `Refusing to quarantine "${resolved}": it is outside the managed buckets` };
+  if (!resolved.startsWith(layout.previews + path.sep)) {
+    return { ok: false, error: `Refusing to quarantine "${resolved}": it is outside the previews folder` };
   }
   let stat = await fs.lstat(resolved).catch(() => null);
   if (!stat || !stat.isDirectory()) {

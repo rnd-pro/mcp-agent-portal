@@ -65,12 +65,21 @@ export function createQueueJournal(filePath, fence = null) {
   let writes = {};
   /** @type {string[]} names of the history tabs this queue has read, in lower case */
   let historySheets = [];
+  /** @type {Record<string, string[]>} the texts of the artifacts column that are the queue's own, by task */
+  let artifactTexts = {};
+  /** @type {import('./artifact-column.js').OpenArtifactWrite|null} a write of that column whose outcome is not known */
+  let artifactWrite = null;
+  /** @type {string[]} tasks whose text in that column a person was told the queue cannot place */
+  let artifactDoubts = [];
 
   function save() {
     writeJsonAtomic(filePath, {
       tasks: entries,
       ...(Object.keys(writes).length ? { writes } : {}),
       ...(historySheets.length ? { historySheets } : {}),
+      ...(Object.keys(artifactTexts).length ? { artifactTexts } : {}),
+      ...(artifactWrite ? { artifactWrite } : {}),
+      ...(artifactDoubts.length ? { artifactDoubts } : {}),
     });
   }
 
@@ -88,6 +97,9 @@ export function createQueueJournal(filePath, fence = null) {
       entries = stored.tasks ?? {};
       writes = stored.writes ?? {};
       historySheets = stored.historySheets ?? [];
+      artifactTexts = stored.artifactTexts ?? {};
+      artifactWrite = stored.artifactWrite ?? null;
+      artifactDoubts = stored.artifactDoubts ?? [];
     },
     /**
      * @param {string} taskId
@@ -131,6 +143,31 @@ export function createQueueJournal(filePath, fence = null) {
       if (!writes[taskId]) return;
       fence?.assertCurrent('settle a tracker write');
       delete writes[taskId];
+      save();
+    },
+    /** @param {string} taskId */
+    artifactTexts: taskId => artifactTexts[taskId] ?? [],
+    /** @param {string} text */
+    isArtifactText: text => Object.values(artifactTexts).some(texts => texts.includes(text)),
+    artifactWrite: () => artifactWrite,
+    /**
+     * @param {string} taskId
+     * @param {string[]} texts
+     * @param {import('./artifact-column.js').OpenArtifactWrite|null} [write] the write that is still open after this
+     */
+    noteArtifacts(taskId, texts, write = null) {
+      fence?.assertCurrent('record a tracker artifacts text');
+      if (texts.length) artifactTexts[taskId] = texts;
+      else delete artifactTexts[taskId];
+      artifactWrite = write;
+      save();
+    },
+    /** @param {string} taskId */
+    doubtedArtifacts: taskId => artifactDoubts.includes(taskId),
+    /** @param {string[]} taskIds */
+    noteArtifactDoubts(taskIds) {
+      fence?.assertCurrent('record tracker artifacts texts of unknown origin');
+      artifactDoubts.push(...taskIds);
       save();
     },
     /** @param {string} name */

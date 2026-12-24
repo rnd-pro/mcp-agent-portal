@@ -191,6 +191,10 @@ const ROUTES = {
       card,
     }) : notFound('Card not found');
   },
+  'GET /api/artifacts': () => answer({
+    ok: true,
+    artifacts: [],
+  }),
   'GET /api/tracker-queue/status': () => answer({ queue: { running: false } }),
 
   'GET /api/git/changes': () => answer(demoGitChanges()),

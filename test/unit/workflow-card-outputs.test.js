@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { declaredOutputs, pinOutputs } from '../../src/node/workflow-card-outputs.js';
-import { cardEvidenceDir, preserveCardEvidence } from '../../src/node/workflow-worktree.js';
+import { declaredOutputs, freeOutputsDir, pinOutputs, redeclaredOutputs } from '../../src/node/workflow-card-outputs.js';
+import { cardOutputsFolder, preserveCardEvidence } from '../../src/node/workflow-worktree.js';
 import { closeBoards, HUMAN, openBoard } from './fixtures/card-ordering-board.js';
 import { initAuditRepository } from './support/audit-repository.js';
 
@@ -34,6 +34,10 @@ describe('output files of a card', () => {
 
   function lastPrompt() {
     return harness.pool.calls.at(-1).prompt;
+  }
+
+  function stageRun(cardId, stage) {
+    return Object.values(harness.sg.get('workflowRuns')).find(run => run.cardId === cardId && run.routing.stage === stage);
   }
 
   function addCard(id, parentCardId = null) {
@@ -130,6 +134,216 @@ describe('output files of a card', () => {
     assert.equal(outputs.dir, path.join(repo, '.agent-portal-worktrees/evidence/a'));
     assert.equal(fs.readFileSync(path.join(outputs.dir, REPORT), 'utf8'), 'findings\n');
     assert.deepEqual(outputs.files, [pinned]);
+  });
+
+  describe('with a projects root in the settings', () => {
+    let artifacts;
+
+    beforeEach(() => {
+      harness.sg.setSettings({
+        projectsRoot: harness.dir,
+      });
+      artifacts = path.join(harness.dir, '.agent-workspaces/artifacts/shop');
+    });
+
+    async function deliver(id, text) {
+      let root = await execute(id, DECLARED, {
+        [REPORT]: text,
+      });
+      await startAudit(id);
+      await passAndClose(id);
+      assert.equal(fs.existsSync(root), false, 'the worktree is gone');
+      return harness.card(id).metadata.outputs;
+    }
+
+    it('keeps the audited files outside every repository and names the runs they come from', async () => {
+      let outputs = await deliver('a', 'findings\n');
+      assert.equal(outputs.dir, path.join(artifacts, 'a'));
+      assert.equal(fs.readFileSync(path.join(outputs.dir, REPORT), 'utf8'), 'findings\n');
+      assert.equal(outputs.runId, stageRun('a', 'execute').id);
+      assert.equal(outputs.auditRunId, stageRun('a', 'audit').id);
+      assert.ok(outputs.keptAt);
+      assert.equal(fs.existsSync(path.join(repo, '.agent-portal-worktrees/evidence')), false);
+    });
+
+    it('never writes over bytes kept before', async () => {
+      write(path.join(artifacts, 'a'), REPORT, 'an earlier delivery\n');
+      let outputs = await deliver('a', 'findings\n');
+      assert.equal(outputs.dir, path.join(artifacts, 'a-2'));
+      assert.equal(fs.readFileSync(path.join(outputs.dir, REPORT), 'utf8'), 'findings\n');
+      assert.equal(fs.readFileSync(path.join(artifacts, 'a', REPORT), 'utf8'), 'an earlier delivery\n');
+    });
+
+    it('keeps a file apart from an earlier one whose name its folder needs, and the other way round', async () => {
+      write(path.join(artifacts, 'a'), path.dirname(REPORT), 'an earlier delivery\n');
+      assert.equal((await deliver('a', 'findings\n')).dir, path.join(artifacts, 'a-2'));
+      write(path.join(artifacts, 'b', REPORT), 'part.md', 'an earlier delivery\n');
+      assert.equal((await deliver('b', 'findings\n')).dir, path.join(artifacts, 'b-2'));
+    });
+
+    it('ends the pass while the artifacts folder cannot be read, and keeps the files once it can', async () => {
+      let root = await execute('a', DECLARED, {
+        [REPORT]: 'findings\n',
+      });
+      await startAudit('a');
+      await endAudit('a', 'Read everything.\nCOMPLETION_PROOF: PASS');
+      let plain = await execute('b', 'Nothing to change.\nWORKFLOW_RESULT: completed', {});
+      await startAudit('b');
+      let drive = await endAudit('b', 'Read everything.\nCOMPLETION_PROOF: PASS');
+      let folder = path.dirname(artifacts);
+      fs.mkdirSync(folder, {
+        recursive: true,
+      });
+      fs.chmodSync(folder, 0);
+      try {
+        for (let cardId of ['a', 'b']) {
+          let decided = await harness.service.commitCardForCard({
+            cardId,
+            decision: 'no_commit',
+            reason: 'The result is a report.',
+          }, HUMAN);
+          assert.equal(decided.ok, true, JSON.stringify(decided));
+        }
+        await drive();
+
+        assert.equal(harness.card('b').columnId, 'done');
+        assert.equal(fs.existsSync(plain), false, 'the card without files gives its worktree up');
+        assertWorktreeKept('a', root, /output files cannot be kept: .*report\.md cannot be read/);
+      } finally {
+        fs.chmodSync(folder, 0o755);
+      }
+
+      harness.clock.value += 10 * 60_000;
+      await drive();
+      await drive();
+      let { outputs, worktree } = harness.card('a').metadata;
+      assert.equal(worktree, undefined);
+      assert.equal(fs.existsSync(root), false);
+      assert.equal(fs.readFileSync(path.join(outputs.dir, REPORT), 'utf8'), 'findings\n');
+    });
+
+    it('takes a further folder only for other files, and not without end', async () => {
+      write(repo, REPORT, 'findings\n');
+      let pinned = await pinOutputs(repo, [REPORT]);
+      let dir = path.join(artifacts, 'a');
+      write(dir, REPORT, 'findings\n');
+      assert.equal(await freeOutputsDir(dir, pinned), dir);
+
+      fs.linkSync(path.join(dir, REPORT), path.join(dir, 'tmp/second-name.md'));
+      await assert.rejects(freeOutputsDir(dir, pinned), /is a hard link/);
+
+      fs.rmSync(dir, {
+        recursive: true,
+      });
+      for (let count = 1; count <= 100; count += 1) write(count === 1 ? dir : `${dir}-${count}`, REPORT, 'other\n');
+      await assert.rejects(freeOutputsDir(dir, pinned), /99 folders after it hold other files/);
+    });
+
+    it('keeps the worktree when the artifacts folder leads elsewhere', async () => {
+      let elsewhere = path.join(harness.dir, 'elsewhere');
+      fs.mkdirSync(elsewhere);
+      fs.mkdirSync(path.dirname(artifacts), {
+        recursive: true,
+      });
+      fs.symlinkSync(elsewhere, artifacts);
+      let root = await execute('a', DECLARED, {
+        [REPORT]: 'findings\n',
+      });
+      await startAudit('a');
+      await passAndClose('a');
+      assertWorktreeKept('a', root, /through a link/);
+      assert.deepEqual(fs.readdirSync(elsewhere), []);
+    });
+  });
+
+  describe('after a copy that failed', () => {
+    let evidence;
+    let root;
+
+    // The evidence folder of the card is a file, so nothing can be copied to it.
+    beforeEach(async () => {
+      evidence = path.join(repo, '.agent-portal-worktrees/evidence');
+      write(evidence, 'a', 'a file where the folder belongs');
+      root = await execute('a', DECLARED, {
+        [REPORT]: 'findings\n',
+      });
+      await startAudit('a');
+      await passAndClose('a');
+      assertWorktreeKept('a', root, /output files were not copied/);
+    });
+
+    async function laterPass() {
+      harness.clock.value += 10 * 60_000;
+      await harness.service.reconcileWorkflowRuntimeTasks({
+        boardId: harness.board.id,
+      }, new Map(), {
+        drive: true,
+      });
+    }
+
+    function dependent(columnId) {
+      if (!harness.sg.get('workflowCards/next')) addCard('next');
+      harness.patchCard('next', {
+        columnId,
+        lifecycle: 'blocked',
+        dependsOn: [
+          {
+            cardId: 'a',
+          },
+        ],
+      });
+    }
+
+    it('ends the hold when the card closes again and its files are kept, also while an open card depends on it', async () => {
+      fs.rmSync(path.join(evidence, 'a'));
+      dependent('in-progress');
+      harness.patchCard('a', {
+        columnId: 'quality-audit',
+        lifecycle: 'idle',
+      });
+      await laterPass();
+      assert.equal(harness.card('a').columnId, 'done');
+
+      let { outputs, worktree } = harness.card('a').metadata;
+      assert.equal(fs.readFileSync(path.join(outputs.dir, REPORT), 'utf8'), 'findings\n');
+      assert.equal(worktree.path, root);
+      assert.equal(worktree.retained, undefined);
+
+      dependent('done');
+      await laterPass();
+      assert.equal(harness.card('a').metadata.worktree, undefined);
+      assert.equal(fs.existsSync(root), false);
+    });
+
+    it('ends an earlier hold that has no files left to copy', async () => {
+      let { paths, passed, ...delivered } = harness.card('a').metadata.outputs;
+      harness.patchCard('a', {}, {
+        outputs: {
+          ...delivered,
+          dir: path.join(evidence, 'a-2'),
+          files: passed.files,
+        },
+      });
+      write(path.join(evidence, 'a-2'), REPORT, 'findings\n');
+
+      await laterPass();
+      assert.equal(harness.card('a').metadata.worktree?.retained, undefined);
+      await laterPass();
+      assert.equal(harness.card('a').metadata.worktree, undefined);
+      assert.equal(fs.existsSync(root), false);
+    });
+
+    it('shows the reason of the last try', async () => {
+      fs.rmSync(path.join(evidence, 'a'));
+      write(root, REPORT, 'changed later\n');
+
+      await laterPass();
+
+      let { retained } = harness.card('a').metadata.worktree;
+      assert.equal(retained.code, 'outputs');
+      assert.match(retained.detail, /is not the version that passed the audit/);
+      assert.ok(fs.existsSync(path.join(root, REPORT)));
+    });
   });
 
   it('lets the cards split from the same task read the kept files, and no card that only claims the parent', async () => {
@@ -341,6 +555,20 @@ describe('output file declarations', () => {
     force: true,
   }));
 
+  it('keeps the earlier deliveries on the card when a run declares files again', () => {
+    let first = {
+      dir: '/kept/a',
+      files: [],
+    };
+    let again = redeclaredOutputs(first, ['b.md'], 'run-2');
+    assert.deepEqual(again, {
+      paths: ['b.md'],
+      runId: 'run-2',
+      earlier: [first],
+    });
+    assert.deepEqual(redeclaredOutputs(again, ['c.md'], 'run-3').earlier, [first]);
+  });
+
   it('ignores a line inside a code block', () => {
     assert.deepEqual(declaredOutputs('Write it so:\n```text\nOUTPUT_FILE: tmp/example.md\n```\nOUTPUT_FILE: tmp/real.md'), ['tmp/real.md']);
     assert.deepEqual(declaredOutputs('~~~\nOUTPUT_FILE: tmp/example.md\n~~~'), []);
@@ -364,8 +592,7 @@ describe('output file declarations', () => {
     fs.writeFileSync(path.join(root, 'tmp/a.md'), 'audited');
     let { files: [pinned] } = await pinOutputs(root, ['tmp/a.md']);
     let copy = () => preserveCardEvidence({
-      repoRoot: root,
-      cardId: 'a',
+      dir: cardOutputsFolder(root, 'a').dir,
       worktreePath: root,
       paths: ['tmp/a.md'],
       hashOf: () => pinned.sha256,
@@ -375,7 +602,7 @@ describe('output file declarations', () => {
     let result = await copy();
     assert.equal(result.ok, false);
     assert.match(result.detail, /tmp\/a\.md changed/);
-    let kept = path.join(cardEvidenceDir(root, 'a'), 'tmp');
+    let kept = path.join(cardOutputsFolder(root, 'a').dir, 'tmp');
     assert.deepEqual(fs.readdirSync(kept), ['a.md']);
     assert.equal(fs.readFileSync(path.join(kept, 'a.md'), 'utf8'), 'audited');
   });

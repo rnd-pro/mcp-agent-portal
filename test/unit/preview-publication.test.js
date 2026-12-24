@@ -7,6 +7,8 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
+import { cardArtifacts } from '../../src/node/artifacts/card-artifacts.js';
+import { cardEvidence } from '../../src/iso/workflow-card-facts.js';
 import { git } from '../../src/node/git-command.js';
 import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
 import { contentHit } from '../../src/node/preview-publication/preview-content.js';
@@ -754,6 +756,91 @@ describe('publication of an audited card preview', () => {
     let renewed = await ask(album, {});
     assert.equal(renewed.ok, true, renewed.reason);
     assert.notEqual(renewed.preview.link, link);
+  });
+
+  // Every place that shows the link to a person: the artifact lists and column, the card page and the finish message.
+  function shownPreview(card) {
+    let ofPreview = ({ kind }) => kind === 'preview';
+    return {
+      artifacts: cardArtifacts(card).filter(ofPreview).map(entry => entry.link),
+      evidence: cardEvidence(card).filter(ofPreview).map(entry => entry.ref),
+      message: finishNotification(card, null).notification,
+    };
+  }
+
+  function shownAs(link = null) {
+    return {
+      artifacts: link ? [link] : [],
+      evidence: link ? [link] : [],
+      message: link ? `Preview: ${link}` : undefined,
+    };
+  }
+
+  it('remembers a requested removal that could not be confirmed, until the preview is published again', async () => {
+    let gone = true;
+    start({
+      serve: async address => (gone ? site.serve(address) : new Response('still here')),
+    });
+    let { link } = (await ask()).preview;
+    let shown = () => shownPreview(service.getCard('card'));
+    assert.deepEqual(shown(), shownAs(link));
+
+    gone = false;
+    assert.equal((await ask({ remove: true, permission })).error, 'not_confirmed');
+    assert.equal(previewOf().link, link);
+    assert.deepEqual(shown(), shownAs());
+
+    gone = true;
+    assert.equal((await ask({ remove: true, permission })).ok, true);
+    let renewed = await ask(album, {});
+    assert.deepEqual(shown(), shownAs(renewed.preview.link));
+  });
+
+  it('knows an unconfirmed removal of an earlier version by the reason it left, and no other failure', async () => {
+    let gone = true;
+    let page = new Response('still here');
+    start({
+      serve: async address => (gone ? site.serve(address) : page.clone()),
+    });
+    let { link } = (await ask()).preview;
+    gone = false;
+    await ask({ remove: true, permission });
+    let card = service.getCard('card');
+    let { removalRequestedAt, ...earlier } = card.metadata.publication.preview;
+    let cardWith = preview => ({
+      ...card,
+      metadata: {
+        ...card.metadata,
+        publication: {
+          ...card.metadata.publication,
+          preview,
+        },
+      },
+    });
+
+    assert.ok(removalRequestedAt);
+    assert.equal(earlier.state, 'not_confirmed');
+    assert.deepEqual(shownPreview(cardWith(earlier)), shownAs());
+    assert.deepEqual(shownPreview(cardWith({
+      ...earlier,
+      reason: 'the change is on the site branch, but the live check failed: the site could not be reached; ask again to repeat the check',
+    })), shownAs(link));
+
+    for (let state of ['not_confirmed', 'removing']) {
+      stateGraph.merge('workflowCards/card', cardWith({
+        ...earlier,
+        state,
+        removalRequestedAt: null,
+      }), 'test');
+      start({
+        serve: async () => new Response('', {
+          status: 503,
+        }),
+      });
+      assert.equal((await ask(album, {})).error, 'not_confirmed');
+      assert.equal(previewOf().reason.includes('removed link'), false);
+      assert.deepEqual(shownPreview(service.getCard('card')), shownAs());
+    }
   });
 
   it('reports a link that does not open yet, and settles it on the next request', async () => {
