@@ -44,11 +44,10 @@ export function isTaskScope(route) {
  * @param {string|null} [input.stage]
  * @param {string|null} [input.projectId]
  * @param {{id?: string, title?: string, body?: string, acceptance?: string[]|string, consultation?: object, commitDecisionPending?: boolean, linkedFiles?: string[]}|null} [input.workItem]
- *   `linkedFiles` are the links that count by their source (linked-files.js)
+ *   `linkedFiles` are the links with a trusted source (linked-files.js)
  * @param {boolean} [input.readOnly] a read-only run never writes
  * @param {boolean} [input.working] the run of a working role (agent-scope.js)
- * @param {boolean} [input.linkedOnly] false for MAIN, an audit and a consultation: every link of the text counts, and no
- *   tool is limited to the linked files
+ * @param {boolean} [input.linkedOnly] false for MAIN, an audit and a consultation: no tool is limited to the linked files
  * @param {import('../../../packages/agent-pool-mcp/src/capabilities/grant.js').CapabilityGrant|null} [input.capabilities]
  *   the task's capability grant (resource-policy/capability-grant.js)
  * @returns {TaskScope}
@@ -59,8 +58,7 @@ export function resolveTaskScope({ config = {}, role = null, stage = null, proje
   });
   let roleGrant = role ? setting.roles[role] ?? null : null;
   let projectGrant = projectId ? setting.projects[projectId] ?? null : null;
-  let links = linkedIds(workItem);
-  let taskFiles = links.filter(id => !setting.deny.has(id) && (!linkedOnly || workItem.linkedFiles?.includes(id)));
+  let taskFiles = linkedIds(workItem).filter(id => !setting.deny.has(id));
   let write = readOnly ? [] : (roleGrant?.write ?? []).filter(product => !projectGrant || projectGrant.write.includes(product));
   let scope = {
     schema: TASK_SCOPE_SCHEMA,
@@ -91,7 +89,7 @@ export function resolveTaskScope({ config = {}, role = null, stage = null, proje
     readOnly: readOnly === true,
     working: working === true,
     linkedOnly,
-    unreleasedFiles: linkedOnly ? links.filter(id => !workItem.linkedFiles?.includes(id)) : [],
+    releasedFiles: taskFiles.filter(id => workItem.linkedFiles?.includes(id)),
     revisionGuard: setting.revisionGuard,
     parentFingerprint: null,
     consultation: consultationLayerOf(workItem?.consultation),
@@ -153,7 +151,7 @@ export function taskScopeSummary(scope) {
     stage: scope.stage,
     projectId: scope.projectId,
     taskFiles: scope.taskFiles.length,
-    unreleasedFiles: scope.unreleasedFiles.length,
+    releasedFiles: scope.releasedFiles.length,
     allowFiles: scope.allow.files.length,
     allowFolders: scope.allow.folders.length,
     denied: scope.deny.length,

@@ -413,12 +413,13 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
       });
       let linked = {
         ...route('developer'),
-        taskFiles: [OTHER_DOC, TRACKER],
+        taskFiles: [OTHER_DOC, TRACKER, CORE_DOC],
+        releasedFiles: [OTHER_DOC, TRACKER],
       };
       for (let tool of LINKED_FILE_TOOLS.map(name => `google_drive_${name}`)) {
         let refusalOf = async (args, caller) => (await call(drive, tool, args, caller)).structuredContent?.refused;
         assert.equal(await refusalOf({ fileId: OTHER_DOC }, linked), undefined, 'the linked file');
-        assert.equal(await refusalOf({ fileId: CORE_DOC }, linked), 'not_linked', 'a configured file that is not linked');
+        assert.equal(await refusalOf({ fileId: CORE_DOC }, linked), 'not_linked', 'a configured file, linked without a trusted source');
         assert.equal(await refusalOf({ fileId: OTHER_DOC, parentId: CORE_DOC }, linked), 'unknown_argument');
         assert.equal(await refusalOf({ fileId: OTHER_DOC, fileIds: [CORE_DOC] }, linked), 'unknown_argument');
         assert.equal(await refusalOf({ fileId: OTHER_DOC, resourceKey: 'key' }, linked), 'unknown_argument');
@@ -465,6 +466,7 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
       stage: 'audit',
       projectId: 'project-a',
       taskFiles: [],
+      releasedFiles: [],
     });
     assert.equal(callerRoute({}, stateGraph).verified, false);
   });
@@ -484,11 +486,6 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
           title: 'Summarize the brief',
           body: `Read https://docs.google.com/document/d/${OTHER_DOC}/edit and update the tracker https://docs.google.com/spreadsheets/d/${TRACKER}/edit`,
           acceptanceCriteria: [],
-          metadata: {
-            tracker: {
-              taskId: 'TASK-1',
-            },
-          },
         },
       ],
       [
@@ -506,6 +503,7 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
       verifiedTaskId: 'task-linked',
     }, stateGraph);
     assert.deepEqual(linked.taskFiles, [OTHER_DOC, TRACKER]);
+    assert.deepEqual(linked.releasedFiles, [], 'read only: the card says nothing of the source of its links');
     let service = stubService();
     let scope = scopeFor(service, SCOPE_CONFIG);
     let docs = createAgentServer(service, 'docs', {

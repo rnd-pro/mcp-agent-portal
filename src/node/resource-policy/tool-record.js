@@ -48,13 +48,13 @@ export async function readCatalog(connectedTools, timeoutMs = CATALOG_TIMEOUT_MS
 }
 
 /**
- * What the run context says about the tools and folders of a working role, and about links that do not count in any run.
+ * What the run context says about the tools and folders of a working role, and about linked files that are not released to any run.
  * @param {import('../google-workspace/task-scope.js').TaskScope} scope
  * @returns {string[]}
  */
 export function accessNotes(scope) {
-  let unreleased = scope.unreleasedFiles.filter(id => !scope.allow.files.includes(id));
-  let withheld = unreleased.length ? [`Google files named in the task but not released to this run: ${unreleased.join(', ')}. The links did not come from the owner, the tracker row or the parent card. Do not try to open them; name them in your answer if the task needs them.`] : [];
+  let unreleased = scope.linkedOnly ? scope.taskFiles.filter(id => !scope.releasedFiles.includes(id)) : [];
+  let withheld = unreleased.length ? [`Google files linked in the task whose metadata and download are not released to this run: ${unreleased.join(', ')}. The links did not come from the owner, the tracker row or the parent card. The tools that read a file's content may open them; do not try the metadata or download tool on them.`] : [];
   if (!scope.working) return withheld;
   let entries = toolEntries(scope.tools);
   let notes = [...new Set(entries.map(entry => entry.provider))].map((provider) => {
@@ -70,7 +70,7 @@ export function accessNotes(scope) {
   }
   let linkedOnly = LINKED_FILE_TOOLS.map(tool => agentToolName('drive', tool))
     .filter(name => entries.some(entry => entry.name === name && entry.callable));
-  if (linkedOnly.length) notes.push(`${linkedOnly.join(', ')}: only for the files linked in this task.`);
+  if (linkedOnly.length) notes.push(`${linkedOnly.join(', ')}: only for the files linked in this task${unreleased.length ? ', without those named below as not released' : ''}.`);
   let folders = (scope.folders ?? []).filter(folder => folder.handedOver).map(folder => folder.path);
   if (folders.length) notes.push(`Folders handed over to this card, for reading only: ${folders.join(', ')}.`);
   return [...notes, ...withheld];
@@ -131,7 +131,7 @@ function decideTool(tool, { guard, roleList, scope }) {
       enabled: scope.enforced,
       working: scope.working,
       linkedOnly: scope.linkedOnly,
-      taskFiles: scope.taskFiles,
+      releasedFiles: scope.releasedFiles,
       restricted: isRestricted(scope),
       write: new Set(scope.write),
     });
@@ -167,7 +167,7 @@ function listWarnings(roleList, { tools, failed }, decisions, scope) {
       });
     }
   }
-  if (!scope.working || !scope.taskFiles.length) return warnings;
+  if (!scope.working || !scope.releasedFiles.length) return warnings;
   for (let name of LINKED_FILE_TOOLS.map(tool => agentToolName('drive', tool))) {
     if (decisions.get(name)?.code !== 'not_listed') continue;
     warnings.push({

@@ -31,7 +31,7 @@ function workItemOfChat(stateGraph, chat) {
 }
 
 /**
- * MAIN, an audit and a consultation keep their present rights. Every other run is held to the linked files for the tools
+ * MAIN, an audit and a consultation keep their present rights. Every other run is held to the released files for the tools
  * that reach no others, and works under the limits of a working role when it has a stage or its chat was created by one.
  * @param {object} stateGraph
  * @param {object} args
@@ -129,7 +129,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
     unavailable = error;
   }
   let workItem = args.work_item ?? workItemOfChat(stateGraph, options.contextChat);
-  // Only the board knows which links of a card count; a goal's text can come from an agent.
+  // Only the board knows which links have a trusted source; a goal's text can come from an agent.
   if (workItem && options.source !== BOARD_SOURCE) workItem = { ...workItem, linkedFiles: [] };
   let project = options.projectId ? stateGraph.get(`projects/${options.projectId}`) ?? {
     id: options.projectId,

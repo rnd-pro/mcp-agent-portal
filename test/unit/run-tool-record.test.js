@@ -508,7 +508,7 @@ describe('tool record of a run', () => {
     assert.equal(await googleAnswer({ ...older, stage: 'audit' }, 'download_file_content', TEAM_DOC), null);
   });
 
-  it('names a link without a trusted source and opens it with no tool', async () => {
+  it('names a link without a trusted source, reads its file and gives no metadata or download of it', async () => {
     for (let enabled of [false, true]) {
       let { scope, call } = await prepare({
         role: 'design',
@@ -516,10 +516,10 @@ describe('tool record of a run', () => {
         released: false,
         enabled,
       });
-      assert.deepEqual([scope.taskFiles, scope.unreleasedFiles], [[], [LINKED_DOC]]);
-      assert.match(call.run_context, new RegExp(`not released to this run: ${LINKED_DOC}`));
+      assert.deepEqual([scope.taskFiles, scope.releasedFiles], [[LINKED_DOC], []]);
+      assert.match(call.run_context, new RegExp(`metadata and download are not released to this run: ${LINKED_DOC}.*may open them`));
       assert.equal(await googleAnswer(scope, 'download_file_content', LINKED_DOC), 'nothing_linked');
-      if (enabled) assert.equal(await googleAnswer(scope, 'read_file_content', LINKED_DOC), 'outside_scope');
+      assert.equal(await googleAnswer(scope, 'read_file_content', LINKED_DOC), null, 'readable as before');
     }
     let claimed = await prepare({
       linked: true,
@@ -527,7 +527,21 @@ describe('tool record of a run', () => {
         source: 'mcp',
       },
     });
-    assert.deepEqual(claimed.scope.taskFiles, [], 'only the board says which links count');
+    assert.deepEqual(claimed.scope.releasedFiles, [], 'only the board says which links have a trusted source');
+  });
+
+  it('lets a chat read the files its goal links to, without their metadata and download', async () => {
+    let chat = sg.createChat({ name: 'Owner' });
+    sg.createChatGoal({
+      chatId: chat.id,
+      title: `Summarize https://docs.google.com/document/d/${LINKED_DOC}/edit`,
+    });
+    for (let enabled of [false, true]) {
+      let { scope } = await prepareChat(chat.id, { work_item: undefined }, enabled);
+      assert.deepEqual([scope.taskFiles, scope.releasedFiles], [[LINKED_DOC], []]);
+      assert.equal(await googleAnswer(scope, 'read_file_content', LINKED_DOC), null, `enabled=${enabled}`);
+      for (let tool of LINKED_FILE_TOOLS) assert.equal(await googleAnswer(scope, tool, LINKED_DOC), 'nothing_linked', tool);
+    }
   });
 
   it('says that a role without a list calls nothing, and counts the tools instead of naming them', async () => {

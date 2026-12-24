@@ -1,4 +1,5 @@
-// Which Google links of a card its runs may open: by who wrote the text, recorded when it was written.
+// Which linked Google files of a card its runs may see the metadata of and download: by who wrote the text, recorded when
+// it was written. Every linked file can be read.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -75,7 +76,7 @@ describe('linked Google files of a card', () => {
     }, context);
   }
 
-  // What a run of the card gets: the files it may open, and the links it is told about.
+  // What a run of the card gets: the files it may read, and those released for metadata and download.
   async function released(cardId) {
     harness.patchCard(cardId, {
       columnId: 'in-progress',
@@ -85,10 +86,10 @@ describe('linked Google files of a card', () => {
       cardId,
       force: true,
     });
-    let { taskFiles, unreleasedFiles } = harness.pool.calls.at(-1).access_scope;
+    let { taskFiles, releasedFiles } = harness.pool.calls.at(-1).access_scope;
     return {
       taskFiles,
-      unreleasedFiles,
+      releasedFiles,
     };
   }
 
@@ -105,14 +106,14 @@ describe('linked Google files of a card', () => {
     await create('owned', `Read ${link(BRIEF)}`, OWNER);
     assert.deepEqual(await released('owned'), {
       taskFiles: [BRIEF],
-      unreleasedFiles: [],
+      releasedFiles: [BRIEF],
     });
     await create('by-agent', `Read ${link(FOREIGN)}`, agent());
     await create('by-tool', `Read ${link(FOREIGN)}`, HUMAN);
     for (let id of ['by-agent', 'by-tool']) {
       assert.deepEqual(await released(id), {
-        taskFiles: [],
-        unreleasedFiles: [FOREIGN],
+        taskFiles: [FOREIGN],
+        releasedFiles: [],
       }, id);
     }
   });
@@ -127,8 +128,8 @@ describe('linked Google files of a card', () => {
     update('card', { body: `Read ${link(BRIEF)}, ${link(FOREIGN)} and ${link(EXTRA)}` }, OWNER);
     assert.deepEqual(harness.card('card').metadata.callerStamps.linkedFiles, [BRIEF, EXTRA]);
     assert.deepEqual(await released('card'), {
-      taskFiles: [BRIEF, EXTRA],
-      unreleasedFiles: [FOREIGN],
+      taskFiles: [FOREIGN, BRIEF, EXTRA],
+      releasedFiles: [BRIEF, EXTRA],
     });
     assert.equal(touchesLimitState([{
       op: 'set',
@@ -142,7 +143,10 @@ describe('linked Google files of a card', () => {
     let run = agent({ cardId: 'card' });
     update('card', { body: 'Nothing.' }, run);
     update('card', { body: `Read ${link(BRIEF)}` }, run);
-    assert.deepEqual((await released('card')).taskFiles, []);
+    assert.deepEqual(await released('card'), {
+      taskFiles: [BRIEF],
+      releasedFiles: [],
+    });
   });
 
   it('count from the tracker row as the Portal reads it, also when a run wrote the same link before', async () => {
@@ -204,16 +208,20 @@ describe('linked Google files of a card', () => {
     assert.deepEqual(harness.card('placed').metadata.callerStamps.linkedFiles, [FOREIGN]);
   });
 
-  it('count from the owner\'s latest chat message when the run it started creates the card', async () => {
+  it('count from the owner\'s messages in the chat whose run creates the card, not when a run edits one', async () => {
     let chat = harness.sg.createChat({ name: 'Owner' }).id;
     recordOwnerMessage(harness.sg, chat, `Make a card for ${link(BRIEF)}`, OWNER.caller);
     recordOwnerMessage(harness.sg, chat, `Take ${link(FOREIGN)} too`, agent().caller);
     let run = agent({ chatId: chat });
     await create('asked', `Read ${link(BRIEF)} and ${link(FOREIGN)}`, run);
     assert.deepEqual(harness.card('asked').metadata.callerStamps.linkedFiles, [BRIEF]);
-    recordOwnerMessage(harness.sg, chat, 'Thanks.', OWNER.caller);
-    await create('later', `Read ${link(BRIEF)}`, run);
-    assert.deepEqual(harness.card('later').metadata.callerStamps.linkedFiles, []);
+    recordOwnerMessage(harness.sg, chat, 'Yes, go ahead.', OWNER.caller);
+    recordOwnerMessage(harness.sg, chat, `And ${link(EXTRA)}`, OWNER.caller);
+    await create('later', `Read ${link(BRIEF)} and ${link(EXTRA)}`, run);
+    assert.deepEqual(harness.card('later').metadata.callerStamps.linkedFiles, [BRIEF, EXTRA]);
+    await create('plain', 'No link.', run);
+    update('plain', { body: `Read ${link(BRIEF)}` }, run);
+    assert.deepEqual(harness.card('plain').metadata.callerStamps.linkedFiles, []);
   });
 
   it('of an approved proposal do not count: an agent wrote its text', async () => {
@@ -261,7 +269,10 @@ describe('linked Google files of a card', () => {
       }], 'test');
     }
     for (let [id, [, expected]] of Object.entries(cards)) {
-      assert.deepEqual((await released(id)).taskFiles, expected, id);
+      assert.deepEqual(await released(id), {
+        taskFiles: [BRIEF],
+        releasedFiles: expected,
+      }, id);
     }
     // The first edit after the update records the state it finds, before the run's text comes in.
     update('row', { body: `Read ${link(BRIEF)} and ${link(FOREIGN)}` }, agent({ cardId: 'row' }));

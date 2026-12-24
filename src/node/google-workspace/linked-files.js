@@ -1,6 +1,7 @@
-// Google files a card's text links to, and which of them its runs may open. Anyone who edits a card can put a link into
-// it, so a link counts only from a trusted source: the owner's page, the tracker row as the Portal reads it, the owner's
-// chat message that a run answers when it creates the card, or the parent card when it already counted there. The ids are
+// Google files a card's text links to, and which of them its runs may also see the metadata of and download. Every linked
+// file can be read; anyone who edits a card can put a link into it, so for those two a link counts only from a trusted
+// source: the owner's page, the tracker row as the Portal reads it, the owner's messages in the chat whose run creates the
+// card, or the parent card when it already counted there. The ids are
 // recorded when the text is written, from the caller the Portal verified, in the service-owned `callerStamps.linkedFiles`.
 import { CALLER_TYPE } from '../server/principal.js';
 import { googleIdsIn } from './google-links.js';
@@ -17,14 +18,14 @@ function list(value) {
 }
 
 /**
- * @param {{title?: string|null, body?: string|null, description?: string|null, acceptance?: string[]|string, acceptanceCriteria?: string[]|string}|null|undefined} item
- *   a card, a card input or a work item
+ * @param {{title?: string|null, body?: string|null, acceptance?: string[]|string, acceptanceCriteria?: string[]|string}|null|undefined} item
+ *   a card or a work item
  * @returns {string[]}
  */
 export function linkedIds(item) {
   return googleIdsIn([
     item?.title,
-    item?.body ?? item?.description,
+    item?.body,
     ...list(item?.acceptanceCriteria ?? item?.acceptance),
   ].filter(Boolean).join('\n'));
 }
@@ -63,14 +64,14 @@ export function trustedLinks(card, cardOf, depth = 0) {
  * @returns {string[]}
  */
 function broughtIn({ caller, textSource, input, current, card, parent }, stateGraph) {
-  if (textSource === TRACKER_ROW) return linkedIds(input);
+  if (textSource === TRACKER_ROW) return linkedIds({ ...input, body: input?.body ?? input?.description });
   if (textSource) return [];
   let task = caller?.taskId ? stateGraph.get(`tasks/${caller.taskId}`) : null;
   let known = linkedIds(current);
   let ids = [];
   if (caller?.type === CALLER_TYPE.OWNER_PAGE) ids = linkedIds(card).filter(id => !known.includes(id));
   if (!current && caller?.type === CALLER_TYPE.AGENT_RUN && task?.chatId) {
-    // Written by orchestration/chat-access.js when the owner sends a message.
+    // Written by orchestration/chat-access.js when the owner sends a message; an edit brings nothing.
     ids = stateGraph.get(`chatAccess/${task.chatId}`)?.ownerFiles ?? [];
   }
   // An agent passes on the files of its own card only; MAIN and the Portal itself place cards under any parent.

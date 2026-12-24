@@ -1,11 +1,12 @@
 // What the server knows of a chat's access and no agent may write (`chatAccess/<chatId>`):
 // - `working`: whether the run that created the chat was one of a working role; the chat keeps that run's limits;
-// - `ownerFiles`: the Google files linked in the owner's latest message, which a card created in its turn may open.
+// - `ownerFiles`: the Google files the owner linked in messages of the chat, released to the cards its runs create.
 import { callerRoute, isWorkingRoute } from '../google-workspace/agent-scope.js';
 import { googleIdsIn } from '../google-workspace/google-links.js';
 import { CALLER_TYPE } from '../server/principal.js';
 
 const CHAT_ACCESS = 'chatAccess';
+const MAX_OWNER_FILES = 200;
 
 /**
  * @param {object} stateGraph
@@ -56,10 +57,11 @@ export function recordCreatedChat(stateGraph, chatId, context) {
  */
 export function recordOwnerMessage(stateGraph, chatId, text, caller) {
   if (caller?.type !== CALLER_TYPE.OWNER_PAGE) return;
-  let ownerFiles = googleIdsIn(text);
-  if (!ownerFiles.length && !chatAccess(stateGraph, chatId)?.ownerFiles?.length) return;
+  let known = chatAccess(stateGraph, chatId)?.ownerFiles ?? [];
+  let added = googleIdsIn(text).filter(id => !known.includes(id));
+  if (!added.length) return;
   write(stateGraph, chatId, {
-    ownerFiles,
+    ownerFiles: [...known, ...added].slice(-MAX_OWNER_FILES),
   });
 }
 
