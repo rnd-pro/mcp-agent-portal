@@ -552,6 +552,10 @@ Managed disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`src/no
 | `/api/workspaces/restore` | POST | Restore a quarantined entry after verifying its digest `{ id }` |
 | `/api/workspaces/reconcile` | POST | Run the reconcile pass used on task completion, startup and the periodic timer |
 
+## Caller Identity
+
+State-changing HTTP routes, the state WebSocket and MCP tools record the caller type (owner page, agent run, local tool, unidentified) through `src/node/server/caller-audit.js` and `caller-actions.js`, into the existing orchestration journal. Identity comes from the server only: the per-task secret resolves through `agent-identity-resolver.js`, the local tool token through `local-tool-token.js`, and page provenance through `network-auth.js` and `request-origin.js`. Refusals for agent runs are decided in `principal.js` (`callerRefusal`). The boundary and its limits are described in `SECURITY.md`.
+
 ## WebSocket Channels
 
 | Path | Protocol | Description |

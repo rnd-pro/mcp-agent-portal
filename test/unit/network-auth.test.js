@@ -2,7 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 
-import { createNetworkAuthController, isLocalRequest } from '../../src/node/server/network-auth.js';
+import { createNetworkAuthController, isApprovedNetworkRequest, isLocalRequest } from '../../src/node/server/network-auth.js';
+import { localOwnerPage } from '../../src/node/server/caller-audit.js';
 
 function makeReq(method, url, { address = '192.168.1.20', cookie = '', body } = {}) {
   let req = new EventEmitter();
@@ -122,5 +123,44 @@ describe('network auth', () => {
       res,
     );
     assert.equal(res.status, 403);
+  });
+
+  it('counts an approved network session as the owner page only with own-origin page headers', async () => {
+    let auth = createNetworkAuthController();
+    auth.requireNetworkAuthorization(makeReq('GET', '/'), makeRes());
+    let [pending] = auth.listPending();
+    await auth.routes()['POST /api/network-auth/approve'](
+      makeReq('POST', '/api/network-auth/approve', { address: '127.0.0.1', body: { id: pending.id } }),
+      makeRes(),
+    );
+    let waitRes = makeRes();
+    await auth.routes()['GET /api/network-auth/wait'](makeReq('GET', `/api/network-auth/wait?id=${pending.id}`), waitRes);
+    let cookie = waitRes.headers['Set-Cookie'].split(';')[0];
+    let pageHeaders = { origin: 'http://192.168.1.10:51615', 'sec-fetch-site': 'same-origin' };
+    let withSession = () => {
+      let req = makeReq('POST', '/api/workflow-board/cards', { cookie });
+      req.headers = { ...req.headers, ...pageHeaders };
+      return req;
+    };
+    let approved = withSession();
+    assert.equal(auth.identityFor(approved), pending.id);
+    assert.equal(isApprovedNetworkRequest(approved), true);
+    assert.equal(localOwnerPage(approved), true);
+
+    let noCookie = makeReq('POST', '/api/workflow-board/cards');
+    noCookie.headers = { ...noCookie.headers, ...pageHeaders };
+    assert.equal(localOwnerPage(noCookie), false);
+
+    let crossSite = withSession();
+    crossSite.headers = { ...crossSite.headers, 'sec-fetch-site': 'cross-site', origin: 'https://evil.example' };
+    assert.equal(localOwnerPage(crossSite), false);
+
+    let noPageHeaders = withSession();
+    noPageHeaders.headers = { ...noPageHeaders.headers, origin: undefined, 'sec-fetch-site': undefined };
+    assert.equal(localOwnerPage(noPageHeaders), false);
+
+    auth.reject(pending.id);
+    let rejected = withSession();
+    assert.equal(localOwnerPage(rejected), false);
   });
 });

@@ -13,6 +13,9 @@ import { createProjectOrchestrators } from '../project-orchestrators.js';
 import { chatWindow } from '../orchestration/chat-window.js';
 import { mainDiagnosticContext } from '../orchestration/main-diagnostics.js';
 import { hasPageHeaders, localPageWriteRefusal } from './network-auth.js';
+import { localOwnerPage, runCallerAction } from './caller-audit.js';
+import { resolveRequestCaller } from './agent-identity-resolver.js';
+import { guardChatLimits, requestedChatLimits } from './chat-limit-guard.js';
 import { processHistory } from '../orchestration/process-history.js';
 import { chatSummaries } from '../orchestration/chat-summaries.js';
 import { taskHistory } from '../orchestration/task-history.js';
@@ -399,13 +402,21 @@ export function createProjectRoutes(deps = {}) {
         let body = {};
         try { body = await parseBody(req); } catch { body = {}; }
         let keepSettings = body?.keepSettings !== false;
-        let result = getGraph().resetToFreshInstall({ keepSettings });
-        proxyManager?.broadcastMonitor?.({
-          jsonrpc: '2.0',
-          method: 'patch',
-          params: { path: 'state.reset', value: { keepSettings } },
+        await runCallerAction({
+          stateGraph: getGraph(),
+          req,
+          res,
+          action: 'state.reset',
+          target: keepSettings ? 'state.reset' : 'state.reset+settings',
+        }, () => {
+          let result = getGraph().resetToFreshInstall({ keepSettings });
+          proxyManager?.broadcastMonitor?.({
+            jsonrpc: '2.0',
+            method: 'patch',
+            params: { path: 'state.reset', value: { keepSettings } },
+          });
+          json(res, { ok: true, ...result });
         });
-        json(res, { ok: true, ...result });
       } catch (err) {
         json(res, { error: err.message }, 400);
       }
@@ -485,6 +496,13 @@ export function createProjectRoutes(deps = {}) {
       try {
         let opts = await parseBody(req);
         let sg = getGraph();
+        let chatLimit = guardChatLimits({
+          sg,
+          caller: resolveRequestCaller(req, { ownPage: localOwnerPage }),
+          projectId: opts.project_id ?? opts.projectId ?? null,
+          requested: requestedChatLimits(opts),
+        });
+        if (chatLimit) return json(res, { error: chatLimit.error, refusal: chatLimit.refusal }, 403);
         let result = sg.createChat(opts, 'http');
         let chat = sg.getChat(result.id);
         if (chat) broadcastChatCreated(chat);
@@ -616,6 +634,17 @@ export function createProjectRoutes(deps = {}) {
       try {
         let { id, ...updates } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
+        let sg = getGraph();
+        let stored = sg.getChat(id) ?? {};
+        let chatLimit = guardChatLimits({
+          sg,
+          caller: resolveRequestCaller(req, { ownPage: localOwnerPage }),
+          projectId: stored.projectId ?? null,
+          chatId: id,
+          stored,
+          requested: requestedChatLimits(updates),
+        });
+        if (chatLimit) return json(res, { error: chatLimit.error, refusal: chatLimit.refusal }, 403);
         updateChatSettings(getGraph(), id, updates, 'http');
         broadcastChatUpdate(id);
         json(res, { ok: true, ...(cycle ? { control: getGraph().sessionControl(id) } : {}) });

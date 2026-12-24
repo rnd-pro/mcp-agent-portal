@@ -9,6 +9,9 @@
 // through the host's operation leases and returns artifact references.
 import { AGENT_ROUTE_META } from '../google-workspace/agent-servers.js';
 import { readConfig } from '../config-store.js';
+import { journalOrLog } from '../server/caller-audit.js';
+import { recordIdOf } from '../server/caller-actions.js';
+import { getStateGraph } from '../state-graph.js';
 import { grantIsolationOf, grantRows } from './capability-grant.js';
 import { CAPABILITY_HUB_TOOLS, INVOKE_ARGUMENTS } from './capability-hub-tools.js';
 import { artifactStore } from '../../../packages/agent-pool-mcp/src/capabilities/artifacts.js';
@@ -17,6 +20,25 @@ import { invokeCapability } from '../../../packages/agent-pool-mcp/src/capabilit
 import { resolveCapabilityPolicy } from '../../../packages/agent-pool-mcp/src/capabilities/policy.js';
 import { approvalsFor, decideRequest, listRequests, proposeRequest, requestsDir } from '../../../packages/agent-pool-mcp/src/capabilities/requests.js';
 import { getSlotLedger } from '../../../packages/agent-pool-mcp/src/runner/slot-ledger.js';
+
+const DECISION_WORDS = Object.freeze(['approve', 'reject']);
+
+/**
+ * @param {unknown} value
+ * @returns {string} the decision word, or 'invalid' when it is not one
+ */
+function decisionWordOf(value) {
+  return DECISION_WORDS.includes(value) ? String(value) : 'invalid';
+}
+
+/**
+ * The hub's own refusal codes are lowercase words; anything else is not written to the journal.
+ * @param {unknown} code
+ * @returns {string}
+ */
+function refusalCodeOf(code) {
+  return typeof code === 'string' && /^[a-z_]{1,64}$/.test(code) ? code : 'refused';
+}
 
 export { CAPABILITY_HUB_TOOLS } from './capability-hub-tools.js';
 export const CAPABILITY_HUB_SERVER = 'capabilities';
@@ -216,6 +238,18 @@ export function createCapabilityHubServer({ readPolicy = null, readPortalConfig 
         grant,
       },
       note: String(args.note ?? ''),
+    });
+    journalOrLog(getStateGraph(), {
+      caller: route ? {
+        type: 'agent_run',
+        name: grant?.role ?? 'agent',
+        taskId: route.taskId ?? null,
+        runId: route.runId ?? null,
+      } : { type: 'unidentified', name: 'unidentified', taskId: null, runId: null },
+      action: 'capability.decide',
+      target: `request:${recordIdOf(args.request_id, '?')}`,
+      result: result.ok ? 'accepted' : 'refused',
+      reason: result.ok ? decisionWordOf(args.decision) : refusalCodeOf(result.code),
     });
     return toolResult({
       ok: result.ok,

@@ -110,6 +110,11 @@ import {
 } from './workflow-orchestrator-return.js';
 import { commitAuditOf } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/principal.js';
+import { setVerifiedRunLookup, verifiedRunLimitsOf } from './server/agent-identity-resolver.js';
+import { childLimitRefusal, childRouteRefusal, inheritedChildLimits, limitText, strictestMode } from './orchestration/card-limits.js';
+import { recordCallerAction } from './server/caller-audit.js';
+import { recordIdOf } from './server/caller-actions.js';
+import { callerStamp, nextCallerStamps } from './orchestration/caller-stamp.js';
 import { getStateGraph } from './state-graph.js';
 import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
@@ -222,7 +227,7 @@ const WORKFLOW_SOURCE = 'workflow-board';
 // caller could write would close a held card. The orchestrator return counters and markers are the anti-loop
 // cap's state: a card update cannot reset them.
 const SERVICE_OWNED_CARD_METADATA = [
-  'worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff', 'pauseReasons',
+  'callerStamps', 'worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff', 'pauseReasons',
   'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending',
   'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock',
   'rootConvergenceBreached', 'rootDecision', 'countedUnder', 'dependencyDecision', 'humanAnswer',
@@ -360,6 +365,13 @@ const FLOOR_CHECK_KEYS = new Set([
   'publicHygiene',
   'packageHygiene',
 ]);
+function isLimitRightField(field) {
+  return field === 'approvalMode' || field === 'resourceGroup' || field === 'provider' || field === 'model'
+    || field.startsWith('automation.');
+}
+
+const UNKNOWN_CALLER = { type: 'unidentified', name: null, taskId: null, runId: null };
+
 // Card rights fields (inv 13): mutating any of these is policy authorship (intent policy.author),
 // gated by AUTHOR. A non-author write is held for approval and the field is dropped from the patch.
 // `provider` / `model` are an explicit runtime route for the card's runs (used when it has no resource group).
@@ -461,6 +473,108 @@ function textOrNull(value) {
   if (value === undefined || value === null) return null;
   let text = String(value).trim();
   return text.length > 0 ? text : null;
+}
+
+const ROUTE_ARG_KEYS = Object.freeze([
+  'approval_mode',
+  'approvalMode',
+  'resource_group',
+  'resourceGroup',
+  'provider',
+  'model',
+  'ownRoute',
+]);
+
+function withoutRouteFields(args = {}) {
+  return Object.fromEntries(Object.entries(args).filter(([key]) => !ROUTE_ARG_KEYS.includes(key)));
+}
+
+function routeFieldsOf(args = {}) {
+  return {
+    approval_mode: textOrNull(args.approval_mode) ?? textOrNull(args.approvalMode),
+    resource_group: textOrNull(args.resource_group) ?? textOrNull(args.resourceGroup),
+    provider: textOrNull(args.provider),
+    model: textOrNull(args.model),
+  };
+}
+
+const AUTOMATION_LIMIT_KEYS = Object.freeze([
+  ['approvalMode', 'approval_mode'],
+  ['resourceGroup', 'resource_group'],
+]);
+
+function automationLimitValue(automation, [camel, snake]) {
+  return textOrNull(automation?.[camel]) ?? textOrNull(automation?.[snake]);
+}
+
+function changedAutomationLimits(next, stored) {
+  return AUTOMATION_LIMIT_KEYS
+    .filter(keys => (next[keys[0]] !== undefined || next[keys[1]] !== undefined)
+      && automationLimitValue(next, keys) !== automationLimitValue(stored, keys))
+    .map(([camel]) => camel);
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function keepStoredLimits(next, stored) {
+  let kept = { ...next };
+  for (let keys of AUTOMATION_LIMIT_KEYS) {
+    delete kept[keys[0]];
+    delete kept[keys[1]];
+    let value = automationLimitValue(stored, keys);
+    if (value !== null) kept[keys[0]] = value;
+  }
+  return kept;
+}
+
+function childLimitCandidates(item) {
+  let automation = asObject(item.automation);
+  return [
+    {
+      approvalMode: limitText(item.approvalMode) ?? limitText(item.approval_mode),
+      resourceGroup: limitText(item.resourceGroup) ?? limitText(item.resource_group),
+    },
+    {
+      approvalMode: limitText(automation.approvalMode) ?? limitText(automation.approval_mode),
+      resourceGroup: limitText(automation.resourceGroup) ?? limitText(automation.resource_group),
+    },
+  ];
+}
+
+function cardLevelLimits(card) {
+  let automation = asObject(card?.automation);
+  return {
+    approvalMode: strictestMode([
+      limitText(card?.approvalMode),
+      automationLimitValue(automation, AUTOMATION_LIMIT_KEYS[0]),
+    ]),
+    resourceGroup: limitText(card?.resourceGroup) ?? automationLimitValue(automation, AUTOMATION_LIMIT_KEYS[1]),
+  };
+}
+
+// The automation an agent-created child stores: its own keys, plus the card-level limits of its parent (never the
+// parent's column) and the stricter mode. Inheritance never widens what the child asked for.
+function agentChildAutomation(item, parent) {
+  let own = isPlainObject(item.automation) ? item.automation : null;
+  let inherited = inheritedChildLimits({
+    child: {
+      approvalMode: limitText(item.approvalMode) ?? limitText(item.approval_mode)
+        ?? limitText(own?.approvalMode) ?? limitText(own?.approval_mode),
+      resourceGroup: limitText(item.resourceGroup) ?? limitText(item.resource_group)
+        ?? limitText(own?.resourceGroup) ?? limitText(own?.resource_group),
+    },
+    parent: cardLevelLimits(parent),
+  });
+  if (!inherited.approvalMode && !inherited.resourceGroup) return item.automation;
+  let automation = { ...(own ?? {}) };
+  for (let [camel, snake] of AUTOMATION_LIMIT_KEYS) {
+    delete automation[snake];
+    delete automation[camel];
+    if (inherited[camel]) automation[camel] = inherited[camel];
+  }
+  return automation;
 }
 
 function resolveLimit(value) {
@@ -1804,7 +1918,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  function createOrUpdateCard(input = {}, principal = resolvePrincipal()) {
+  function createOrUpdateCard(input = {}, principal = resolvePrincipal(), write = {}) {
     let actor = principal.label;
     let accepted = acceptedRights(withoutPrototypeKeys(input));
     input = accepted.input;
@@ -1858,6 +1972,25 @@ export function createWorkflowBoardService(opts = {}) {
         for (let field of requestedRights) delete scrubbedInput[field];
       }
     }
+    if (!daemonWrite && input.automation !== undefined && !gate('policy.author', principal, { boardId: board.id, cardId: id }).ok) {
+      let plain = isPlainObject(input.automation);
+      let changed = plain
+        ? changedAutomationLimits(input.automation, current?.automation)
+        : AUTOMATION_LIMIT_KEYS.filter(keys => automationLimitValue(current?.automation, keys) !== null).map(([camel]) => camel);
+      deniedRights = [...deniedRights, ...changed.map(field => `automation.${field}`)];
+      scrubbedInput = { ...scrubbedInput, automation: plain
+        ? keepStoredLimits(input.automation, current?.automation)
+        : (current?.automation === undefined ? undefined : clone(current.automation)) };
+    }
+    recordLimitRefusal(write.caller, id, deniedRights.filter(isLimitRightField));
+    let claimsApproval = requestedRights.includes('modelAuthorization') && Boolean(normalizeModelAuthorization(input.modelAuthorization));
+    if (claimsApproval && write.caller?.type !== 'owner_page' && !deniedRights.includes('modelAuthorization')) {
+      deniedRights = [...deniedRights, 'modelAuthorization'];
+      scrubbedInput = { ...scrubbedInput };
+      delete scrubbedInput.modelAuthorization;
+    }
+    let parentOfNew = !current && parentCardId && principal.kind === 'agent' ? stateGraph.get(`workflowCards/${parentCardId}`) : null;
+    if (parentOfNew) scrubbedInput = { ...scrubbedInput, automation: agentChildAutomation(scrubbedInput, parentOfNew) };
 
     let ts = now();
     let merged = mergeDefined(current ?? {}, {
@@ -1888,6 +2021,17 @@ export function createWorkflowBoardService(opts = {}) {
         else merged.metadata[field] = clone(cur);
       } else if (!daemonWrite) {
         delete merged.metadata[field];
+      }
+    }
+    if (write.stamp) {
+      let approvalDenied = deniedRights.includes('modelAuthorization');
+      let ownerAuthorized = claimsApproval && !approvalDenied;
+      let claim = claimsApproval && approvalDenied ? (write.caller ?? {}) : null;
+      if (!current || write.rolePatch || ownerAuthorized || claim) {
+        merged.metadata.callerStamps = nextCallerStamps(
+          current ? current.metadata?.callerStamps : { createdBy: callerStamp(write.caller, ts) },
+          { caller: write.caller, at: ts, rolePatch: write.rolePatch, ownerAuthorized, claim },
+        );
       }
     }
     // The inbox carries the answers of the owner: no agent edits it.
@@ -2299,6 +2443,21 @@ export function createWorkflowBoardService(opts = {}) {
   function storedRuns() {
     return Object.values(stateGraph.get('workflowRuns') ?? {});
   }
+
+  function verifiedRunForTask(taskId) {
+    let run = storedRuns().find(item => RUNNING_RUN_STATUSES.has(item.status) && (item.taskIds ?? []).includes(taskId));
+    if (!run) return null;
+    let card = getCard(run.cardId);
+    let board = card ? boardOf(card) : null;
+    return {
+      runId: run.id,
+      cardId: run.cardId,
+      main: Boolean(card && isMainCard(card)),
+      limits: board && card ? parentLimits(board, card) : null,
+    };
+  }
+
+  setVerifiedRunLookup(verifiedRunForTask);
 
   function activeRunCountForColumn(boardId, columnId, excludeCardId = '') {
     let cards = workCards()
@@ -5773,8 +5932,10 @@ export function createWorkflowBoardService(opts = {}) {
     let agent = role.agent;
     let orchestrateResult;
     try {
+      let own = opts.ownRoute?.cardId === card.id ? opts.ownRoute.fields : {};
       orchestrateResult = await orchestrateWorkItem({
-        ...opts,
+        ...withoutRouteFields(opts),
+        ...own,
         boardId: board.id,
         cardId: card.id,
         admission_id: entry.admissionId,
@@ -5783,8 +5944,8 @@ export function createWorkflowBoardService(opts = {}) {
         mode: automation.mode ?? 'auto',
         agent,
         leaseOwner: textOrNull(opts.leaseOwner ?? opts.lease_owner) ?? agent,
-        approval_mode: opts.approval_mode ?? automation.approvalMode,
-        resource_group: opts.resource_group ?? automation.resourceGroup,
+        approval_mode: own.approval_mode ?? automation.approvalMode,
+        resource_group: own.resource_group ?? automation.resourceGroup,
         reason: textOrNull(opts.reason) ?? `Admission of card ${card.id}.`,
       }, { ...context, principal, stageRole: role });
     } catch (error) {
@@ -6028,7 +6189,10 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let admissionId = enqueued.entry.admissionId;
     // Inline best-effort drain (capacity-gated). Same code path as the scheduler loop.
-    let drain = await drainWorkflowQueue(board.id, { ...args }, context);
+    let drain = await drainWorkflowQueue(board.id, {
+      ...withoutRouteFields(args),
+      ownRoute: { cardId: card.id, fields: routeFieldsOf(args) },
+    }, context);
     let mine = drain.admitted.find(item => item.admissionId === admissionId);
     if (mine) {
       let result = mine.result;
@@ -10586,6 +10750,10 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  function stampCaller(principal, context) {
+    return principal.kind === 'daemon' ? { type: 'daemon', name: 'daemon' } : context?.caller;
+  }
+
   async function createWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     args = withoutPrototypeKeys(args);
@@ -10593,9 +10761,14 @@ export function createWorkflowBoardService(opts = {}) {
     // registered project of the repository it runs in, the board's project root when it names none.
     let cardId = textOrNull(args.id ?? args.cardId ?? args.card_id);
     if (!(cardId && stateGraph.get(`workflowCards/${cardId}`))) args = withRegistryProject(args, projectRoot);
-    let result = createOrUpdateCard(args, principal);
+    let result = createOrUpdateCard(args, principal, {
+      stamp: true,
+      caller: stampCaller(principal, context),
+      rolePatch: args.metadata?.roleChoice,
+    });
     if (result.ok === false) return result;
-    let orchestration = await maybeAutoOrchestrateCard(result.board, result.card, args, { ...context, principal });
+    let routeArgs = principal.kind === 'agent' ? withoutRouteFields(args) : args;
+    let orchestration = await maybeAutoOrchestrateCard(result.board, result.card, routeArgs, { ...context, principal });
     return {
       ok: true,
       ...result,
@@ -10751,7 +10924,11 @@ export function createWorkflowBoardService(opts = {}) {
       columnId: current.columnId,
       expectedVersion: args.expectedVersion ?? args.expected_version,
       checks: args.checks,
-    }, principal);
+    }, principal, {
+      stamp: true,
+      caller: stampCaller(principal, context),
+      rolePatch: patch.metadata?.roleChoice,
+    });
     if (result.ok === false) return result;
     return { ok: true, ...result };
   }
@@ -10805,13 +10982,39 @@ export function createWorkflowBoardService(opts = {}) {
     // parent and a later wave can mint a FRESH join card keyed on its own waveSeq.
     let currentWaveSeq = (Number(parent.metadata?.decomposeWaveSeq) || 0) + 1;
     let authorsPolicy = gate('policy.author', principal, { boardId: board.id, cardId }).ok;
+    let childCaller = stampCaller(principal, context);
+    let mayApprove = authorsPolicy && childCaller?.type === 'owner_page';
     let deniedRights = [];
     let children = childItemsFromArgs(args).map((given) => {
       let { input: item, refused } = acceptedRights(given);
       deniedRights.push(...refused);
-      if (!authorsPolicy) {
-        if (normalizeModelAuthorization(item.modelAuthorization)) deniedRights.push('modelAuthorization');
+      let claimed = Boolean(normalizeModelAuthorization(item.modelAuthorization));
+      if (!mayApprove) {
+        if (claimed) deniedRights.push('modelAuthorization');
         delete item.modelAuthorization;
+      }
+      let childMode = limitText(item.approvalMode) ?? limitText(item.approval_mode);
+      let childGroup = limitText(item.resourceGroup) ?? limitText(item.resource_group);
+      if (principal.kind === 'agent') {
+        let limits = parentLimits(board, parent);
+        let refusal = childLimitCandidates(item).map(child => childLimitRefusal({
+          parent: { approvalMode: limits.approvalMode, resourceGroup: limits.resourceGroup },
+          policyMode: resolveRoute({ stage: 'execute', projectId: parent.projectId }).ceiling.approvalMode,
+          activeGroup: activeGroup(),
+          child,
+        })).find(result => !result.ok) ?? { ok: true };
+        if (!refusal.ok) {
+          recordLimitRefusal(childCaller, parent.id, [refusal.field]);
+          throw new Error(`Child "${textOrNull(item.id ?? item.cardId ?? item.card_id) ?? 'new'}" sets ${refusal.field} "${refusal.given}"; the allowed value is ${refusal.allowed}. Nothing was created.`);
+        }
+        let routeRefusal = childRouteRefusal({
+          parent: { provider: textOrNull(parent.provider), model: textOrNull(parent.model) },
+          child: { provider: textOrNull(item.provider), model: textOrNull(item.model) },
+        });
+        if (!routeRefusal.ok) {
+          recordLimitRefusal(childCaller, parent.id, [routeRefusal.field]);
+          throw new Error(`Child "${textOrNull(item.id ?? item.cardId ?? item.card_id) ?? 'new'}" sets ${routeRefusal.field}; a child route must repeat the parent's own provider and model. Nothing was created.`);
+        }
       }
       let childContext = textArray(item.context);
       let childRoutingHints = textArray(item.routingHints ?? item.routing_hints);
@@ -10843,6 +11046,13 @@ export function createWorkflowBoardService(opts = {}) {
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
       for (let field of [...SERVICE_OWNED_CARD_METADATA, 'executedBy', 'mainRequest']) delete metadata[field];
       if (principal.kind === 'agent') delete metadata.returns;
+      metadata.callerStamps = nextCallerStamps({ createdBy: callerStamp(childCaller, ts) }, {
+        caller: childCaller,
+        at: ts,
+        rolePatch: asObject(item.metadata).roleChoice,
+        ownerAuthorized: claimed && mayApprove,
+        claim: claimed && !mayApprove ? (childCaller ?? {}) : null,
+      });
       return normalizeWorkflowCardInput({
         ...item,
         id,
@@ -10855,8 +11065,9 @@ export function createWorkflowBoardService(opts = {}) {
         kind: textOrNull(item.kind) ?? 'task',
         priority: textOrNull(item.priority) ?? parent.priority,
         owner: textOrNull(item.owner) ?? parent.owner,
-        resourceGroup: textOrNull(item.resourceGroup ?? item.resource_group) ?? parent.resourceGroup,
-        approvalMode: textOrNull(item.approvalMode ?? item.approval_mode) ?? parent.approvalMode,
+        resourceGroup: childGroup ?? parent.resourceGroup,
+        approvalMode: childMode ?? parent.approvalMode,
+        ...(principal.kind === 'agent' ? { automation: agentChildAutomation(item, parent) } : {}),
         // The child carries only the orchestrator-authored scoped context (inherited parent context plus
         // this child's own context); the origin idea is dereferenced via metadata.rootCardId, never
         // flattened into the worker-visible context.
@@ -10973,6 +11184,7 @@ export function createWorkflowBoardService(opts = {}) {
       cardVersion: resultParent.version,
       gateResult: { ok: true, checks: [], failures: [] },
       sideEffects: [
+        { type: 'decomposition_caller', createdBy: callerStamp(childCaller, ts) },
         ...children.map(child => ({
           type: 'child_card_created',
           cardId: child.id,
@@ -11360,6 +11572,14 @@ export function createWorkflowBoardService(opts = {}) {
     }, cardOrderingDeps);
     if (refusal) return { ok: false, status: 'refused', reason: 'card_ordering_refused', detail: refusal, cardId };
     if (ordered) args = { ...args, boardId: getCard(cardId).boardId };
+    let current = isRecordId(cardId ?? '') ? stateGraph.get(`workflowCards/${cardId}`) : null;
+    let routeRefusal = principal.kind === 'agent' && current
+      ? agentRouteRefusal(ensureBoard(current.boardId), {
+        ...current,
+        columnId: textOrNull(args.toColumnId ?? args.to_column_id) ?? current.columnId,
+      }, args, context.caller)
+      : null;
+    if (routeRefusal) return { ok: false, status: 'refused', reason: 'limit_refused', detail: routeRefusal, cardId };
     let { run: stageRun, refusal: stageRefusal } = stageRequestOnMove(args, cardId, context);
     if (stageRefusal) return { ok: false, status: 'refused', reason: 'stage_request_recorded', detail: stageRefusal, cardId };
     let transition = requestTransition(args, principal, { ordered, stageRun });
@@ -13232,6 +13452,58 @@ export function createWorkflowBoardService(opts = {}) {
     }));
   }
 
+  function parentLimits(board, card) {
+    let override = asObject(card.automation);
+    let column = columnAutomation(board, stageColumnId(board, card));
+    return {
+      approvalMode: strictestMode([
+        limitText(card.approvalMode),
+        automationLimitValue(override, AUTOMATION_LIMIT_KEYS[0]),
+        automationLimitValue(column, AUTOMATION_LIMIT_KEYS[0]),
+      ]),
+      resourceGroup: limitText(card.resourceGroup)
+        ?? automationLimitValue(override, AUTOMATION_LIMIT_KEYS[1])
+        ?? automationLimitValue(column, AUTOMATION_LIMIT_KEYS[1]),
+    };
+  }
+
+  function recordLimitRefusal(caller, cardId, fields) {
+    if (!fields.length) return;
+    recordCallerAction(stateGraph, {
+      caller: caller ?? UNKNOWN_CALLER,
+      action: 'settings.limits',
+      target: `card:${recordIdOf(cardId, '?')}`,
+      result: 'refused',
+      reason: fields.join(','),
+    });
+  }
+
+  function agentRouteRefusal(board, card, args, caller) {
+    let requested = routeFieldsOf(args);
+    let limits = parentLimits(board, card);
+    let runLimits = verifiedRunLimitsOf(caller?.taskId);
+    let refusal = childLimitRefusal({
+      parent: {
+        approvalMode: strictestMode([limits.approvalMode, runLimits?.approvalMode]),
+        resourceGroup: limits.resourceGroup ?? runLimits?.resourceGroup ?? null,
+      },
+      policyMode: resolveRoute({ stage: 'execute', projectId: card.projectId }).ceiling.approvalMode,
+      activeGroup: activeGroup(),
+      child: { approvalMode: requested.approval_mode, resourceGroup: requested.resource_group },
+    });
+    if (!refusal.ok) {
+      recordLimitRefusal(caller, card.id, [refusal.field]);
+      return `sets ${refusal.field} "${refusal.given}"; the allowed value is ${refusal.allowed}`;
+    }
+    for (let field of ['provider', 'model']) {
+      if (requested[field] && requested[field] !== textOrNull(card[field])) {
+        recordLimitRefusal(caller, card.id, [field]);
+        return `sets ${field} "${requested[field]}" outside the card route`;
+      }
+    }
+    return null;
+  }
+
   async function orchestrateWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
@@ -13265,6 +13537,13 @@ export function createWorkflowBoardService(opts = {}) {
       throw transientAdmissionError(`Workflow board ${board.id} is not accepting orchestration during a runtime drain.`);
     }
     let automation = cardStageAutomation(board, card);
+    let requestedMode = textOrNull(args.approval_mode) ?? textOrNull(args.approvalMode);
+    let requestedGroup = textOrNull(args.resource_group) ?? textOrNull(args.resourceGroup);
+    let limits = parentLimits(board, card);
+    if (principal.kind === 'agent') {
+      let refusal = agentRouteRefusal(board, card, args, context.caller);
+      if (refusal) throw new Error(`Orchestration of ${card.id} ${refusal}. Nothing was started.`);
+    }
     let inPlace = inPlaceTurnDue(board, card);
     if (card.metadata?.orchestratorBlock) throw transientAdmissionError(card.metadata.orchestratorBlock.detail);
     let stageRole = context.stageRole ?? chooseStageRole(automation, card, args);
@@ -13276,8 +13555,8 @@ export function createWorkflowBoardService(opts = {}) {
       ...args,
       agent: stageAgent,
       leaseOwner: textOrNull(args.leaseOwner ?? args.lease_owner) ?? stageAgent,
-      approval_mode: args.approval_mode ?? automation.approvalMode,
-      resource_group: args.resource_group ?? automation.resourceGroup,
+      approval_mode: requestedMode ?? (principal.kind === 'agent' ? limits.approvalMode : automation.approvalMode),
+      resource_group: requestedGroup ?? (principal.kind === 'agent' ? limits.resourceGroup : automation.resourceGroup),
     };
     let mode = textOrNull(effectiveArgs.mode) ?? automation.mode ?? 'manual';
     if (mode === 'auto' && board.mode !== 'autonomous' && board.mode !== 'armed') {

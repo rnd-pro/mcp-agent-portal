@@ -671,3 +671,46 @@ describe('backend lifecycle', () => {
     assert.equal(harness.sockets[0].ended, true);
   });
 });
+
+describe('stdio proxy task secret header', () => {
+  let mod;
+  const key = Buffer.alloc(16, 1).toString('base64');
+  const plainHandshake = `GET /mcp-ws HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`;
+
+  it('keeps the handshake byte-identical when no task secret is set', async () => {
+    mod ??= await import(`../../src/node/server/backend-lifecycle.js?test=${Date.now()}-no-secret`);
+    let harness = createProxyHarness(mod, { env: {} });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(harness.sockets[0].writes.map(String).join(''), plainHandshake);
+    harness.proxy.stop();
+  });
+
+  it('sends the secret header on connect and again after a reconnect', async () => {
+    mod ??= await import(`../../src/node/server/backend-lifecycle.js?test=${Date.now()}-secret`);
+    let secretHeader = 'X-Agent-Portal-Task-Secret: test-secret-value\r\n';
+    let harness = createProxyHarness(mod, { env: { AGENT_PORTAL_TASK_SECRET: 'test-secret-value' } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(harness.sockets[0].writes.map(String).join(''), plainHandshake.replace('\r\n\r\n', `\r\n${secretHeader}\r\n`));
+    harness.sockets[0].emit('close');
+    harness.timers.shift()();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(harness.sockets.length, 2);
+    assert.ok(harness.sockets[1].writes.map(String).join('').includes(secretHeader));
+    harness.proxy.stop();
+  });
+
+  it('refuses a secret with control characters without printing it', () => {
+    mod ??= null;
+    return import(`../../src/node/server/backend-lifecycle.js?test=${Date.now()}-control`).then(lifecycle => {
+      assert.throws(
+        () => lifecycle.startStdioProxy(12345, [], {
+          stdin: new FakeStream(),
+          stdout: new FakeStream(),
+          exit: () => {},
+          env: { AGENT_PORTAL_TASK_SECRET: 'ok\r\nX-Injected: 1' },
+        }),
+        error => /control characters/.test(error.message) && !error.message.includes('X-Injected'),
+      );
+    });
+  });
+});

@@ -4,6 +4,14 @@ import { getStateGraph } from '../state-graph.js';
 import { applyTaskSessionToChat } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import { normalizeResourceGroup, prepareDelegateTaskCall, resolveChatCreationAgent } from './chat-delegate-routing.js';
+import { localOwnerPage } from '../server/caller-audit.js';
+import { resolveRequestCaller } from '../server/agent-identity-resolver.js';
+import { guardChatRequest } from '../server/chat-limit-guard.js';
+
+function refusedChatSend(ws, chatLimit) {
+  if (ws?.readyState === 1) ws.send(JSON.stringify({ method: 'chat.error', params: { error: chatLimit.error } }));
+  return { ok: false, error: chatLimit.error, refusal: chatLimit.refusal };
+}
 
 /** WebSocket server for chat-based agent interactions. */
 export class ChatWsServer {
@@ -21,14 +29,15 @@ export class ChatWsServer {
 
   handleUpgrade(req, socket, head) {
     let wss = new WebSocketServer({ noServer: true });
+    let caller = resolveRequestCaller(req, { ownPage: localOwnerPage });
     wss.handleUpgrade(req, socket, head, (ws) => {
       ws.on('message', async (data) => {
         try {
           let msg = JSON.parse(data.toString());
           if (msg.method === 'chat.send') {
-            await this._handleChatSend(ws, msg.params || {});
+            await this._handleChatSend(ws, msg.params || {}, caller);
           } else if (msg.method === 'chat.restart') {
-            await this._handleChatRestart(ws, msg.params || {});
+            await this._handleChatRestart(ws, msg.params || {}, caller);
           } else if (msg.method === 'chat.resume') {
             await this._handleChatResume(ws, msg.params || {});
           } else if (msg.method === 'chat.cancel') {
@@ -58,8 +67,10 @@ export class ChatWsServer {
    * @param {Record<string, any>} params
    * @returns {Promise<Record<string, any>>}
    */
-  async runCommand(action, params) {
+  async runCommand(action, params, caller = null) {
     let { chatId, taskId } = params;
+    let refused = action === 'restart' ? this._chatRequestRefusal(params, caller) : null;
+    if (refused) return refusedChatSend(null, refused);
     if (action !== 'send') {
       let answer = await this.mcpProxy.requestFromChild('agent-pool', 'tools/call', {
         name: 'cancel_task',
@@ -68,7 +79,11 @@ export class ChatWsServer {
       if (answer.isError) return { ok: false, error: 'Cancellation failed' };
       if (action === 'cancel') return { ok: true, taskId };
     }
-    return this._handleChatSend(null, { ...params, chatId });
+    return this._handleChatSend(null, { ...params, chatId }, caller, action === 'restart');
+  }
+
+  _chatRequestRefusal(params, caller) {
+    return guardChatRequest({ sg: getStateGraph(), caller, params, projectRoot: this.mcpProxy.projectRoot });
   }
 
   /**
@@ -93,7 +108,13 @@ export class ChatWsServer {
     };
   }
 
-  async _handleChatSend(ws, params) {
+  /**
+   * @param {object|null} ws
+   * @param {object} params
+   * @param {object|null} [caller]
+   * @param {boolean} [preGuarded] true when the caller already passed the chat limit check
+   */
+  async _handleChatSend(ws, params, caller = null, preGuarded = false) {
     let { chatId, prompt, sessionId, timeout, model, provider, approval_mode, resource_group, context_mode } = params;
     let reasoningEffort = params.reasoningEffort ?? params.reasoning_effort;
     let serviceTier = params.serviceTier ?? params.service_tier;
@@ -106,11 +127,14 @@ export class ChatWsServer {
 
     let sg = getStateGraph();
     if (!ws && !sg.getChat(chatId)) throw new Error('Chat unavailable');
+    if (!preGuarded) {
+      let refused = guardChatRequest({ sg, caller, params: { ...params, chatId }, projectRoot: this.mcpProxy.projectRoot });
+      if (refused) return refusedChatSend(ws, refused);
+    }
     if (!chatId || !sg.getChat(chatId)) {
       let cwd = params.cwd || this.mcpProxy.projectRoot;
       let proj = sg.addProject({ path: cwd, name: path.basename(cwd) });
       agentSlug = resolveChatCreationAgent({ adapter: 'pool', agent: agentSlug });
-
       let chat = sg.createChat({
         name: prompt.substring(0, 40) + (prompt.length > 40 ? '...' : ''),
         projectId: proj.id,
@@ -235,8 +259,10 @@ export class ChatWsServer {
     }
   }
 
-  async _handleChatRestart(ws, params) {
+  async _handleChatRestart(ws, params, caller = null) {
     let { chatId } = params;
+    let refused = this._chatRequestRefusal({ ...params, chatId }, caller);
+    if (refused) return refusedChatSend(ws, refused);
     let taskId = params.taskId;
     if (!taskId && chatId) {
       let chat = getStateGraph().getChat(chatId);
@@ -252,7 +278,7 @@ export class ChatWsServer {
         console.error('[Chat] Failed to cancel task before restart:', err.message);
       }
     }
-    await this._handleChatSend(ws, params);
+    await this._handleChatSend(ws, params, caller, true);
   }
 
   async _handleChatResume(ws, params) {

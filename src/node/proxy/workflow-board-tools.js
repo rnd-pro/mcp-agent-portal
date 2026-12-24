@@ -6,6 +6,10 @@ import {
   DEFAULT_WORKFLOW_COLUMN_IDS,
 } from '../../iso/workflow-board.js';
 import { derivePrincipal } from '../server/principal.js';
+import { journalOrLog } from '../server/caller-audit.js';
+import { markVerdict } from '../server/caller-verdict.js';
+import { MCP_CALLER_ACTIONS } from '../server/caller-actions.js';
+import { getStateGraph } from '../state-graph.js';
 import { listBackends } from '../server/backend-lifecycle.js';
 import { callProposalAction, isProposalAction } from '../improvement-proposals/proposal-tool.js';
 import { TESTING_MODES } from '../workflow-stage-prompt.js';
@@ -1265,6 +1269,8 @@ function getWorkflowServiceMethod(service, action, args = {}) {
   return service[methodName].bind(service);
 }
 
+const UNIDENTIFIED_CALLER = Object.freeze({ type: 'unidentified', name: 'unidentified', taskId: null, runId: null });
+
 /**
  * @param {Record<string, any>|null} proxyManager
  * @param {string} toolName
@@ -1273,13 +1279,32 @@ function getWorkflowServiceMethod(service, action, args = {}) {
  * @param {Record<string, any>} [options]
  * @returns {Promise<ReturnType<typeof textResult>>}
  */
-export async function handleWorkflowBoardTool(
-  proxyManager,
-  toolName,
-  args = {},
-  source = 'mcp',
-  options = {},
-) {
+export async function handleWorkflowBoardTool(proxyManager, toolName, args = {}, source = 'mcp', options = {}) {
+  let tracker = {};
+  let answer;
+  try {
+    answer = await runWorkflowBoardTool(proxyManager, toolName, args, source, options, tracker);
+  } catch (error) {
+    journalMcpAction(options, args, { callerVerdict: null, failed: true });
+    throw error;
+  }
+  journalMcpAction(options, args, { callerVerdict: tracker.callerVerdict ?? null, failed: answer?.isError === true });
+  return answer;
+}
+
+function journalMcpAction(options, args, { callerVerdict, failed }) {
+  let spec = MCP_CALLER_ACTIONS[String(args?.action ?? '').trim()];
+  if (!spec) return;
+  journalOrLog(options.stateGraph ?? getStateGraph(), {
+    caller: options.context?.caller ?? UNIDENTIFIED_CALLER,
+    action: spec.action,
+    target: spec.target(args),
+    result: failed ? 'failed' : (callerVerdict ? 'refused' : 'accepted'),
+    reason: failed ? 'error' : callerVerdict,
+  });
+}
+
+async function runWorkflowBoardTool(proxyManager, toolName, args, source, options, tracker) {
   if (!isWorkflowBoardTool(toolName)) {
     return errorResult(`Unknown workflow board tool: ${toolName}. Use ${WORKFLOW_BOARD_TOOL_NAME}.`);
   }
@@ -1348,6 +1373,7 @@ export async function handleWorkflowBoardTool(
   try {
     if (action === 'update_item') await service.assertKnownExecuteRole?.(serviceArgs);
     result = await method(serviceArgs, context);
+    markVerdict(tracker, result);
   } catch (error) {
     return errorResult(`Workflow board service failed for action=${action}: ${error.message}`, {
       action,

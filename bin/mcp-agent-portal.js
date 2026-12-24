@@ -7,7 +7,6 @@ import { readFileSync, existsSync, readdirSync, unlinkSync, writeFileSync } from
 import os from 'os';
 import http from 'http';
 import WebSocket from 'ws';
-import { randomBytes } from 'crypto';
 import {
   getAnthropicGatewayConfig,
   updateAnthropicGatewayConfig,
@@ -18,6 +17,8 @@ import {
 import '../src/node/ops/isolation.js';
 import { isProcessAlive } from '../src/node/ops/process.js';
 import { callCliMcpEndpoint, resolveCliMcpEndpoint } from '../src/node/ops/cli-mcp-endpoint.js';
+import { readLocalToolToken, TOOL_TOKEN_HEADER } from '../src/node/server/local-tool-token.js';
+import { gatewayUpdater, gatewayView } from '../src/node/anthropic-gateway-settings.js';
 
 let __filename = fileURLToPath(import.meta.url);
 let __dirname = dirname(__filename);
@@ -246,25 +247,50 @@ async function loadAgentPoolContextApi() {
   }
 }
 
-const DEFAULT_DEEPSEEK_GATEWAY = {
-  type: 'anthropic-compatible',
-  baseUrl: 'https://api.deepseek.com/anthropic',
-  apiKeyEnv: 'DEEPSEEK_API_KEY',
-  models: ['deepseek-v4-flash', 'deepseek-v4-pro'],
-};
-
-function buildGatewayConfigStatus(gateway = {}) {
-  return {
-    enabled: gateway.enabled === true,
-    authTokenConfigured: Boolean(gateway.authToken || process.env.ANTHROPIC_GATEWAY_AUTH_TOKEN),
-    defaultModel: gateway.defaultModel || 'deepseek-v4-flash',
-    plannerModel: gateway.plannerModel || 'deepseek-v4-pro',
-    providers: gateway.providers || {},
-  };
-}
 
 function printGatewayStatus(gateway = getAnthropicGatewayConfig()) {
-  let status = buildGatewayConfigStatus(gateway);
+  printGatewayView(gatewayView(gateway));
+}
+
+function gatewayBackendPort() {
+  if (process.env.PORTAL_MCP_URL) return Number(resolveCliMcpEndpoint(process.env.PORTAL_MCP_URL).port) || null;
+  return getBackendPort();
+}
+
+function reportGatewayChange(action, gateway) {
+  if (action === 'enable') {
+    console.log('Anthropic gateway enabled.');
+    console.log('Set DEEPSEEK_API_KEY in the backend environment before sending model requests.');
+  } else {
+    console.log('Anthropic gateway disabled.');
+  }
+  printGatewayView(gateway);
+}
+
+async function runGatewayChange(action, provider) {
+  try {
+    await changeGateway(action, provider);
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+}
+
+async function changeGateway(action, provider) {
+  let port = gatewayBackendPort();
+  if (port) {
+    let answer = await apiRequest('/api/settings/anthropic-gateway', 'POST', { action, provider }, { port });
+    reportGatewayChange(action, answer.gateway);
+    return;
+  }
+  if (process.env.AGENT_PORTAL_TASK_SECRET) {
+    throw new Error('Refused: an agent run cannot change the Anthropic gateway without a running backend. Config unchanged.');
+  }
+  let next = updateAnthropicGatewayConfig(gatewayUpdater(action, provider));
+  reportGatewayChange(action, gatewayView(next));
+}
+
+function printGatewayView(status) {
   console.log('Anthropic gateway config');
   console.log(`  Enabled:      ${status.enabled ? 'yes' : 'no'}`);
   console.log(`  Auth token:   ${status.authTokenConfigured ? 'configured' : 'missing'}`);
@@ -280,7 +306,7 @@ function printGatewayStatus(gateway = getAnthropicGatewayConfig()) {
 
   for (let [name, provider] of entries) {
     let apiKeyEnv = provider.apiKeyEnv || '(not configured)';
-    let keyStatus = provider.apiKey
+    let keyStatus = provider.inlineKey
       ? 'configured inline'
       : provider.apiKeyEnv && process.env[provider.apiKeyEnv]
         ? 'env present'
@@ -291,16 +317,6 @@ function printGatewayStatus(gateway = getAnthropicGatewayConfig()) {
     console.log(`      apiKeyEnv:  ${apiKeyEnv} (${keyStatus})`);
     console.log(`      models:     ${(provider.models || []).join(', ') || '(none)'}`);
   }
-}
-
-function makeGatewayAuthToken() {
-  return `portal-${randomBytes(24).toString('base64url')}`;
-}
-
-function withoutInlineApiKey(provider = {}) {
-  let safeProvider = { ...provider };
-  delete safeProvider.apiKey;
-  return safeProvider;
 }
 
 function validateGatewayConfig(gateway = getAnthropicGatewayConfig()) {
@@ -557,7 +573,9 @@ function extractTextResult(res) {
 
 async function apiRequest(path, method = 'GET', body = null, options = {}) {
   let port = null;
-  if (options.projectRef) {
+  if (options.port) {
+    port = options.port;
+  } else if (options.projectRef) {
     let backend = findWorkspaceBackend(options.projectRef, {
       fallbackLatest: options.fallbackLatest !== false,
     });
@@ -570,6 +588,18 @@ async function apiRequest(path, method = 'GET', body = null, options = {}) {
     process.exit(1);
   }
 
+  let taskSecret = process.env.AGENT_PORTAL_TASK_SECRET;
+  let headers = {
+    'Content-Type': 'application/json',
+    'Accept': 'application/json',
+  };
+  if (taskSecret) {
+    headers['X-Agent-Portal-Task-Secret'] = taskSecret;
+  } else {
+    let toolToken = readLocalToolToken();
+    if (toolToken) headers[TOOL_TOKEN_HEADER] = toolToken;
+  }
+
   return new Promise((resolve, reject) => {
     let req = http.request(
       {
@@ -577,20 +607,24 @@ async function apiRequest(path, method = 'GET', body = null, options = {}) {
         port,
         path,
         method,
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
-        }
+        headers,
       },
       (res) => {
         let data = '';
         res.on('data', (c) => (data += c));
         res.on('end', () => {
+          let parsed;
           try {
-            resolve(JSON.parse(data));
+            parsed = JSON.parse(data);
           } catch {
             reject(new Error(`Invalid JSON response: ${data}`));
+            return;
           }
+          if (res.statusCode >= 400) {
+            reject(new Error(parsed?.error || `Portal refused the request (HTTP ${res.statusCode}).`));
+            return;
+          }
+          resolve(parsed);
         });
       }
     );
@@ -865,31 +899,12 @@ let CLI = {
           process.exit(1);
         }
 
-        let next = updateAnthropicGatewayConfig((current) => ({
-          ...current,
-          enabled: true,
-          authToken: current.authToken || process.env.ANTHROPIC_GATEWAY_AUTH_TOKEN || makeGatewayAuthToken(),
-          defaultModel: current.defaultModel || 'deepseek-v4-flash',
-          plannerModel: current.plannerModel || 'deepseek-v4-pro',
-          providers: {
-            ...(current.providers || {}),
-            deepseek: {
-              ...DEFAULT_DEEPSEEK_GATEWAY,
-              ...withoutInlineApiKey(current.providers?.deepseek),
-            },
-          },
-        }));
-
-        console.log('Anthropic gateway enabled.');
-        console.log('Set DEEPSEEK_API_KEY in the backend environment before sending model requests.');
-        printGatewayStatus(next);
+        await runGatewayChange('enable', provider);
         return;
       }
 
       if (subcmd === 'disable') {
-        let next = updateAnthropicGatewayConfig({ enabled: false });
-        console.log('Anthropic gateway disabled.');
-        printGatewayStatus(next);
+        await runGatewayChange('disable', 'deepseek');
         return;
       }
 

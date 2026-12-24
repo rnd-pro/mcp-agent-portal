@@ -10,8 +10,10 @@ import {
   getAnthropicGatewayConfig,
   setAgentPortalConfig,
   setAnthropicGatewayConfig,
+  updateAnthropicGatewayConfig,
   updateConfig,
 } from '../../config-store.js';
+import { gatewayUpdater, gatewayView } from '../../anthropic-gateway-settings.js';
 import { copyGroup, BUILTIN_GROUP_IDS } from '../../../../packages/agent-pool-mcp/src/tools/groups.js';
 import { hostGroups, trackerGroup } from '../../resource-policy/execution-groups.js';
 import { lowDiskSettingError } from '../../low-disk.js';
@@ -29,6 +31,7 @@ import {
   prepareAntigravityMetadata,
   prepareCodexMetadata,
 } from '../../adapters/index.js';
+import { runCallerAction } from '../caller-audit.js';
 import { json, parseBody } from './http.js';
 import { validateProjectsRoot } from './project-root-routes.js';
 import { CLAUDE_DIRECT_ENV_KEYS, createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
@@ -258,6 +261,26 @@ function readModelAuthStatus() {
   return getProviderAuthStatus({ probeCli: !isIsolationMode() });
 }
 
+// Settings that decide an agent run's own limits: refused to identified agent runs.
+const LIMIT_SETTINGS_KEYS = ['agentPortal', 'anthropicGateway'];
+
+function applySettings(settings, res) {
+  if (Object.prototype.hasOwnProperty.call(settings, 'projectsRoot')) {
+    settings.projectsRoot = validateProjectsRoot(settings.projectsRoot);
+  }
+  let diskError = lowDiskSettingError(settings.agentPortal?.hostResources);
+  if (diskError) throw new Error(diskError);
+  let sg = getStateGraph();
+  sg.setSettings(settings, 'http');
+  if (Object.prototype.hasOwnProperty.call(settings, 'anthropicGateway')) {
+    setAnthropicGatewayConfig(settings.anthropicGateway);
+  }
+  if (Object.prototype.hasOwnProperty.call(settings, 'agentPortal')) {
+    setAgentPortalConfig(settings.agentPortal);
+  }
+  json(res, { ok: true });
+}
+
 export function createSettingsRoutes(ctx = {}) {
   let providerAuthStatusReader = ctx.getProviderAuthStatus || getProviderAuthStatus;
   let modelAuthStatusReader = ctx.getProviderAuthStatus || readModelAuthStatus;
@@ -328,20 +351,24 @@ export function createSettingsRoutes(ctx = {}) {
     'POST /api/settings': async (req, res) => {
       try {
         let settings = await parseBody(req);
-        if (Object.prototype.hasOwnProperty.call(settings, 'projectsRoot')) {
-          settings.projectsRoot = validateProjectsRoot(settings.projectsRoot);
-        }
-        let diskError = lowDiskSettingError(settings.agentPortal?.hostResources);
-        if (diskError) throw new Error(diskError);
-        let sg = getStateGraph();
-        sg.setSettings(settings, 'http');
-        if (Object.prototype.hasOwnProperty.call(settings, 'anthropicGateway')) {
-          setAnthropicGatewayConfig(settings.anthropicGateway);
-        }
-        if (Object.prototype.hasOwnProperty.call(settings, 'agentPortal')) {
-          setAgentPortalConfig(settings.agentPortal);
-        }
-        json(res, { ok: true });
+        let limitKeys = LIMIT_SETTINGS_KEYS.filter(key => Object.prototype.hasOwnProperty.call(settings, key));
+        await runCallerAction({
+          stateGraph: getStateGraph(),
+          req,
+          res,
+          action: limitKeys.length ? 'settings.limits' : 'settings.write',
+          target: limitKeys.length ? `settings.${limitKeys.join(',settings.')}` : 'settings',
+        }, () => applySettings(settings, res));
+      } catch (err) {
+        json(res, { error: err.message }, 400);
+      }
+    },
+
+    'POST /api/settings/anthropic-gateway': async (req, res) => {
+      try {
+        let { action, provider = 'deepseek' } = await parseBody(req);
+        let config = updateAnthropicGatewayConfig(gatewayUpdater(action, provider));
+        json(res, { ok: true, gateway: gatewayView(config) });
       } catch (err) {
         json(res, { error: err.message }, 400);
       }

@@ -9,6 +9,8 @@ import {
 } from '../../proxy/orchestration-development-map.js';
 import { getStateGraph } from '../../state-graph.js';
 import { assertRealPathInside } from '../project-containment.js';
+import { runCallerAction } from '../caller-audit.js';
+import { agentWriteChangesLimits } from '../agent-file-limits.js';
 import { json, parseBody } from './http.js';
 
 const LOCAL_AGENT_PORTAL_NAMES = new Set([
@@ -310,9 +312,18 @@ export function createAgentPortalRoutes(ctx) {
         let stat = await fs.stat(source.targetPath);
         if (!stat.isFile()) throw new Error('Only file installation is supported');
         let content = await fs.readFile(source.targetPath, 'utf8');
-        assertPublicAgentPortalContent(content);
-        await writeTextAtomic(target.targetPath, content);
-        json(res, { ok: true, sourcePath: source.cleanPath, targetPath: target.cleanPath });
+        let limited = agentWriteChangesLimits(target.cleanPath, await readStoredText(target.targetPath), content);
+        await runCallerAction({
+          stateGraph: getStateGraph(),
+          req,
+          res,
+          action: limited ? 'settings.limits' : 'settings.write',
+          target: limited ? 'agent-definition' : 'agent-portal.file',
+        }, async () => {
+          assertPublicAgentPortalContent(content);
+          await writeTextAtomic(target.targetPath, content);
+          json(res, { ok: true, sourcePath: source.cleanPath, targetPath: target.cleanPath });
+        });
       } catch (err) {
         json(res, { error: err.message }, 400);
       }
@@ -342,12 +353,30 @@ export function createAgentPortalRoutes(ctx) {
         assertWritableAgentPortalPath(body.path);
         let { root, targetPath, cleanPath } = resolveAgentPortalPath(body.path);
         await assertSafeWriteTarget(root, targetPath);
-        assertPublicAgentPortalContent(body.content);
-        await writeTextAtomic(targetPath, body.content);
-        json(res, { ok: true, root, path: cleanPath });
+        let limited = agentWriteChangesLimits(cleanPath, await readStoredText(targetPath), body.content);
+        await runCallerAction({
+          stateGraph: getStateGraph(),
+          req,
+          res,
+          action: limited ? 'settings.limits' : 'settings.write',
+          target: limited ? 'agent-definition' : 'agent-portal.file',
+        }, async () => {
+          assertPublicAgentPortalContent(body.content);
+          await writeTextAtomic(targetPath, body.content);
+          json(res, { ok: true, root, path: cleanPath });
+        });
       } catch (err) {
         json(res, { error: err.message }, 400);
       }
     },
   };
+}
+
+async function readStoredText(targetPath) {
+  try {
+    return await fs.readFile(targetPath, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
 }
