@@ -18,6 +18,12 @@ eligible for shortened planning can use the original task as the plan.
   complete `plan` (up to 8000 characters). The call records an intent.
   The board rechecks authority and gates at successful settlement before
   applying the handoff once. A denied call cannot be replaced by a text directive.
+  After the request the turn may move the card only to a column of the requested
+  stage, which keeps the request. Any other move is refused; a turn that ends
+  with `needs_human` or `rejected` gives the request up.
+  In the orchestrate column an open commit decision does not hold the card: a
+  turn that ends without a stage stops it visibly until new input. A recorded
+  decision that cannot close the card gets one more turn, then stops the same way.
 - For a directive-protocol run, end the plan with a standalone
   `NEXT_STAGE: execute` or `NEXT_STAGE: audit`. A quoted example or an instruction
   followed by prose does not start work. An unresolved turn or repeated plan
@@ -338,7 +344,23 @@ orchestrator decides the next action: rework, another route or skill, a stronger
 model consultation, the next stage, a commit, reject, or an owner question
 (`WORKFLOW_RESULT: needs_human`). A capacity refusal waits in the admission queue,
 and so does a mandatory context that Google Drive fails to serve transiently, a few
-times with a growing delay, before it returns to the orchestrator.
+times with a growing delay, before it returns to the orchestrator. A task text
+that could not be built is retried the same way up to three times. Then MAIN asks
+the owner, and any other card stops with the reason.
+
+An orchestrator prompt lists every reply on the card that no started turn has
+read, however long the turn waited in the queue. A turn that died or was stopped
+has read none. Results of child cards that only such a turn got are listed again
+too. Long or many replies are cut with a note that names the comments. A recorded
+commit decision closes the card only after a turn has read the replies of a person.
+
+An orchestrator turn that fails to start for any other reason is tried again after 5,
+10 and then every 15 minutes. The card and the row show the last error and the next
+try. At the retry limit (6 failures in a row by default, about an hour) the card stops,
+and MAIN is woken with the error. MAIN itself asks the owner. A reply or a change of
+the card's work or route allows new attempts. A reply of an agent does so once, until
+a turn starts or the owner answers. While Agent Pool has no process, cards wait without
+a limit and no failure is counted.
 
 The board counts returns until the audit passes. At
 `automation.orchestratorReturnCap` (default 8), the next failed attempt stops
@@ -451,8 +473,10 @@ when the submodules, at any depth, hold nothing of their own:
   from the `https` or `ssh` remote. The board clones card submodules from the base
   checkout, so the base checkout's submodule can prove it too. Nothing is fetched
   for this check: a pushed commit counts after the next fetch in the base checkout;
-- no ignored file besides `node_modules`, the Project Graph cache and `.DS_Store`;
-  empty folders do not count, nor does a result file whose copy in the evidence folder
+- no file in a submodule folder that has no repository, for example after a failed clone;
+- no ignored file besides the Project Graph cache, `.DS_Store` and `node_modules`. The last
+  counts only as the board's link to the base checkout, or as a folder that holds nothing but
+  links and packages its `.package-lock.json` lists; packages are not searched. Empty folders do not count, nor does a result file whose copy in the evidence folder
   has the same bytes. This rule holds for every worktree, with or without submodules.
 
 Anything else, or a check that fails, keeps the worktree with the reason. The checks
@@ -460,7 +484,8 @@ run again right before the removal. A finished card's worktree that was kept is
 checked again after 10 minutes at the earliest; unfinished cards are not checked.
 
 A still-running terminal card is left alone until its run ends, and a finished card while
-a pause or a question to the owner holds it or its root, or an open card depends on it. The card is read again right
+a pause or a question to the owner holds it or its root, or an open card depends
+on it or its root, also through other finished cards. The card is read again right
 before every removal, also for a worktree that looked like one of a deleted card.
 
 ## Low disk space

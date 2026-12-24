@@ -186,6 +186,7 @@ describe('one resolved scope per task', () => {
           prompt: 'You are the backend engineer.',
           skills: [],
           linked: [],
+          named: [],
         }),
         used: () => ({
           'contexts/global/core.md': {

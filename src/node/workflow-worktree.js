@@ -667,7 +667,8 @@ export async function removeWorktree({
   if (published && !base) return keep({ code: 'unmerged', detail: 'its base has no branch fetched from a remote' });
   let worktree = { repoRoot, worktreePath, branch, baseRef: base, owner, keptOutputs };
   let { held, force } = await examineWorktree(worktree);
-  if (force && !held) ({ held, force } = await examineWorktree(worktree));
+  // The checks take a while, and Git itself does not ask about ignored files.
+  if (!held) ({ held, force } = await examineWorktree(worktree));
   if (held) return keep(held);
   if (!mayRemove()) return keep({ code: 'changed', detail: 'the card changed during the checks' });
   let removal = await git(['worktree', 'remove', ...(force ? ['--force'] : []), worktreePath], repoRoot, { timeout: 60_000 });

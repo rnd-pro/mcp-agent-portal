@@ -386,7 +386,8 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(current.lifecycle, 'idle');
     assert.deepEqual(current.recoveryFlags, [], 'no needs_audit: recovery must not retry a refused route');
     assert.equal(current.metadata.orchestratorBlock.cause, 'orchestrator_route_refused');
-    assert.match(current.metadata.orchestratorBlock.detail, /refused the orchestrate route of guarded \(routing tier_guard\)/);
+    assert.match(current.metadata.orchestratorBlock.detail, /orchestrate run of guarded did not start \(routing tier_guard\): No standing owner approval covers role orchestrator, stage orchestrate, model claude-opus-5-5\. Agents cannot add one\. If the owner has already decided this, report it as a missing setting\./);
+    assert.doesNotMatch(current.metadata.orchestratorBlock.detail, /add a model/);
     assert.equal(current.metadata.routeRefusal.reason, 'tier_guard');
     let [run] = runsOf(card.id);
     assert.equal(run.status, 'failed');

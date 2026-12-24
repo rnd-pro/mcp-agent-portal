@@ -7,8 +7,9 @@
 //   task and acceptance criteria, the skills assigned to the run (skill-assignment.js), the references of
 //   those skills and for orchestrators the catalog of the optional skills;
 // - the stage role prompt with the bodies of the run's mandatory and selected skills in full, and of the role's
-//   own skills within a skill budget; references and project context have their own budgets, so large skills
-//   never push project context out.
+//   own skills within a skill budget; references, the project's own context and other contexts have their own
+//   budgets, so neither large skills nor another project's context push the project context out
+//   (context-delivery.js).
 // Documents come from a revision-validated cache. Skills resolve from Team Memory in Google Workspace, else from
 // the local skills directory; with neither, the Agent Pool resolves them. A mandatory part that cannot be
 // resolved, and a mandatory skill the run does not receive, refuse the run (the board parks the card with the
@@ -20,10 +21,11 @@ import path from 'node:path';
 import { activationMatches } from '../../../packages/agent-pool-mcp/src/tools/memory-layout.js';
 import { estimateTokens } from '../resource-policy/context-budget.js';
 import { skillPath } from './cloud-team-memory.js';
+import { deliverContexts, emptyDelivery, originalLabel } from './context-delivery.js';
 import { readInOrder } from './document-reads.js';
 import { assignSkills, catalogLine, parseSelectedSkills, skillName } from './skill-assignment.js';
 import { projectWorkspace } from './project-workspace.js';
-import { localAgentSkills, localReferenceDocuments, localSkillBodies, localSkillCatalog, localSkillIndex, localSkillsRoot, optionalSkills, referenceDocuments, section, takeBudget, undeliveredSkillRefusal, unavailableSkillRefusal } from './skill-delivery.js';
+import { assignedNames, localAgentSkills, localReferenceDocuments, localSkillBodies, localSkillCatalog, localSkillIndex, localSkillsRoot, optionalSkills, referenceDocuments, section, undeliveredSkillRefusal, unavailableSkillRefusal, withRevisions } from './skill-delivery.js';
 
 const DEFAULT_MAX_BODY_CHARS = 40_000;
 // Budget of the role's own skills and of skill references; the run's mandatory and selected skills are outside it.
@@ -53,7 +55,9 @@ const ORCHESTRATE_STAGES = new Set([
  * @property {boolean} [orchestrateOnly]
  * @property {string|null} [teamMemoryRoot] local Team Memory checkout (global role and local skills)
  * @property {string|null} [skillsRoot] local skills directory, default `<teamMemoryRoot>/skills`
- * @property {{ globalRole?: string, runInstructions?: string[], maxBodyChars?: number, maxSkillChars?: number }} [config]
+ * @property {{ globalRole?: string, runInstructions?: string[], maxBodyChars?: number,
+ *   maxProjectChars?: number, maxSkillChars?: number }} [config] maxProjectChars is the budget of the project's own context,
+ *   default maxBodyChars
  * @property {() => number} [now]
  */
 
@@ -157,9 +161,6 @@ export async function prepareRunContext(input) {
   let skillBudget = {
     left: config.maxSkillChars ?? DEFAULT_MAX_SKILL_CHARS,
   };
-  let contextBudget = {
-    left: config.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS,
-  };
   /** @type {Record<string, string|null>} */
   let revisions = {};
   let teamParts = [];
@@ -185,7 +186,11 @@ export async function prepareRunContext(input) {
   let assignment = { mandatory: [], selected: [], emptyReason: null };
   let catalog = null;
   let entries = [];
-  let contextPaths = [];
+  let ownPaths = [];
+  let otherPaths = [];
+  let contexts = emptyDelivery();
+  let linkedReferences = [];
+  let toRead = [];
   let contextMissing = null;
 
   try {
@@ -215,31 +220,27 @@ export async function prepareRunContext(input) {
       let alwaysOn = active.filter(entry => entry.scope === 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path);
       let workspace = projectWorkspace(await session.paths(), project, args.cwd ?? null);
       contextMissing = project && workspace.missing;
-      contextPaths = [
-        ...active.filter(entry => entry.scope !== 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path),
-        ...workspace.documents,
-      ];
+      ownPaths = workspace.documents;
+      otherPaths = active.filter(entry => entry.scope !== 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path);
       assignment = assign(active.filter(item => item.path.startsWith('skills/')).map(item => skillName(item.path)));
 
-      let instructions = [...alwaysOn, ...list(config.runInstructions)];
-      for (let document of await readInOrder(instructions, session.documentByPath)) {
+      for (let document of await readInOrder([...alwaysOn, ...list(config.runInstructions)], session.documentByPath)) {
         let sourcePath = document.path;
         teamParts.push(section(`${sourcePath} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
         teamPaths.push(sourcePath);
       }
-      optional = optionalSkills({
-        active,
+      // The project's own workspace entry counts without an activation match: the project is known.
+      let relatedPaths = items => items.flatMap(entry => [...entry.relatedSkills, ...entry.relatedWorkflows]);
+      let activated = new Set(relatedPaths(active));
+      let related = optionalSkills({
+        paths: [...relatedPaths(entries.filter(entry => ownPaths.includes(entry.path))), ...activated],
         entries,
-        assignedNames: [
-          ...assignment.mandatory,
-          ...assignment.selected,
-        ].map(choice => choice.name),
+        assignedNames: assignedNames(assignment),
       });
+      optional = related.filter(item => skillPath(catalog, item.name) === item.path);
       if (orchestrator) {
-        optional = await readInOrder(optional, async item => ({
-          ...item,
-          revision: await session.revisionByPath(item.path),
-        }));
+        toRead = related.filter(item => !optional.includes(item));
+        optional = await withRevisions(session, optional, item => activated.has(item.path));
       }
     }
     let lookup = name => session ? skillPath(catalog, name) : localSkills?.get(name)?.path ?? null;
@@ -260,6 +261,20 @@ export async function prepareRunContext(input) {
         agentPrompt = agent.prompt;
         agentSkills = agent.skills;
         bodyLinked = agent.linked;
+        // A workflow or skill the role text names by its path gets its link: an orchestrator can select it for a stage.
+        let named = optionalSkills({
+          paths: agent.named,
+          entries,
+          catalog,
+          assignedNames: [
+            ...assignedNames(assignment),
+            ...agentSkills,
+            ...optional.map(item => item.name),
+          ],
+        });
+        let selectable = orchestrator ? named.filter(item => skillPath(catalog, item.name) === item.path) : [];
+        optional.push(...await withRevisions(session, selectable, () => false));
+        toRead.push(...named.filter(item => !selectable.includes(item) && !toRead.some(other => other.path === item.path)));
       } else {
         for (let document of await readInOrder(names.map(lookup), session.documentByPath)) {
           teamParts.push(section(`${document.path} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
@@ -280,6 +295,7 @@ export async function prepareRunContext(input) {
       contextParts.push(...references.parts);
       loaded.push(...references.loaded);
       linked.push(...references.linked);
+      linkedReferences = references.linkedContexts;
       received = [
         ...choices.map(choice => ({
           name: choice.name,
@@ -341,17 +357,30 @@ export async function prepareRunContext(input) {
       }));
     }
     refusal ??= undeliveredSkillRefusal(assignment, received);
-    let contexts = session ? await readInOrder([...new Set(contextPaths)], session.documentByPath) : [];
-    for (let document of contexts) {
-      let sourcePath = document.path;
-      if (takeBudget(contextBudget, document.text)) {
-        contextParts.push(section(`${sourcePath} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
-        loaded.push(sourcePath);
-      } else {
-        linked.push(sourcePath);
-      }
-    }
     if (session) {
+      let documents = await readInOrder([...new Set([...ownPaths, ...otherPaths])]
+        .filter(item => !loaded.includes(item)), session.documentByPath);
+      contexts = await deliverContexts({
+        own: documents.filter(document => ownPaths.includes(document.path)),
+        others: documents.filter(document => !ownPaths.includes(document.path)),
+        references: linkedReferences,
+        readMarkdown: session.markdownByPath,
+        ownBudget: {
+          left: config.maxProjectChars ?? config.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS,
+        },
+        othersBudget: {
+          left: config.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS,
+        },
+        task: [
+          workItem?.title,
+          workItem?.body ?? args.prompt,
+          ...list(workItem?.acceptance),
+          ...list(args.files),
+        ].filter(Boolean).join('\n'),
+      });
+      contextParts.unshift(...contexts.parts);
+      loaded.unshift(...contexts.loaded);
+      linked.unshift(...contexts.linked);
       let used = session.used();
       for (let [sourcePath, document] of Object.entries(used)) revisions[sourcePath] = document.revision;
       if (routeAccess) {
@@ -379,12 +408,17 @@ export async function prepareRunContext(input) {
   let grant = googleGrant ? googleGrant(route) : null;
   let delivered = received.filter(item => item.status !== 'linked').map(item => item.name);
   let skillLinked = received.filter(item => item.status === 'linked').map(item => item.name);
+  toRead = toRead.filter(item => !loaded.includes(item.path) && !linked.includes(item.path));
+  let partial = new Set(contexts.partial.map(item => item.path));
+  let contextLabel = item => `${item} (${partial.has(item) ? 'sections for this task below' : 'below'})`;
   let lines = [
     `Role: ${role ?? 'default'}${stage ? `, stage ${stage}` : ''}${revisions[`agents/${role}.md`] ? ` (Team Memory agents/${role}.md rev ${revisions[`agents/${role}.md`]})` : ''}.`,
     `Global role: ${config.globalRole ? `${config.globalRole} (in the team instructions)` : 'not configured in the Portal'}.`,
     project ? `Project: ${project.name ?? project.id}${project.path ? ` (${project.path})` : ''}.` : null,
     contextMissing ? `Project context missing: ${CONTEXT_MISSING[contextMissing](project)}` : null,
-    loaded.length || linked.length ? `Project and platform contexts: ${[...loaded.map(item => `${item} (below)`), ...linked.map(item => `${item} (read the original)`)].join('; ')}.` : null,
+    loaded.length || linked.length ? `Project and platform contexts: ${[...loaded.map(contextLabel), ...linked.map(item => originalLabel(item, catalog))].join('; ')}.` : null,
+    ...contexts.notices,
+    toRead.length ? `Skills and workflows named by the role or the project, not loaded; read the one the task needs: ${toRead.map(item => `${item.path} (${item.link})`).join('; ')}.` : null,
     `Permissions: tool ceiling ${args.route?.approvalMode ?? args.approval_mode ?? 'default'}${input.orchestrateOnly ? '; orchestrate-only (plan and delegate, no execution)' : ''}${grant ? `; Google ${['docs', 'drive', 'sheets'].map(product => `${product} ${grant[product] ?? 'none'}`).join(', ')}, writes ${grant.write.length ? grant.write.join(', ') : 'none'}${grant.trackerDenied ? ', task trackers denied (intake and reporting go through the Portal)' : ''}, scope ${grant.scope}` : ''}.`,
     list(args.files).length ? `Focus files: ${list(args.files).join(', ')}.` : null,
     workItem?.title ? `Task: ${workItem.title}${workItem.id ? ` (${workItem.id}${workItem.inputRevision ? `, input revision ${workItem.inputRevision}` : ''})` : ''}.` : null,
@@ -441,6 +475,7 @@ export async function prepareRunContext(input) {
     contexts: {
       loaded,
       linked,
+      partial: contexts.partial,
     },
     teamInstructions: teamPaths,
     access,

@@ -1603,6 +1603,10 @@ describe('google sheets new rows', () => {
       rowKey: '3',
       created: true,
     });
+    assert.deepEqual(google.state.grid[1], taskRow({
+      Task: 'Typed meanwhile',
+    }));
+    assert.equal(google.state.grid[2][HEADER.indexOf('Task ID')], 'T-1');
   });
 });
 

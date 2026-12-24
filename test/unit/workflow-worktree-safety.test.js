@@ -182,6 +182,79 @@ describe('removing a worktree keeps work that is not merged', () => {
     assert.equal(fs.readFileSync(path.join(folder, 'notes.txt'), 'utf8'), 'only here');
   });
 
+  let disguised = {
+    'a file in node_modules': 'node_modules/report.md',
+    'a folder in node_modules that is no installed package': 'node_modules/report/index.md',
+    'a file in a scope of node_modules': 'node_modules/@scope/report.md',
+    'a file in the command folder of node_modules': 'node_modules/.bin/report.md',
+    'a file in a deeper node_modules': 'tmp/run/node_modules/report.md',
+    'a file in a folder named .DS_Store': 'tmp/.DS_Store/report.md',
+    'a file in a folder named like the graph cache': '.project-graph-cache.json/report.md',
+  };
+  for (let [name, file] of Object.entries(disguised)) {
+    it(`keeps a worktree with ${name}`, async () => {
+      fs.appendFileSync(path.join(repoRoot, '.git/info/exclude'), 'tmp/\nnode_modules\n.project-graph-cache.json\n');
+      let wt = await provision('disguised-card');
+      let report = path.join(wt.path, file);
+      fs.mkdirSync(path.dirname(report), { recursive: true });
+      fs.writeFileSync(report, 'only here');
+      assert.equal((await remove(wt)).code, 'ignored_files');
+      assert.equal(fs.readFileSync(report, 'utf8'), 'only here');
+    });
+  }
+
+  it('removes a worktree with the package links of the board, the graph cache and .DS_Store files', async () => {
+    fs.appendFileSync(path.join(repoRoot, '.git/info/exclude'), 'node_modules\n.DS_Store\n.project-graph-cache.json\n');
+    fs.mkdirSync(path.join(repoRoot, 'node_modules/pkg'), { recursive: true });
+    let linked = await provision('linked-card');
+    assert.ok(fs.lstatSync(path.join(linked.path, 'node_modules')).isSymbolicLink());
+    fs.writeFileSync(path.join(linked.path, '.DS_Store'), '');
+    fs.writeFileSync(path.join(linked.path, '.project-graph-cache.json'), '{}');
+    assert.equal((await remove(linked)).removed, true);
+
+    // A workspace package makes the board create a folder with one link for each package.
+    fs.mkdirSync(path.join(repoRoot, 'packages/own'), { recursive: true });
+    fs.symlinkSync('../packages/own', path.join(repoRoot, 'node_modules/own'));
+    let folder = await provision('folder-card');
+    assert.ok(fs.lstatSync(path.join(folder.path, 'node_modules')).isDirectory());
+    let result = await remove(folder);
+    assert.equal(result.removed, true, result.detail);
+  });
+
+  it('keeps a worktree with a node_modules link of somebody else', async () => {
+    fs.appendFileSync(path.join(repoRoot, '.git/info/exclude'), 'node_modules\n');
+    let wt = await provision('foreign-link-card');
+    fs.symlinkSync(tmpDir, path.join(wt.path, 'node_modules'));
+    assert.equal((await remove(wt)).code, 'ignored_files');
+  });
+
+  it('keeps an ignored file that appears after the first check', async () => {
+    fs.appendFileSync(path.join(repoRoot, '.git/info/exclude'), 'tmp/\n');
+    let wt = await provision('late-file-card');
+    let report = path.join(wt.path, 'tmp/report.md');
+    let bin = path.join(tmpDir, 'bin');
+    let done = path.join(tmpDir, 'written');
+    let realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    fs.mkdirSync(bin);
+    // Writes the file as soon as the first look at ignored files has ended.
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+"${realGit}" "$@"
+code=$?
+case "$*" in *--ignored=matching*)
+  if [ ! -e "${done}" ]; then touch "${done}"; mkdir -p "${path.dirname(report)}"; echo late > "${report}"; fi;;
+esac
+exit $code
+`, { mode: 0o755 });
+    let previous = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${previous}`;
+    try {
+      assert.equal((await remove(wt)).kept, true);
+    } finally {
+      process.env.PATH = previous;
+    }
+    assert.equal(fs.readFileSync(report, 'utf8'), 'late\n');
+  });
+
   it('the reaper asks for the card again right before the removal', async () => {
     let wt = await provision('revived-card');
     let retained = [];
@@ -508,9 +581,9 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
     });
   }
 
-  function plantDependent(cardId) {
+  function plantDependent(cardId, id = 'dependent') {
     service.createOrUpdateCard({
-      id: 'dependent',
+      id,
       title: 'Uses the result',
       body: 'Work item.',
       columnId: 'in-progress',
@@ -520,7 +593,7 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
       acceptanceCriteria: ['Done'],
       actor: 'test',
     });
-    sg.merge('workflowCards/dependent', { dependsOn: [{ cardId }] }, 'test');
+    sg.merge(`workflowCards/${id}`, { dependsOn: [{ cardId }] }, 'test');
   }
 
   for (let columnId of ['done', 'rejected', 'deleted']) {
@@ -550,6 +623,32 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
       assert.equal(fs.existsSync(wt.path), false, 'nothing holds it any more');
     });
   }
+
+  it('keeps the worktree while an open card depends on it through finished cards, also in a circle', async () => {
+    publishMain();
+    let wt = await plantCard('first', { columnId: 'done' });
+    plantDependent('first', 'second');
+    plantDependent('second', 'third');
+    sg.merge('workflowCards/first', { dependsOn: [{ cardId: 'second' }] }, 'test');
+    sg.merge('workflowCards/second', { columnId: 'done' }, 'test');
+    await drive();
+    assert.ok(fs.existsSync(wt.path));
+    sg.merge('workflowCards/third', { columnId: 'done' }, 'test');
+    await driveLater();
+    assert.equal(fs.existsSync(wt.path), false, 'finished cards that depend on each other hold nothing');
+  });
+
+  it('keeps the worktree while an open card depends on the root of the finished card', async () => {
+    publishMain();
+    await plantCard('root', { columnId: 'done' });
+    let wt = await plantCard('child', { columnId: 'done', metadata: { rootCardId: 'root' } });
+    plantDependent('root', 'next');
+    await drive();
+    assert.ok(fs.existsSync(wt.path));
+    sg.merge('workflowCards/next', { columnId: 'done' }, 'test');
+    await driveLater();
+    assert.equal(fs.existsSync(wt.path), false);
+  });
 
   it('keeps the worktree when the card is reopened during the checks', async () => {
     publishMain();

@@ -1,3 +1,4 @@
+import { withoutPrototypeKeys } from '../../iso/safe-keys.js';
 import path from 'node:path';
 
 import {
@@ -905,6 +906,8 @@ function serviceArgsForAction(action, args = {}) {
       assignedAgent: args.assignedAgent,
       resourceGroup: args.resourceGroup,
       approvalMode: args.approvalMode,
+      // Never applied from here: the service reports it as a denied rights field.
+      modelAuthorization: args.modelAuthorization ?? args.model_authorization,
       acceptanceCriteria: args.acceptanceCriteria,
       context: args.context,
       routingHints: args.routingHints,
@@ -1095,7 +1098,7 @@ function nextForAction(action, args = {}, result = {}) {
     };
   }
   // The refusal itself names the next step, and an ordered card that waits needs none.
-  if (result.reason === 'card_ordering_refused') return null;
+  if (['card_ordering_refused', 'stage_request_recorded'].includes(result.reason)) return null;
   if (action === 'transition') {
     if (result.card?.lifecycle === 'blocked') {
       return {
@@ -1281,6 +1284,7 @@ export async function handleWorkflowBoardTool(
     return errorResult(`Unknown workflow board tool: ${toolName}. Use ${WORKFLOW_BOARD_TOOL_NAME}.`);
   }
 
+  args = withoutPrototypeKeys(args);
   let action = String(args.action || '').trim();
   if (action === 'help') return textResult(helpPayload());
 
