@@ -7,11 +7,12 @@ import path from 'node:path';
 import process from 'node:process';
 import { WebSocket } from 'ws';
 import * as esbuild from 'esbuild';
+import { findChrome } from '../../test/browser/support/chrome.js';
 
 function parseArgs(argv) {
   let options = {
     cards: 1000,
-    chrome: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    chrome: process.env.CHROME_BIN || findChrome(),
     waitMs: 15000,
     reportPath: path.join('tmp', 'workflow-board-browser-smoke', 'report.json'),
     viewportWidth: 1440,
@@ -289,6 +290,7 @@ async function createHarnessServer(options, dirPath) {
 
 async function main() {
   let options = parseArgs(process.argv.slice(2));
+  if (!options.chrome) throw new Error('Chrome not found (set CHROME_PATH)');
   let tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-board-browser-smoke-'));
   let userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-board-smoke-chrome-'));
   let server = null;
