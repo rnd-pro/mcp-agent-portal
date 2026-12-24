@@ -9,18 +9,22 @@
 // parked across the handover and continues only after it moves to New (runtime-continuity-rehearsal-paused.js).
 // After the handover a generation 1 row write is refused by the fence; a release card is activated only by the
 // owner command bound to its preview, never by a card or row change.
+// The backend is also stopped while that row is paused, until the lease of its claim has ended, and started again:
+// the pause, the claim, the checkpoint and the session stay, and nothing starts before the row moves to New.
+// The run fails when one of the checks in runtime-continuity-rehearsal-checks.js does.
 //
 //   node scripts/diagnostics/runtime-continuity-rehearsal.js --port 49121 --out <dir> [--keep]
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/isolated-run.js';
 import { HARNESS_CLEAR_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } from '../../packages/agent-pool-mcp/src/runtime/harness-isolation.js';
 import { buildRelease, request, stubClaudeSource, syntheticCommit, waitFor, watchRows } from './runtime-continuity-rehearsal-parts.js';
-import { claimToken, createPausedProbe } from './runtime-continuity-rehearsal-paused.js';
+import { rehearsalChecks } from './runtime-continuity-rehearsal-checks.js';
+import { claimExpiry, claimToken, createPausedProbe } from './runtime-continuity-rehearsal-paused.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const STEPS = 16;
@@ -60,6 +64,7 @@ let binDir = path.join(root, 'bin');
 let workspace = path.join(root, 'workspace');
 let releases = path.join(root, 'releases');
 let tasksFile = path.join(root, 'tasks.json');
+let stepsFile = path.join(root, 'agent-steps.json');
 let effectsFile = path.join(outDir, 'agent-effects.jsonl');
 let agentLog = path.join(outDir, 'agent-runs.jsonl');
 let timeline = [];
@@ -91,11 +96,15 @@ let manifests = {
   c: { commit: syntheticCommit(head, 'c'), version, stateSchema: 1 },
 };
 for (let dir of [binDir, workspace, releases, path.join(home, '.config', 'agent-pool')]) fs.mkdirSync(dir, { recursive: true });
-// TMPDIR may be inside a checkout. The synthetic workspace must not create worktrees in its parent.
+// The board accepts an audit only for a Git revision, so the synthetic workspace is a repository of its own. TMPDIR
+// may be inside a checkout: Git must not look for one above the isolation root.
 process.env.GIT_CEILING_DIRECTORIES = root;
-let discovery = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: workspace });
-if (discovery.error) throw discovery.error;
-if (discovery.status !== 128) throw new Error('Expected a rehearsal workspace outside Git.');
+let git = (...args) => execFileSync('git', ['-C', workspace, '-c', 'user.name=Rehearsal', '-c', 'user.email=rehearsal@example.invalid', ...args], { encoding: 'utf8' }).trim();
+git('init', '--quiet', '--initial-branch=main');
+fs.writeFileSync(path.join(workspace, 'README.md'), 'Synthetic rehearsal workspace.\n');
+git('add', 'README.md');
+git('commit', '--quiet', '--message', 'Rehearsal workspace');
+if (fs.realpathSync(git('rev-parse', '--show-toplevel')) !== fs.realpathSync(workspace)) throw new Error('Expected the rehearsal workspace to be its own repository.');
 // The workspace lives in the isolation root under the system temp folder, which the Agent Pool refuses as a
 // cwd by default; this rehearsal-only pool config (in the isolated home) allows it.
 fs.writeFileSync(path.join(home, '.config', 'agent-pool', 'config.json'), JSON.stringify({ safety: { badCwdList: ['/'] } }));
@@ -103,7 +112,7 @@ fs.writeFileSync(path.join(home, '.config', 'agent-pool', 'config.json'), JSON.s
 fs.writeFileSync(path.join(binDir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
 fs.writeFileSync(path.join(binDir, 'claude'), stubClaudeSource({
   port,
-  stateFile: path.join(root, 'agent-steps.json'),
+  stateFile: stepsFile,
   effectsFile,
   logFile: agentLog,
   steps: STEPS,
@@ -133,7 +142,8 @@ writePortalConfig({
       pollIntervalMs: 1000,
       settleMs: 1500,
       maxWriteLagMs: 1000,
-      leaseTtlMs: 300_000,
+      // Short enough to end while the backend is down.
+      leaseTtlMs: 30_000,
       // Row 1, the row paused while running (which keeps its claim) and the row added mid-handover run at once.
       concurrency: 3,
       claimedPatch: { status: 'In progress' },
@@ -163,7 +173,7 @@ function setStatus(title, status) {
 }
 let rowOf = title => JSON.parse(fs.readFileSync(tasksFile, 'utf8')).find(row => row.title === title) ?? null;
 let api = (method, url, body) => request(port, method, url, body);
-let paused = createPausedProbe({ api, rowOf, effectsFile, agentLog });
+let paused = createPausedProbe({ api, rowOf, effectsFile, agentLog, stepsFile });
 const PAUSED_AT_INTAKE = 'Added in Paused';
 const PAUSED_RUNNING = 'Paused while running';
 // How long a row paused mid-execute is watched: longer than the board's 60 s reconcile tick.
@@ -224,6 +234,23 @@ async function setCandidate(cardId, candidate) {
     patch: { metadata: { ...card.metadata, runtimeCandidate: candidate } },
   });
   if (!updated.body?.ok) throw new Error(`Candidate not recorded: ${JSON.stringify(updated.body)}`);
+}
+
+// Stops the backend until the lease of the row's claim has ended and starts the same release again.
+async function restartPastLease(title, session) {
+  let before = await paused.kept(title, session);
+  let previous = readGeneration(stateDir);
+  let stopped = await stopProcess(previous.process);
+  let expiresAt = claimExpiry(rowOf(title).claim);
+  mark('stopped_while_paused', { stopped, leaseLeftMs: expiresAt - Date.now() });
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, expiresAt - Date.now()) + 2000));
+  let startedAt = Date.now();
+  let next = startRelease({ releaseDir: previous.releaseDir, projectRoot: workspace, port, generation: previous.generation + 1, activationId: null, logFile: path.join(outDir, 'backend-restarted.log') });
+  started.push(next.identity);
+  let gate = await healthGate({ port, expect: { generation: previous.generation + 1, commit: previous.commit }, timeoutMs: 60_000 });
+  mark('restarted_while_paused', { healthMs: gate.elapsedMs, leaseEndedMs: startedAt - expiresAt });
+  if (!gate.ok) throw new Error(`The restarted backend is not healthy: ${gate.reason}`);
+  return { before, stopped, leaseEndedMs: startedAt - expiresAt, healthMs: gate.elapsedMs };
 }
 
 let waitPhase = (id, phases, timeoutMs) => waitFor(() => {
@@ -357,8 +384,15 @@ try {
   mark('paused_at_intake_done');
   await new Promise(resolve => setTimeout(resolve, Math.max(0, parkedAt + PARKED_MS - Date.now())));
   report.paused.midExecute = { session, heldAfterMs: heldMid.at - midPauseAt, stopped, parked: parked.stop() };
+  mark('parked_before_restart', { samples: report.paused.midExecute.parked.samples, violations: report.paused.midExecute.parked.violations.length });
+
+  // The pause outlives a restart that lasts longer than the lease of the claim.
+  let restart = await restartPastLease(PAUSED_RUNNING, session);
+  parked = paused.watchParked(PAUSED_RUNNING, { claimToken: heldMid.claimToken, sessions: [session], effects: (await paused.sample(PAUSED_RUNNING, [session])).effects });
+  await new Promise(resolve => setTimeout(resolve, PARKED_MS));
+  report.paused.restart = { ...restart, parked: parked.stop(), after: await paused.kept(PAUSED_RUNNING, session) };
   setStatus(PAUSED_RUNNING, 'New');
-  let resumeAt = mark('paused_row_to_new_again', { parkedSamples: report.paused.midExecute.parked.samples, violations: report.paused.midExecute.parked.violations.length });
+  let resumeAt = mark('paused_row_to_new_again', { parkedSamples: report.paused.restart.parked.samples, violations: report.paused.restart.parked.violations.length });
   await waitForDone(PAUSED_RUNNING);
   mark('paused_running_done');
   let resumedStart = paused.agentEvent(session, 'start', resumeAt, true);
@@ -419,7 +453,11 @@ try {
   };
   report.rowChanges = rows.changes;
   report.timeline = timeline;
+  report.agentRuns = fs.existsSync(agentLog) ? fs.readFileSync(agentLog, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   report.activations = listActivations(stateDir);
+  report.checks = report.error ? [] : rehearsalChecks(report);
+  for (let check of report.checks) process.stdout.write(`${check.ok ? 'ok  ' : 'FAIL'} ${check.name}${check.ok ? '' : ` ${JSON.stringify(check.seen)}`}\n`);
+  if (report.checks.some(check => !check.ok)) process.exitCode = 1;
   report.processes = started.filter(Boolean).map(identity => ({ pid: identity.pid, startedAt: identity.startedAt ?? null }));
   for (let identity of started.filter(Boolean)) await stopProcess(identity, { graceMs: 5000 });
   let logsDir = path.join(stateDir, 'runtime-continuity', 'logs');
