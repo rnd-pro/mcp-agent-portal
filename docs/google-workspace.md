@@ -94,6 +94,20 @@ Each consumer has a level per product: `none`, `read` or `write`. Read allows on
 - `roles` and `projects`: a role may write the products listed in its `write`. A project entry narrows that list.
 - `revisionGuard`: write tools gain an `expectedRevision` argument. A write without it, or based on an older revision, is refused with the current revision. After an authorized write, the file is read back and the result reports the old and new revisions.
 
+Working roles (every stage run except MAIN, audits and consultations, and the chats such a run delegates to) are held tighter:
+
+- Files in `deny`, the task trackers included, stay denied while `enabled` is `false`.
+- With `enabled` and nothing in the lists that apply, every file, search and list is refused.
+- `google_drive_get_file_metadata` and `google_drive_download_file_content` reach only files linked in the task, whatever `allow` lists. To offer them, add both names with the prefix `mcp__agent-portal__` to `allowed_tools` of the role in the resource group.
+
+### Tools of a run
+
+At every start the Portal derives which connected tools the run can call and stores the result in its task scope: per tool the CLI provider, whether it is callable, and the layer and reason that refuse it. The record only narrows the role's `allowed_tools`. For a working role, the launch list, the run guard, the hub's tool list and the run context follow it, and a refusal names the layer. The card inspector shows the counts and warns about a name in `allowed_tools` that no connected tool has, a listed tool that the stage refuses, and linked Google files without the two tools above.
+
+### Folders handed over to a card
+
+The owner can hand folders to a card with `readFolders` (absolute paths) when the owner page creates or updates it. Only folders inside the managed artifacts of the card's project are accepted, by their real path, and they are checked again at every start. Card text never adds one. The run may read them; writes into them and links out of them are refused, but a script that builds the path itself is not recognized. Only Claude Code applies such folders; a run on another provider is told that they are ignored and by which layer.
+
 Every run's preparation records whether the route can read the Team Memory documents it used. The check lists the agents' Docs tools and applies the scope, with no model involved.
 
 A Team Memory document export that fails transiently (HTTP 5xx, a refused connection, or no answer within 60 seconds per request) is retried twice, after 1 and 3 seconds. Only then does the run park, and the message names the transient cause. A refused export (for example HTTP 403) is not retried.

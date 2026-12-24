@@ -212,6 +212,7 @@ import {
   auditOutputLines, declaredOutputs, freeOutputsDir, keepOutputs, keptOutputsBlock, pinOutputs, redeclaredOutputs,
 } from './workflow-card-outputs.js';
 import { deliverablesRoot } from './workspace-lifecycle/deliverables.js';
+import { currentHandedFolders, handedFolderRecord, projectArtifactsFolder } from './workflow-read-folders.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { cardStopRefusal, guardStop, refuseStop, stoppableTasks } from './server/task-stop-scope.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
@@ -234,6 +235,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'rootConvergenceBreached', 'rootDecision', 'countedUnder', 'dependencyDecision', 'humanAnswer',
   'workRevisedAt', 'enteredColumn', 'enteredColumnAt', 'plan', 'auditPlan',
   'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist', 'outputs', 'reportedOutcome',
+  'readFolders',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -1202,6 +1204,10 @@ export function createWorkflowBoardService(opts = {}) {
       ?? projectRoot;
   }
 
+  function cardArtifactsFolder(card) {
+    return projectArtifactsFolder(stateGraph, resolveRepoForProject(card.projectId) ?? cardBaseRepo(card));
+  }
+
   function orchestratorKeyOf(card) {
     let project = {
       projectId: card.projectId,
@@ -2011,6 +2017,11 @@ export function createWorkflowBoardService(opts = {}) {
       scrubbedInput = { ...scrubbedInput };
       delete scrubbedInput.modelAuthorization;
     }
+    let handsFolders = input.readFolders !== undefined;
+    if (handsFolders && !['owner_page', 'daemon'].includes(write.caller?.type)) {
+      deniedRights = [...deniedRights, 'readFolders'];
+      handsFolders = false;
+    }
     let parentOfNew = !current && parentCardId && principal.kind === 'agent' ? stateGraph.get(`workflowCards/${parentCardId}`) : null;
     if (parentOfNew) scrubbedInput = { ...scrubbedInput, automation: agentChildAutomation(scrubbedInput, parentOfNew) };
 
@@ -2044,6 +2055,12 @@ export function createWorkflowBoardService(opts = {}) {
       } else if (!daemonWrite) {
         delete merged.metadata[field];
       }
+    }
+    if (handsFolders) {
+      merged.metadata.readFolders = handedFolderRecord(input.readFolders, cardArtifactsFolder(merged), {
+        by: write.caller.name ?? null,
+        at: ts,
+      });
     }
     if (write.stamp) {
       let approvalDenied = deniedRights.includes('modelAuthorization');
@@ -11068,6 +11085,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
       for (let field of [...SERVICE_OWNED_CARD_METADATA, 'executedBy', 'mainRequest']) delete metadata[field];
+      if (parent.metadata?.readFolders && projectId === parent.projectId) metadata.readFolders = clone(parent.metadata.readFolders);
       if (principal.kind === 'agent') delete metadata.returns;
       metadata.callerStamps = nextCallerStamps({ createdBy: callerStamp(childCaller, ts) }, {
         caller: childCaller,
@@ -12760,6 +12778,8 @@ export function createWorkflowBoardService(opts = {}) {
     for (let dir of [reviewDir, ...cardsWithOutputs(card).flatMap(item => item.metadata.outputs?.dir ?? [])]) {
       if (dir && !readDirRefusal(dir) && (await fs.stat(dir).catch(() => null))?.isDirectory()) readDirs.push(dir);
     }
+    let handedFolders = currentHandedFolders(card.metadata?.readFolders, cardArtifactsFolder(card));
+    readDirs = [...new Set([...readDirs, ...handedFolders.paths])];
     if (readDirs.length) delegateArgs.read_dirs = readDirs;
     let selectedSkills = [...new Set([
       ...textArray(args.selected_skills ?? args.selectedSkills),
@@ -12812,6 +12832,7 @@ export function createWorkflowBoardService(opts = {}) {
       authorization: card.modelAuthorization,
       stateGraph,
       orchestration,
+      handedFolders,
       ...(projectSession && projectSession.record.key !== MAIN_SCOPE ? {
         resolveStagePrompt: async resolved => {
           let routes = resolved.route ? [resolved.route]
