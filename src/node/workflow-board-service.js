@@ -157,6 +157,7 @@ import { createOrchestrationState } from './orchestration/orchestration-state.js
 import { taskHistory } from './orchestration/task-history.js';
 import { createChatLifecycle } from './orchestration/chat-lifecycle.js';
 import { createOrchestratorInboxes } from './orchestration/orchestrator-inbox.js';
+import { startedChanges } from './main-rights/started-change.js';
 import { isRuntimeSignal } from './orchestration/runtime-signals.js';
 import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
@@ -3409,8 +3410,19 @@ export function createWorkflowBoardService(opts = {}) {
     return hardInterruptWake === true || !card.metadata?.commitDecision || !heldByCommitDecision(board, card);
   }
 
+  // A restart or an update a turn of this MAIN card started: `pending` until its end, then `ended` until a turn reads it.
+  function ownChangeState(card, runs = getRunsForCard(card.id)) {
+    if (!isMainCard(card)) return null;
+    let { pending, results } = startedChanges(stateGraph, runs.filter(isOrchestratorRun));
+    return pending ? 'pending' : results.length ? 'ended' : null;
+  }
+
   function autoOrchestrationCandidate(board, card, args = {}) {
     let automation = cardStageAutomation(board, card);
+    // An answer of a person does not wait for it.
+    if (ownChangeState(card) === 'pending' && args.humanReplyWake !== true && !unreadReplies(card, getRunsForCard(card.id)).length) {
+      return { ok: false, reason: 'waits for the result of the restart or update it started', automation };
+    }
     if (card.metadata?.orchestratorBlock) return { ok: false, reason: card.metadata.orchestratorBlock.detail, automation };
     let inPlace = inPlaceTurnDue(board, card);
     let boardAutomation = normalizeWorkflowBoardAutomation(board.automation);
@@ -6403,7 +6415,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (automation.action !== 'orchestrate' || automation.mode === 'manual') continue;
       let runs = getRunsForCard(card.id);
       let lastTurn = runs.filter(run => isOrchestratorRun(run)).at(-1);
-      if (lastTurn && !card.metadata?.orchestratorTurn
+      if (lastTurn && ownChangeState(card, runs) !== 'ended' && !card.metadata?.orchestratorTurn
         && !normalizeRecoveryFlags(card.recoveryFlags).includes('needs_resume')
         && !allCardsBelow(card.id, { open: true }).some(isUndecided)) continue;
       let role = chooseStageRole(automation, card);
@@ -10347,7 +10359,7 @@ export function createWorkflowBoardService(opts = {}) {
         // A wait leaves the turn undecided unless it names a card this one can wait for or a task that still runs.
         let waitsForWork = waiting && (waitTargets(latestCard, run, waiting.waitingFor).length > 0
           || (!isMainCard(latestCard) && waiting.waitingFor.some(id => RUNNING_RUN_STATUSES.has(runtimeStatusForTaskId(runtimeTasks, id)))));
-        if (isOrchestrateRun && !waitsForWork && terminal && nextStatus === 'completed' && cardStays && !handoffColumnId && !auditRequested && !rejectReason
+        if (isOrchestrateRun && !waitsForWork && !ownChangeState(latestCard) && terminal && nextStatus === 'completed' && cardStays && !handoffColumnId && !auditRequested && !rejectReason
           && !humanAsk && !routeStop && !revisionHold && !resumableInterruption && !followUpHeld && !commitWaitHeld
           && escalationDelta?.status !== 'raised'
           && turnLeftUndecided(board, { ...latestCard, metadata: nextMetadata })) {

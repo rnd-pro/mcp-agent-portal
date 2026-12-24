@@ -1,7 +1,7 @@
 // What the runtime tells about a restart or an update: one notice in the journal before it, and one result in MAIN's
 // durable inbox after it. The journal and the inbox can be written separately because both writes use one retained id.
 import { MAIN_SCOPE } from './checkpoint-fold.js';
-import { appendJournalEvent, journalEventId } from './orchestration-journal.js';
+import { appendJournalEvent, eventRecords, journalEvent, journalEventId } from './orchestration-journal.js';
 import { createOrchestratorInboxes } from './orchestrator-inbox.js';
 
 const SOURCE = 'runtime-continuity';
@@ -14,6 +14,11 @@ export const RUNTIME_CHANNEL = Object.freeze({
 });
 
 const CHANNELS = new Set(Object.values(RUNTIME_CHANNEL));
+const RESULT_PREFIX = Object.freeze({
+  [RUNTIME_CHANNEL.HANDOVER]: 'handover',
+  [RUNTIME_CHANNEL.RESTART]: 'restart',
+});
+const NOTICE_PREFIX = 'runtime-notice';
 
 /**
  * @param {{type?: string, payload?: any}} event an inbox event
@@ -21,6 +26,37 @@ const CHANNELS = new Set(Object.values(RUNTIME_CHANNEL));
  */
 export function isRuntimeSignal(event) {
   return event.type === 'notification' && CHANNELS.has(event.payload?.channel);
+}
+
+/**
+ * The result of a restart or an update from the journal, in the form of its inbox payload.
+ * @param {object} stateGraph
+ * @param {string} changeId
+ * @returns {{channel: string, handoverId: string, outcome: string, journalId: string, at: number}|null} null before its end
+ */
+export function runtimeResultOf(stateGraph, changeId) {
+  let event = Object.values(RESULT_PREFIX).map(prefix => journalEvent(stateGraph, journalEventId(prefix, changeId)))
+    .find(found => found !== null);
+  return event ? {
+    ...eventRecords(event, 'notification')[0],
+    journalId: event.id,
+    at: event.createdAt,
+  } : null;
+}
+
+/** What MAIN was told when it applied the change. The turn that reads the result can be a new session. */
+function appliedFacts(stateGraph, changeId) {
+  let event = journalEvent(stateGraph, journalEventId(NOTICE_PREFIX, changeId));
+  if (!event) return {};
+  let { right, commit, runs } = eventRecords(event, 'notification')[0];
+  return {
+    applied: {
+      right,
+      commit,
+      runs,
+      cardId: event.cardId,
+    },
+  };
 }
 
 /**
@@ -79,11 +115,14 @@ export function signalDesktopHandover(stateGraph, handover) {
   if (!ended(handover, ['committed', 'rolled_back', 'cancelled'])) return false;
   return signalMain(stateGraph, {
     channel: RUNTIME_CHANNEL.HANDOVER,
-    prefix: 'handover',
+    prefix: RESULT_PREFIX[RUNTIME_CHANNEL.HANDOVER],
     changeId: handover.id,
     outcome: handover.phase,
     reason: 'The desktop handover has ended. MAIN should review interrupted work.',
-    facts: handover.phase === 'cancelled' && handover.reason ? { detail: handover.reason } : {},
+    facts: {
+      ...appliedFacts(stateGraph, handover.id),
+      ...(handover.phase === 'cancelled' && handover.reason ? { detail: handover.reason } : {}),
+    },
   });
 }
 
@@ -97,7 +136,7 @@ export function signalManagedRestart(stateGraph, restart) {
   if (!ended(restart, ['done', 'cancelled', 'failed'])) return false;
   return signalMain(stateGraph, {
     channel: RUNTIME_CHANNEL.RESTART,
-    prefix: 'restart',
+    prefix: RESULT_PREFIX[RUNTIME_CHANNEL.RESTART],
     changeId: restart.id,
     outcome: restart.phase,
     reason: `The managed restart has ended: ${restart.phase}.`,
@@ -106,6 +145,7 @@ export function signalManagedRestart(stateGraph, restart) {
       durationMs: restart.updatedAt - restart.requestedAt,
       suspended: restart.drain?.suspended ?? 0,
       detail: restart.reason,
+      ...appliedFacts(stateGraph, restart.id),
     },
   });
 }
@@ -138,7 +178,7 @@ export function noticeRuntimeChange(stateGraph, { id, right, authorization, runs
   let at = Date.now();
   let card = authorization.cardId ? stateGraph.get(`workflowCards/${authorization.cardId}`) : null;
   appendJournalEvent(stateGraph, {
-    id: journalEventId('runtime-notice', id),
+    id: journalEventId(NOTICE_PREFIX, id),
     eventType: 'notification',
     boardId: card?.boardId ?? null,
     cardId: authorization.cardId,
@@ -161,6 +201,13 @@ function timeText(at) {
   return Number.isFinite(at) && !Number.isNaN(date.getTime()) ? ` at ${date.toISOString()}` : '';
 }
 
+function appliedText(applied) {
+  if (!applied) return '';
+  let { right, cardId, commit, runs } = applied;
+  return ` You applied the right ${right} once (target card ${cardId ?? 'none'}, commit ${commit ?? 'unknown'}). The answer was `
+    + `pending, with ${runs} running tasks to interrupt, your own included.`;
+}
+
 /**
  * The line MAIN's turn shows for a runtime signal.
  * @param {any} signal the payload of the inbox event
@@ -170,13 +217,13 @@ export function runtimeSignalText({ channel, handoverId, outcome, journalId, ...
   if (channel === RUNTIME_CHANNEL.RESTART) {
     return `Managed restart ${handoverId}: ${outcome} after ${Math.round(facts.durationMs / 1000)} s, `
       + `${facts.suspended} running tasks were suspended${facts.detail ? `. ${facts.detail}` : ''} (journal:${journalId}). `
-      + 'This is its one result. Suspended work resumes by itself; do not repeat the restart without a new reason.';
+      + `This is its one result.${appliedText(facts.applied)} Suspended work resumes by itself; do not repeat the restart without a new reason.`;
   }
   if (channel === RUNTIME_CHANNEL.SUPERVISOR) {
     return `The desktop app had stopped starting the backend${timeText(facts.at)} (journal:${journalId}). `
       + 'The backend runs again. Check interrupted work with its project owners and tell the owner.';
   }
   return `Desktop handover ${handoverId}: ${outcome}${facts.detail ? `. ${facts.detail}` : ''} `
-    + `(journal:${journalId}). Use this single durable notification to reassess interrupted work `
+    + `(journal:${journalId}).${appliedText(facts.applied)} Use this single durable notification to reassess interrupted work `
     + 'with its project owners. Decide what still needs resuming from current results. Never replay completed operations.';
 }
