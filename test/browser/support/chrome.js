@@ -181,6 +181,7 @@ async function connectPage(url) {
   let nextId = 0;
   let pending = new Map();
   let listeners = new Map();
+  let watchers = new Map();
   socket.on('message', (raw) => {
     let message = JSON.parse(String(raw));
     if (message.id && pending.has(message.id)) {
@@ -190,6 +191,7 @@ async function connectPage(url) {
       else resolve(message.result);
     } else if (message.method) {
       listeners.get(message.method)?.(message.params);
+      for (let watcher of watchers.get(message.method) ?? []) watcher(message.params);
     }
   });
   let send = (method, params = {}) => new Promise((resolve, reject) => {
@@ -199,11 +201,14 @@ async function connectPage(url) {
   });
   /** @type {(request: { url: string, method: string }) => 'continue' | 'hold' | 'fail'} */
   let route = () => 'continue';
-  let held = [];
-  listeners.set('Fetch.requestPaused', ({ requestId, request }) => {
+  /** @type {Set<string>} network IDs of the requests kept open and of those answered with 500 */
+  let held = new Set();
+  let failed = new Set();
+  listeners.set('Fetch.requestPaused', ({ requestId, networkId, request }) => {
     let decision = route(request);
-    if (decision === 'hold') held.push(requestId);
+    if (decision === 'hold') held.add(networkId);
     else if (decision === 'fail') {
+      failed.add(networkId);
       send('Fetch.fulfillRequest', {
         requestId,
         responseCode: 500,
@@ -219,12 +224,21 @@ async function connectPage(url) {
   return {
     send,
     delay,
+    held,
+    failed,
     /**
      * @param {string} method DevTools event; one listener per event
      * @param {(params: any) => void} listener
      */
     on(method, listener) {
       listeners.set(method, listener);
+    },
+    /**
+     * @param {string} method DevTools event; adds a listener beside the one of `on`
+     * @param {(params: any) => void} watcher
+     */
+    watch(method, watcher) {
+      watchers.set(method, [...(watchers.get(method) ?? []), watcher]);
     },
     async evaluate(expression) {
       let result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
@@ -249,7 +263,8 @@ async function connectPage(url) {
     },
     async resetIntercept() {
       route = () => 'continue';
-      held = [];
+      held.clear();
+      failed.clear();
       await send('Fetch.disable');
     },
     close() {
