@@ -48,7 +48,7 @@ async function orient({ dirs = [], files = [], expand: wanted = [], maxSymbols =
   let budget = maxSymbols;
   for (let dir of dirs) {
     let scanned = path.join(request.root, dir);
-    let skeleton = await timed(`skeleton ${dir}`, () => tools.getSkeleton(scanned));
+    let skeleton = await timed(`skeleton ${dir}`, () => tools.getSkeleton(scanned, ['imports', 'web']));
     if (!skeleton) continue;
     let focus = focusFilesIn(dir, files);
     let symbols = collectFocusSymbols(skeleton, focus, Math.max(0, budget));

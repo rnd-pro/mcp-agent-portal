@@ -29,6 +29,7 @@ import { panelProjectId } from '../common/workspace-scope.js';
  */
 export class GraphLoadState {
   #requests = createLatest();
+  #inflight = null;
   #panel;
   #region;
   #app;
@@ -58,7 +59,7 @@ export class GraphLoadState {
   }
 
   /**
-   * The loaded skeleton of a project, or null while it is missing or belongs to another project.
+   * The shared skeleton of a project when it carries file imports, which the graph needs; otherwise null.
    * @param {string | null} projectId
    * @returns {object | null}
    */
@@ -66,23 +67,31 @@ export class GraphLoadState {
     let { state, skeletonMatchesProject } = this.#app;
     let loaded = state.skeleton
       && state.skeletonProjectId === projectId
-      && skeletonMatchesProject(state.skeleton, projectId);
+      && skeletonMatchesProject(state.skeleton, projectId)
+      && state.skeleton.I;
     return loaded ? state.skeleton : null;
   }
 
   /**
-   * Shows the overlay until the skeleton of the project arrives; loads it only when no app request does.
+   * Shows the overlay until the graph's data arrives. A visible panel requests the imports detail once; a hidden one
+   * requests nothing and waits for its next visible check.
    * @param {string | null} projectId
    */
   waitForSkeleton(projectId) {
     if (projectId !== this.#app.getActiveRouteProjectId()) return;
     this.#showLoading();
-    if (this.#app.state.skeletonProjectId !== projectId) this.fetch(projectId);
+    if (this.#isVisible() && !this.loadedSkeleton(projectId)) this.fetch(projectId);
+  }
+
+  /** @returns {boolean} */
+  #isVisible() {
+    return this.#panel.style.display !== 'none' && this.#panel.offsetWidth > 0;
   }
 
   /** @param {string | null} projectId */
   async fetch(projectId) {
     if (this.projectId() !== projectId || this.#app.getActiveRouteProjectId() !== projectId) return;
+    if (this.#inflight?.projectId === projectId) return;
     let { api, state, emit, skeletonMatchesProject } = this.#app;
     let ticket = this.#requests.begin({
       project: projectId || 'global',
@@ -90,25 +99,31 @@ export class GraphLoadState {
       panel: 'dep-graph',
       operation: 'skeleton',
     });
+    let inflight = { projectId };
+    this.#inflight = inflight;
     if (this.hasGraph(projectId)) {
       this.#write('refreshing');
     } else {
       this.#showLoading();
     }
     try {
-      let skeleton = await api('/api/skeleton', { projectId }, { signal: ticket.signal });
+      let skeleton = await api('/api/skeleton', { projectId, imports: true }, { signal: ticket.signal });
       if (!ticket.isCurrent() || this.projectId() !== projectId) return;
-      // The skeleton state and event belong to the active project; a hidden workspace's late answer is dropped.
       if (this.#app.getActiveRouteProjectId() !== projectId) return;
       if (!skeletonMatchesProject(skeleton, projectId)) return;
+      let hadShared = Boolean(state.skeleton)
+        && state.skeletonProjectId === projectId
+        && skeletonMatchesProject(state.skeleton, projectId);
       state.skeleton = skeleton;
       state.skeletonProjectId = projectId;
       this.settle();
-      emit('skeleton-loaded', skeleton);
+      emit(hadShared ? 'skeleton-detailed' : 'skeleton-loaded', skeleton);
     } catch (error) {
       if (isAbortError(error) || !ticket.isCurrent()) return;
       if (this.projectId() !== projectId || this.#app.getActiveRouteProjectId() !== projectId) return;
       this.fail(projectId, error);
+    } finally {
+      if (this.#inflight === inflight) this.#inflight = null;
     }
   }
 

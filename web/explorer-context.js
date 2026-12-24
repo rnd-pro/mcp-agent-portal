@@ -125,11 +125,17 @@ export async function api(endpoint, params = {}, options = {}) {
   let projectRoot = resolveProjectPath('.', requestProjectId);
   if (portalCycle && endpoint === '/api/skeleton' && serverName === 'project-graph' && requestProjectId && !params.path) {
     if (requestProjectId !== getActiveRouteProjectId()) throw new DOMException('Project changed', 'AbortError');
-    return trees.read(requestProjectId, projectRoot, options.signal);
+    return trees.read(requestProjectId, projectRoot, options.signal, params.imports === true);
   }
 
   let map = {
-    '/api/skeleton': { name: 'get_skeleton', args: p => getProjectScopedPathArgs(p) },
+    '/api/skeleton': {
+      name: 'get_skeleton',
+      args: p => ({
+        ...getProjectScopedPathArgs(p),
+        ...(p.imports === true ? { include: ['imports'] } : {}),
+      }),
+    },
     '/api/file': { name: 'compact', args: p => ({ action: 'compact_file', ...getProjectScopedPathArgs(p), beautify: true }) },
     '/api/compact-file': { name: 'compact', args: p => ({ action: 'compact_file', ...getProjectScopedPathArgs(p), beautify: false }) },
     '/api/expand-file': { name: 'compact', args: p => ({ action: 'expand_file', ...getProjectScopedPathArgs(p), beautify: true }) },
@@ -144,7 +150,11 @@ export async function api(endpoint, params = {}, options = {}) {
   };
 
   let tool = map[endpoint];
-  if (tool) return mcpCall(serverName, tool.name, tool.args(params), options);
+  if (tool) {
+    let answer = await mcpCall(serverName, tool.name, tool.args(params), options);
+    if (endpoint === '/api/skeleton' && params.imports === true && answer && !answer.I) answer.I = {};
+    return answer;
+  }
 
   params.server = serverName;
   let qs = new URLSearchParams(params).toString();

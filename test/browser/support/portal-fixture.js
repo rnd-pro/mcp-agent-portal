@@ -58,7 +58,8 @@ function projectGraphAnswer(repos, payload) {
       }
     };
     walk(args.path, '');
-    return text({ n: {}, X: {}, I: {}, L: {}, s: { files: Object.values(files).flat().length }, f: files, a: {} });
+    let imports = args.include?.includes('imports') ? { I: {} } : {};
+    return text({ n: {}, X: {}, ...imports, L: {}, s: { files: Object.values(files).flat().length }, f: files, a: {} });
   }
   if (payload?.name === 'compact' && inside && fs.statSync(args.path).isFile()) {
     let content = fs.readFileSync(args.path, 'utf8');

@@ -52,6 +52,154 @@ describe('project scoped frontend data loading', () => {
     assert.equal(requests.at(-1), '');
   });
 
+  it('an aborted compact read ends the waiting imports read without loading the next project', async t => {
+    let roots = new Map([['a', '/a'], ['b', '/b']]);
+    let reader = createProjectTreeReader(id => roots.get(id), () => {});
+    let requests = [];
+    t.mock.method(globalThis, 'fetch', (_url, options) => {
+      let body = JSON.parse(options.body);
+      let request = {
+        projectId: body.params.arguments.projectId,
+        include: body.params.arguments.include,
+        signal: options.signal,
+        resolve: null,
+        reject: null,
+      };
+      requests.push(request);
+      return new Promise((resolve, reject) => {
+        request.resolve = resolve;
+        request.reject = reject;
+        options.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+      });
+    });
+    let compactA = reader.read('a', '/a');
+    let importsA = reader.read('a', '/a', undefined, true);
+    reader.cancel();
+    let readB = reader.read('b', '/b');
+    requests[1].resolve(Response.json({
+      treeRevision: 'b1',
+      content: [{ text: JSON.stringify({ s: { files: 1 }, L: { B: 'b' } }) }],
+    }));
+
+    await assert.rejects(compactA, { name: 'AbortError' });
+    await assert.rejects(importsA, { name: 'AbortError' });
+    assert.equal((await readB).L.B, 'b');
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests.map(request => request.projectId), ['a', 'b']);
+    assert.equal(requests[1].signal.aborted, false);
+  });
+
+  it('a failed compact read gives the waiting imports read its real error and sends no second request', async t => {
+    let roots = new Map([['a', '/a']]);
+    let reader = createProjectTreeReader(id => roots.get(id), () => {});
+    let requests = [];
+    t.mock.method(globalThis, 'fetch', (_url, options) => {
+      let body = JSON.parse(options.body);
+      return new Promise((resolve, reject) => {
+        requests.push({
+          include: body.params.arguments.include,
+          reject,
+        });
+      });
+    });
+    let compactA = reader.read('a', '/a');
+    let importsA = reader.read('a', '/a', undefined, true);
+    await new Promise(resolve => setImmediate(resolve));
+    requests[0].reject(new Error('injected 500'));
+
+    await assert.rejects(compactA, { message: 'injected 500' });
+    await assert.rejects(importsA, { message: 'injected 500' });
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0].include, []);
+  });
+
+  it('keeps a compact tree copy across an oversized imports read of the same root only', async t => {
+    let roots = new Map([['a', '/a']]);
+    let reader = createProjectTreeReader(id => roots.get(id), () => {});
+    let requests = [];
+    let next;
+    let compact = version => Response.json({
+      treeRevision: version,
+      content: [{ text: JSON.stringify({ s: { files: 1 }, L: { A: version } }) }],
+    });
+    let oversized = version => Response.json({
+      treeRevision: version,
+      content: [{ text: JSON.stringify({ s: { files: 1 }, L: { A: version }, I: { pad: 'x'.repeat(600 * 1024) } }) }],
+    });
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+      let body = JSON.parse(options.body);
+      requests.push({ rev: body.treeRevision, include: body.params.arguments.include });
+      return next();
+    });
+    next = () => compact('c1');
+    let first = await reader.read('a', '/a');
+    next = () => oversized('i1');
+    let imports = await reader.read('a', '/a', undefined, true);
+    assert.equal(imports.I.pad.length, 600 * 1024);
+    next = () => Response.json({ treeRevision: 'c1', unchanged: true });
+    assert.equal(await reader.read('a', '/a'), first);
+    assert.deepEqual(requests.at(-1), { rev: 'c1', include: [] });
+    next = () => compact('c2');
+    let changed = await reader.read('a', '/a');
+    assert.equal(changed.L.A, 'c2');
+    roots.set('a', '/other');
+    next = () => compact('o1');
+    await reader.read('a', '/other');
+    assert.deepEqual(requests.at(-1), { rev: '', include: [] });
+    roots.set('a', '/a');
+    next = () => Response.json({ treeRevision: 'c2', unchanged: true });
+    await assert.rejects(reader.read('a', '/a'), { message: 'Missing project tree' });
+    assert.deepEqual(requests.at(-1), { rev: '', include: [] });
+  });
+
+  it('a failed imports read keeps the loaded compact tree and can be repeated', async t => {
+    let cleared = [];
+    let reader = createProjectTreeReader(() => '/a', id => cleared.push(id));
+    let next;
+    let requests = [];
+    let answer = (version, imports) => Response.json({
+      treeRevision: version,
+      content: [{ text: JSON.stringify({ s: { files: 1 }, L: { A: version }, ...imports }) }],
+    });
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+      requests.push(JSON.parse(options.body).treeRevision);
+      return next();
+    });
+    next = () => answer('c1');
+    let compact = await reader.read('a', '/a');
+    for (let [failure, message] of [
+      [() => Response.json({ error: 'injected 500' }, { status: 500 }), 'injected 500'],
+      [() => Response.json({ isError: true, content: [{ text: 'injected tool error' }] }), 'injected tool error'],
+    ]) {
+      next = failure;
+      await assert.rejects(reader.read('a', '/a', undefined, true), { message });
+      assert.deepEqual(cleared, []);
+      next = () => Response.json({ treeRevision: 'c1', unchanged: true });
+      assert.equal(await reader.read('a', '/a'), compact);
+      assert.equal(requests.at(-1), 'c1');
+    }
+    next = () => answer('i1', { I: { 'a.js': ['./b.js'] } });
+    assert.deepEqual((await reader.read('a', '/a', undefined, true)).I, { 'a.js': ['./b.js'] });
+
+    next = () => Response.json({ error: 'injected 500' }, { status: 500 });
+    await assert.rejects(reader.read('a', '/a'), { message: 'injected 500' });
+    assert.deepEqual(cleared, ['a']);
+  });
+
+  it('a denied imports read still clears every tree', async t => {
+    let cleared = [];
+    let reader = createProjectTreeReader(() => '/a', id => cleared.push(id));
+    let next = () => Response.json({
+      treeRevision: 'c1',
+      content: [{ text: JSON.stringify({ s: { files: 1 }, L: { A: 'a' } }) }],
+    });
+    t.mock.method(globalThis, 'fetch', async () => next());
+    await reader.read('a', '/a');
+    next = () => Response.json({ error: 'Access expired' }, { status: 403 });
+    await assert.rejects(reader.read('a', '/a', undefined, true), { status: 403 });
+    assert.deepEqual(cleared, [undefined]);
+  });
+
   it('passes active project id through skeleton and file API calls', () => {
     let app = readSource('web/app.js');
     let router = readSource('web/workspace-router.js');
@@ -60,7 +208,7 @@ describe('project scoped frontend data loading', () => {
     assert.match(source, /function getProjectScopedPathArgs\(params = \{\}\)/);
     assert.match(source, /let projectId = getApiProjectId\(params\);/);
     assert.match(source, /path: resolveProjectPath\(params\.path, projectId\)/);
-    assert.match(source, /'\/api\/skeleton': \{ name: 'get_skeleton', args: p => getProjectScopedPathArgs\(p\) \}/);
+    assert.match(source, /'\/api\/skeleton': \{\n\s+name: 'get_skeleton',\n\s+args: p => \(\{\n\s+\.\.\.getProjectScopedPathArgs\(p\),\n\s+\.\.\.\(p\.imports === true \? \{ include: \['imports'\] \} : \{\}\),\n\s+\}\),\n\s+\},/);
     assert.match(source, /'\/api\/file': \{ name: 'compact', args: p => \(\{ action: 'compact_file', \.\.\.getProjectScopedPathArgs\(p\), beautify: true \}\) \}/);
     assert.match(source, /'\/api\/docs': \{ name: 'docs', args: p => \(\{ action: 'get', path: resolveProjectPath\('\.', getApiProjectId\(p\)\) \|\| '\.', file: p\.file \|\| p\.path, projectId: getApiProjectId\(p\) \}\) \}/);
     assert.match(router, /api\('\/api\/skeleton', \{ projectId \}, \{ signal: controller\.signal \}\)/);
@@ -146,7 +294,7 @@ describe('project scoped frontend data loading', () => {
     assert.match(fileTreeSource, /!panelShowsProject\(this, projectId\) \|\| !skeletonMatchesProject\(event\.detail, projectId\)/);
     assert.match(fileTreeSource, /skeletonMatchesProject\(skeleton, projectId\)/);
     let graphLoadSource = readSource('web/panels/dep-graph-load.js');
-    assert.match(graphLoadSource, /api\('\/api\/skeleton', \{ projectId \}, \{ signal: ticket\.signal \}\)/);
+    assert.match(graphLoadSource, /api\('\/api\/skeleton', \{ projectId, imports: true \}, \{ signal: ticket\.signal \}\)/);
     assert.match(graphLoadSource, /if \(!ticket\.isCurrent\(\) \|\| this\.projectId\(\) !== projectId\) return;/);
     assert.match(graphLoadSource, /if \(!skeletonMatchesProject\(skeleton, projectId\)\) return;/);
     assert.match(graphLoadSource, /state\.skeletonProjectId === projectId\s+&& skeletonMatchesProject\(state\.skeleton, projectId\)/);
@@ -313,7 +461,8 @@ describe('project scoped frontend data loading', () => {
     let api = source.slice(source.indexOf('export async function api('));
 
     assert.match(api, /^export async function api\(endpoint, params = \{\}, options = \{\}\)/);
-    assert.match(api, /if \(tool\) return mcpCall\(serverName, tool\.name, tool\.args\(params\), options\);/);
+    assert.match(api, /if \(tool\) \{/);
+    assert.match(api, /let answer = await mcpCall\(serverName, tool\.name, tool\.args\(params\), options\);/);
     assert.match(api, /return getJson\(`\$\{endpoint\}\$\{qs \? '\?' \+ qs : ''\}`, options\);/);
     assert.equal(api.includes('fetch('), false);
     assert.equal(api.includes('API error'), false);
