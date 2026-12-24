@@ -10,9 +10,18 @@ import { isAncestor } from './workflow-submodule-history.js';
 import { headCommits, hiddenChange, statusLines } from './worktree-changes.js';
 import { submoduleWork } from './worktree-submodules.js';
 import { deliverablesFolder, prepareDeliverables } from './workspace-lifecycle/deliverables.js';
-import { REPOSITORY_COPIES_DIR_NAME } from './workspace-lifecycle/layout.js';
+import { resolveManagedLayout, resolveWorktreePath } from './workspace-lifecycle/layout.js';
+import { prepareWorktreePath } from './workspace-lifecycle/worktree.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
+import {
+  cardWorktreeRoot,
+  isCheckoutOf,
+  managedCardRoots,
+  managedCopyNames,
+  sanitizeToken,
+} from './card-worktree-location.js';
 
+export { cardWorktreeRoot } from './card-worktree-location.js';
 export { isGitRepo } from './git-command.js';
 export {
   cardMergeMessage,
@@ -41,11 +50,6 @@ export { runCommitReviewChecks } from './workflow-commit-review.js';
 
 const DEFAULT_BRANCH_PREFIX = 'agent-portal';
 
-// Reduce a card id (already `card-<hex>` in practice) to a path/branch-safe token. Defensive only.
-function sanitizeToken(value) {
-  return String(value ?? '').trim().replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[-.]+/, '') || 'card';
-}
-
 // git reports worktree paths as canonical realpaths (e.g. macOS resolves /var → /private/var). Resolve
 // our computed paths the same way before comparing, so reuse-detection and the orphan-reaper containment
 // check work even when the repo lives under a symlinked path. Falls back to a plain resolve when the
@@ -65,10 +69,6 @@ export async function resolveBaseRef(repoRoot) {
   if (name && name !== 'HEAD') return name;
   let sha = await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 });
   return sha.ok ? sha.stdout.trim() : null;
-}
-
-function worktreePathFor(worktreeRoot, cardId) {
-  return path.join(worktreeRoot, sanitizeToken(cardId));
 }
 
 function branchFor(branchPrefix, cardId) {
@@ -325,11 +325,13 @@ export async function readWorktreeOwner(worktreePath) {
  * Create a card branch and checkout, or reuse the same installation's checkout.
  * @param {object} params
  * @param {string} params.repoRoot
- * @param {string} params.worktreeRoot
+ * @param {string} params.worktreeRoot the folder for copies without a workspace root
  * @param {string} params.cardId
  * @param {string} [params.branchPrefix]
  * @param {string|null} [params.owner]
  * @param {string|null} [params.existingBranch]
+ * @param {string|null} [params.projectsRoot] the workspace root whose managed folder takes a new copy
+ * @param {string|null} [params.recordedPath] where the card's copy was last time
  * @param {string|null} [params.heldBaseSha] base of the audited artifact while its commit decision is open
  * @returns {Promise<{ok: true, path: string, branch: string, baseRef: string|null,
  *   baseSha: string|null, reused: boolean, submoduleNotices: string[]}|{ok: false, error: string}>}
@@ -337,12 +339,11 @@ export async function readWorktreeOwner(worktreePath) {
  */
 export async function provisionWorktree({
   repoRoot, worktreeRoot, cardId, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null, existingBranch = null,
-  heldBaseSha = null,
+  heldBaseSha = null, projectsRoot = null, recordedPath = null,
 }) {
   if (!repoRoot || !worktreeRoot || !cardId) {
     return { ok: false, error: 'provisionWorktree requires repoRoot, worktreeRoot and cardId' };
   }
-  let worktreePath = worktreePathFor(worktreeRoot, cardId);
   let neutralBranch = branchFor(branchPrefix, cardId);
   let legacyBranch = `${branchPrefix}/${sanitizeToken(cardId)}`;
   if (existingBranch != null && existingBranch !== neutralBranch && existingBranch !== legacyBranch) {
@@ -354,12 +355,19 @@ export async function provisionWorktree({
   }
 
   // Reuse an already-registered worktree (by branch — unique per card — or by realpath) so a re-run /
-  // restart attaches to the card's existing tree instead of failing on a duplicate add.
+  // restart attaches to the card's existing tree instead of failing on a duplicate add. A tree made before the
+  // workspace root was set or changed stays where it is.
   let registered = await listWorktrees(repoRoot);
-  let wantPath = await realpathOrResolve(worktreePath);
+  let repositoryPath = path.join(worktreeRoot, sanitizeToken(cardId));
+  let managed = projectsRoot ? await managedCopyNames(repoRoot, cardId) : null;
+  let knownPaths = await Promise.all([
+    repositoryPath,
+    managed && resolveWorktreePath(resolveManagedLayout(projectsRoot), managed.projectId, managed.taskId),
+    recordedPath,
+  ].filter(Boolean).map(realpathOrResolve));
   let existing = null;
   for (let wt of registered) {
-    if (wt.branch === branch || (await realpathOrResolve(wt.path)) === wantPath) { existing = wt; break; }
+    if (wt.branch === branch || knownPaths.includes(await realpathOrResolve(wt.path))) { existing = wt; break; }
   }
   if (existing) {
     // A worktree created before neutral suffixes were introduced keeps its original branch.
@@ -371,6 +379,9 @@ export async function provisionWorktree({
     }
     let onDisk = await fs.stat(existing.path).catch(() => null);
     if (onDisk?.isDirectory()) {
+      if (!await isCheckoutOf(repoRoot, existing.path, branch)) {
+        return { ok: false, error: `${existing.path} is not the checkout of ${branch}` };
+      }
       if (await readWorktreeOwner(existing.path) !== owner) {
         return { ok: false, error: 'Cannot reuse a worktree with missing or different ownership.' };
       }
@@ -381,7 +392,7 @@ export async function provisionWorktree({
       let baseSha = heldBaseSha ?? await forkPoint(existing.path, repoHead);
       await linkNodeModules(repoRoot, existing.path);
       let submoduleNotices = await initSubmodules(repoRoot, existing.path, branch);
-      await excludeWorktreeRoot(repoRoot, worktreeRoot);
+      await excludeWorktreeRoot(repoRoot, path.dirname(existing.path));
       return { ok: true, path: await realpathOrResolve(existing.path), branch, baseRef, baseSha, reused: true, submoduleNotices };
     }
     // Registered but the directory is gone — prune the stale admin record before recreating.
@@ -392,8 +403,10 @@ export async function provisionWorktree({
   if (!baseRef) return { ok: false, error: 'cannot resolve base ref (no commits / not a git repo)' };
   let baseSha = (await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 })).stdout.trim() || null;
 
+  let worktreePath = repositoryPath;
   try {
-    await fs.mkdir(worktreeRoot, { recursive: true });
+    if (managed) worktreePath = await prepareWorktreePath({ projectsRoot, ...managed });
+    else await fs.mkdir(worktreeRoot, { recursive: true });
   } catch (err) {
     return { ok: false, error: `cannot create worktree root: ${err.message}` };
   }
@@ -408,7 +421,7 @@ export async function provisionWorktree({
   if (!add.ok) {
     return { ok: false, error: `git worktree add failed: ${(add.stderr || add.stdout || '').trim()}` };
   }
-  await excludeWorktreeRoot(repoRoot, worktreeRoot);
+  await excludeWorktreeRoot(repoRoot, path.dirname(worktreePath));
   if (owner) await markWorktreeOwner(worktreePath, owner);
   await linkNodeModules(repoRoot, worktreePath);
   let submoduleNotices = await initSubmodules(repoRoot, worktreePath, branch);
@@ -696,11 +709,12 @@ export async function removeWorktree({
 }
 
 /**
- * Remove inactive card checkouts under the managed root while preserving their branches.
+ * Remove inactive card checkouts under the folders for card copies while preserving their branches.
  * @param {object} params
  * @param {string} params.repoRoot
  * @param {string} params.worktreeRoot
- * @param {(cardId: string) => boolean} params.isLive asked before the checks and again directly before each removal
+ * @param {string[]} [params.projectsRoots] workspace roots whose managed folders may hold copies of this repository
+ * @param {(cardId: string, worktreePath: string) => boolean} params.isLive asked before the checks and again directly before each removal
  * @param {string} [params.branchPrefix]
  * @param {string|null} [params.owner]
  * @param {boolean} [params.reapUnmarked]
@@ -710,26 +724,28 @@ export async function removeWorktree({
  */
 export async function reapOrphanWorktrees({
   repoRoot, worktreeRoot, isLive, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null,
-  reapUnmarked = owner === null, onRetained = null, skip = null,
+  reapUnmarked = owner === null, onRetained = null, skip = null, projectsRoots = [],
 }) {
   let prefix = `${branchPrefix}/`;
   let removed = [];
-  let managedRoot = worktreeRoot ? await realpathOrResolve(worktreeRoot) : null;
+  let copyRoots = worktreeRoot
+    ? await Promise.all([worktreeRoot, ...await managedCardRoots(repoRoot, projectsRoots)].map(realpathOrResolve))
+    : null;
   for (let wt of await listWorktrees(repoRoot)) {
     if (!wt.branch || !wt.branch.startsWith(prefix)) continue;
-    // Only reap worktrees we provisioned under the managed root.
-    if (managedRoot) {
+    // Only reap worktrees we provisioned under one of the folders for card copies.
+    if (copyRoots) {
       let real = await realpathOrResolve(wt.path);
-      if (real !== managedRoot && !real.startsWith(managedRoot + path.sep)) continue;
+      if (!copyRoots.some(root => real === root || real.startsWith(root + path.sep))) continue;
     }
     let suffix = wt.branch.slice(prefix.length);
     let pathId = path.basename(wt.path);
     let cardId = branchFor(branchPrefix, pathId) === wt.branch ? pathId : suffix;
-    if (isLive(cardId) || skip?.(wt.path)) continue;
+    if (isLive(cardId, wt.path) || skip?.(wt.path)) continue;
     let marked = await readWorktreeOwner(wt.path);
     if (marked ? marked !== owner : !reapUnmarked) continue;
     let result = await removeWorktree({
-      repoRoot, worktreePath: wt.path, branch: wt.branch, owner: marked, mayRemove: () => !isLive(cardId),
+      repoRoot, worktreePath: wt.path, branch: wt.branch, owner: marked, mayRemove: () => !isLive(cardId, wt.path),
     });
     if (result.code === 'changed') continue;
     if (result.kept) {
@@ -741,12 +757,4 @@ export async function reapOrphanWorktrees({
   return removed;
 }
 
-// Per-card worktree checkouts live here. NOT under `.git/`: an IDE/agent harness commonly blocks all
-// writes to any `/.git/` path as a sensitive-file guard, which would stop a worker from writing into its
-// own worktree. A gitignored top-level dir keeps the checkouts out of `git status` while staying inside
-// the project root (so the worker, whose cwd is the worktree, can write freely) and off the `.git/` path.
-export function cardWorktreeRoot(repoRoot) {
-  return path.join(repoRoot, REPOSITORY_COPIES_DIR_NAME);
-}
-
-export const __testing = { sanitizeToken, worktreePathFor, branchFor };
+export const __testing = { branchFor };

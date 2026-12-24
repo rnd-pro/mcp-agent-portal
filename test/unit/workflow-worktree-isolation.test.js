@@ -200,6 +200,28 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(delegateArgs.prompt.includes(baseFile), false, 'prompt does not hand the worker a base-tree edit target');
   });
 
+  it('provisions in the configured workspace root, and names the copy the card had', async () => {
+    autonomous();
+    let inputs = [];
+    let { provisionWorktree } = stub;
+    stub.provisionWorktree = (input) => {
+      inputs.push(input);
+      return provisionWorktree(input);
+    };
+    createCard('exec-plain', 'in-progress');
+    await service.orchestrateWorkItem({ cardId: 'exec-plain', force: true });
+    let outer = path.dirname(tmpDir);
+    sg.setSettings({ workspaceLifecycle: { roots: [path.join(outer, 'other-projects'), outer] } }, 'test');
+    createCard('exec-managed', 'in-progress');
+    await service.orchestrateWorkItem({ cardId: 'exec-managed', force: true });
+    await service.orchestrateWorkItem({ cardId: 'exec-managed', force: true });
+    assert.deepEqual(inputs.slice(0, 2).map(input => [input.cardId, input.projectsRoot, input.recordedPath]), [
+      ['exec-plain', null, null],
+      ['exec-managed', outer, null],
+    ]);
+    assert.equal(inputs.at(-1).recordedPath, '/wt/exec-managed');
+  });
+
   it('records submodule work that provisioning set aside on the card', async () => {
     autonomous();
     let provisionWorktree = stub.provisionWorktree;
