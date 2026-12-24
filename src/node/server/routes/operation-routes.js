@@ -17,7 +17,7 @@ import { guardTaskStop, isTaskStopTool } from '../task-stop-scope.js';
 import { callerRefusal } from '../principal.js';
 import { isPublicMcpToolServer } from '../../proxy/mcp-tool-visibility.js';
 import { screenDelegationArguments } from '../../orchestration/caller-stamp.js';
-import { appendDirectRunEvents, directMessages } from '../../chat-events/direct-run.js';
+import { appendDirectRunEvents, appendDirectWait, directMessages } from '../../chat-events/direct-run.js';
 import { publicHistory } from '../../chat-events/public-history.js';
 
 const KNOWN_DELEGATION_TOOLS = new Set([
@@ -245,9 +245,11 @@ export function createOperationRoutes(ctx) {
         let {
           adapter,
           refusal,
+          capacityWait,
         } = await proxyManager.adapterPool?.acquireWhenAdmitted(type, {
           isCancelled: () => clientGone,
         }) ?? {};
+        if (capacityWait && chatId && (!journal || identityFor() === principal)) appendDirectWait(graph, chatId, capacityWait);
         if (refusal?.terminal) {
           json(res, {
             error: refusal.message,

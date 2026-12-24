@@ -89,9 +89,13 @@ describe('adapters-pool capacity waiting', () => {
       admitted: true,
     };
     pool.release(free);
-    let { adapter, refusal } = await waiting;
+    let { adapter, refusal, capacityWait } = await waiting;
     assert.equal(adapter, free);
     assert.equal(refusal, null);
+    assert.deepEqual([capacityWait.attempts, capacityWait.phases.map(phase => phase.reason)], [2, ['host_cpu']]);
+    assert.ok(capacityWait.endedAt >= capacityWait.startedAt);
+    let { capacityWait: none } = await pool.acquireWhenAdmitted('antigravity', { evaluate: () => ({ admitted: true }) });
+    assert.equal(none, undefined, 'a run that starts at once waited for nothing');
     pool.destroy();
   });
 

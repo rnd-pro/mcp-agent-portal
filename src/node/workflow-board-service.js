@@ -118,6 +118,7 @@ import { recordIdOf } from './server/caller-actions.js';
 import { callerStamp, nextCallerStamps } from './orchestration/caller-stamp.js';
 import { getStateGraph } from './state-graph.js';
 import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
+import { continueCapacityWait } from '../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from './admission-refusal.js';
 import { isRecordId, withoutPrototypeKeys } from '../iso/safe-keys.js';
@@ -2634,6 +2635,11 @@ export function createWorkflowBoardService(opts = {}) {
       until: null,
       retryAfterMs: null,
       load: null,
+      limit: {
+        metric: 'agents',
+        actual: full.active,
+        limit: full.limit,
+      },
     };
   }
 
@@ -3330,8 +3336,8 @@ export function createWorkflowBoardService(opts = {}) {
         reason: 'start_failed',
         message: `The last start failed: ${failures[0].error ?? 'unknown error'}`,
         until,
+        since: failures.at(-1).startedAt,
       }),
-      since: failures.at(-1).startedAt,
       attempts: failures.length,
     } : null;
   }
@@ -3574,7 +3580,8 @@ export function createWorkflowBoardService(opts = {}) {
   //   workflowQueueEntries/{admissionId}  → { cardId, boardId, columnId, groupKey, priority,
   //                                           enqueuedAt, queueEpoch, admissionId, notBefore,
   //                                           capacityWait? { reason, message, since, lastAt,
-  //                                           attempts, retryAt, load, missingCli? } while Agent Pool refuses }
+  //                                           attempts, retryAt, load, missingCli?,
+  //                                           record (runner/capacity-wait.js) } while Agent Pool refuses }
   //   workflowQueueCursor/{boardId}       → { groupKey } persisted round-robin cursor
   //   workflowAdmissionLease/{boardId}    → { owner, leaseEpoch, startedAt, heartbeatAt, ttlMs }
   //   workflowAdmissionResolution/{cardId}→ { cardId, leaseEpoch, admissionId, phase, startedAt }
@@ -13774,14 +13781,20 @@ export function createWorkflowBoardService(opts = {}) {
     // The bounded retries of a cause do not count the waits for another one.
     let countsAnew = previous?.reason === 'cli_missing' || ['context_unavailable', 'prompt_failed'].includes(refusal.reason)
       && previous?.reason !== refusal.reason;
+    let since = Number(previous?.since ?? refusal.since) || ts;
     return {
       reason: refusal.reason,
       message: refusal.message,
-      since: Number(previous?.since) || ts,
+      since,
       lastAt: ts,
       attempts: (Number(countsAnew ? 0 : previous?.attempts) || 0) + 1,
       retryAt: refusal.until ?? null,
       load: refusal.load ?? null,
+      record: continueCapacityWait(previous?.record ?? (previous ? {
+        startedAt: since,
+        attempts: Number(previous.attempts) || 0,
+        phases: [],
+      } : null), refusal, previous ? ts : since, { kind: 'card' }),
       ...(missingCli ? { missingCli } : {}),
     };
   }
@@ -13811,6 +13824,7 @@ export function createWorkflowBoardService(opts = {}) {
         message: 'The agent CLI was found. The card waits for its turn.',
         attempts: 0,
         retryAt: null,
+        record: continueCapacityWait(wait.record, { reason: 'queued' }, now(), { kind: 'card' }),
       } : wait
     ));
   }

@@ -25,6 +25,30 @@ export function directMessages(result) {
 }
 
 /**
+ * The wait of a direct run for capacity, once it is over (a restart ends the request, and its wait with it).
+ * @param {object} stateGraph
+ * @param {string} chatId
+ * @param {object} capacityWait
+ */
+export function appendDirectWait(stateGraph, chatId, capacityWait) {
+  stateGraph.appendChatEvent(chatId, {
+    key: `direct:${crypto.randomUUID()}|wait`,
+    class: 'observed',
+    kind: 'wait',
+    type: 'run_wait',
+    source: 'portal',
+    summary: `Wait ended: ${capacityWait.phases.at(-1).reason}`,
+    status: 'ended',
+    ts: capacityWait.startedAt,
+    updatedTs: capacityWait.endedAt,
+    capacityWait,
+    links: {
+      chatId,
+    },
+  });
+}
+
+/**
  * @param {object} stateGraph
  * @param {string|null|undefined} chatId
  * @param {object} run

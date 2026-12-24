@@ -6,6 +6,7 @@
 // fold in the orchestrator chat of its scope. It listens to StateGraph commits, so no board write path
 // changes, and every write is idempotent by key: a repeated or replayed commit changes nothing.
 import { MAIN_SCOPE } from '../orchestration/checkpoint-fold.js';
+import { createCardWaits } from './card-waits.js';
 
 const JOURNAL_PREFIX = 'workflowTransitions/';
 const CARD_PREFIX = 'workflowCards/';
@@ -163,35 +164,6 @@ export function boardJournalChatEvent(event, card) {
 }
 
 /**
- * A card's wait: started (status waiting) or ended, one event per wait keyed by its reason and start.
- * @param {string} cardId
- * @param {{reason: string, since: number|null, owner?: string|null, wakeOn?: string|null, dueAt?: number|null}} waiting
- * @param {'waiting'|'ended'} status
- * @returns {import('./chat-event.js').ChatEventInput}
- */
-export function cardWaitEvent(cardId, waiting, status) {
-  return {
-    key: `wait:${cardId}:${waiting.reason}:${waiting.since ?? 0}`,
-    kind: 'wait',
-    type: 'card_wait',
-    class: 'observed',
-    source: 'board',
-    summary: `${status === 'ended' ? 'Wait ended' : 'Waiting'}: ${waiting.reason}`,
-    status,
-    ts: status === 'waiting' && Number.isFinite(waiting.since) ? waiting.since : undefined,
-    details: {
-      waitReason: waiting.reason,
-      waitOwner: waiting.owner ?? null,
-      wakeOn: waiting.wakeOn ?? null,
-      dueAt: Number.isFinite(waiting.dueAt) ? new Date(waiting.dueAt).toISOString() : null,
-    },
-    links: {
-      cardId,
-    },
-  };
-}
-
-/**
  * A run's owner pause: requested, then reached. One event per pause request.
  * @param {object} run a workflow run
  * @returns {import('./chat-event.js').ChatEventInput|null}
@@ -252,50 +224,18 @@ export function checkpointEvent(checkpoint) {
  * @param {object} [options]
  * @param {(cardId: string) => object|null|undefined} [options.waitingOf] a card's derived waiting state; undefined
  * when the board service is not ready
+ * @param {() => number} [options.now]
  * @returns {() => void} detach
  */
-export function attachBoardChatProjection(stateGraph, { waitingOf = () => undefined } = {}) {
-  /** @type {Map<string, string|null>} the open wait event key of a card */
-  let openWaits = new Map();
+export function attachBoardChatProjection(stateGraph, { waitingOf = () => undefined, now } = {}) {
+  let projectWaits = createCardWaits(stateGraph, {
+    waitingOf,
+    now,
+  });
 
   let append = (chatId, event, upsert = false) => {
     if (chatId && event) stateGraph.appendChatEvent(chatId, event, { upsert });
   };
-
-  function openWaitKey(cardId, chatId) {
-    if (openWaits.has(cardId)) return openWaits.get(cardId);
-    let messages = stateGraph.getChat(chatId)?.messages ?? [];
-    let open = messages.findLast(message => message?.role === 'event'
-      && message.key?.startsWith(`wait:${cardId}:`)
-      && message.status === 'waiting');
-    let key = open?.key ?? null;
-    openWaits.set(cardId, key);
-    return key;
-  }
-
-  function projectWait(card) {
-    let chatId = card?.entityRefs?.chatId;
-    if (!chatId) return;
-    let waiting = waitingOf(card.id);
-    if (waiting === undefined) return;
-    let next = waiting?.reason ? cardWaitEvent(card.id, waiting, 'waiting') : null;
-    let openKey = openWaitKey(card.id, chatId);
-    if (openKey === (next?.key ?? null)) return;
-    if (openKey) {
-      let stored = stateGraph.getChat(chatId)?.messages?.find(message => message?.key === openKey);
-      if (stored) {
-        append(chatId, {
-          ...cardWaitEvent(card.id, {
-            reason: stored.details?.waitReason ?? 'wait',
-            since: Number(openKey.split(':').at(-1)) || 0,
-          }, 'ended'),
-          key: openKey,
-        }, true);
-      }
-    }
-    if (next) append(chatId, next);
-    openWaits.set(card.id, next?.key ?? null);
-  }
 
   function onCommit({ ops } = {}) {
     for (let op of ops ?? []) {
@@ -304,8 +244,6 @@ export function attachBoardChatProjection(stateGraph, { waitingOf = () => undefi
         if (op.path.startsWith(JOURNAL_PREFIX)) {
           let card = op.value?.cardId ? stateGraph.get(`${CARD_PREFIX}${op.value.cardId}`) : null;
           append(card?.entityRefs?.chatId ?? op.value?.entityRefs?.chatId, boardJournalChatEvent(op.value, card), true);
-        } else if (op.path.startsWith(CARD_PREFIX) && !op.path.slice(CARD_PREFIX.length).includes('/')) {
-          projectWait(op.value);
         } else if (op.path.startsWith(RUN_PREFIX)) {
           append(op.value?.chatId, runPauseEvent(op.value), true);
         } else if (op.path.startsWith(CHECKPOINT_PREFIX)) {
@@ -319,6 +257,7 @@ export function attachBoardChatProjection(stateGraph, { waitingOf = () => undefi
         console.warn('[chat-events] board projection skipped an update:', err.message);
       }
     }
+    projectWaits(ops ?? []);
   }
 
   stateGraph.on('commit', onCommit);
