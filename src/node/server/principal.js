@@ -23,6 +23,7 @@ export const CAP = {
   AUDIT: 'board:audit',
   DAEMON: 'board:daemon',
   // Activating a staged Portal release restarts the runtime every agent runs in: a person's decision only.
+  // The one exception holds no capability: MAIN's update right (main-rights/update-right.js).
   RUNTIME_ACTIVATE: 'runtime:activate',
   // Approving, deferring, rejecting or reopening an improvement proposal: a person's decision only.
   PROPOSAL_DECIDE: 'proposal:decide',

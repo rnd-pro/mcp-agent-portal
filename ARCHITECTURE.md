@@ -556,6 +556,12 @@ Managed disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`src/no
 
 State-changing HTTP routes, the state WebSocket and MCP tools record the caller type (owner page, agent run, local tool, unidentified) through `src/node/server/caller-audit.js` and `caller-actions.js`, into the existing orchestration journal. Identity comes from the server only: the per-task secret resolves through `agent-identity-resolver.js`, the local tool token through `local-tool-token.js`, and page provenance through `network-auth.js` and `request-origin.js`. Refusals for agent runs are decided in `principal.js` (`callerRefusal`). The boundary and its limits are described in `SECURITY.md`.
 
+## Named MAIN Rights
+
+`src/node/main-rights/rights.js` holds the fixed table of five rights and the settings allowlist. `main-rights-service.js` runs preview, one-use apply and undo, writes the journal rows through `recordCallerAction` and keeps the history in the `mainRights` state root; pending previews live in memory. Each right has one handler file that calls the existing function of the owner's path: `server/restart-backend.js` (shared with `POST /api/restart`), `runtime-continuity/desktop-update-controller.js` (one instance shared with the desktop routes, so two handovers cannot run), `setSettings`, `updateWorkItem` and `updateWorkflowColumn`. `rights-runtime.js` supplies these server functions, and tests replace them.
+
+`src/node/proxy/main-rights-tools.js` exposes the `main_rights` orchestrator tool. It resolves the caller fresh through `verifiedToolContext(...).freshCaller` and checks the exact fields before a handler runs. What each right may change is described in `SECURITY.md`.
+
 ## WebSocket Channels
 
 | Path | Protocol | Description |
