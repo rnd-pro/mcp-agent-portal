@@ -18,6 +18,15 @@ export const RESULT_KINDS = Object.freeze({
 const STORE_TIMEOUT_MS = 10_000;
 const PIECE_BYTES = 256 * 1024;
 const OVERLAP = 16 * 1024;
+const ESCAPE = /\\(?:u([0-9a-f]{4})|([^]))/gi;
+const ESCAPED = Object.freeze({
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+});
+const ESCAPE_LEVELS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const KEPT_DAYS = 30;
 const FAILURES = Object.freeze({
@@ -92,10 +101,25 @@ function sha256Of(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
+function unescaped(text) {
+  return text.replace(ESCAPE, (all, code, letter) => (code ? String.fromCharCode(parseInt(code, 16)) : ESCAPED[letter] ?? letter)).replaceAll('\0', '');
+}
+
+// The text as it stands and with the escapes of JSON resolved, also of JSON inside a JSON string: the `n` of an escaped
+// line break would hide the start of a token behind it.
+function secretInText(text) {
+  for (let level = 0; level <= ESCAPE_LEVELS; level++) {
+    let hit = secretHit(text);
+    if (hit || !text.includes('\\')) return hit;
+    text = unescaped(text);
+  }
+  return null;
+}
+
 // Searched in pieces with a pause between them, so that a large file does not block the Portal.
 async function secretIn(bytes) {
   for (let start = 0; start < bytes.length; start += PIECE_BYTES) {
-    let hit = secretHit(searchableText(bytes.subarray(Math.max(0, start - OVERLAP), start + PIECE_BYTES)));
+    let hit = secretInText(searchableText(bytes.subarray(Math.max(0, start - OVERLAP), start + PIECE_BYTES)));
     if (hit) return hit;
     await new Promise(resolve => setImmediate(resolve));
   }

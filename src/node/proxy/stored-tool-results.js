@@ -1,5 +1,6 @@
 // Large and binary parts of a tool result become files of the calling run's card; the answer names path, size, type and
 // checksum in their place. A part that cannot be stored stays in the answer.
+import { isUtf8 } from 'node:buffer';
 import { isDeepStrictEqual } from 'node:util';
 
 import { taskScopeOf } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
@@ -15,8 +16,43 @@ const TEXT_START = 2_000;
 const FIELD_START = 300;
 // About what stands in the answer for a stored field.
 const STORED_FIELD = 700;
+const STORED_TEXT = TEXT_START + 200;
 const MIME_LINE = 60;
 const LISTED_FILES = 20;
+const SIGNATURE_BYTES = 16;
+const SIGNATURES = [
+  {
+    pattern: /^%PDF-/,
+    type: 'application/pdf',
+  },
+  {
+    pattern: /^PK\x03\x04/,
+    type: 'application/zip',
+  },
+  {
+    pattern: /^\x89PNG\r\n/,
+    type: 'image/png',
+  },
+  {
+    pattern: /^\xff\xd8\xff/,
+    type: 'image/jpeg',
+  },
+  {
+    pattern: /^GIF8[79]a/,
+    type: 'image/gif',
+  },
+  {
+    pattern: /^RIFF[^]{4}WEBP/,
+    type: 'image/webp',
+  },
+  {
+    // Gzip, an older office file, MP4, WAV and MP3.
+    pattern: /^(?:\x1f\x8b\x08|\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1|[^]{4}ftyp|RIFF[^]{4}WAVE|ID3[\x02-\x04])/,
+    type: 'application/octet-stream',
+  },
+];
+// A field of such a type usually holds the text itself.
+const TEXT_TYPE = /^text\/|[/+](?:json|xml|yaml|x-yaml|javascript|markdown|svg)\b/;
 // A string of a valid JSON text, with the colon behind it when it is a key.
 const JSON_STRING = /"[^"\\]*(?:\\.[^"\\]*)*"(\s*:)?/g;
 
@@ -60,8 +96,8 @@ export function withoutOutputSchemas(tools) {
   return tools.map(({ outputSchema: _outputSchema, ...tool }) => tool);
 }
 
-// Base64 as one string, with the lines of a MIME part, or URL-safe.
-function decodedBase64(text) {
+// The bytes of a string that can be base64: one string, the lines of a MIME part, or URL-safe.
+function base64Bytes(text) {
   if (text.length < BINARY_FIELD) return null;
   let lines = text.trimEnd().split(/\r?\n/);
   let width = lines[0].length;
@@ -70,9 +106,33 @@ function decodedBase64(text) {
   let joined = lines.join('');
   if (/^[0-9a-f]+$/i.test(joined)) return null;
   let standard = joined.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(joined);
-  let urlSafe = () => joined.replace(/={1,2}$/, '').length % 4 !== 1 && /^[\w-]+={0,2}$/.test(joined)
-    && [/[A-Z]/, /[a-z]/, /\d/].every(kind => kind.test(joined));
+  let urlSafe = () => joined.replace(/={1,2}$/, '').length % 4 !== 1 && /^[\w-]+={0,2}$/.test(joined);
   return standard || urlSafe() ? Buffer.from(joined, 'base64') : null;
+}
+
+function isReadable(bytes) {
+  return isUtf8(bytes) && !bytes.some(byte => byte < 9 || (byte > 13 && byte < 32));
+}
+
+// Whether the object that holds a string says that it is binary data.
+function saysBinary(key, owner) {
+  if (/base64|blob|bytes/i.test(key ?? '')) return true;
+  if (!/^(?:content|contents|data|body)$/i.test(key ?? '')) return false;
+  let type = typeOf(owner);
+  return /^base64$/i.test(owner?.encoding ?? '') || Boolean(type && !TEXT_TYPE.test(type));
+}
+
+// Names, paths and lists of checksums use the characters of base64 too. So a string counts as binary only when its
+// object says so, or when it decodes to a known kind of file or to readable text.
+function binaryOf(text, key = null, owner = null) {
+  let bytes = base64Bytes(text);
+  if (!bytes) return null;
+  let start = bytes.toString('latin1', 0, SIGNATURE_BYTES);
+  let known = SIGNATURES.find(({ pattern }) => pattern.test(start))?.type ?? (isReadable(bytes) ? 'text/plain' : null);
+  return known || saysBinary(key, owner) ? {
+    bytes,
+    type: typeOf(owner) ?? known ?? 'application/octet-stream',
+  } : null;
 }
 
 function typeOf(owner) {
@@ -89,11 +149,12 @@ function parsed(text) {
   }
 }
 
-// Every string of a JSON value with the object that holds it.
-function eachString(value, visit, owner = null) {
-  if (typeof value === 'string') visit(value, owner);
+// Every string of a JSON value with its key and the object that holds it.
+function eachString(value, visit, key = null, owner = null) {
+  if (typeof value === 'string') visit(value, key, owner);
   else if (value && typeof value === 'object') {
-    for (let item of Object.values(value)) eachString(item, visit, Array.isArray(value) ? null : value);
+    let isList = Array.isArray(value);
+    for (let [name, item] of Object.entries(value)) eachString(item, visit, isList ? null : name, isList ? null : value);
   }
 }
 
@@ -292,19 +353,13 @@ class ResultStore {
 
   binaryFields() {
     let found = new Map();
-    let add = (string, owner) => {
-      if (found.has(string)) return;
-      let bytes = decodedBase64(string);
-      if (bytes) {
-        found.set(string, {
-          bytes,
-          type: typeOf(owner) ?? 'application/octet-stream',
-        });
-      }
+    let add = (string, key, owner) => {
+      let binary = found.has(string) ? null : binaryOf(string, key, owner);
+      if (binary) found.set(string, binary);
     };
     for (let part of this.parts) {
       if (part.value) eachString(part.value, add);
-      else add(part.text, null);
+      else add(part.text);
     }
     return found;
   }
@@ -385,10 +440,15 @@ class ResultStore {
     return true;
   }
 
-  // Many short parts: the texts of the answer as one file.
+  // Whether the texts would be too long even with a file for each long one.
+  get hasManyParts() {
+    return this.content.reduce((sum, part) => sum + Math.min(part.text.length, STORED_TEXT), 0) > INLINE_TEXT;
+  }
+
+  // Many parts: the texts of the answer as one file.
   async takeAll() {
-    let texts = this.content.filter(part => part.text);
-    if (texts.length < 2 || texts.some(part => part.kept)) return;
+    let texts = this.content.filter(part => part.text && !part.kept);
+    if (texts.length < 2) return;
     let all = texts.map(part => (part.item.type === 'resource' && !part.changed ? `${part.item.resource.uri}\n${part.text}` : part.text)).join('\n\n');
     let text = await this.put(Buffer.from(all), 'text/plain', all.slice(0, TEXT_START));
     if (!text) return;
@@ -420,6 +480,7 @@ export async function storedToolResult(result, tool, folder) {
   if (!binaries.size && store.length <= INLINE_TEXT && !store.note() && !store.content.some(part => part.changed)) return result;
   if (store.structured && repeats(result.structuredContent, store.content)) store.structured = null;
   await store.takeBinaries(binaries);
+  if (store.hasManyParts) await store.takeAll();
   while (store.length > INLINE_TEXT && await store.takeLargest());
   if (store.length > INLINE_TEXT) await store.takeAll();
   let note = store.note();

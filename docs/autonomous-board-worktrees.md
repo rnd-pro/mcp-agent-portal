@@ -240,7 +240,8 @@ The host stores what does not fit into an agent's context in
 the delivered files, because that one is opened as a whole to every card of the task. Without a projects
 root it lies below the evidence folder of the base repo in the same way.
 
-- `tools/`: binary parts of a tool result (from 1000 characters of base64; an image up to 1 MB
+- `tools/`: binary parts of a tool result (from 1000 characters of base64 that its object names as binary, or
+  that decodes to a known file kind or readable text; an image up to 1 MB
   stays in the answer), and of an answer above 40,000 characters in all, structured content included, its
   largest texts first until the rest fits. The agent gets path, size, type and SHA-256 in their place. A JSON text
   that is stored whole is the original byte for byte; where only some fields are stored, nothing else in it
@@ -253,9 +254,10 @@ root it lies below the evidence folder of the base repo in the same way.
   a running run. So does a card whose state cannot be read or whose finish time is unknown or in the future, or one
   deleted before the Portal recorded the time. Directly before a removal every folder from `artifacts/` down is
   checked again: one that is a link or leads elsewhere is left alone. Between this check and the
-  removal a moment remains in which another process of the same user could still put a link there. The check runs at most once a day for a repository
-  folder, when a new tool result is stored in it. The managed cleanup of previews and worktrees refuses every
+  removal a moment remains in which another process of the same user could still put a link there. The check runs at
+  most once a day for a repository folder, when a new tool result is stored in it. The managed cleanup of previews and worktrees refuses every
   path in `artifacts/`, so only this rule acts here.
+  A deleted card counts as finished from its deletion, also if it was paused before.
 - `reports/`: when an orchestrator turn starts, the full report of its card's newest execution and audit if the
   prompt cuts it (4000 characters), and the reports of the newest 10 such runs of the cards that
   its task created below it. The prompt holds the short text, path, size and SHA-256. Reports are not removed.

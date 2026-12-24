@@ -112,7 +112,7 @@ describe('large and binary tool results', () => {
   });
 
   it('change nothing but the stored fields of a JSON text, however they are escaped', async () => {
-    let pdf = Buffer.alloc(3000, 255);
+    let pdf = Buffer.concat([Buffer.from('%PDF-'), Buffer.alloc(2995, 255)]);
     let body = 'A caf\u00e9 "quoted" \\ line.\n'.repeat(3000);
     let escaped = JSON.stringify(body).replaceAll('\u00e9', '\\u00e9');
     let around = (content, notes) => `{ "id": 12345678901234567891,  "price": 1.50, "id": 12345678901234567892, "note": "caf\\u00e9",\n"content": ${content}, "notes": ${notes}, "last": 1E400 }`;
@@ -120,13 +120,13 @@ describe('large and binary tool results', () => {
     let answer = result.content[0].text;
     let { content, notes } = JSON.parse(answer);
     assert.equal(answer, around(JSON.stringify(content), JSON.stringify(notes)));
-    assert.deepEqual(read(files().find(name => name.endsWith('.bin'))), pdf);
+    assert.deepEqual(read(files().find(name => name.endsWith('.pdf'))), pdf);
     assert.equal(read(files().find(name => name.endsWith('.txt'))).toString(), body);
   });
 
   it('store a JSON text whole when its short fields alone are too long, and name its binary fields', async () => {
     let value = {
-      content: crypto.randomBytes(3000).toString('base64'),
+      base64: crypto.randomBytes(3000).toString('base64'),
       rows: Array.from({ length: 5000 }, (item, id) => `Row ${id}`),
     };
     let text = JSON.stringify(value);
@@ -211,7 +211,7 @@ describe('large and binary tool results', () => {
   });
 
   it('find base64 with line breaks and URL-safe base64, and no ordinary text', async () => {
-    let bytes = crypto.randomBytes(3001);
+    let bytes = Buffer.concat([Buffer.from('%PDF-'), crypto.randomBytes(2996)]);
     let base64 = bytes.toString('base64');
     for (let text of [base64.replace(/.{76}/g, '$&\r\n'), base64.replace(/.{64}/g, '$&\n'), bytes.toString('base64url')]) {
       fs.rmSync(folder.dir, {
@@ -223,10 +223,126 @@ describe('large and binary tool results', () => {
       })), 'files_get', folder);
       assert.deepEqual(read(files()[0]), bytes);
     }
-    for (let text of ['name\n'.repeat(400), '-'.repeat(2000), 'a_long_name_'.repeat(200), 'a1b2c3d4'.repeat(200)]) {
-      let result = textResult(text);
-      assert.equal(await storedToolResult(result, 'files_get', folder), result);
+    let hashes = (kind, encoding) => Array.from({ length: 20 }, (item, id) => crypto.createHash(kind).update(`${id}`).digest(encoding)).join('\n');
+    for (let text of ['name\n'.repeat(400), '-'.repeat(2000), 'A'.repeat(2000), 'a_long_name_'.repeat(200), 'a1b2c3d4'.repeat(200), 'SOME_LONG_NAME_v2_'.repeat(80),
+      'src/node/File1/'.repeat(80), hashes('sha512', 'base64'), hashes('sha384', 'base64'), hashes('sha384', 'base64url')]) {
+      for (let result of [text, JSON.stringify({ content: text }), JSON.stringify({ content: text, mimeType: 'text/plain' }), JSON.stringify([text])].map(textResult)) {
+        assert.equal(await storedToolResult(result, 'files_get', folder), result, result.content[0].text.slice(0, 60));
+      }
     }
+  });
+
+  it('find base64 by what its object says or by what it decodes to', async () => {
+    let random = crypto.randomBytes(3000);
+    let text = Buffer.from('Une ligne du caf\u00e9.\n'.repeat(100));
+    let gzip = Buffer.concat([Buffer.from([0x1f, 0x8b, 8]), random]);
+    for (let [bytes, value, extension] of [
+      [random, data => ({ data, mimeType: 'application/zip' }), 'zip'],
+      [random, content => ({ content, encoding: 'base64' }), 'bin'],
+      [random, fileBase64 => ({ fileBase64 }), 'bin'],
+      [text, content => ({ content, mimeType: 'text/markdown' }), 'md'],
+      [text, note => ({ note }), 'txt'],
+      [gzip, note => ({ note }), 'bin'],
+    ]) {
+      fs.rmSync(folder.dir, {
+        recursive: true,
+        force: true,
+      });
+      await storedToolResult(textResult(JSON.stringify(value(bytes.toString('base64')))), 'files_get', folder);
+      assert.equal(files().length, 1);
+      assert.ok(files()[0].endsWith(`.${extension}`), files()[0]);
+      assert.deepEqual(read(files()[0]), bytes);
+    }
+    let elsewhere = textResult(JSON.stringify({
+      mimeType: 'application/zip',
+      note: random.toString('base64'),
+    }));
+    assert.equal(await storedToolResult(elsewhere, 'files_get', folder), elsewhere);
+  });
+
+  describe('never store a secret that an escape hides', () => {
+    // Put together here, so that no scanner takes this file for one with a secret.
+    let filler = 'word '.repeat(INLINE_TEXT / 4);
+    let token = ['gh', 'p_', 'x1'.repeat(12)].join('');
+    let awsKey = ['AK', 'IA', 'X1'.repeat(8)].join('');
+    let cases = {
+      'a line break before a token': `x\\n${token}`,
+      'a tab before a token': `x\\t${token}`,
+      'a line break before a cloud key': `x\\n${awsKey}`,
+      'an assignment in quotes on its own line': `x\\n${['PASS', 'WORD'].join('')}=\\"${'fake-1'.repeat(2)}\\"\\n`,
+      'a first letter as a code': `x \\u0067${token.slice(1)}`,
+      'JSON inside a string': `{\\"a\\":\\"x\\\\n${token}\\"}`,
+    };
+
+    for (let [name, hidden] of Object.entries(cases)) {
+      it(name, async () => {
+        for (let text of [`{"rows":"${filler}","note":"${hidden}"}`, `{"rows":${JSON.stringify(Array(9000).fill('row'))},"note":"${hidden}"}`, `{"${hidden}":1,"rows":${JSON.stringify(Array(9000).fill('row'))}}`]) {
+          JSON.parse(text);
+          await storedToolResult(textResult(text), 'rows_list', folder);
+          assert.ok(files().every(file => !file.endsWith('.json')));
+        }
+        let parts = Array(300).fill(JSON.stringify(Array(50).fill('row')));
+        let result = await storedToolResult({
+          content: [...parts, `{"note":"${hidden}"}`].map(text => ({
+            type: 'text',
+            text,
+          })),
+        }, 'rows_list', folder);
+        assert.match(result.content.at(-1).text, /contains a secret/, 'joined parts');
+        assert.ok(files().every(file => !read(file).includes('note')));
+        await assert.rejects(storeResult(folder, {
+          kind: RESULT_KINDS.TOOLS,
+          name: hash => hash,
+          type: 'text/plain',
+          bytes: Buffer.from(`"${hidden}"`),
+        }), /contains a secret/);
+      });
+    }
+  });
+
+  it('leave a key alone that reads like a stored text', async () => {
+    let text = 'word '.repeat(4500);
+    let result = await storedToolResult(textResult(JSON.stringify({
+      [text]: 1,
+      note: text,
+    })), 'rows_list', folder);
+    let value = JSON.parse(result.content[0].text);
+    assert.equal(value[text], 1);
+    assert.match(value.note, /^\[stored as file\]/);
+  });
+
+  it('keep a part that cannot be stored out of the file for the others', async () => {
+    let secret = Buffer.from(`${'A line.\n'.repeat(200)}key: ${['sk', 'a1'.repeat(16)].join('-')}\n`).toString('base64');
+    let short = Array.from({ length: 300 }, (item, id) => `${id} ${'word '.repeat(100)}`);
+    for (let kept of [secret, JSON.stringify({
+      content: secret,
+    })]) {
+      let result = await storedToolResult({
+        content: [...short, kept].map(text => ({
+          type: 'text',
+          text,
+        })),
+      }, 'logs_read', folder);
+      assert.equal(result.content.length, 3);
+      assert.equal(result.content[1].text, kept);
+      assert.ok(files().every(file => !read(file).includes(secret)));
+    }
+  });
+
+  it('write one file for very many long parts, with the address of each resource', async () => {
+    let content = Array.from({ length: 200 }, (item, id) => ({
+      type: 'resource',
+      resource: {
+        uri: `notes://example/${id}`,
+        text: `${id} ${'word '.repeat(1000)}`,
+      },
+    }));
+    let result = await storedToolResult({
+      content,
+    }, 'logs_read', folder);
+    assert.equal(files().length, 1);
+    assert.equal(result.content.length, 2);
+    assert.equal(read(files()[0]).toString(), content.map(({ resource }) => `${resource.uri}\n${resource.text}`).join('\n\n'));
   });
 
   it('never store the base64 of a file that holds a secret', async () => {
@@ -613,6 +729,10 @@ describe('a Google file above a limit', () => {
       ['The file size exceeded 25 MB', 'not stated in its answer'],
       ['File size exceeds the limit of 1,048,576 bytes', 'not stated in its answer'],
       ['File size exceeds the 25 MB limit; the maximum size is 10 MB', 'not stated in its answer'],
+      ['File size 30 MB exceeds the limit of 20 MB', '20 MB'],
+      ['Content length exceeds 10MB', 'not stated in its answer'],
+      ['The file exceeds the maximum allowed size', 'not stated in its answer'],
+      ['The file size (30 MB) exceeds what is allowed', 'not stated in its answer'],
       ['Response too large.', 'not stated in its answer'],
     ]) assert.ok(sizeRefusal(message)?.includes(`Limit: ${limit}.`), message);
   });
@@ -626,6 +746,11 @@ describe('a Google file above a limit', () => {
       'fontSize exceeds maximum size 400',
       'The document fontSize exceeds maximum size 400',
       'The file name exceeds 255 bytes',
+      'File name length exceeds 255 bytes',
+      'Content length exceeds 255 characters',
+      'The content exceeds the maximum allowed size of 400',
+      'The document exceeds the maximum page size',
+      'The file size 30 MB exceeds your storage quota',
       'The file exceeds your storage quota of 15 GB',
     ]) {
       answer = {
