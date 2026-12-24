@@ -356,3 +356,120 @@ describe('state-graph exit flush', () => {
     assert.equal(storedMessages(chatsDir, CHAT_ID).at(-1), 'last before shutdown');
   });
 });
+
+describe('state-graph read and input values never change the stored chat', () => {
+  let dir;
+  let chatsDir;
+  let sg;
+  let originalWarn;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-chat-alias-'));
+    chatsDir = path.join(dir, 'chats');
+    seedChat(chatsDir, CHAT_ID, 'before');
+    originalWarn = console.warn;
+    console.warn = () => {};
+    sg = new StateGraph({
+      snapshotPath: path.join(dir, 'state.json'),
+      walPath: path.join(dir, 'state.wal'),
+      chatsDir,
+      oldConfigPath: path.join(dir, 'no-such-old-config.json'),
+    });
+    sg.load();
+  });
+
+  afterEach(async () => {
+    console.warn = originalWarn;
+    try { await sg.flushChatWrites(); } catch { /* none */ }
+    sg.flush();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function storedChat() {
+    await sg.flushChatWrites();
+    return JSON.parse(fs.readFileSync(path.join(chatsDir, `${CHAT_ID}.json`), 'utf8'));
+  }
+
+  function eventInput(summary) {
+    return {
+      key: 'obs-1',
+      class: 'observed',
+      kind: 'post',
+      type: 'note',
+      summary,
+      details: { note: 'kept' },
+      links: { chatId: 'chat-a' },
+    };
+  }
+
+  it('changing a chat from getChat leaves the cache and the file unchanged', async () => {
+    sg.appendChatMessage(CHAT_ID, { role: 'user', content: 'second', meta: { tags: ['a'] } });
+    let read = sg.getChat(CHAT_ID);
+    read.messages[0].content = 'changed by reader';
+    read.messages[1].meta.tags.push('reader');
+    read.name = 'changed by reader';
+    let again = sg.getChat(CHAT_ID);
+    assert.equal(again.messages[0].content, 'before');
+    assert.deepEqual(again.messages[1].meta.tags, ['a']);
+    assert.notEqual(again.name, 'changed by reader');
+    let stored = await storedChat();
+    assert.equal(stored.messages[0].content, 'before');
+    assert.deepEqual(stored.messages[1].meta.tags, ['a']);
+  });
+
+  it('changing the message object after appendChatMessage leaves the stored chat unchanged', async () => {
+    let msg = { role: 'user', content: 'sent', meta: { tags: ['a'] } };
+    sg.appendChatMessage(CHAT_ID, msg);
+    msg.content = 'changed after append';
+    msg.meta.tags.push('late');
+    let stored = await storedChat();
+    assert.equal(stored.messages[1].content, 'sent');
+    assert.deepEqual(stored.messages[1].meta.tags, ['a']);
+    assert.equal(sg.getChat(CHAT_ID).messages[1].content, 'sent');
+  });
+
+  it('changing the replacement array after replaceChatMessages leaves the stored chat unchanged', async () => {
+    let messages = [{ role: 'user', content: 'replaced', nested: { n: 1 } }];
+    sg.replaceChatMessages(CHAT_ID, messages);
+    messages[0].content = 'changed after replace';
+    messages[0].nested.n = 2;
+    messages.push({ role: 'user', content: 'extra' });
+    let stored = await storedChat();
+    assert.deepEqual(stored.messages, [{ role: 'user', content: 'replaced', nested: { n: 1 } }]);
+  });
+
+  it('an event returned by appendChatEvent and the input event are not shared with the stored chat', async () => {
+    let input = eventInput('first');
+    let returned = sg.appendChatEvent(CHAT_ID, input);
+    assert.ok(returned);
+    returned.summary = 'changed returned';
+    returned.details.note = 'changed returned';
+    input.details.note = 'changed input';
+    input.links.chatId = 'changed input';
+    let stored = await storedChat();
+    let event = stored.messages.find(message => message.role === 'event');
+    assert.equal(event.summary, 'first');
+    assert.equal(event.details.note, 'kept');
+    assert.equal(event.links.chatId, 'chat-a');
+  });
+
+  it('a chat read earlier does not change when a later message is written', async () => {
+    let earlier = sg.getChat(CHAT_ID);
+    sg.appendChatMessage(CHAT_ID, { role: 'user', content: 'later' });
+    sg.appendChatEvent(CHAT_ID, eventInput('later event'));
+    assert.equal(earlier.messages.length, 1);
+    assert.equal(earlier.messages[0].content, 'before');
+    let current = sg.getChat(CHAT_ID);
+    assert.equal(current.messages.length, 3);
+  });
+
+  it('a transaction returned by appendChatProjectTransactions is not shared with the stored chat', async () => {
+    let transaction = { id: 'tx-1', targetProject: 'p', payload: { items: ['a'] } };
+    let returned = sg.appendChatProjectTransactions(CHAT_ID, [transaction]);
+    assert.equal(returned.length, 1);
+    returned[0].payload.items.push('changed returned');
+    transaction.payload.items.push('changed input');
+    let stored = await storedChat();
+    assert.deepEqual(stored.projectTransactions, [{ id: 'tx-1', targetProject: 'p', payload: { items: ['a'] } }]);
+  });
+});

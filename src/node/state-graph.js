@@ -117,6 +117,10 @@ function metadataValue(value, fallback, defaultValue = null) {
 
 // ── Op Helpers ───────────────────────────────────────────
 
+function cloneValue(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
 /**
  * Traverse path, creating intermediate objects as needed.
  * @param {object} root
@@ -1068,7 +1072,15 @@ export class StateGraph extends EventEmitter {
   // ── Helpers ────────────────────────────────────────────
 
   _cloneChat(chat) {
-    return JSON.parse(JSON.stringify(chat));
+    return cloneValue(chat);
+  }
+
+  // Copy-on-write for a writer: a new top-level chat with its own messages array. The stored chat and the messages
+  // it holds are shared, so a writer must replace a message, never change one in place.
+  _chatUpdate(chatId) {
+    let stored = this.readChatSnapshot(chatId);
+    if (!stored) return null;
+    return { ...stored, messages: Array.isArray(stored.messages) ? [...stored.messages] : [] };
   }
 
   _chatMetadata(chat = {}, fallback = {}) {
@@ -1123,9 +1135,10 @@ export class StateGraph extends EventEmitter {
     return chat ? this._chatMetadata(chat, metadata) : metadata;
   }
 
+  // Takes ownership of chat: the caller must not change it afterwards.
   _rememberChat(chatId, chat) {
     if (this._chatCache.has(chatId)) this._chatCache.delete(chatId);
-    this._chatCache.set(chatId, this._cloneChat(chat));
+    this._chatCache.set(chatId, chat);
     this._trimChatCache();
   }
 
@@ -1148,7 +1161,7 @@ export class StateGraph extends EventEmitter {
       this._chatCache.delete(chatId);
       let events = this._journal.write(chat, receipt, controlChange);
       this._deletedChats.delete(chatId);
-      this._rememberChat(chatId, chat);
+      this._rememberChat(chatId, this._cloneChat(chat));
       if (events.length) {
         let control = this.sessionControl(chatId);
         this.emit('session', { chatId, sessionId: control.sessionId, events, control });
@@ -1448,7 +1461,7 @@ export class StateGraph extends EventEmitter {
       goalIntentActive: Boolean(opts.goalIntentActive),
       goalQueueMode: opts.goalQueueMode || null,
     };
-    this._queueChatWrite(id, chatData);
+    this._queueChatWrite(id, cloneValue(chatData));
 
     return { id };
   }
@@ -1655,7 +1668,7 @@ export class StateGraph extends EventEmitter {
     if (!state?.receipts.has(runId) || state.outcomes.has(runId)) return;
     let chat = this.getChat(chatId);
     let now = Date.now();
-    chat.messages.push(...messages.map(row => ({ ...row, ts: now, requestId })));
+    chat.messages.push(...messages.map(row => ({ ...cloneValue(row), ts: now, requestId })));
     if (chat.pendingTaskId === runId) chat.pendingTaskId = null;
     chat.lastTaskStatus = status;
     chat.updatedAt = now;
@@ -1686,9 +1699,9 @@ export class StateGraph extends EventEmitter {
 
   // Append message + update metadata.
   appendChatMessage(chatId, msg) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat) return;
-    chat.messages.push({ ...msg, ts: Date.now() });
+    chat.messages.push({ ...cloneValue(msg), ts: Date.now() });
     chat.updatedAt = Date.now();
     this._queueChatWrite(chatId, chat);
 
@@ -1707,9 +1720,9 @@ export class StateGraph extends EventEmitter {
    * @returns {void}
    */
   replaceChatMessages(chatId, messages, receipt = null) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat) return;
-    chat.messages = messages;
+    chat.messages = cloneValue(messages);
     chat.updatedAt = Date.now();
     this._queueChatWrite(chatId, chat, receipt);
 
@@ -1729,9 +1742,9 @@ export class StateGraph extends EventEmitter {
    * @returns {object|null} the stored event, or null when the chat is unknown or nothing changed
    */
   appendChatEvent(chatId, event, options = {}) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat) return null;
-    let stored = storeChatEvent(chat, event, options);
+    let stored = storeChatEvent(chat, cloneValue(event), options);
     if (!stored) return null;
     chat.updatedAt = Date.now();
     this._queueChatWrite(chatId, chat);
@@ -1740,11 +1753,11 @@ export class StateGraph extends EventEmitter {
       path: `chats/${chatId}`,
       value: this._chatMetadata(chat, this.get(`chats/${chatId}`) || {}),
     }], 'chat-event');
-    return stored.message;
+    return cloneValue(stored.message);
   }
 
   appendChatProjectTransactions(chatId, transactions) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat || !Array.isArray(transactions) || transactions.length === 0) return [];
 
     let existing = Array.isArray(chat.projectTransactions) ? chat.projectTransactions : [];
@@ -1755,7 +1768,7 @@ export class StateGraph extends EventEmitter {
       let key = `${transaction.targetProject || ''}:${transaction.id}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      nextTransactions.push(transaction);
+      nextTransactions.push(cloneValue(transaction));
     }
 
     if (nextTransactions.length === 0) return [];
@@ -1769,7 +1782,7 @@ export class StateGraph extends EventEmitter {
       updatedAt: chat.updatedAt,
     }}], 'chat');
 
-    return nextTransactions;
+    return cloneValue(nextTransactions);
   }
 
   _mergeChatFile(chatId, updates = {}) {
@@ -1777,7 +1790,6 @@ export class StateGraph extends EventEmitter {
     if (!chat) return null;
     Object.assign(chat, updates, { updatedAt: Date.now() });
     this._queueChatWrite(chatId, chat);
-    return chat;
   }
 
   getChatGoal(goalId) {
