@@ -233,6 +233,44 @@ OUTPUT_FILE: tmp/report.md
 - A new declaration replaces the earlier one. What the card delivered before stays on disk and is listed under
   `metadata.outputs.earlier`. A rejected card delivers no files.
 
+## Large results and full reports
+
+The host stores what does not fit into an agent's context in
+`<projects root>/.agent-workspaces/artifacts/<repository folder>/<cardId>+results/`. It lies beside the folder of
+the delivered files, because that one is opened as a whole to every card of the task. Without a projects
+root it lies below the evidence folder of the base repo in the same way.
+
+- `tools/`: binary parts of a tool result (from 1000 characters of base64 that its object names as binary, or
+  that decodes to a known file kind or readable text; an image up to 1 MB
+  stays in the answer), and of an answer above 40,000 characters in all, structured content included, its
+  largest texts first until the rest fits. The agent gets path, size, type and SHA-256 in their place. A JSON text
+  that is stored whole is the original byte for byte; where only some fields are stored, nothing else in it
+  changes. Structured content that only repeats a text is left out. This holds for a run of a working role on a card with Claude Code, the only provider that
+  can be given a folder to read. MAIN, audits, consultations, other providers and a chat without a card get the
+  answer unchanged.
+- Cleanup of `tools/`: only when the card is finished (done, rejected or deleted) and 30 days have passed since then.
+  An unfinished card keeps its files, however old they are. So does a finished one that is held: a pause, the
+  blocked flag or an open question to the owner on it or on any card above it, an open card that depends on it, or
+  a running run. So does a card whose state cannot be read or whose finish time is unknown or in the future, or one
+  deleted before the Portal recorded the time. Directly before a removal every folder from `artifacts/` down is
+  checked again: one that is a link or leads elsewhere is left alone. Between this check and the
+  removal a moment remains in which another process of the same user could still put a link there. The check runs at
+  most once a day for a repository folder, when a new tool result is stored in it. The managed cleanup of previews and worktrees refuses every
+  path in `artifacts/`, so only this rule acts here.
+  A deleted card counts as finished from its deletion, also if it was paused before.
+- `reports/`: when an orchestrator turn starts, the full report of its card's newest execution and audit if the
+  prompt cuts it (4000 characters), and the reports of the newest 10 such runs of the cards that
+  its task created below it. The prompt holds the short text, path, size and SHA-256. Reports are not removed.
+- A run may read the folder of its own card. An orchestrator may also read `reports/` of those cards below, not
+  their `tools/`. Only recorded decomposition counts, not a parent id somebody wrote into a card.
+- What cannot be stored (disk full, a missing folder, a link on the way, a secret in the content, no answer within
+  10 seconds) stays in the answer with the reason. The search for secrets finds their common forms, not every
+  encoding (for example base64 broken into short pieces, double or URL-encoded base64, or hex). For a report the prompt says why the full copy is missing.
+- `<cardId>+results/` and the folders in it are created for the owner alone (mode 700).
+- One file may have 64 MB. A larger part is refused with the component, the limit and the
+  way that is open: the owner [hands the file over](google-workspace.md#folders-handed-over-to-a-card). A
+  Google file that Google or its connector refuses because of its size is reported in the same way.
+
 ## Publishing a design preview
 
 A card can prepare a design preview in its worktree: a folder of images or a

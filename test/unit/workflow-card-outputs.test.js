@@ -8,6 +8,7 @@ import { declaredOutputs, freeOutputsDir, pinOutputs, redeclaredOutputs } from '
 import { cardOutputsFolder, preserveCardEvidence } from '../../src/node/workflow-worktree.js';
 import { closeBoards, HUMAN, openBoard } from './fixtures/card-ordering-board.js';
 import { initAuditRepository } from './support/audit-repository.js';
+import { otherReadDirs } from './support/read-dirs.js';
 
 const REPORT = 'tmp/report.md';
 const DECLARED = `The report is written.\nOUTPUT_FILE: ${REPORT}\nWORKFLOW_RESULT: completed`;
@@ -373,7 +374,7 @@ describe('output files of a card', () => {
       cardId: 'b',
       force: true,
     });
-    assert.deepEqual(harness.pool.calls.at(-1).read_dirs, [dir]);
+    assert.deepEqual(otherReadDirs(harness.pool.calls.at(-1)), [dir]);
     assert.ok(lastPrompt().includes(`- a: ${path.join(dir, REPORT)}`));
 
     harness.patchCard('a', {}, {
@@ -398,7 +399,7 @@ describe('output files of a card', () => {
       cardId: 'stranger',
       force: true,
     });
-    assert.equal(harness.pool.calls.at(-1).read_dirs, undefined);
+    assert.deepEqual(otherReadDirs(harness.pool.calls.at(-1)), []);
     assert.equal(lastPrompt().includes(dir), false);
   });
 

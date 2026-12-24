@@ -112,11 +112,14 @@ describe('workspace lifecycle quarantine', () => {
     let kept = path.join(layout.artifacts, 'shop/card-1');
     fs.mkdirSync(kept, { recursive: true });
     fs.writeFileSync(path.join(kept, 'report.md'), 'audited');
-    for (let source of [kept, path.dirname(kept)]) {
+    let results = path.join(layout.artifacts, 'shop/card-1+results/tools');
+    fs.mkdirSync(results, { recursive: true });
+    for (let source of [kept, path.dirname(kept), results, path.dirname(results)]) {
       let result = await quarantinePath({ source, layout, entryId: 'q-8', now: 0, retentionMs: DAY_MS });
       assert.equal(result.ok, false);
     }
     assert.equal(fs.readFileSync(path.join(kept, 'report.md'), 'utf8'), 'audited');
+    assert.equal(fs.existsSync(results), true);
   });
 
   it('refuses to quarantine a path outside the managed previews folder', async () => {

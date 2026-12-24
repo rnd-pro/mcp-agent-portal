@@ -7,6 +7,7 @@ import path from 'node:path';
 
 import { HIDDEN, searchableText, secretHit } from './preview-publication/preview-content.js';
 import { answerTurns } from './run-answer-turns.js';
+import { STORED_FILE_MEGABYTES } from './too-large.js';
 import { isSecretPath } from './workflow-commit-policy.js';
 import { outsideFences } from './workflow-run-markers.js';
 
@@ -15,7 +16,6 @@ const OUTPUT_LINE = /^[ \t]*OUTPUT_FILE:[ \t]*(\S.*)$/;
 // overlap finds a secret that two pieces share.
 const PIECE_BYTES = 256 * 1024;
 const OVERLAP = 16 * 1024;
-const MAX_MEGABYTES = 64;
 const MAX_FOLDERS = 100;
 // What an audited file never is, so a kept file of this kind is another one.
 const OTHER_FILE = /^(?:is not a file|is larger than|contains a secret)/;
@@ -82,7 +82,7 @@ export async function checkOutput(root, name) {
   let file = null;
   try {
     file = await fs.open(path.join(root, name), constants.O_RDONLY | constants.O_NOFOLLOW);
-    if ((await file.stat()).size > MAX_MEGABYTES * 1024 * 1024) return { reason: `is larger than ${MAX_MEGABYTES} MB` };
+    if ((await file.stat()).size > STORED_FILE_MEGABYTES * 1024 * 1024) return { reason: `is larger than ${STORED_FILE_MEGABYTES} MB` };
     let digest = crypto.createHash('sha256');
     let tail = '';
     for await (let piece of file.createReadStream({ highWaterMark: PIECE_BYTES })) {
