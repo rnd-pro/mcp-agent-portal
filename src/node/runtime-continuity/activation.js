@@ -54,10 +54,11 @@ export function candidateOf(card) {
  * @param {() => {commit: string|null, generation: number, releaseDir: string, process: object|null}} options.identity
  * @param {string} options.projectRoot
  * @param {() => number|null} options.getPort
+ * @param {() => void} [options.reportLast] delivers the result of the last desktop handover
  * @param {(activationId: string, onEnd: () => void) => void} [options.spawnActivator] `onEnd`: the activator has ended
  * @param {() => number} [options.now]
  */
-export function createRuntimeActivation({ stateDir, stateGraph, drain, identity, projectRoot, getPort, spawnActivator, now = Date.now }) {
+export function createRuntimeActivation({ stateDir, stateGraph, drain, identity, projectRoot, getPort, reportLast, spawnActivator, now = Date.now }) {
   spawnActivator ??= (activationId, onEnd) => {
     let logFile = path.join(continuityDir(stateDir), 'logs', `${activationId}.log`);
     fs.mkdirSync(path.dirname(logFile), {
@@ -221,13 +222,12 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
       return planDesktopHandover({ stateDir, digest });
     },
     /**
-     * @param {{digest: string, commit: string, version: string, commandId: string,
-     *   authorization?: import('../main-rights/update-authorization.js').RuntimeAuthorization|null}} input
+     * @param {Omit<Parameters<typeof startDesktopHandover>[0], 'stateDir'>} input
      * @returns {ReturnType<typeof startDesktopHandover>}
      */
-    desktopStart({ digest, commit, version, commandId, authorization = null }) {
-      return startDesktopHandover({ stateDir, digest, commit, version, commandId, authorization }, {
-        stateGraph, drain, projectRoot, getPort,
+    desktopStart(input) {
+      return startDesktopHandover({ ...input, stateDir }, {
+        stateGraph, drain, projectRoot, getPort, reportLast,
       });
     },
     /**

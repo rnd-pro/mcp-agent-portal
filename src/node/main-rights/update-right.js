@@ -4,12 +4,27 @@ import { noticeRuntimeChange } from '../orchestration/runtime-signals.js';
 import { DRAIN_DEADLINE_MS } from '../runtime-continuity/managed-restart.js';
 import { runningRuns } from './restart-right.js';
 import { RightRefusal } from './rights.js';
-import { authorizeUpdate } from './update-authorization.js';
+import { authorizeUpdate, localProof } from './update-authorization.js';
 
 function assertOffered(candidate, offered) {
   if (['digest', 'commit', 'version'].some(field => candidate?.[field] !== offered[field])) {
     throw new RightRefusal('changed_since', 'The offered candidate changed after the preview; preview again');
   }
+}
+
+/**
+ * Resolves when the handover has begun, not when it has ended: the drain waits for the run this call belongs to. What
+ * fails before is this call's answer; what fails later is the one result of the change (change-results.js).
+ * @param {(steps: {onBegun: () => void}) => Promise<unknown>} start
+ * @returns {Promise<void>}
+ */
+function begun(start) {
+  return new Promise((resolve, reject) => {
+    start({ onBegun: resolve }).then(() => resolve(), (error) => {
+      console.error('[update-right] the update did not take place:', error.message);
+      reject(error);
+    });
+  });
 }
 
 /**
@@ -34,11 +49,15 @@ export const updateRight = {
     assertOffered(await updates.stageDevelopment(offered), offered);
     let { previewId, candidate, plan } = await updates.plan({ digest: offered.digest });
     assertOffered(candidate, offered);
-    if (!isDeepStrictEqual(await authorizeUpdate(deps, { cardId, commit }), authorization)) {
-      throw new RightRefusal('changed_since', 'The proof for this commit changed after the preview; preview again');
-    }
-    // Staging downloads the app: the run may have ended meanwhile.
-    assertMain();
+    await authorizeUpdate(deps, { cardId, commit });
+    // Staging downloads and copies the app: the run may have ended and the proof may have changed meanwhile.
+    let confirm = () => {
+      assertMain();
+      if (!isDeepStrictEqual(localProof(deps, { cardId, commit }), authorization)) {
+        throw new RightRefusal('changed_since', 'The proof for this commit changed after the preview; preview again');
+      }
+    };
+    confirm();
     let id = announce();
     noticeRuntimeChange(sg, {
       id,
@@ -47,12 +66,16 @@ export const updateRight = {
       runs: runningRuns(sg),
       deadlineMs: DRAIN_DEADLINE_MS,
     });
-    await updates.start({
+    await begun(steps => updates.start({
       ...offered,
       previewId,
       snapshotId: plan.snapshotId,
       commandId: id,
-    }, { authorization });
+    }, {
+      ...steps,
+      authorization,
+      confirm,
+    }));
   },
 
   outcome({ runtime }, { id }) {

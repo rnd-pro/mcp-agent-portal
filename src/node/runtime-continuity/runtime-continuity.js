@@ -8,6 +8,7 @@ import { currentBuildIdentity } from './build-identity.js';
 import { admissionHold } from './admission-hold.js';
 import { candidateOf, createRuntimeActivation } from './activation.js';
 import { listActivations } from './activation-record.js';
+import { cancelInterruptedDrain } from './desktop-handover.js';
 import { readHandover } from './desktop-recovery.js';
 import { createDesktopUpdateMonitor } from './desktop-update-monitor.js';
 import { createRuntimeDrain } from './drain.js';
@@ -110,6 +111,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     }),
     projectRoot,
     getPort,
+    reportLast: () => results.report(),
   });
   let managedRestart = createManagedRestart({
     stateDir,
@@ -124,6 +126,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       if (phase && !DESKTOP_HANDOVER_ENDED.includes(phase)) return 'desktop_handover_in_progress';
       return activation.inProgress()?.fromGeneration === claimed?.generation ? 'activation_in_progress' : null;
     },
+    reportLast: () => results.report(),
     replaceSelf: onError => scheduleBackendRestart({
       proxyManager,
       projectRoot,
@@ -211,6 +214,14 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
         claimedAt: claimed.claimedAt,
         health: healthWithoutCommit,
       });
+      let own = {
+        generation: claimed.generation,
+        commit: claimed.commit,
+      };
+      if (readHandover(stateDir)?.phase === 'draining' && !admissionHold() && (await healthWithoutCommit()).ok) {
+        cancelInterruptedDrain({ stateDir, own });
+      }
+      if (!admissionHold()) results.report();
       await results.reportSupervisorFailure(healthWithoutCommit);
     } catch (error) {
       console.error('[runtime-continuity] restart or failure record unavailable:', error.message);

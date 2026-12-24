@@ -72,7 +72,7 @@ function ended(record, phases) {
 /**
  * Publish a verified desktop handover.
  * @param {object} stateGraph
- * @param {{id: string, phase: string}} handover
+ * @param {{id: string, phase: string, reason?: string|null}} handover
  * @returns {boolean} whether the inbox accepted a new signal
  */
 export function signalDesktopHandover(stateGraph, handover) {
@@ -83,6 +83,7 @@ export function signalDesktopHandover(stateGraph, handover) {
     changeId: handover.id,
     outcome: handover.phase,
     reason: 'The desktop handover has ended. MAIN should review interrupted work.',
+    facts: handover.phase === 'cancelled' && handover.reason ? { detail: handover.reason } : {},
   });
 }
 
@@ -155,6 +156,11 @@ export function noticeRuntimeChange(stateGraph, { id, right, authorization, runs
   }, SOURCE, { durable: true });
 }
 
+function timeText(at) {
+  let date = new Date(at);
+  return Number.isFinite(at) && !Number.isNaN(date.getTime()) ? ` at ${date.toISOString()}` : '';
+}
+
 /**
  * The line MAIN's turn shows for a runtime signal.
  * @param {any} signal the payload of the inbox event
@@ -167,10 +173,10 @@ export function runtimeSignalText({ channel, handoverId, outcome, journalId, ...
       + 'This is its one result. Suspended work resumes by itself; do not repeat the restart without a new reason.';
   }
   if (channel === RUNTIME_CHANNEL.SUPERVISOR) {
-    return `The desktop app had stopped starting the backend at ${new Date(facts.at).toISOString()} (journal:${journalId}). `
+    return `The desktop app had stopped starting the backend${timeText(facts.at)} (journal:${journalId}). `
       + 'The backend runs again. Check interrupted work with its project owners and tell the owner.';
   }
-  return `Desktop handover ${handoverId}: ${outcome} `
+  return `Desktop handover ${handoverId}: ${outcome}${facts.detail ? `. ${facts.detail}` : ''} `
     + `(journal:${journalId}). Use this single durable notification to reassess interrupted work `
     + 'with its project owners. Decide what still needs resuming from current results. Never replay completed operations.';
 }

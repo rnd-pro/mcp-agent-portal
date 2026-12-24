@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 import { MAIN_RIGHTS_STATE_PATH, saveRecord } from '../../src/node/main-rights/right-record.js';
 import { createOrchestratorInboxes } from '../../src/node/orchestration/orchestrator-inbox.js';
 import { runtimeSignalText } from '../../src/node/orchestration/runtime-signals.js';
 import { createChangeResults, supervisorFailureFile } from '../../src/node/runtime-continuity/change-results.js';
-import { cancelAbandonedHandover } from '../../src/node/runtime-continuity/desktop-handover.js';
+import { cancelAbandonedHandover, cancelInterruptedDrain } from '../../src/node/runtime-continuity/desktop-handover.js';
 import { handoverFile, readHandover, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
 import { commitOnMain } from '../../src/node/runtime-continuity/development-releases.js';
 import { managedRestartFile } from '../../src/node/runtime-continuity/managed-restart.js';
@@ -123,6 +125,61 @@ describe('the result of a restart or an update', () => {
     assert.equal(await cancelAbandonedHandover({ record, release }), false);
     results.report();
     assert.deepEqual([released, entry().failed, signals()[0].outcome], [1, true, 'cancelled']);
+  });
+
+  it('keeps the hold of an abandoned update until its end is recorded', async () => {
+    handover();
+    let released = false;
+    let dir = path.dirname(handoverFile(stateDir));
+    fs.chmodSync(dir, 0o500);
+    let ended = cancelAbandonedHandover({
+      record: readHandover(stateDir),
+      release: async () => { released = true; },
+      retryMs: 10,
+    });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 60));
+      assert.deepEqual([readHandover(stateDir).phase, released], ['stop_desktop', false]);
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+    assert.equal(await ended, true);
+    assert.deepEqual([readHandover(stateDir).phase, released], ['cancelled', true]);
+  });
+
+  it('ends an update whose backend ended during the drain, only when nothing else can act on it', () => {
+    let { pid } = spawnSync(process.execPath, ['-e', '']);
+    let ended = { pid, startedAt: Date.now(), name: 'node' };
+    let workDir = path.join(stateDir, 'work');
+    let lock = path.join(workDir, 'helper.lock');
+    fs.mkdirSync(workDir);
+    let own = { generation: 5, commit: COMMIT };
+    let after = (change, backend = own) => {
+      handover({ phase: 'draining', workDir, previousProcess: ended, ...change });
+      return [cancelInterruptedDrain({ stateDir, own: backend }), readHandover(stateDir).phase];
+    };
+    let untouched = [false, 'draining'];
+    assert.deepEqual(after({ previousProcess: readProcessIdentity(process.pid) }), untouched, 'the former backend runs');
+    assert.deepEqual(after({ previousProcess: null }), untouched);
+    assert.deepEqual(after({}, { ...own, commit: 'c'.repeat(40) }), untouched, 'another version runs');
+    assert.deepEqual(after({}, { ...own, generation: 4 }), untouched);
+    assert.deepEqual(after({ phase: 'stop_desktop' }), [false, 'stop_desktop'], 'the helper decides from here on');
+    fs.writeFileSync(lock, '1');
+    assert.deepEqual(after({}), untouched, 'a recovery holds the lock');
+    fs.unlinkSync(lock);
+    assert.deepEqual(after({}), [true, 'cancelled']);
+    assert.equal(fs.existsSync(lock), false);
+    results.report();
+    results.report();
+    assert.deepEqual([signals().length, entry().pending, entry().failed], [1, false, true]);
+    assert.match(runtimeSignalText(signals()[0]), /cancelled.*ended during the drain/);
+  });
+
+  it('writes a failure without a readable time', () => {
+    for (let at of [undefined, null, 'soon', Number.MAX_VALUE]) {
+      let text = runtimeSignalText({ channel: 'supervisor_failure', at, journalId: 'j1' });
+      assert.match(text, /stopped starting the backend \(journal/);
+    }
   });
 
   it('reports the failure the app recorded once a backend is healthy', async () => {

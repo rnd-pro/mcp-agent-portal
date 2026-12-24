@@ -4,7 +4,9 @@ import { Readable } from 'node:stream';
 
 import { MAIN_CALLER, contextOf, createRightsHarness } from './fixtures/main-rights.js';
 import { commandHash } from '../../packages/agent-pool-mcp/src/operations/checkout-commit.js';
+import { admissionHold } from '../../src/node/runtime-continuity/admission-hold.js';
 import { createDesktopUpdateController } from '../../src/node/runtime-continuity/desktop-update-controller.js';
+import { createRuntimeDrain } from '../../src/node/runtime-continuity/drain.js';
 import { createDesktopRuntimeRoutes } from '../../src/node/server/routes/desktop-runtime-routes.js';
 
 const OFFER = Object.freeze({
@@ -39,6 +41,9 @@ function createWorld() {
     staged: OFFER,
     generation: 7,
     startError: null,
+    lateError: null,
+    beforeConfirm: null,
+    drain: null,
     stagings: [],
     starts: [],
     rowsAtStart: null,
@@ -58,10 +63,16 @@ function createWorld() {
       desktopUpdates: { check: async () => state.offer },
       activation: {
         desktopPlan: async ({ digest }) => ({ ...state.staged, digest, candidate: state.staged, generation: state.generation, previousCommit: 'c' }),
-        desktopStart: async (input) => {
+        desktopStart: async ({ confirm, onBegun, ...input }) => {
+          if (state.startError) throw state.startError;
+          state.beforeConfirm?.();
+          confirm?.();
           state.rowsAtStart = harness.rowKeys();
           state.starts.push(input);
-          if (state.startError) throw state.startError;
+          let drained = state.drain?.({ drainId: input.commandId });
+          onBegun?.();
+          if (await drained) throw new Error('The runtime did not drain before the deadline.');
+          if (state.lateError) throw state.lateError;
           return { id: input.commandId, phase: 'stop_desktop' };
         },
       },
@@ -82,8 +93,30 @@ function releaseCard({ columnId = 'done', audit = {} } = {}) {
       columnId,
       metadata: {
         ...card.metadata,
-        independentAudit: { id: 'audit-1', status: 'approved', reviewer: 'code-reviewer', commit: OFFER.commit, ...audit },
+        independentAudit: audit && { id: 'audit-1', taskId: 'task-audit', status: 'approved', completedAt: 1000, reviewer: 'code-reviewer', commit: OFFER.commit, ...audit },
       },
+    },
+  }], 'test');
+}
+
+/** The audit stage of the board for the release card: its check and the stored audit run. */
+function boardAudit({ check = {}, run = {} } = {}) {
+  harness.sg.commit([{
+    op: 'set',
+    path: 'workflowChecks/release',
+    value: { cardId: 'release', checks: { audit: { status: 'passed', signedBy: 'board-auditor', at: 2000, ...check } } },
+  }, {
+    op: 'set',
+    path: 'workflowRuns/run-audit',
+    value: {
+      id: 'run-audit',
+      cardId: 'release',
+      status: 'completed',
+      completedAt: 2000,
+      leaseOwner: 'board-auditor',
+      roleRouting: { stage: 'audit' },
+      auditRevision: { commit: OFFER.commit, passedAt: 2000 },
+      ...run,
     },
   }], 'test');
 }
@@ -172,6 +205,70 @@ describe('update right', () => {
     assert.equal(world.stagings.length, 0);
   });
 
+  it('takes the audit of the board only with its stored run, and the newest audit decides', async () => {
+    let withoutOwnerAudit = () => releaseCard({ audit: null });
+    let answer = async (prepare) => {
+      releaseCard();
+      harness.sg.commit([
+        { op: 'delete', path: 'workflowChecks/release' },
+        { op: 'delete', path: 'workflowRuns/run-audit' },
+      ], 'test');
+      prepare();
+      let preview = await harness.call({ action: 'preview', ...UPDATE });
+      return preview.ok ? preview.change.authorization.audit.id : harness.rows().at(-1).reason;
+    };
+    let other = { commit: 'e'.repeat(40), passedAt: 2000 };
+    assert.deepEqual([
+      await answer(() => { withoutOwnerAudit(); boardAudit(); }),
+      await answer(() => { withoutOwnerAudit(); boardAudit({ run: { auditRevision: null } }); }),
+      await answer(() => { withoutOwnerAudit(); boardAudit({ run: { leaseOwner: 'somebody' } }); }),
+      await answer(() => { withoutOwnerAudit(); boardAudit({ run: { cardId: 'another' } }); }),
+      await answer(() => releaseCard({ audit: { id: null } })),
+      await answer(() => releaseCard({ audit: { taskId: null } })),
+    ], ['run-audit', 'audit_missing', 'audit_missing', 'audit_missing', 'audit_missing', 'audit_missing']);
+    assert.deepEqual([
+      await answer(() => boardAudit()),
+      await answer(() => boardAudit({ run: { auditRevision: other } })),
+      await answer(() => boardAudit({ check: { status: 'failed' }, run: { auditRevision: null } })),
+      await answer(() => boardAudit({ check: { status: 'stale' } })),
+      await answer(() => boardAudit({ check: { status: 'failed', at: 500 }, run: { auditRevision: null, completedAt: 500 } })),
+      await answer(() => boardAudit({ check: { at: 500 }, run: { status: 'running', completedAt: null, auditRevision: null } })),
+      await answer(() => { boardAudit(); releaseCard({ audit: { status: 'changes_requested', completedAt: 3000 } }); }),
+      await answer(() => { boardAudit(); releaseCard({ audit: { completedAt: 3000, commit: other.commit } }); }),
+    ], ['run-audit', 'audit_other_commit', 'audit_superseded', 'audit_superseded', 'audit-1', 'audit_superseded',
+      'audit_missing', 'audit_other_commit']);
+  });
+
+  it('counts a failed run whose checkout was changed by it, and never as a success', async () => {
+    let refusal = async (operations) => {
+      world.operations = operations;
+      await harness.call({ action: 'preview', ...UPDATE });
+      return harness.rows().at(-1).reason;
+    };
+    let dirty = { ...TEST_RUN, leaseId: 'op-2', commit: null, startCommit: OFFER.commit };
+    assert.equal(await refusal([TEST_RUN, { ...dirty, exitReason: 'failed', exitCode: 1 }]), 'tests_failed');
+    assert.equal(await refusal([dirty]), 'tests_missing');
+  });
+
+  it('asks GitHub first and reads what is stored after the answer', async () => {
+    harness.stubs.commitOnMain = async () => {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      world.operations = [];
+      return true;
+    };
+    assert.equal((await harness.call({ action: 'preview', ...UPDATE })).ok, false);
+    assert.equal(harness.rows().at(-1).reason, 'tests_missing');
+  });
+
+  it('refuses directly when the proof changes while the app is prepared', async () => {
+    world.beforeConfirm = () => releaseCard({ audit: { status: 'changes_requested' } });
+    let applied = await harness.applied(UPDATE);
+    assert.deepEqual([applied.ok, world.starts.length], [false, 0]);
+    assert.match(applied.error, /no passed independent audit/);
+    let { history } = await harness.call({ action: 'list' });
+    assert.deepEqual([history[0].failed, history[0].pending], [true, false]);
+  });
+
   it('checks the proof again at the apply', async () => {
     let preview = await harness.call({ action: 'preview', ...UPDATE });
     world.operations = [];
@@ -191,8 +288,61 @@ describe('update right', () => {
     assert.deepEqual([(await entry()).pending, (await entry()).failed], [false, true]);
   });
 
-  it('records a failed start', async () => {
-    world.startError = new Error('drain deadline');
+  it('answers pending when the handover fails after it has begun, and takes the result from its record', async () => {
+    world.lateError = new Error('drain deadline');
+    let applied = await harness.applied(UPDATE);
+    assert.deepEqual([applied.ok, applied.pending], [true, true]);
+    let entry = async () => (await harness.call({ action: 'list' })).history[0];
+    assert.deepEqual([(await entry()).pending, (await entry()).failed], [true, false]);
+    world.outcome = { ended: true, ok: false };
+    assert.deepEqual([(await entry()).pending, (await entry()).failed], [false, true]);
+  });
+
+  it('answers MAIN before the drain ends, because the drain waits for the run of MAIN itself', async () => {
+    let runMain = (value) => harness.sg.commit([{ op: 'set', path: 'tasks/task-main', value }], 'test');
+    let asked = [];
+    let drain = createRuntimeDrain({
+      stateGraph: harness.sg,
+      callPool: async (_name, args) => {
+        asked.push([args.task_id, args.release ?? false]);
+        return { content: [{ type: 'text', text: '{"requested":true}' }] };
+      },
+      pollMs: 5,
+    });
+    let ended;
+    let deadlineMs = 2_000;
+    let start = ({ drainId }) => {
+      ended = drain.drain({ drainId, reason: 'test', deadlineMs });
+      return ended.then(async (record) => {
+        if (record.outcome === 'drained') return false;
+        await drain.release();
+        return true;
+      });
+    };
+    world.drain = start;
+    runMain({ status: 'running' });
+    let applied = await harness.applied(UPDATE);
+    assert.deepEqual([applied.ok, applied.pending, asked], [true, true, [['task-main', false]]]);
+    assert.equal(harness.sg.get('tasks/task-main').status, 'running', 'the answer comes while MAIN still runs');
+    assert.equal(admissionHold().drainId, applied.recordId);
+    runMain({ status: 'done', suspended: { sessionId: 's1' } });
+    let record = await ended;
+    assert.deepEqual([record.outcome, record.counts.suspended], ['drained', 1]);
+    await drain.release();
+
+    world = createWorld();
+    harness.stubs.updates = updates;
+    deadlineMs = 30;
+    world.drain = start;
+    runMain({ status: 'running' });
+    assert.equal((await harness.applied(UPDATE)).pending, true);
+    assert.equal((await ended).outcome, 'deadline');
+    while (admissionHold()) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.deepEqual(asked.at(-1), ['task-main', true], 'the run of MAIN goes on');
+  });
+
+  it('records a refused start', async () => {
+    world.startError = new Error('bundle not writable');
     assert.equal((await harness.applied(UPDATE)).ok, false);
     assert.deepEqual(harness.rowKeys().slice(-2), ['main_right.apply:accepted', 'main_right.apply:failed']);
     let { history } = await harness.call({ action: 'list' });
