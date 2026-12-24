@@ -231,6 +231,16 @@ describe('graph skeleton load state', () => {
     assert.equal(region.getAttribute('state'), 'idle');
   });
 
+  it('ends the refresh notice on cancel and lets the same project load again at once', () => {
+    let { requests, region, load } = createLoad({ graphOf: 'alpha' });
+    load.fetch('alpha');
+    assert.equal(region.getAttribute('state'), 'refreshing');
+    load.cancel();
+    assert.equal(region.getAttribute('state'), 'idle');
+    load.fetch('alpha');
+    assert.equal(requests.length, 2);
+  });
+
   // A graph left in a hidden workspace published its late skeleton as the active project's: the other workspace's
   // tree and graph then showed it under the other project's tab.
   it('drops the answer of a hidden workspace after the user switched to another project', async () => {

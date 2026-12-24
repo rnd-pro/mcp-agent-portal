@@ -72,8 +72,9 @@ function projectGraphAnswer(repos, payload) {
  * Start a local Portal in the test preload's isolated home.
  * @param {object} [options]
  * @param {boolean} [options.twoProjects] Move the third card to a second open project for tab comparisons.
- * @param {(payload: any) => Promise<void> | void} [options.beforeAnswer] Delays a Project Graph answer.
- * @returns {Promise<{base: string, server: import('node:http').Server, projectId: string, secondProjectId?: string, stop: () => Promise<void>}>}
+ * @param {(payload: any) => Promise<void> | void} [options.beforeAnswer] Delays a Project Graph answer, which is read at
+ *   the time of its request.
+ * @returns {Promise<{base: string, server: import('node:http').Server, projectId: string, projectDir: string, secondProjectId?: string, stop: () => Promise<void>}>}
  */
 export async function startPortalFixture({ twoProjects = false, beforeAnswer } = {}) {
   let home = os.homedir();
@@ -89,8 +90,9 @@ export async function startPortalFixture({ twoProjects = false, beforeAnswer } =
   let { server, proxyManager } = startWebServer(repos);
   proxyManager.requestFromChild = async (serverName, method, payload) => {
     if (serverName === 'agent-pool') return { content: [{ type: 'text', text: '{}' }] };
+    let answer = projectGraphAnswer(repos, payload);
     await beforeAnswer?.(payload);
-    return projectGraphAnswer(repos, payload);
+    return answer;
   };
   if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
   let base = `http://127.0.0.1:${server.address().port}`;
@@ -129,6 +131,7 @@ export async function startPortalFixture({ twoProjects = false, beforeAnswer } =
     base,
     server,
     projectId: project.id,
+    projectDir: project.dir,
     secondProjectId: second?.id,
     async stop() {
       proxyManager.stopAll?.();

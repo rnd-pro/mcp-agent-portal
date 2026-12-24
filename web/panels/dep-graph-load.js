@@ -145,10 +145,13 @@ export class GraphLoadState {
     this.#write('idle');
   }
 
-  /** Supersede a panel retry when the router starts a new validation or clears this scope. */
+  /** Supersede a pending request when the router starts a new validation, clears this scope or shows another project. */
   cancel() {
     this.#requests.dispose();
     this.#requests = createLatest();
+    if (!this.#inflight) return;
+    this.#inflight = null;
+    this.settle();
   }
 
   dispose() {

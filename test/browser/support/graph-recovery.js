@@ -2,6 +2,8 @@
 // the router and the graph; without it their two requests are independent and may be answered in either order.
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import { findChrome, launchChrome } from './chrome.js';
 import { startPortalFixture } from './portal-fixture.js';
@@ -36,6 +38,10 @@ const readPanels = `(() => {
     project: workspace?.getAttribute('project-id'),
     tree: shown(tree) && tree.textContent.includes('README.md'),
     graph: shown(graph?.querySelector('node-canvas graph-node')) && !shown(graph.querySelector('sn-loading-overlay')),
+    flat: shown(graph?.querySelector('canvas-graph')) && graph.querySelector('canvas-graph').graphDB.nodes.size > 0
+      && !shown(graph.querySelector('sn-loading-overlay')),
+    cluster: Boolean(graph?.querySelector('canvas-graph').graphDB?.nodes.has('cluster:core')),
+    newFile: Boolean(tree?.textContent.includes('added-later.js')),
     edges: (graph?._editor?.getNodes() ?? []).some((node) => node.getInnerEditor?.().getConnections().length > 0),
     state: region?.getAttribute('state') ?? null,
     error: shown(region) && region.textContent.includes('browser check: injected failure'),
@@ -44,6 +50,40 @@ const readPanels = `(() => {
 
 const clickRetry = `[...document.querySelectorAll('pg-workspace:not([hidden]) .pcb-load-state .sn-async-retry')]
   .find((button) => button.checkVisibility()).click()`;
+
+const METADATA = {
+  clusters: [
+    {
+      id: 'core',
+      label: 'Core',
+      paths: ['src/**'],
+    },
+  ],
+  stories: [
+    {
+      id: 'tour',
+      label: 'Tour',
+      beats: [
+        {
+          label: 'Start',
+          clusterId: 'core',
+        },
+      ],
+    },
+  ],
+};
+
+const inGraph = (action) => `(() => {
+  let workspace = document.querySelector('pg-workspace:not([hidden])');
+  let graph = workspace.querySelector('pg-dep-graph');
+  ${action}
+})()`;
+
+const clickMode = inGraph('graph.querySelector(\'[data-action="view-mode"]\').click();');
+const showNextBeat = inGraph('workspace.querySelector(\'pg-graph-flows\').ref.nextBtn.click();');
+const saveMetadata = inGraph(`graph._openGraphMetadataEditor();
+  graph.querySelector('.pcb-metadata-dialog textarea').value = ${JSON.stringify(JSON.stringify(METADATA))};
+  graph.querySelector('[data-action="save-graph-metadata"]').click();`);
 
 let chromePath = findChrome();
 
@@ -142,6 +182,100 @@ export function testGraphRecovery({ cycle }) {
       await waitForSocket(opened);
       await waitForPanels({ state: 'idle', tree: true, graph: true, edges: true }, 'reconnected');
       assert.deepEqual(await page.evaluate('window.__treeEvents'), cycle ? ['skeleton-cleared', 'skeleton-loaded'] : []);
+    });
+
+    let returnToGraph = async (query = '') => {
+      await page.open('about:blank', 50);
+      await page.open(`${fixture.base}/#graph?project=${fixture.projectId}${query}`, 0);
+      let drawn = {
+        project: fixture.projectId,
+        state: 'idle',
+        tree: true,
+        [query ? 'flat' : 'graph']: true,
+      };
+      await waitForPanels(drawn, 'opened');
+      await goTo('graph', fixture.secondProjectId);
+      await waitForPanels({ project: fixture.secondProjectId, state: 'idle', tree: true }, 'other project');
+      await page.evaluate(`location.hash = '#graph?project=${fixture.projectId}${query}'`);
+      await waitForPanels(drawn, 'returned');
+      await page.delay(QUIET_MS);
+    };
+
+    // After the return the drawn graph is kept while the shared tree may be compact again.
+    it('redraws after a project switch: the mode button', async () => {
+      await returnToGraph();
+      await page.evaluate(clickMode);
+      await waitForPanels({ state: 'idle', flat: true }, 'flat');
+      await page.evaluate(clickMode);
+      await waitForPanels({ state: 'idle', graph: true, edges: true }, 'tree');
+    });
+
+    it('redraws after a project switch: another mode in the address', async () => {
+      await returnToGraph();
+      await page.evaluate(`location.hash = '#graph?project=${fixture.projectId}&mode=flat'`);
+      await waitForPanels({ state: 'idle', flat: true }, 'flat');
+    });
+
+    it('redraws after a project switch: saved graph metadata', async () => {
+      await returnToGraph('&mode=flat');
+      await waitForPanels({ cluster: false }, 'no clusters yet');
+      await page.evaluate(saveMetadata);
+      await waitForPanels({ state: 'idle', flat: true, cluster: true }, 'saved metadata');
+    });
+
+    it('redraws after a project switch: a cluster opened from tree mode', async () => {
+      let saved = await fetch(`${fixture.base}/api/project-graph-metadata`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Sec-Fetch-Site': 'same-origin',
+        },
+        body: JSON.stringify({
+          projectId: fixture.projectId,
+          metadata: METADATA,
+        }),
+      });
+      assert.equal(saved.status, 200);
+      await returnToGraph();
+      await waitForPanels({ cluster: false }, 'tree mode');
+      await page.evaluate(showNextBeat);
+      await waitForPanels({ state: 'idle', flat: true, cluster: true }, 'opened cluster');
+    });
+
+    it('shows a file added while another project was open, although the first imports request still runs', async () => {
+      let first = Promise.withResolvers();
+      let second = Promise.withResolvers();
+      let added = path.join(fixture.projectDir, 'added-later.js');
+      let importsRequested = false;
+      let gate = null;
+      beforeAnswer = (payload) => {
+        if (payload?.name !== 'get_skeleton' || payload.arguments.path !== fixture.projectDir) return;
+        if (gate) return gate.promise;
+        if (!wantsImports(payload)) return;
+        importsRequested = true;
+        return first.promise;
+      };
+      try {
+        await page.open('about:blank', 50);
+        await page.open(`${fixture.base}/#graph?project=${fixture.projectId}`, 0);
+        await waitForPanels({ project: fixture.projectId, tree: true, newFile: false }, 'opened');
+        for (let deadline = Date.now() + WAIT_MS; !importsRequested && Date.now() < deadline;) await page.delay(20);
+        await goTo('graph', fixture.secondProjectId);
+        await waitForPanels({ project: fixture.secondProjectId, tree: true, graph: true }, 'other project');
+        fs.writeFileSync(added, 'export {};\n');
+        gate = second;
+        await goTo('graph', fixture.projectId);
+        await page.delay(QUIET_MS);
+        first.resolve();
+        await page.delay(QUIET_MS);
+        second.resolve();
+        await waitForPanels({ project: fixture.projectId, state: 'idle', tree: true, newFile: true, graph: true, edges: true }, 'returned');
+      } finally {
+        first.resolve();
+        second.resolve();
+        beforeAnswer = () => {};
+        fs.rmSync(added, { force: true });
+      }
     });
 
     // The shared reader sends the imports request only after the compact answer, so only independent requests can race.

@@ -286,13 +286,10 @@ export class DepGraph extends Symbiote {
       }
 
       // Rebuild graph in new mode
-      this._graphBuilt = false;
       this._initialViewRestored = false;
       this._lastFlatFocusRestoreKey = null;
       if (this._failsafeTimer) { clearTimeout(this._failsafeTimer); this._failsafeTimer = null; }
-      this._showLoader();
-      let skeleton = this._load.loadedSkeleton(this._load.projectId());
-      if (skeleton) this._buildGraph(skeleton);
+      this._redrawGraph();
     };
 
     viewModeBtn?.addEventListener('click', () => {
@@ -432,7 +429,12 @@ export class DepGraph extends Symbiote {
     // A mounted graph can skip rebuilding only after its exact snapshot is confirmed.
     this._onActiveProjectChanged = () => {
       const projectId = getActiveRouteProjectId();
-      if (!panelShowsProject(this, projectId) || this._load.hasGraph(projectId)) return;
+      if (!panelShowsProject(this, projectId)) {
+        // An answer requested before the switch must not count as current after the return.
+        this._load.cancel();
+        return;
+      }
+      if (this._load.hasGraph(projectId)) return;
       this._graphBuilt = false;
       // Let the current route and mounted panels settle before checking the router's request.
       queueMicrotask(() => {
@@ -955,11 +957,17 @@ export class DepGraph extends Symbiote {
 
   _rebuildWithGraphMetadata() {
     this._renderClusterPanel();
-    let skeleton = this._load.loadedSkeleton(this._load.projectId());
-    if (!skeleton || !this._graphBuilt) return;
+    if (this._graphBuilt) this._redrawGraph();
+  }
+
+  /** Replaces the drawing. The shared tree may be compact again after a project switch, so its imports may be requested. */
+  _redrawGraph() {
+    let projectId = this._load.projectId();
+    let skeleton = this._load.loadedSkeleton(projectId);
     this._graphBuilt = false;
     this._showLoader();
-    this._buildGraph(skeleton);
+    if (skeleton) this._buildGraph(skeleton);
+    else this._load.waitForSkeleton(projectId);
   }
 
   async _saveGraphMetadataFromEditor() {
