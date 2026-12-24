@@ -4,6 +4,7 @@
 // result here. A browser never supplies the contents of a tool card or an assistant turn.
 import crypto from 'node:crypto';
 
+import { guardRecord } from '../../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
 import { routeRequestEvent } from './config-events.js';
 import { applyRunEvent } from './run-events.js';
 import { redactPayload } from './redaction.js';
@@ -25,13 +26,14 @@ export function directMessages(result) {
 }
 
 /**
- * The wait of a direct run for capacity, once it is over (a restart ends the request, and its wait with it).
+ * The wait of a direct run for capacity, once it is over (a restart ends the request, and its wait with it). It never
+ * throws: the caller holds an adapter by then.
  * @param {object} stateGraph
  * @param {string} chatId
  * @param {object} capacityWait
  */
 export function appendDirectWait(stateGraph, chatId, capacityWait) {
-  stateGraph.appendChatEvent(chatId, {
+  guardRecord('direct run', () => stateGraph.appendChatEvent(chatId, {
     key: `direct:${crypto.randomUUID()}|wait`,
     class: 'observed',
     kind: 'wait',
@@ -45,7 +47,7 @@ export function appendDirectWait(stateGraph, chatId, capacityWait) {
     links: {
       chatId,
     },
-  });
+  }));
 }
 
 /**

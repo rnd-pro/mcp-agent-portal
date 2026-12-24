@@ -56,6 +56,22 @@ export function waitEvent(taskId, data, state, context, ts) {
 }
 
 /**
+ * The wait of a task a chat still shows as open, for the stream state after a Portal restart.
+ * @param {object[]} messages
+ * @param {string} taskId
+ * @returns {{key: string, summary: string, ts: number, capacityWait?: object}|null}
+ */
+export function openRunWait(messages, taskId) {
+  let open = messages.findLast(message => message?.type === 'run_wait' && message.taskId === taskId && message.status === 'waiting');
+  return open ? {
+    key: open.key,
+    summary: open.summary,
+    ts: open.ts,
+    capacityWait: open.capacityWait,
+  } : null;
+}
+
+/**
  * @param {string} taskId
  * @param {{wait?: {key: string, summary: string, ts: number, capacityWait?: object}|null}} state
  * @param {{agent?: string|null, chatId?: string|null}} context

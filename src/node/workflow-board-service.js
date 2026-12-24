@@ -118,7 +118,7 @@ import { recordIdOf } from './server/caller-actions.js';
 import { callerStamp, nextCallerStamps } from './orchestration/caller-stamp.js';
 import { getStateGraph } from './state-graph.js';
 import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
-import { continueCapacityWait } from '../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
+import { cleanCapacityWait, continueCapacityWait, phaseCount } from '../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from './admission-refusal.js';
 import { isRecordId, withoutPrototypeKeys } from '../iso/safe-keys.js';
@@ -2636,7 +2636,7 @@ export function createWorkflowBoardService(opts = {}) {
       retryAfterMs: null,
       load: null,
       limit: {
-        metric: 'agents',
+        metric: capacity.ok ? 'board_agents' : 'stage_agents',
         actual: full.active,
         limit: full.limit,
       },
@@ -13752,15 +13752,17 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  // Show on the queue entry why the pass left it queued; a repeated reason writes nothing.
+  // Show on the queue entry why the pass left it queued; a repeated reason with the same limit writes nothing.
   function recordEntryWait(entry, refusal) {
-    if (entry.capacityWait?.reason === refusal.reason) return;
+    let capacityWait = capacityWaitRecord(entry.capacityWait, refusal);
+    if (entry.capacityWait?.reason === refusal.reason
+      && phaseCount(capacityWait.record) === phaseCount(cleanCapacityWait(entry.capacityWait.record))) return;
     stateGraph.commit([{
       op: 'set',
       path: `workflowQueueEntries/${entry.admissionId}`,
       value: {
         ...entry,
-        capacityWait: capacityWaitRecord(entry.capacityWait, refusal),
+        capacityWait,
       },
     }], sourceForPrincipal(daemonPrincipal()));
   }
@@ -13790,7 +13792,7 @@ export function createWorkflowBoardService(opts = {}) {
       attempts: (Number(countsAnew ? 0 : previous?.attempts) || 0) + 1,
       retryAt: refusal.until ?? null,
       load: refusal.load ?? null,
-      record: continueCapacityWait(previous?.record ?? (previous ? {
+      record: continueCapacityWait(cleanCapacityWait(previous?.record) ?? (previous ? {
         startedAt: since,
         attempts: Number(previous.attempts) || 0,
         phases: [],

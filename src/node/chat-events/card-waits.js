@@ -1,7 +1,7 @@
 // A card's waits as chat events: one event per wait with its own owner, start and end, and for a capacity wait the
 // reason, readings and limit of each decision (the record of the card's queue entry). The board's derived waiting
 // state says whether the card waits; the queue entry says whether a capacity wait is over or only in a start attempt.
-import { cleanCapacityWait, endCapacityWait } from '../../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
+import { cleanCapacityWait, endCapacityWait, guardRecord, phaseCount } from '../../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
 
 const CARD_PREFIX = 'workflowCards/';
 const ENTRY_PREFIX = 'workflowQueueEntries/';
@@ -20,7 +20,7 @@ const RUN_CHATS = 3;
  * @property {number} seenAt when it was last known to hold
  * @property {{reason: string, owner?: string|null, wakeOn?: string|null, dueAt?: number|null}} waiting
  * @property {import('../../../packages/agent-pool-mcp/src/runner/capacity-wait.js').CapacityWait|null} capacityWait
- * @property {number} phases the reason changes written so far
+ * @property {number} phases the phases written so far, -1 before the first write
  */
 
 /**
@@ -70,10 +70,6 @@ function recordSince(record, ts) {
       at: Math.max(phase.at, ts),
     })),
   };
-}
-
-function phaseCount(wait) {
-  return wait ? wait.phases.length + (wait.dropped ?? 0) : 0;
 }
 
 function finite(value) {
@@ -149,8 +145,8 @@ export function createCardWaits(stateGraph, { waitingOf, now = Date.now }) {
         waiting: {
           reason: message.details?.waitReason ?? 'wait',
         },
-        capacityWait: message.capacityWait ?? null,
-        phases: phaseCount(message.capacityWait),
+        capacityWait: cleanCapacityWait(message.capacityWait),
+        phases: phaseCount(cleanCapacityWait(message.capacityWait)),
       };
     } else if (newest) {
       lastEnds.set(card.id, newest.message.updatedTs ?? newest.message.ts);
@@ -168,16 +164,16 @@ export function createCardWaits(stateGraph, { waitingOf, now = Date.now }) {
       while (taken.has(keyOf(wait.ts))) wait.ts += 1;
       wait.key = keyOf(wait.ts);
     }
-    wait.phases = phaseCount(wait.capacityWait);
     stateGraph.appendChatEvent(wait.chatId, cardWaitEvent(cardId, wait, endedAt === null ? null : Math.max(endedAt, wait.ts)), {
       upsert: true,
     });
+    wait.phases = phaseCount(wait.capacityWait);
   }
 
   function close(cardId, wait, chatId, at) {
     let entry = entries.get(cardId);
     if (wait.waiting.reason === 'capacity') wait.capacityWait = recordSince(entry?.record, wait.ts) ?? wait.capacityWait;
-    write(cardId, wait, chatId, at);
+    guardRecord('card wait', () => write(cardId, wait, chatId, at));
     open.set(cardId, null);
     lastEnds.set(cardId, Math.max(at, wait.ts));
     if (entry && !entry.live) entries.delete(cardId);
@@ -207,7 +203,7 @@ export function createCardWaits(stateGraph, { waitingOf, now = Date.now }) {
       current.seenAt = at;
       current.waiting = next;
       if (next.reason === 'capacity') current.capacityWait = recordSince(entry?.record, current.ts) ?? current.capacityWait;
-      if (!current.chatId || phaseCount(current.capacityWait) !== current.phases) write(cardId, current, chatId);
+      if (phaseCount(current.capacityWait) !== current.phases) write(cardId, current, chatId);
       return;
     }
     let start = since !== null && since <= at ? since : at;
@@ -227,7 +223,7 @@ export function createCardWaits(stateGraph, { waitingOf, now = Date.now }) {
       seenAt: at,
       waiting: next,
       capacityWait: next.reason === 'capacity' ? recordSince(entry?.record, start) : null,
-      phases: 0,
+      phases: -1,
     };
     open.set(cardId, wait);
     write(cardId, wait, chatId);
@@ -247,11 +243,7 @@ export function createCardWaits(stateGraph, { waitingOf, now = Date.now }) {
     }
     cardIds.delete(null);
     for (let cardId of cardIds) {
-      try {
-        project(cardId);
-      } catch (err) {
-        console.warn('[chat-events] board projection skipped a wait:', err.message);
-      }
+      guardRecord('card wait', () => project(cardId));
     }
   };
 }
