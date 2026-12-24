@@ -8941,7 +8941,7 @@ export function createWorkflowBoardService(opts = {}) {
       fromColumnId: card.columnId, toColumnId: card.columnId, actor: principal.label, mode: 'manual',
       reason: comment.body ?? comment.optionId ?? comment.kind, status: 'accepted',
       sideEffects: [
-        { type: 'comment', kind: comment.kind, commentId: comment.id, author: comment.author, body: comment.body, optionId: comment.optionId },
+        { type: 'comment', kind: comment.kind, commentId: comment.id, author: comment.author, authorRole: comment.authorRole, body: comment.body, optionId: comment.optionId },
         ...extraSideEffects,
       ],
     }, { id: eventId, now: ts });
@@ -9081,7 +9081,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let built = buildCommentOps(board, card, comment, principal, ts, metadata, [
       { type: 'return', status: 'queued', kind: returnEvent.kind, source: byAgent ? 'agent' : 'human', resolved: resolve,
-        ...(isDaemonPrincipal(principal) && !source ? { hostNote: true } : {}) },
+        ...(source ? { relayedFrom: source } : {}) },
     ]);
     built.ops.push(...answeredBelowOps(card, principal, ts));
     let entry = liveQueueEntryForCard(board.id, card.id);
@@ -11641,11 +11641,12 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function ownerGuidanceOf(card) {
-    return ownerGuidanceText(card, Object.values(getCollection(stateGraph, 'workflowTransitions')));
+    return ownerGuidanceText(card, () => Object.values(getCollection(stateGraph, 'workflowTransitions')));
   }
 
   function buildWorkItemPrompt(card, args = {}) {
-    let ownerGuidance = args.stage === 'execute' ? ownerGuidanceOf(card) : null;
+    let ownerGuidance = args.stage !== 'execute' ? null
+      : args.ownerGuidance === undefined ? ownerGuidanceOf(card) : args.ownerGuidance;
     let criteria = card.acceptanceCriteria.length
       ? `\n\nAcceptance criteria:\n${card.acceptanceCriteria.map(item => `- ${item}`).join('\n')}`
       : '';
@@ -12372,15 +12373,16 @@ export function createWorkflowBoardService(opts = {}) {
     let resumed = continuity?.resume === true;
     let rework = resumed || (Boolean(research || checklistRound || endedNormally || leavesSession) && Boolean(previousExecutor));
     let stageProtocol = projectSession && projectSession.record.key !== MAIN_SCOPE ? 'tool' : 'directive';
+    let ownerGuidance = routedStage === 'execute' ? ownerGuidanceOf(card) : null;
     let workItemArgs = {
       ...args, stage: routedStage, resourceGroup, projectSession: projectSession?.record ?? null,
       executionTarget: projectSession ? executionTargetForCard(board, card) : null,
       stageProtocol,
       runId: run.id,
+      ownerGuidance,
     };
     let plan = card.metadata?.plan?.structured
       ? card.metadata.plan.text : boundedPlanText(card.metadata?.plan?.text);
-    let ownerGuidance = routedStage === 'execute' ? ownerGuidanceOf(card) : null;
     let handoff = handoffPromptBlock(card);
     let guidanceFingerprints = {
       plan: guidanceFingerprint(plan),

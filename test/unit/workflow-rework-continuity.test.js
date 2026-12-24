@@ -663,7 +663,7 @@ describe('rework continuity, findings and timeout chat', () => {
       metadata: {
         ...service.getCard(cardId).metadata,
         plan: { runId: 'plan-1', executionKey: 'key', text: 'The only plan.', at: now++ },
-        humanAnswer: { answer: 'Keep the public route.' },
+        humanAnswer: { answer: 'Keep the public route.', by: 'local-human' },
         handoff: {
           phase: 'complete', to: 'backend-engineer', from: 'previous-worker',
           scope: { scopeRevision: 'scope-a' },
@@ -731,11 +731,29 @@ describe('rework continuity, findings and timeout chat', () => {
     let service = makeService(makeLedgerProxy([]));
     let cardId = makeExecuteCard(service, 'many-replies');
     for (let index = 1; index <= 33; index++) service.replyToCard({ cardId, body: `Reply ${index}.`, resolve: false });
-    let guidance = ownerGuidanceText(service.getCard(cardId), Object.values(sg.get('workflowTransitions')));
+    let guidance = ownerGuidanceText(service.getCard(cardId), () => Object.values(sg.get('workflowTransitions')));
     assert.match(guidance, /Replies of the owner \(33\)/);
     assert.match(guidance, /- 3 older ones are not shown\. Read these comments with workflow_board list_events/);
     assert.doesNotMatch(guidance, /Reply 3\./);
     assert.match(guidance, /Reply 4\.[^]*Reply 33\./);
+  });
+
+  it('a start reads the board events for the owner replies once, and only for a card with an answer', async () => {
+    let service = makeService(makeLedgerProxy([]));
+    let read = 0;
+    let get = sg.get;
+    sg.get = function (key) {
+      if (key === 'workflowTransitions' && new Error().stack.includes('ownerGuidanceText')) read++;
+      return get.apply(this, arguments);
+    };
+    let cardId = await longSession(service, 'reads');
+    await runFirstExecute(service, cardId);
+    assert.equal(read, 0);
+    let answeredId = await longSession(service, 'answered-reads');
+    service.replyToCard({ cardId: answeredId, body: 'Keep the route.', resolve: false });
+    sg.merge(`workflowCards/${answeredId}`, { lifecycle: 'idle' });
+    await runFirstExecute(service, answeredId);
+    assert.equal(read, 1);
   });
 
   it('a lost session gets the same owner replies in the fallback brief', async () => {

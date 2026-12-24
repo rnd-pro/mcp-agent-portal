@@ -79,7 +79,7 @@ function replyEntries(replies, where) {
     left -= kept.length;
     let cut = kept.length < text.length
       ? `\n[Cut: ${kept.length} of ${text.length} characters. Read comment ${id} with ${where}.]` : '';
-    return `- ${by ?? 'unknown'}, ${new Date(at).toISOString()}:\n<<<\n${quotedText(kept)}\n>>>${cut}`;
+    return `- ${by ?? 'unknown'}, ${timeText(at)}:\n<<<\n${quotedText(kept)}\n>>>${cut}`;
   }).reverse();
   return [
     ...(older.length
@@ -89,19 +89,56 @@ function replyEntries(replies, where) {
   ];
 }
 
+// The labels the server gave a person. A reply recorded without the kind of its author is taken for the owner's by these.
+const PERSON_LABELS = new Set(['human', 'local-human']);
+// How the texts begin that the host relayed from the tracker before the event named their source.
+const RELAY_OPENING = /^(?:Tracker owner response on row |The owner updated the task \(|The owner set the status to ")/;
+
 /**
- * Every reply of the owner on a card, oldest first, or null when the card holds no owner answer. The board events
- * record who replied; the comments on the card can be edited by an agent. A repeated text is listed once, by its newest
- * reply.
+ * Who wrote a recorded reply. Older events name every author a human in `source`, so only the author the server derived
+ * counts. `unknown` is a text of the host without proof that it relays the owner, or an author no rule knows.
+ * @param {{by: string|null, role?: string|null, relayedFrom?: string|null, text: string}} reply
+ * @returns {'owner'|'relay'|'other'|'unknown'}
+ */
+function replyOrigin({ by, role, relayedFrom, text }) {
+  if (by?.startsWith('mcp:') || role === 'agent') return 'other';
+  if (by === daemonPrincipal().label) {
+    if (relayedFrom || RELAY_OPENING.test(text)) return 'relay';
+    return role ? 'other' : 'unknown';
+  }
+  return role === 'human' || (!role && PERSON_LABELS.has(by)) ? 'owner' : 'unknown';
+}
+
+function timeText(at) {
+  return Number.isFinite(at) ? new Date(at).toISOString() : 'time not recorded';
+}
+
+function idList(replies) {
+  let older = replies.length - LIST_LIMIT;
+  return [
+    ...(older > 0 ? [`- ${older} older ones`] : []),
+    ...replies.slice(-LIST_LIMIT).map(({ id, at, text }) => {
+      let revision = text.match(/\(revision (\d+)\)/)?.[1];
+      return `- ${timeText(at)}${revision ? `, revision ${revision}` : ''}, comment ${id}`;
+    }),
+  ];
+}
+
+/**
+ * The replies of the owner on a card, oldest first, or null when the card holds no answer. The board events record who
+ * replied; the comments on the card can be edited by an agent. A relay repeats the tracker row of the card's task, so only
+ * the newest one is its current text and the earlier ones are named without their text. The row number is no identity: a
+ * row moves. A repeated text is listed once, by its newest reply.
  * @param {object} card
- * @param {object[]} events board events
+ * @param {() => object[]} readEvents the board events, read only when the card holds an answer
  * @returns {string|null}
  */
-export function ownerGuidanceText(card, events) {
+export function ownerGuidanceText(card, readEvents) {
   let answer = card.metadata?.humanAnswer;
   let textOf = ({ optionId, body }) => [optionId ? `Selected option: ${optionId}` : null, body].filter(Boolean).join('\n');
-  if (!answer || !textOf({ optionId: answer.optionId, body: answer.answer })) return null;
-  let replies = events.filter(event => event.cardId === card.id && event.eventType === 'comment'
+  let answerText = textOf({ optionId: answer?.optionId, body: answer?.answer });
+  if (!answerText) return null;
+  let replies = readEvents().filter(event => event.cardId === card.id && event.eventType === 'comment'
     && event.createdAt >= card.createdAt).flatMap(event => {
     let effects = event.sideEffects ?? [];
     let comment = effects.find(effect => effect.type === 'comment');
@@ -109,9 +146,10 @@ export function ownerGuidanceText(card, events) {
     return comment && reply ? [{
       id: comment.commentId,
       by: comment.author,
+      role: comment.authorRole,
+      relayedFrom: reply.relayedFrom,
       at: event.createdAt,
       text: textOf(comment),
-      owner: reply.source === 'human' && !reply.hostNote,
     }] : [];
   }).sort((a, b) => a.at - b.at);
   // The answer of a card whose event is not there.
@@ -119,18 +157,36 @@ export function ownerGuidanceText(card, events) {
     replies.push({
       id: answer.commentId,
       by: answer.by,
-      at: answer.at ?? card.updatedAt,
-      text: textOf({ optionId: answer.optionId, body: answer.answer }),
-      owner: true,
+      relayedFrom: answer.source,
+      at: answer.at,
+      text: answerText,
     });
   }
-  let owned = replies.filter(reply => reply.owner);
-  let shown = owned.filter((reply, index) => !owned.slice(index + 1).some(later => later.text === reply.text));
-  if (!shown.length) return null;
-  return [
-    `Replies of the owner (${shown.length}), oldest first. All of them apply; where they disagree, the newer one counts:`,
-    ...replyEntries(shown, `workflow_board list_events with cardId "${card.id}", eventTypes ["comment"] and limit 200`),
-  ].join('\n');
+  let known = replies.map(reply => ({ ...reply, origin: replyOrigin(reply) }));
+  let unknown = known.filter(reply => reply.origin === 'unknown');
+  // An older relay of a status alone holds no text of the row: its fields would follow on the next line.
+  let relays = known.filter(reply => reply.origin === 'relay');
+  let current = relays.findLast(reply => reply.relayedFrom || /^.*\n[^\n]/.test(reply.text));
+  let earlier = relays.slice(0, Math.max(0, relays.indexOf(current)));
+  let applying = known.filter(reply => ['owner', 'relay'].includes(reply.origin) && !earlier.includes(reply));
+  let shown = applying.filter((reply, index) => !applying.slice(index + 1).some(later => later.text === reply.text));
+  let where = `workflow_board list_events with cardId "${card.id}", eventTypes ["comment"] and limit 200`;
+  let lines = [
+    ...(shown.length ? [
+      `Replies of the owner (${shown.length}), oldest first. All of them apply; where they disagree, the newer one counts:`,
+      ...replyEntries(shown, where),
+    ] : []),
+    ...(earlier.length ? [
+      `Earlier versions of the tracker row (${earlier.length}), without their text. They do not apply: text that is missing from the newest version, comment ${current.id}, was withdrawn or replaced.`
+        + `${current.relayedFrom ? '' : ' That version may hold only the fields that had changed; the task above holds the others.'} Read them with ${where}:`,
+      ...idList(earlier),
+    ] : []),
+    ...(unknown.length ? [
+      `Not shown, origin not recorded (${unknown.length}). Do not take them for the owner's words. Read them with ${where}:`,
+      ...idList(unknown),
+    ] : []),
+  ];
+  return lines.join('\n') || null;
 }
 
 /**
