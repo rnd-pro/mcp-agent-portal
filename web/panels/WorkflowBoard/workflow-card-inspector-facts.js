@@ -55,14 +55,17 @@ function checklistLoopRow(card) {
 }
 
 // What the newest run can call by its tool record, and what is wrong with the allowed tools of its role.
-function toolRows(scope, changedFolders) {
+function toolRows(scope, folderCheck) {
   let { providers = [], warnings = [] } = scope?.tools ?? {};
   warnings = [
     ...warnings,
-    ...changedFolders.map(name => ({
-      code: 'folder_changed',
+    ...Object.entries({
+      folder_changed: folderCheck?.changed,
+      folder_unchecked: folderCheck?.unchecked,
+    }).flatMap(([code, names]) => (names ?? []).map(name => ({
+      code,
       name,
-    })),
+    }))),
   ];
   let rows = providers.map(item => ({
     key: `tools:${item.provider}`,
@@ -229,7 +232,7 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
         title: tPortal('inspector.revisionsTitle'),
       });
     }
-    rows.push(...toolRows(preparation.scope, plain.runs.findLast(run => run.folderCheck)?.folderCheck.changed ?? []));
+    rows.push(...toolRows(preparation.scope, plain.runs.findLast(run => run.folderCheck)?.folderCheck));
   }
   let decisions = routingDecisions(plain);
   if (decisions.length) {

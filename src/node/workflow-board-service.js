@@ -162,7 +162,7 @@ import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution
 import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
 import { readDirRefusal } from '../../packages/agent-pool-mcp/src/runner/read-dirs.js';
 import {
-  currentHandedFolders, handedFolderRecord, mayHandOver, pinHandedFolders, projectArtifactsFolder, settleHandedFolders,
+  currentHandedFolders, folderCheckText, handedFolderRecord, mayHandOver, pinHandedFolders, projectArtifactsFolder, settleHandedFolders,
 } from './workflow-read-folders.js';
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { stageProtocolForRoutes } from './resource-policy/executor-capabilities.js';
@@ -10378,7 +10378,6 @@ export function createWorkflowBoardService(opts = {}) {
         }
 
         let eventId = nextId(makeId, 'runtime');
-        let changedFolders = folderResults.get(run.id)?.changed ?? [];
         let event = normalizeWorkflowTransitionEvent({
           id: eventId,
           eventType: 'runtime',
@@ -10393,7 +10392,7 @@ export function createWorkflowBoardService(opts = {}) {
             : readOnlyResult?.changed
               ? `Workflow run ${run.id} of a read-only stage changed its checkout (${run.readOnlyCheck.before} -> ${readOnlyResult.after ?? 'unknown'}), so it failed.`
               : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`
-                + (changedFolders.length ? ` Folders handed over for reading changed during the run: ${changedFolders.join(', ')}.` : ''),
+                + folderCheckText(folderResults.get(run.id)),
           status: 'accepted',
           sideEffects: [{
             type: 'runtime_reconcile',
@@ -12803,7 +12802,7 @@ export function createWorkflowBoardService(opts = {}) {
     for (let dir of [reviewDir, ...cardsWithOutputs(card).flatMap(item => item.metadata.outputs?.dir ?? [])]) {
       if (dir && !readDirRefusal(dir) && (await fs.stat(dir).catch(() => null))?.isDirectory()) readDirs.push(dir);
     }
-    let handedFolders = currentHandedFolders(card.metadata, cardArtifactsFolder(card));
+    let handedFolders = await currentHandedFolders(card.metadata, cardArtifactsFolder(card));
     readDirs = [...new Set([...readDirs, ...handedFolders.paths])];
     if (readDirs.length) delegateArgs.read_dirs = readDirs;
     let selectedSkills = [...new Set([

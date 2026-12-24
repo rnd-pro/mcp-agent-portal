@@ -2226,9 +2226,11 @@ function normalizeFolderCheck(value) {
   return {
     folders: value.folders.map(folder => ({
       path: textOrNull(folder?.path),
-      before: textOrNull(folder?.before) ?? '',
+      before: textOrNull(folder?.before),
+      complete: folder?.complete === true,
     })),
     changed: Array.isArray(value.changed) ? textArray(value.changed) : null,
+    unchecked: textArray(value.unchecked),
   };
 }
 

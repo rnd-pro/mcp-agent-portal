@@ -12,10 +12,24 @@ import { deliverablesRoot } from './workspace-lifecycle/deliverables.js';
 import { cardOutputsFolder } from './workflow-worktree.js';
 
 /** @typedef {{path: string, by: string|null, at: number}} HandedFolder */
-/** @typedef {{folders: {path: string, before: string}[], changed: string[]|null}} FolderCheck */
+/**
+ * @typedef {object} FolderCheck
+ * @property {{path: string, before: string|null, complete: boolean}[]} folders `before` is null for a folder that could not
+ *   be read at the start; `complete` is false when it holds more than the check looks at
+ * @property {string[]|null} changed null until the run ended
+ * @property {string[]} unchecked folders of an ended run without a statement whether they changed
+ */
 
 const HAND_OVER_CALLERS = ['owner_page', 'daemon'];
 const FINGERPRINT_ENTRIES = 5000;
+// One start or one reconcile pass waits this long for all its folders together.
+const CHECK_TIMEOUT_MS = 5000;
+// A file system call that never returns keeps a thread of this process, so no new one starts beside this many.
+const MAX_HANGING = 2;
+const GONE = ['ENOENT', 'ENOTDIR', 'EACCES'];
+const LATE = 'ETIMEDOUT';
+
+let hanging = 0;
 
 /**
  * @param {{type?: string}|null|undefined} caller
@@ -85,21 +99,53 @@ export function handedFolderRecord(dirs, artifacts, stamp) {
 }
 
 /**
- * The handed-over folders of a card that still pass the check, and those that no longer do.
+ * File system work that is given up at a deadline.
+ * @template T
+ * @param {(signal: AbortSignal) => Promise<T>} work
+ * @param {number} deadline
+ * @returns {Promise<{value: T}|{code: string}>}
+ */
+async function withinTime(work, deadline) {
+  let left = deadline - Date.now();
+  if (hanging >= MAX_HANGING || left <= 0) return { code: LATE };
+  let abort = new AbortController();
+  let timer;
+  let result = work(abort.signal).then(value => ({ value }), error => ({ code: error.code ?? 'EIO' }));
+  let late = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      hanging += 1;
+      result.then(() => {
+        hanging -= 1;
+      });
+      abort.abort();
+      resolve({ code: LATE });
+    }, left);
+  });
+  try {
+    return await Promise.race([result, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * The handed-over folders of a card that still pass the check, and those that no longer do. A folder that does not answer
+ * in time is refused before the blocking check of its path.
  * @param {any} metadata the card's
  * @param {string|null} artifacts
- * @returns {{paths: string[], refused: string[]}}
+ * @param {number} [timeoutMs]
+ * @returns {Promise<{paths: string[], refused: string[]}>}
  */
-export function currentHandedFolders(metadata, artifacts) {
+export async function currentHandedFolders(metadata, artifacts, timeoutMs = CHECK_TIMEOUT_MS) {
+  let deadline = Date.now() + timeoutMs;
   let paths = [];
   let refused = [];
   let stamped = mayHandOver(metadata?.callerStamps?.readFolders);
   let record = Array.isArray(metadata?.readFolders) ? metadata.readFolders : [];
   for (let dir of record.map(folder => folder?.path).filter(item => typeof item === 'string')) {
-    let checked = stamped ? handedFolder(dir, artifacts) : {
-      refusal: 'the Portal has no record of who handed it over',
-    };
-    if ('path' in checked && checked.path === dir) paths.push(dir);
+    let answers = stamped && 'value' in await withinTime(() => fs.promises.stat(dir), deadline);
+    let checked = answers ? handedFolder(dir, artifacts) : null;
+    if (checked && 'path' in checked && checked.path === dir) paths.push(dir);
     else refused.push(dir);
   }
   return {
@@ -110,62 +156,110 @@ export function currentHandedFolders(metadata, artifacts) {
 
 /**
  * Names, sizes and times of what a folder holds, without following links. Contents are not read: a write moves the change
- * time, which a run cannot set. A folder with more entries is compared by the first ones only.
+ * time, which a run cannot set.
  * @param {string} dir
- * @returns {Promise<string>} empty when the folder cannot be read
+ * @param {AbortSignal} signal
+ * @returns {Promise<{hash: string, complete: boolean}>} `complete` is false for a folder with more entries than the limit
  */
-export async function folderFingerprint(dir) {
+async function folderFingerprint(dir, signal) {
   let hash = crypto.createHash('sha256');
-  let pending = [dir];
-  let left = FINGERPRINT_ENTRIES;
-  try {
-    while (pending.length && left > 0) {
-      let item = pending.shift();
-      left -= 1;
-      let stat = await fs.promises.lstat(item);
-      hash.update(JSON.stringify([path.relative(dir, item), stat.mode, stat.size, stat.ino, stat.mtimeMs, stat.ctimeMs]));
-      if (stat.isDirectory()) pending.push(...(await fs.promises.readdir(item)).sort().map(name => path.join(item, name)));
+  let items = [dir];
+  let complete = true;
+  for (let index = 0; index < items.length; index += 1) {
+    signal.throwIfAborted();
+    let item = items[index];
+    let stat = await fs.promises.lstat(item);
+    hash.update(JSON.stringify([path.relative(dir, item), stat.mode, stat.size, stat.ino, stat.mtimeMs, stat.ctimeMs]));
+    if (!stat.isDirectory()) continue;
+    let names = [];
+    for await (let entry of await fs.promises.opendir(item)) {
+      signal.throwIfAborted();
+      if (items.length + names.length >= FINGERPRINT_ENTRIES) {
+        complete = false;
+        break;
+      }
+      names.push(entry.name);
     }
-  } catch {
-    return '';
+    for (let name of names.sort()) items.push(path.join(item, name));
   }
-  return hash.digest('hex').slice(0, 16);
-}
-
-/**
- * @param {string[]} dirs handed-over folders of a run that starts now
- * @returns {Promise<FolderCheck|null>}
- */
-export async function pinHandedFolders(dirs) {
-  if (!dirs.length) return null;
   return {
-    folders: await Promise.all(dirs.map(async dir => ({
-      path: dir,
-      before: await folderFingerprint(dir),
-    }))),
-    changed: null,
+    hash: hash.digest('hex').slice(0, 16),
+    complete,
   };
 }
 
 /**
- * Compare the handed-over folders of the runs that end now with their pins.
+ * @param {string[]} dirs handed-over folders of a run that starts now
+ * @param {number} [timeoutMs]
+ * @returns {Promise<FolderCheck|null>}
+ */
+export async function pinHandedFolders(dirs, timeoutMs = CHECK_TIMEOUT_MS) {
+  if (!dirs.length) return null;
+  let deadline = Date.now() + timeoutMs;
+  let folders = [];
+  for (let dir of dirs) {
+    let read = await withinTime(signal => folderFingerprint(dir, signal), deadline);
+    folders.push({
+      path: dir,
+      before: 'value' in read ? read.value.hash : null,
+      complete: 'value' in read && read.value.complete,
+    });
+  }
+  return {
+    folders,
+    changed: null,
+    unchecked: [],
+  };
+}
+
+/**
+ * @param {FolderCheck['folders'][number]} folder
+ * @param {number} deadline
+ * @returns {Promise<'changed'|'unchecked'|'same'>}
+ */
+async function compareFolder(folder, deadline) {
+  if (!folder.before) return 'unchecked';
+  let read = await withinTime(signal => folderFingerprint(folder.path, signal), deadline);
+  if ('code' in read) return GONE.includes(read.code) ? 'changed' : 'unchecked';
+  if (read.value.hash !== folder.before) return 'changed';
+  return folder.complete && read.value.complete ? 'same' : 'unchecked';
+}
+
+/**
+ * Compare the handed-over folders of the runs that end now with their pins. The runs themselves are not changed.
  * @param {object[]} runs workflow runs
  * @param {(run: object) => boolean} ending whether the run reaches a terminal status in this pass
+ * @param {number} [timeoutMs]
  * @returns {Promise<Map<string, FolderCheck>>} by run id
  */
-export async function settleHandedFolders(runs, ending) {
+export async function settleHandedFolders(runs, ending, timeoutMs = CHECK_TIMEOUT_MS) {
   let results = new Map();
+  let deadline = Date.now() + timeoutMs;
   for (let run of runs) {
     let check = run.folderCheck;
     if (!check?.folders.length || check.changed || !ending(run)) continue;
-    let changed = [];
-    for (let folder of check.folders) {
-      if (await folderFingerprint(folder.path) !== folder.before) changed.push(folder.path);
-    }
+    let found = {
+      changed: [],
+      unchecked: [],
+      same: [],
+    };
+    for (let folder of check.folders) found[await compareFolder(folder, deadline)].push(folder.path);
     results.set(run.id, {
-      ...check,
-      changed,
+      folders: check.folders,
+      changed: found.changed,
+      unchecked: found.unchecked,
     });
   }
   return results;
+}
+
+/**
+ * @param {FolderCheck|undefined} check of an ended run
+ * @returns {string} what the card's history says about it
+ */
+export function folderCheckText(check) {
+  return [
+    check?.changed?.length ? ` Folders handed over for reading changed during the run: ${check.changed.join(', ')}.` : '',
+    check?.unchecked.length ? ` Folders handed over for reading could not be fully checked for changes: ${check.unchecked.join(', ')}.` : '',
+  ].join('');
 }

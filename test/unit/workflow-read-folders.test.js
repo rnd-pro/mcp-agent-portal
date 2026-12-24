@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { agentPrincipal, CALLER_TYPE } from '../../src/node/server/principal.js';
+import {
+  currentHandedFolders, folderCheckText, pinHandedFolders, settleHandedFolders,
+} from '../../src/node/workflow-read-folders.js';
 import { cardOutputsFolder } from '../../src/node/workflow-worktree.js';
 import { closeBoards, HUMAN, openBoard } from './fixtures/card-ordering-board.js';
 import { initAuditRepository } from './support/audit-repository.js';
@@ -209,5 +212,88 @@ describe('folders handed over to a card', () => {
       assert.deepEqual(harness.runOf('a').folderCheck.changed, [fs.existsSync(folder) ? fs.realpathSync.native(folder) : path.join(fs.realpathSync.native(artifacts), 'research')]);
       assert.match(reasons(), /handed over for reading changed during the run: .*research/);
     }
+  });
+
+  describe('that cannot be compared', () => {
+    let settle = async (folderCheck, timeoutMs) => {
+      let run = Object.freeze({
+        id: 'run',
+        folderCheck: Object.freeze(folderCheck),
+      });
+      let { changed, unchecked } = (await settleHandedFolders([run], () => true, timeoutMs)).get('run');
+      return {
+        changed,
+        unchecked,
+      };
+    };
+
+    it('are reported as not checked when a folder inside cannot be read, and as changed when the run closed it', {
+      skip: process.getuid?.() === 0,
+    }, async () => {
+      let inner = path.join(folder, 'closed');
+      fs.mkdirSync(inner);
+      let readable = await pinHandedFolders([folder]);
+      fs.chmodSync(inner, 0);
+      try {
+        assert.deepEqual(await settle(readable), {
+          changed: [folder],
+          unchecked: [],
+        });
+        let unreadable = await pinHandedFolders([folder]);
+        assert.equal(unreadable.folders[0].before, null);
+        fs.chmodSync(inner, 0o755);
+        assert.deepEqual(await settle(unreadable), {
+          changed: [],
+          unchecked: [folder],
+        });
+      } finally {
+        fs.chmodSync(inner, 0o755);
+      }
+    });
+
+    it('are reported as not checked when they hold too many files, and as changed when the part it looks at changed', async () => {
+      for (let index = 0; index < 5001; index += 1) fs.writeFileSync(path.join(folder, `${index}.txt`), '');
+      let check = await pinHandedFolders([folder]);
+      assert.equal(check.folders[0].complete, false);
+      assert.deepEqual(await settle(check), {
+        changed: [],
+        unchecked: [folder],
+      });
+      fs.writeFileSync(path.join(folder, 'new.txt'), '');
+      assert.deepEqual((await settle(check)).changed, [folder]);
+    });
+
+    it('hold neither a start nor the end of a run when the file system does not answer', async (t) => {
+      let check = await pinHandedFolders([folder]);
+      let answer;
+      let silence = new Promise((resolve) => {
+        answer = resolve;
+      });
+      t.mock.method(fs.promises, 'lstat', () => silence);
+      t.mock.method(fs.promises, 'stat', () => silence);
+      try {
+        assert.deepEqual(await settle(check, 20), {
+          changed: [],
+          unchecked: [folder],
+        });
+        handOver([folder]);
+        let { paths: usable, refused } = await currentHandedFolders(harness.card('a').metadata, artifacts, 20);
+        assert.deepEqual([usable, refused], [[], [fs.realpathSync.native(folder)]]);
+        fs.promises.lstat.mock.resetCalls();
+        assert.equal((await pinHandedFolders([folder], 20)).folders[0].before, null);
+        assert.equal(fs.promises.lstat.mock.callCount(), 0, 'no third call beside two that hang');
+      } finally {
+        answer(fs.statSync(folder));
+        t.mock.restoreAll();
+      }
+    });
+
+    it('are named in the history of the card', () => {
+      assert.match(folderCheckText({
+        changed: [],
+        unchecked: ['/a'],
+      }), /could not be fully checked for changes: \/a/);
+      assert.equal(folderCheckText(undefined), '');
+    });
   });
 });
