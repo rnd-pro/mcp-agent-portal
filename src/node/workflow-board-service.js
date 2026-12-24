@@ -211,7 +211,7 @@ import {
 import {
   auditOutputLines, declaredOutputs, freeOutputsDir, keepOutputs, keptOutputsBlock, pinOutputs, redeclaredOutputs,
 } from './workflow-card-outputs.js';
-import { isCardFolder } from './card-worktree-location.js';
+import { holdsRepository, isCardFolder } from './card-worktree-location.js';
 import { deliverablesRoot } from './workspace-lifecycle/deliverables.js';
 import { readScanSettings, workspaceRootFor } from './workspace-lifecycle/settings.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
@@ -1395,8 +1395,9 @@ export function createWorkflowBoardService(opts = {}) {
 
   // The copies of other cards link to their base repository, which may itself be the worktree of a card.
   function isBaseOfCards(worktreePath) {
-    return Object.values(getCollection(stateGraph, 'workflowCards'))
-      .some(card => Boolean(worktreePath) && cardWorktree(card)?.repoRoot === worktreePath);
+    if (!worktreePath) return false;
+    let bases = Object.values(getCollection(stateGraph, 'workflowCards')).map(card => cardWorktree(card)?.repoRoot);
+    return holdsRepository(worktreePath, new Set(bases.filter(Boolean)));
   }
 
   // Whether an open dependent card, a copy cut from its worktree, or a pause or a question to the owner on the card or

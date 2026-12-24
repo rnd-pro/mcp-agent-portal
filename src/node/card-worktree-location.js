@@ -1,5 +1,6 @@
 // Where the worktree of a card is: in the managed worktree folder of the configured workspace root, or without one in
 // a folder of the repository. Copies made in either place are used where they are.
+import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -31,7 +32,7 @@ export function cardWorktreeRoot(repoRoot) {
  * @param {string} dir
  * @returns {Promise<string|null>} null outside a repository
  */
-async function commonGitDir(dir) {
+export async function commonGitDir(dir) {
   let common = await git(['rev-parse', '--path-format=absolute', '--git-common-dir'], dir, { timeout: 5000 });
   return common.ok ? fs.realpath(common.stdout.trim()).catch(() => null) : null;
 }
@@ -76,6 +77,25 @@ export async function managedCardRoots(repoRoot, projectsRoots) {
  */
 export function isCardFolder(cardId, dir) {
   return [sanitizeToken(cardId), toIdentifier(cardId)].includes(path.basename(dir));
+}
+
+function realPath(dir) {
+  try {
+    return realpathSync.native(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+/**
+ * Whether one of the base repositories is a folder or lies in it, however its path is written.
+ * @param {string} dir
+ * @param {Iterable<string>} repoRoots
+ * @returns {boolean}
+ */
+export function holdsRepository(dir, repoRoots) {
+  let folder = realPath(dir);
+  return [...repoRoots].map(realPath).some(repo => repo === folder || repo.startsWith(folder + path.sep));
 }
 
 /**

@@ -265,6 +265,41 @@ describe('the board with a configured workspace root', () => {
     assert.equal(fs.existsSync(host.path), false);
   });
 
+  // The folder is named the way a project may have recorded it.
+  let baseNames = {
+    'a trailing slash': dir => `${dir}/`,
+    'a link': (dir) => {
+      fs.symlinkSync(projectsRoot, path.join(projectsRoot, 'linked'));
+      return path.join(projectsRoot, 'linked', path.relative(projectsRoot, dir));
+    },
+    'a subfolder': (dir) => {
+      fs.mkdirSync(path.join(dir, 'packages'));
+      return path.join(dir, 'packages');
+    },
+  };
+  for (let [name, nameOf] of Object.entries(baseNames)) {
+    it(`keeps the copy another card has as its base when that is named by ${name}`, async () => {
+      configure([projectsRoot]);
+      let host = await provision('host');
+      let base = nameOf(host.path);
+      let guest = await provision('guest', { repoRoot: base });
+      assert.equal(guest.ok, true, guest.error);
+      addCard('host', 'rejected', pointer(host));
+      addCard('guest', 'in-progress', pointer(guest, base));
+      await drive();
+      assert.ok(fs.existsSync(host.path));
+    });
+  }
+
+  it('keeps the copy of a deleted card while it is the base repository of another card', async () => {
+    configure([projectsRoot]);
+    let host = await provision('host');
+    let guest = await provision('guest', { repoRoot: host.path });
+    addCard('guest', 'in-progress', pointer(guest, host.path));
+    await drive();
+    assert.ok(fs.existsSync(host.path));
+  });
+
   it('lists a declared file of a managed copy, and nothing outside the managed folder', async () => {
     let wt = await provision('card-1');
     fs.writeFileSync(path.join(wt.path, 'report.md'), 'result');
