@@ -2,7 +2,8 @@
 // Paused: intake never takes it until it moves to New. Another row is paused while its card runs, before the
 // handover, and again while its agent runs the execute stage: the card is held, the agent stops at its
 // checkpoint, and the row keeps its claim while nothing claims, resumes or recovers it; it continues on the
-// same session only after it moves back to New.
+// same session only after it moves back to New. The second pause also outlives a stop of the backend that lasts
+// longer than the claim's lease.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -23,13 +24,22 @@ export function claimToken(claim) {
 }
 
 /**
+ * @param {string} claim the claim cell of a row
+ * @returns {number} when the lease of the claim ends (epoch ms), NaN without a claim
+ */
+export function claimExpiry(claim) {
+  return Date.parse(/until (\S+)/.exec(claim ?? '')?.[1] ?? '');
+}
+
+/**
  * @param {object} context
  * @param {(method: string, url: string, body?: object) => Promise<{status: number, body: any}>} context.api
  * @param {(title: string) => any} context.rowOf
  * @param {string} context.effectsFile
  * @param {string} context.agentLog
+ * @param {string} context.stepsFile the step each stub session stopped before
  */
-export function createPausedProbe({ api, rowOf, effectsFile, agentLog }) {
+export function createPausedProbe({ api, rowOf, effectsFile, agentLog, stepsFile }) {
   let state = async path => (await api('GET', `/api/state?path=${encodeURIComponent(path)}`)).body?.value ?? {};
 
   async function runsOf(cardId) {
@@ -102,6 +112,43 @@ export function createPausedProbe({ api, rowOf, effectsFile, agentLog }) {
     };
   }
 
+  /**
+   * What a restart must keep of a paused row: its claim, the hold of its card, every run with its checkpoint, the
+   * agent session with the step it stopped before, and the work lease of the card (released at the checkpoint).
+   * @param {string} title
+   * @param {string} session
+   */
+  async function kept(title, session) {
+    let row = rowOf(title);
+    let card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(row.session)}`)).body?.card;
+    let tasks = await state('tasks');
+    let runs = (await runsOf(row.session)).sort((a, b) => a.startedAt - b.startedAt);
+    return {
+      status: row.status,
+      claimToken: claimToken(row.claim),
+      claimOwner: String(row.claim ?? '').split(' ')[0],
+      blockers: card?.blockers ?? null,
+      recoveryFlags: card?.recoveryFlags ?? null,
+      columnId: card?.columnId ?? null,
+      plan: card?.metadata?.plan?.text ?? null,
+      runs: runs.map(run => ({
+        id: run.id,
+        status: run.status,
+        suspension: run.suspension ?? null,
+        sessions: (run.taskIds ?? []).map(id => tasks[id]?.sessionId ?? null),
+      })),
+      cardLease: (await state('workflowLeases'))[row.session] ?? null,
+      checkpointStep: JSON.parse(fs.readFileSync(stepsFile, 'utf8'))[session] ?? null,
+      agentStarts: agentStarts(session),
+      effects: effectsOf([session]).length,
+    };
+  }
+
+  function agentStarts(session) {
+    return fs.readFileSync(agentLog, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      .filter(entry => entry.event === 'start' && entry.sessionId === session).length;
+  }
+
   // The owner moved the row to Paused: resolves with the first sample where its card is held with no live run.
   function held(title) {
     return waitFor(async () => {
@@ -153,6 +200,7 @@ export function createPausedProbe({ api, rowOf, effectsFile, agentLog }) {
   return {
     sample,
     held,
+    kept,
     sessionsOf,
     effectsOf,
     executeSession,

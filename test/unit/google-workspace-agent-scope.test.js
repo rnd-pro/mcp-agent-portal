@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { AGENT_ROUTE_META, createAgentServer } from '../../src/node/google-workspace/agent-servers.js';
-import { callerRoute, createAgentScope, normalizeAgentScope, trackerSpreadsheetIds } from '../../src/node/google-workspace/agent-scope.js';
+import { callerRoute, createAgentScope, LINKED_FILE_TOOLS, normalizeAgentScope, trackerSpreadsheetIds } from '../../src/node/google-workspace/agent-scope.js';
 import { createRouteAccessCheck } from '../../src/node/google-workspace/route-access.js';
 
 const TRACKER = 'tracker-sheet-0000000001';
@@ -39,6 +39,12 @@ const TOOLS = {
         readOnlyHint: true,
       },
     },
+    ...LINKED_FILE_TOOLS.map(name => ({
+      name,
+      annotations: {
+        readOnlyHint: true,
+      },
+    })),
   ],
   sheets: [
     {
@@ -342,21 +348,91 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
     assert.equal(queue.content[0].text, 'get_values ok', 'the intake and reporting path is not an agent route');
   });
 
-  it('changes nothing while the scope is off, as in the production config', async () => {
+  it('denies the tracker to working roles while the scope is off and changes nothing for the others', async () => {
     let service = stubService();
     let scope = scopeFor(service, {});
     assert.equal(scope.enabled, false);
     let sheets = createAgentServer(service, 'sheets', {
       scope,
     });
-    let read = await call(sheets, 'google_sheets_get_values', {
+    for (let caller of [route('auditor', null, 'audit'), route('peer-reviewer', null, 'consult'), route('developer', null, null), null]) {
+      let read = await call(sheets, 'google_sheets_get_values', {
+        spreadsheetId: TRACKER,
+      }, caller);
+      assert.equal(read.content[0].text, 'get_values ok');
+    }
+    let denied = await call(sheets, 'google_sheets_get_values', {
       spreadsheetId: TRACKER,
     }, route('developer'));
-    assert.equal(read.content[0].text, 'get_values ok');
+    assert.equal(denied.structuredContent.refused, 'file_denied');
+    let search = await call(createAgentServer(service, 'drive', {
+      scope,
+    }), 'google_drive_search_files', {}, route('developer'));
+    assert.deepEqual(search.structuredContent.files.map(file => file.id), [CORE_DOC, OTHER_DOC]);
     let listed = (await createAgentServer(service, 'docs', {
       scope,
     }).request('tools/list')).tools.find(tool => tool.name === 'google_docs_update_doc');
     assert.equal(listed.inputSchema, undefined);
+  });
+
+  it('refuses every file, search and list of a working role while an enabled scope has nothing in it', async () => {
+    let service = stubService();
+    let scope = scopeFor(service, {
+      enabled: true,
+    });
+    let docs = createAgentServer(service, 'docs', {
+      scope,
+    });
+    let drive = createAgentServer(service, 'drive', {
+      scope,
+    });
+    let read = caller => call(docs, 'google_docs_read_doc', {
+      documentId: OTHER_DOC,
+    }, caller);
+    let search = caller => call(drive, 'google_drive_search_files', {}, caller);
+    for (let stage of ['orchestrate', 'execute', 'design']) {
+      let caller = route('developer', null, stage);
+      for (let result of [await read(caller), await search(caller)]) {
+        assert.equal(result.structuredContent.refused, 'empty_scope', stage);
+        assert.match(result.content[0].text, /^\[Portal scope\]/);
+      }
+    }
+    assert.equal(service.calls.length, 0);
+    for (let caller of [route('auditor', null, 'audit'), route('peer-reviewer', null, 'consult')]) {
+      assert.equal((await read(caller)).content[0].text, 'read_doc ok');
+      assert.deepEqual((await search(caller)).structuredContent.files.map(file => file.id), [CORE_DOC, OTHER_DOC]);
+    }
+  });
+
+  it('gives metadata and download of a working role the files linked in its task only, with the scope on or off', async () => {
+    for (let config of [SCOPE_CONFIG, {}]) {
+      let service = stubService();
+      let scope = scopeFor(service, config);
+      let drive = createAgentServer(service, 'drive', {
+        scope,
+      });
+      let linked = {
+        ...route('developer'),
+        taskFiles: [OTHER_DOC, TRACKER, CORE_DOC],
+        releasedFiles: [OTHER_DOC, TRACKER],
+      };
+      for (let tool of LINKED_FILE_TOOLS.map(name => `google_drive_${name}`)) {
+        let refusalOf = async (args, caller) => (await call(drive, tool, args, caller)).structuredContent?.refused;
+        assert.equal(await refusalOf({ fileId: OTHER_DOC }, linked), undefined, 'the linked file');
+        assert.equal(await refusalOf({ fileId: CORE_DOC }, linked), 'not_linked', 'a configured file, linked without a trusted source');
+        assert.equal(await refusalOf({ fileId: OTHER_DOC, parentId: CORE_DOC }, linked), 'unknown_argument');
+        assert.equal(await refusalOf({ fileId: OTHER_DOC, fileIds: [CORE_DOC] }, linked), 'unknown_argument');
+        assert.equal(await refusalOf({ fileId: OTHER_DOC, resourceKey: 'key' }, linked), 'unknown_argument');
+        assert.equal(await refusalOf({}, linked), 'not_linked');
+        assert.equal(await refusalOf({ fileId: TRACKER }, linked), 'file_denied');
+        assert.equal(await refusalOf({ fileId: OTHER_DOC }, route('developer')), 'nothing_linked', 'the file of another task');
+        assert.equal(await refusalOf({ fileId: CORE_DOC }, route('auditor', null, 'audit')), undefined, 'an audit keeps its path');
+      }
+      let content = await call(drive, 'google_drive_read_file_content', {
+        fileId: CORE_DOC,
+      }, linked);
+      assert.equal(content.content[0].text, 'read_file_content ok', 'a configured document stays readable');
+    }
   });
 
   it('takes the caller route from the verified task binding, never from the arguments', () => {
@@ -390,6 +466,7 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
       stage: 'audit',
       projectId: 'project-a',
       taskFiles: [],
+      releasedFiles: [],
     });
     assert.equal(callerRoute({}, stateGraph).verified, false);
   });
@@ -426,6 +503,7 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
       verifiedTaskId: 'task-linked',
     }, stateGraph);
     assert.deepEqual(linked.taskFiles, [OTHER_DOC, TRACKER]);
+    assert.deepEqual(linked.releasedFiles, [], 'read only: the card says nothing of the source of its links');
     let service = stubService();
     let scope = scopeFor(service, SCOPE_CONFIG);
     let docs = createAgentServer(service, 'docs', {

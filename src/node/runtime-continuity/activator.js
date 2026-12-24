@@ -121,7 +121,7 @@ export async function runActivation(stateDir, id) {
   let handoverStart = Date.now();
   advanceActivation(stateDir, id, 'stopping', handoverStart);
   let stopped = await stopProcess(record.fromProcess, { graceMs: 10_000 });
-  if (stopped === 'survived' || stopped === 'reused') {
+  if (stopped !== 'stopped' && stopped !== 'gone') {
     advanceActivation(stateDir, id, 'failed', Date.now(), {
       detail: {
         reason: `generation ${record.fromGeneration} did not stop (${stopped})`,

@@ -54,6 +54,7 @@ export function preparationEvent(preparation, previous, { chatId, agent = null }
   let delivered = names(skills.delivered);
   let reasons = (Array.isArray(skills.reasons) ? skills.reasons : []).map(item => `${item.name} (${item.source}): ${item.reason}`);
   let scope = preparation.scope ?? null;
+  let tools = scope?.tools ?? null;
   return {
     key: `prep:${chatId}:${preparation.at ?? 0}:${preparation.contextRevision ?? ''}`,
     class: 'config',
@@ -82,6 +83,10 @@ export function preparationEvent(preparation, previous, { chatId, agent = null }
       contextsLoaded: names(preparation.contexts?.loaded),
       contextsLinked: names(preparation.contexts?.linked),
       scope: scope ? `${scope.enforced ? 'enforced' : 'not enforced'}, ${scope.taskFiles ?? 0} task files, ${scope.allowFiles ?? 0} files and ${scope.allowFolders ?? 0} folders allowed, ${scope.denied ?? 0} denied${scope.readOnly ? ', read-only' : ''}` : null,
+      callableTools: tools?.providers?.map(item => `${item.provider}: ${item.callable.join(', ') || 'none'}`) ?? [],
+      refusedTools: tools?.providers?.flatMap(item => item.refused.map(group => `${item.provider}: ${group.count} by ${group.layer}, ${group.reason}`)) ?? [],
+      toolWarnings: tools?.warnings?.map(warning => `${warning.code}: ${warning.name}${warning.layer ? ` (${warning.layer})` : ''}`) ?? [],
+      readableFolders: names(scope?.folders),
       refusal: preparation.refusal?.reason ?? null,
       preparationMs: preparation.cost?.ms ?? null,
       preparationTokens: preparation.cost?.tokens ?? null,

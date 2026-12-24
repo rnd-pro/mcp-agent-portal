@@ -249,6 +249,66 @@ describe('AgentChat model settings events', () => {
   });
 });
 
+describe('AgentChat sent message', () => {
+  let link = name => `https://docs.google.com/document/d/${name}-document-00000001/edit`;
+
+  it('names what the owner typed apart from the goal, the attached context and a queued message', async () => {
+    let panel = mountPanel();
+    server.releaseMetadata();
+    await wait(10);
+    await openChat('plain');
+    let sent = [];
+    let socket = Object.assign(new EventTarget(), {
+      readyState: WebSocket.OPEN,
+      send: data => sent.push(JSON.parse(data)),
+      close() {},
+    });
+    panel._wsClient._ensureChatWs = () => socket;
+    panel.$.chatAdapter = 'pool';
+    panel.$.activeGoal = {
+      id: 'goal-1',
+      title: `Summarize ${link('title')}`,
+      description: `Card text ${link('body')}`,
+      status: 'active',
+      queue: [{
+        id: 'queued-1',
+        text: `Then ${link('queued')}`,
+        status: 'queued',
+        delivery: 'after',
+      }],
+    };
+    panel._isGoalIntentActive = () => true;
+    let done = async () => {
+      socket.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({
+          method: 'chat.error',
+          params: {
+            chatId: 'plain',
+          },
+        }),
+      }));
+      await wait(10);
+    };
+
+    panel._syncComposerParamsFromDom = () => null;
+    panel.$.inputVal = `Read ${link('typed')}`;
+    panel._sendMessage();
+    await wait(10);
+    assert.equal(sent.length, 1);
+    let { prompt, ownerText } = sent[0].params;
+    for (let name of ['title', 'body', 'typed']) assert.ok(prompt.includes(link(name)), name);
+    assert.equal(ownerText, `Read ${link('typed')}`);
+    await done();
+
+    panel._dispatchNextQueuedGoalMessage();
+    await wait(10);
+    assert.equal(sent.length, 2);
+    assert.ok(sent[1].params.prompt.includes(link('queued')));
+    assert.equal(sent[1].params.ownerText, undefined);
+    await done();
+  });
+});
+
 describe('AgentChat dashboard bus listeners', () => {
   it('keeps unsent text and files with their chat and drops only the deleted draft', async () => {
     let panel = mountPanel();

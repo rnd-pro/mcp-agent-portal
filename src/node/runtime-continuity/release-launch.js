@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 
-import { identityState, readProcessIdentity, readProcessTable } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
+import { identityState, processExists, readProcessIdentity, readProcessTable } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -132,20 +132,20 @@ export async function healthGate({ port, expect, timeoutMs, intervalMs = 250, al
 
 /**
  * @param {{pid: number, startedAt: number, name: string}|null} identity
- * @returns {'alive'|'gone'|'reused'|'unknown'}
+ * @returns {'alive'|'gone'|'reused'|'unknown'} `unknown`: the PID is in use, but the process table cannot be read
  */
 export function processState(identity) {
   if (!identity) return 'unknown';
   try {
     return identityState(identity, readProcessTable());
   } catch {
-    return 'unknown';
+    return processExists(identity.pid) ? 'unknown' : 'gone';
   }
 }
 
 /**
  * Stop the process with this identity: SIGTERM, then SIGKILL after the grace time. A PID that now belongs to
- * another process is left alone.
+ * another process is left alone. Only a process that is proven gone counts as stopped: `unknown` means it may still run.
  * @param {{pid: number, startedAt: number, name: string}|null} identity
  * @param {{graceMs?: number}} [options]
  * @returns {Promise<'stopped'|'gone'|'reused'|'unknown'|'survived'>}
@@ -161,13 +161,17 @@ export async function stopProcess(identity, { graceMs = 5000 } = {}) {
   let deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
     await sleep(100);
-    if (processState(identity) !== 'alive') return 'stopped';
+    state = processState(identity);
+    if (state === 'gone' || state === 'reused') return 'stopped';
   }
+  if (state === 'unknown') return state;
   try {
     process.kill(identity.pid, 'SIGKILL');
   } catch {
     return 'stopped';
   }
   await sleep(200);
-  return processState(identity) === 'alive' ? 'survived' : 'stopped';
+  state = processState(identity);
+  if (state === 'unknown') return state;
+  return state === 'alive' ? 'survived' : 'stopped';
 }

@@ -89,10 +89,38 @@ Each consumer has a level per product: `none`, `read` or `write`. Read allows on
 
 - `deny`: files no agent route may read or write. With `trackerSources` (the default), these include the spreadsheets of the `tracker-queue` plugin. The queue consumer keeps its own access, so intake and reporting stay with the Portal.
 - `allow`: once an allow list applies to a route, a file must be listed or sit under a listed folder. Parents are checked through Drive metadata. Listings and searches drop the files a route may not see.
-- Task files: a verified run may also read the Google files its card links to (title, description, acceptance criteria). Another task of the same role may not, and a linked file in `deny`, a tracker included, stays denied. Consultants, native sub-agents and unverified routes read what `allow` lists, Team Memory included.
+- Task files: a verified run may also read the Google files its card or its chat's goal links to (title, description, acceptance criteria), whoever wrote the link. Another task of the same role may not, and a linked file in `deny`, a tracker included, stays denied. Consultants, native sub-agents and unverified routes read what `allow` lists, Team Memory included.
 - Outside the hub, Agent Pool refuses shell commands that reach Google directly or name a denied file, and starts runs without the profile's Google credentials.
 - `roles` and `projects`: a role may write the products listed in its `write`. A project entry narrows that list.
 - `revisionGuard`: write tools gain an `expectedRevision` argument. A write without it, or based on an older revision, is refused with the current revision. After an authorized write, the file is read back and the result reports the old and new revisions.
+
+A caller without a valid per-task secret, such as another client on this computer, is unverified. With `enabled` it reads what the common `allow` lists and never writes. With `enabled` set to `false` only the permission levels limit it. The rules below for linked files and working roles do not reach it.
+
+Metadata and download: in every verified run and chat except MAIN, audits and consultations, `google_drive_get_file_metadata` and `google_drive_download_file_content` reach only files linked in the task by a trusted source (see below), whatever `allow` lists and also while `enabled` is `false`. Links in a chat or its goal have no such source, so both are refused there. To offer them, add both names with the prefix `mcp__agent-portal__` to `allowed_tools` of the role in the resource group.
+
+Working roles (every stage run except MAIN, audits and consultations, read-only runs included, and the chats that such a run creates) are held tighter:
+
+- Files in `deny`, the task trackers included, stay denied while `enabled` is `false`.
+- With `enabled` and nothing in the lists that apply, every file, search and list is refused.
+
+### Trusted links for metadata and download
+
+Every linked file can be read. Agents can edit a card, so metadata and download are released only for a link for which the Portal recorded a trusted source at the moment the text was written:
+
+- the owner's page, for links the save adds. A link that an agent wrote before stays unreleased until the owner removes it and adds it again;
+- the tracker row, as the Portal reads it;
+- the text the owner typed in a chat (its latest 200 links), for a card created by a run that the owner started there. The goal, attached context and queued messages do not count: agents can write a goal and its queue, so a queued message is not proven to be the owner's. A run that another run delegated into the chat gets nothing from it. Messages sent before the Portal recorded them do not count;
+- the parent card, for a new child card whose text repeats a link that is released there.
+
+A link that a run, an approved proposal, a chat goal or another local client brings in stays readable, but its metadata and download are not released. The run context says so. Cards written before this record existed are judged by origin: cards of tracker rows and cards created on the owner's page have their links released, and so do their child cards. Edits that agents made to those cards earlier were not recorded, so such a link is still released. Records of the first version, which could take a goal link for the owner's, only narrow what the origin gives; to release a file the owner added to an agent's card then, remove the link and add it again. MAIN, audits and consultations have no such limit.
+
+### Tools of a run
+
+At every start the Portal derives which connected tools the run can call and stores the result in its task scope: per tool the CLI provider, whether it is callable, and the layer and reason that refuse it. The record only narrows the role's `allowed_tools`. For a working role, the launch list, the run guard, the hub's tool list and the run context follow it, and a refusal names the layer. A role without `allowed_tools` gets no connected tool from Claude Code outside its bypass mode; the record then holds only their number. The card inspector shows the counts and warns about a name in `allowed_tools` that no connected tool has, a listed tool that the stage refuses, and released Google files without the two tools above. A start uses the tool lists the Portal already has; servers are asked when they connect, report a change or were last asked more than 10 seconds ago. Only a server that has just connected gets up to 250 ms. A server that is down or has not answered is named in the record, the card and the run context, and a listed name is then not called unknown.
+
+### Folders handed over to a card
+
+The owner can hand folders to a card with `readFolders` (absolute paths) when the owner page creates or updates it. Only folders inside the managed artifacts of the card's project are accepted, by their real path, and they are checked again at every start. Card text never adds one. The run may read them. File tools that write there or follow a link out of them are refused, and so are shell commands that name the folder and are not read-only. A shell command that reaches it another way (a relative path, a link, a script) is not recognized, neither for writing nor for following a link. The Portal therefore compares names, sizes and change times (up to 5000 entries per folder) before and after the run, and shows a change as a warning on the card. A folder that cannot be read, holds more entries without a visible change, or does not answer within 5 seconds is shown as not checked. A folder that does not answer when it is handed over is refused, and at the start it is not passed to the run. At most two folders are read at a time, so two that hang hold up the others. It does not undo the change or name its author. Only Claude Code applies such folders; a run on another provider is told that they are ignored and by which layer.
 
 Every run's preparation records whether the route can read the Team Memory documents it used. The check lists the agents' Docs tools and applies the scope, with no model involved.
 

@@ -4,6 +4,7 @@ import {
 import { proposalCounters } from './proposal-counters.js';
 import { proposalRecordingEnabled, proposalRowsEnabled } from './recording-trial.js';
 import { trackerRowsStatus } from './tracker-rows.js';
+import { PROPOSAL } from '../google-workspace/linked-files.js';
 import { MAIN_SCOPE } from '../orchestration/checkpoint-fold.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { withOrchestratorTurn } from '../workflow-orchestrator-return.js';
@@ -322,6 +323,7 @@ export function createImprovementProposals(deps) {
       started = deps.createWorkItem(placedCard(item, task), {
         ...context,
         principal,
+        textSource: PROPOSAL,
       });
       card = stateGraph.get(`workflowCards/${task.cardId}`);
       if (!card) refusal = 'The board did not accept the task card.';

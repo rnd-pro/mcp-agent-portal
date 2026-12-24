@@ -2107,6 +2107,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // A read-only stage run's checkout check (workflow-read-only-check.js): the pinned working revision,
     // the revision when it ended and whether it changed; null for other runs.
     readOnlyCheck: normalizeReadOnlyCheck(input.readOnlyCheck),
+    // The folders handed over to the run with their fingerprints at its start, and those that changed until its end.
+    folderCheck: normalizeFolderCheck(input.folderCheck),
     // The stage agent and its source (orchestrator, assigned, specialty or fallback) with the reason it was chosen.
     roleRouting: input.roleRouting && typeof input.roleRouting === 'object' ? { ...input.roleRouting } : null,
     // The chat that carried the run's session at delegation (chatId is backfilled later from the runtime task).
@@ -2216,6 +2218,19 @@ function normalizeReadOnlyCheck(value) {
     before: textOrNull(value.before),
     after: textOrNull(value.after),
     changed: typeof value.changed === 'boolean' ? value.changed : null,
+  };
+}
+
+function normalizeFolderCheck(value) {
+  if (!Array.isArray(value?.folders) || !value.folders.length) return null;
+  return {
+    folders: value.folders.map(folder => ({
+      path: textOrNull(folder?.path),
+      before: textOrNull(folder?.before),
+      complete: folder?.complete === true,
+    })),
+    changed: Array.isArray(value.changed) ? textArray(value.changed) : null,
+    unchecked: textArray(value.unchecked),
   };
 }
 

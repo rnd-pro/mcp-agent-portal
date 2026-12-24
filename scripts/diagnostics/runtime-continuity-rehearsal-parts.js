@@ -12,7 +12,8 @@ import path from 'node:path';
  * Code does, so a suspension stops it at that checkpoint and a resume (`--resume <session>`) goes on from the
  * step it stopped before. Each step that ran is one line in the effects log: a step that appears twice is a
  * duplicate effect. At `buildStep` the agent stages a Portal release (a copy of the running one with its own
- * commit id). The orchestrator selects the next stage and the auditor returns the proof marker.
+ * commit id). The orchestrator requests the next stage with its own task credential over the Portal MCP endpoint,
+ * as a real turn does, and the auditor returns the proof marker.
  * @param {{port: number, stateFile: string, effectsFile: string, logFile: string, steps: number, stepMs: number, buildStep: number, build: {from: string, to: string, manifest: object}}} config
  * @returns {string}
  */
@@ -70,6 +71,25 @@ function buildRelease() {
   fs.renameSync(partial, CONFIG.build.to);
   log({ event: 'built', releaseDir: CONFIG.build.to });
 }
+// The hub Agent Pool configured for this run: its address and the task credential the server identifies the run by.
+async function boardCall(args) {
+  let hub = JSON.parse(fs.readFileSync(arg('--mcp-config'), 'utf8')).mcpServers['agent-portal'];
+  let session = {};
+  let send = async (id, method, params) => {
+    let response = await fetch(hub.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...hub.headers, ...session },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      signal: AbortSignal.timeout(10000),
+    });
+    session = { 'Mcp-Session-Id': response.headers.get('mcp-session-id') };
+    let answer = await response.json();
+    if (answer.error || answer.result?.isError) throw new Error(method + ' refused: ' + JSON.stringify(answer.error ?? answer.result.content));
+    return answer.result;
+  };
+  await send(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'rehearsal-agent', version: '1' } });
+  return send(2, 'tools/call', { name: 'workflow_board', arguments: args });
+}
 async function decideStage() {
   let url = 'http://127.0.0.1:' + CONFIG.port;
   let read = async route => (await fetch(url + route, { signal: AbortSignal.timeout(3000) })).json();
@@ -78,13 +98,17 @@ async function decideStage() {
   // Orchestrator turns share a session. Only the task id identifies the current card.
   let taskId = path.basename(guard.controlFile, '.json');
   let runs = Object.values((await read('/api/state?path=workflowRuns')).value);
-  let cardId = runs.find(run => run.taskIds?.includes(taskId))?.cardId;
+  let own = runs.find(run => run.taskIds?.includes(taskId));
+  let cardId = own?.cardId;
   if (!cardId) throw new Error('No card for task ' + taskId);
   let { card } = await read('/api/workflow-board/card?cardId=' + encodeURIComponent(cardId));
   log({ event: 'turn', cardId, column: card.columnId, version: runtime.version, generation: runtime.generation });
   if (card.metadata?.commitDecisionPending || card.metadata?.commitDecision) return finish(PASS);
   let executed = runs.some(run => run.cardId === cardId && run.routing?.stage === 'execute' && run.status === 'completed');
-  finish('Plan: verify the synthetic result.\\nNEXT_STAGE: ' + (executed ? 'audit' : 'execute'));
+  let next = executed ? 'audit' : 'execute';
+  let answer = await boardCall({ action: 'request_stage', cardId, runId: own.id, stage: next, plan: 'Plan: do the synthetic work and verify its result.' });
+  log({ event: 'stage_requested', cardId, requested: next, answer: answer.content?.[0]?.text?.slice(0, 300) });
+  finish('Requested the ' + next + ' stage.\\nWORKFLOW_RESULT: completed');
 }
 if (stage === 'orchestrate') {
   setTimeout(() => decideStage().catch(error => {
@@ -183,6 +207,7 @@ export function watchRows(file, intervalMs = 25) {
 }
 
 /**
+ * A request of the owner's own page: the server identifies the owner by the headers a browser adds.
  * @param {number} port
  * @param {string} method
  * @param {string} urlPath
@@ -203,6 +228,8 @@ export function request(port, method, urlPath, body, timeoutMs = 10_000) {
       timeout: timeoutMs,
       headers: {
         Accept: 'application/json',
+        Origin: `http://127.0.0.1:${port}`,
+        'Sec-Fetch-Site': 'same-origin',
         ...(payload ? {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(payload),

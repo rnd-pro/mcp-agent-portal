@@ -146,6 +146,8 @@ export class MCPProxyManager {
     this.pluginLoader = new PluginLoader({}, { adapterPool: this.adapterPool, mcpProxy: this, broadcast: (msg) => this.broadcastMonitor(msg) });
     /** @type {Function|null} Called when servers are added/removed */
     this.onServerChange = null;
+    /** @type {((name: string) => void)|null} Called when a server can answer requests */
+    this.onServerConnected = null;
     
     this.chatWsServer = new ChatWsServer(this);
     this.taskRouter = new TaskRouter(this);
@@ -447,6 +449,7 @@ export class MCPProxyManager {
                 jsonrpc: '2.0',
                 method: 'notifications/initialized',
               });
+              this.onServerConnected?.(sName);
               settle(true);
             },
             reject: () => settle(false),
@@ -797,6 +800,7 @@ export class MCPProxyManager {
     };
     this.servers.set(name, entry);
     if (this.onServerChange) this.onServerChange('add', name);
+    this.onServerConnected?.(name);
     return () => {
       if (this.servers.get(name) !== entry) return;
       this.servers.delete(name);
@@ -1200,6 +1204,7 @@ export class MCPProxyManager {
       ws.on('close', () => {
         this.servers.delete(remoteId);
       });
+      this.onServerConnected?.(remoteId);
     });
   }
 
