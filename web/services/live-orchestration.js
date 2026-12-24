@@ -2,6 +2,7 @@ import { byId, recordProjectId } from '../common/project-scope.js';
 import { hasMainReturn } from '../common/main-return.js';
 import { approvalPending } from '../common/workflow-approval.js';
 import { processNode, processEdge, PROCESS_COLORS } from './agent-process-graph.js';
+import { taskDisplayStatus } from '../../src/iso/workflow-card-facts.js';
 
 export const LIVE_KEYS = [
   'projects', 'projectOrchestrators', 'orchestrationMain', 'orchestratorInboxes',
@@ -300,7 +301,7 @@ export function liveOrchestration(state, options = {}) {
     let relationship = consultation ? 'consultation' : 'delegation';
     let leaseId = leasedTasks.get(id);
     if (leaseId) metadata.leaseId = leaseId;
-    add(node, 'agent', metadata.role || label('agent'), { ...metadata, ...refs });
+    add(node, 'agent', metadata.role || label('agent'), { ...metadata, ...refs, status: taskDisplayStatus(task) });
     let parent = task.parentId || task.parentTaskId;
     if (parent) link(`task:${parent}`, node, relationship);
     let owner = chatOwners.get(chat?.parentChatId);

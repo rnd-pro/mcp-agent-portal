@@ -478,7 +478,7 @@ export function createMainIntake({
     async pause(card) {
       await pauseTree(service, card.id, TRACKER_PAUSE_REASON, context);
       return {
-        note: `Paused by ${owner ?? 'MAIN'}; a running stage finishes, nothing new starts.`,
+        note: `Paused by ${owner ?? 'MAIN'}; the running command finishes, then the stage is interrupted, and nothing new starts.`,
       };
     },
     async resume(card, task, event) {

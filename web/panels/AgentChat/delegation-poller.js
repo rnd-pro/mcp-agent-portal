@@ -2,6 +2,7 @@ import { postJson } from '../../common/http.js';
 import { portalCycle } from '../../services/portal-client.js';
 import { stateSync } from '../../state-sync.js';
 import { tPortal } from '../../common/localization.js';
+import { taskDisplayStatus } from '../../../src/iso/workflow-card-facts.js';
 
 const DONE_STATUSES = new Set([
   'done',
@@ -36,7 +37,7 @@ function cardState(task, id, chats) {
   let linked = chatId && chats[chatId];
   if (task.projectId && linked?.projectId && task.projectId !== linked.projectId) linked = null;
   return {
-    status: task.status || task.type || 'running',
+    status: taskDisplayStatus(task) || task.type || 'running',
     updatedAt: task.updatedAt ?? null,
     startedAt: task.startedAt ?? null,
     eventCount: task.eventCount ?? task.events?.length,
@@ -78,7 +79,7 @@ function followDelegations(source, { onBusy, onTasks, onFinished, onFailure, onR
         if (signature === seen.get(id)) continue;
         seen.set(id, signature);
         changes[id] = card;
-        if (isFinishedTaskStatus(card.status)) terminal.add(id);
+        if (isFinishedTaskStatus(tasks[id].status || tasks[id].type || 'running')) terminal.add(id);
       }
       if (busy) onBusy(false);
       busy = false;
@@ -180,19 +181,24 @@ export function createDelegationPoller({
           if (failures) onRecovered();
           failures = 0;
           let states = {};
+          let finished = new Set();
           for (let taskId of taskIds) {
             let task = tasks[taskId];
             if (task) {
               missing.delete(taskId);
-              states[taskId] = task;
+              states[taskId] = { ...task, status: taskDisplayStatus(task) || task.status };
+              if (isFinishedTaskStatus(task.status)) finished.add(taskId);
               continue;
             }
             let misses = (missing.get(taskId) || 0) + 1;
             missing.set(taskId, misses);
-            if (misses >= maxMissing) states[taskId] = { status: 'lost' };
+            if (misses >= maxMissing) {
+              states[taskId] = { status: 'lost' };
+              finished.add(taskId);
+            }
           }
           onTasks(states);
-          if (taskIds.every((taskId) => isFinishedTaskStatus(states[taskId]?.status))) {
+          if (taskIds.every((taskId) => finished.has(taskId))) {
             stop();
             onFinished(true);
           }
