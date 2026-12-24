@@ -1,12 +1,12 @@
 import { callProposalAction } from '../improvement-proposals/proposal-tool.js';
 import { resolveWorkflowBoardService } from '../proxy/workflow-board-tools.js';
 import { desktopUpdates } from '../runtime-continuity/desktop-update-controller.js';
-import { scheduleBackendRestart } from '../server/restart-backend.js';
+import { portalRestart } from '../server/portal-restart.js';
 
 /**
  * @typedef {object} RightsRuntime
  * @property {() => number|null} portalPort
- * @property {(onError: (error: Error) => void) => void} restart
+ * @property {ReturnType<typeof portalRestart>} restart
  * @property {import('../runtime-continuity/desktop-update-controller.js').DesktopUpdateController} updates
  * @property {() => Promise<any>} boardService
  * @property {(proposal: object, context: any) => Promise<any>} recordProposal
@@ -30,11 +30,10 @@ export function rightsRuntime(proxyManager, sg, options = {}) {
   });
   return {
     portalPort,
-    restart: onError => scheduleBackendRestart({
+    restart: portalRestart({
       proxyManager,
       projectRoot: proxyManager.projectRoot,
       getPort: portalPort,
-      onError,
     }),
     updates: desktopUpdates,
     boardService,

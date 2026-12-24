@@ -4,18 +4,21 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { underDesktop } from '../runtime-continuity/managed-restart.js';
+
 const BACKEND_SCRIPT = fileURLToPath(new URL('./backend.js', import.meta.url));
 const ANSWER_DELAY_MS = 200;
 const EXIT_DELAY_MS = 300;
 
 /**
  * Replace the running Portal backend: a detached shell starts a new one on the same port, then this process exits.
- * The owner's restart route and MAIN's restart right share it. It starts after the answer to the caller is sent.
+ * It starts after the answer to the caller is sent. Never under the desktop app: its supervisor starts the backend,
+ * and a second start would leave two.
  * @param {object} options
  * @param {{stopAll: () => void}} options.proxyManager
  * @param {string} options.projectRoot
  * @param {() => number|null} options.getPort
- * @param {(error: Error) => void} [options.onError] without it an error stays an unhandled rejection
+ * @param {(error: Error) => void} options.onError
  * @param {{spawn: typeof spawn, exit: (code: number) => void}} [options.system] process functions (tests)
  * @returns {void}
  */
@@ -29,6 +32,7 @@ export function scheduleBackendRestart({
     exit: code => process.exit(code),
   },
 }) {
+  if (underDesktop()) throw new Error('The desktop app restarts this backend.');
   setTimeout(async () => {
     try {
       let { removePortFile } = await import('./backend-lifecycle.js');
@@ -40,7 +44,6 @@ export function scheduleBackendRestart({
         system,
       });
     } catch (error) {
-      if (!onError) throw error;
       onError(error);
     }
   }, ANSWER_DELAY_MS);
