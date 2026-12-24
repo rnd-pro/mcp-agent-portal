@@ -31,7 +31,7 @@ import { isFormula, RowMoveError, rowContent, rowProblem } from './google-sheets
  *   `shown`: a hash of their texts, which saves the look at the formulas
  * @property {PendingMove|null} pending a move that is not compared yet
  * @property {{ at: number, message: string }|null} stopped
- * @property {Record<string, StrayedRow>} strayed rows that moved by mistake and are still as that move left them
+ * @property {Record<string, StrayedRow>} strayed rows that moved by mistake and still are where that move left them
  */
 
 /**
@@ -39,6 +39,7 @@ import { isFormula, RowMoveError, rowContent, rowProblem } from './google-sheets
  * @property {string[]} own its notes
  * @property {string[]} written the notes of the intended row, which it got
  * @property {'task'|'history'} to the tab it got to
+ * @property {string[]} header the columns at that time
  * @property {Record<string, string>} content its texts and formulas by column
  */
 
@@ -51,8 +52,8 @@ let notesOf = stored => stored.map(cell => cell.note ?? '');
 let textsOf = stored => stored.map(cell => cell.formattedValue ?? '');
 
 // The cells of a row with the notes that a wrong move replaced.
-function withOwnNotes(stored, notes) {
-  if (!notes) return stored;
+function withOwnNotes(stored, header, notes) {
+  if (!notes || !isDeepStrictEqual(header, notes.header)) return stored;
   return stored.map(({ note: _, ...cell }, index) => (notes.own[index] ? { ...cell, note: notes.own[index] } : cell));
 }
 
@@ -114,13 +115,17 @@ export function createRowArchive(context) {
     return result;
   }
 
-  // A row that a wrong move took is the owner's again once it stands elsewhere or says something else.
+  // The mark of a row that a wrong move took ends once the row stands elsewhere, or no longer has the notes it got. On
+  // the task tab it also ends once the row says something else, because it is in use there.
   function keepStrayed(state, unchanged) {
-    let gone = Object.keys(state.strayed).filter(name => !unchanged(name, state.strayed[name]));
+    let gone = Object.keys(state.strayed).filter(name => !state.strayed[name]?.header || !unchanged(name, state.strayed[name]));
     if (!gone.length) return;
     for (let name of gone) delete state.strayed[name];
     save(state);
   }
+
+  // Under other headers the row may only seem to be missing.
+  let findable = (name, columns) => !name.startsWith('row:') && [identity.id, identity.number].every(item => columns.includes(item));
 
   // A poll reads neither notes nor formulas.
   function checkStrayedTexts(state, { tasks, archive: history }) {
@@ -128,19 +133,25 @@ export function createRowArchive(context) {
       let number = plainNumber(texts[identity.number]);
       return texts[identity.id]?.trim() || (number ? `#${number}` : null);
     };
-    if (history) keepStrayed(state, (name, { to, content }) => {
-      if (name.startsWith('row:')) return true;
-      let found = (to === 'task' ? tasks : history.tasks).filter(task => nameOf(task) === name);
-      return found.length === 1 && Object.entries(content ?? {}).every(([column, text]) => (
-        text.startsWith('=') || found[0].fields[column] === text));
+    if (history) keepStrayed(state, (name, { to, header, content }) => {
+      let rows = to === 'task' ? tasks : history.tasks;
+      let columns = Object.keys(rows[0]?.fields ?? {});
+      if (rows.length && !findable(name, columns)) return true;
+      let found = rows.filter(task => nameOf(task) === name);
+      if (found.length !== 1) return false;
+      return to === 'history' || !isDeepStrictEqual(new Set(columns), new Set(header.filter(Boolean)))
+        || Object.entries(content).every(([column, text]) => text.startsWith('=') || found[0].fields[column] === text);
     });
   }
 
   function checkStrayedRows(state, tabs) {
-    keepStrayed(state, (name, { to, content, written }) => {
+    keepStrayed(state, (name, { to, header, content, written }) => {
+      let sameHeader = isDeepStrictEqual(tabs[to].header, header);
+      if (!sameHeader && !findable(name, tabs[to].header)) return true;
       let found = rowsNamed(tabs[to], name, identity);
-      return found.length === 1 && isDeepStrictEqual(byColumn(tabs[to].header, rowContent(found[0])), content)
-        && isDeepStrictEqual(notesOf(found[0].stored), written);
+      if (found.length !== 1) return false;
+      return !sameHeader || (isDeepStrictEqual(notesOf(found[0].stored), written)
+        && (to === 'history' || isDeepStrictEqual(byColumn(header, rowContent(found[0])), content)));
     });
   }
 
@@ -190,6 +201,7 @@ export function createRowArchive(context) {
         own: notesOf(saved.stored),
         written: notesOf(pending.stored),
         to: pending.to,
+        header: saved.header,
         content: byColumn(saved.header, rowContent({
           ...saved,
           cells: textsOf(saved.stored),
@@ -199,7 +211,7 @@ export function createRowArchive(context) {
     if (problem) {
       state.stopped = {
         at: now(),
-        message: `Archiving stopped after the move of ${pending.name}: ${problem}. Nothing more is moved until the setting was off for one poll. POST /api/tracker-queue/restore takes a row that moved by mistake back by the name given here; the rows as they were are saved in ${backups.dir}.`,
+        message: `Archiving stopped after the move of ${pending.name}: ${problem}. Nothing more is moved until the setting was off for one poll. POST /api/tracker-queue/restore takes a row that moved by mistake back by the name given here, from the task tab only while it is unchanged. If it answers row_present, move the row by hand. The rows as they were, with their notes, are saved in ${backups.dir}.`,
       };
     } else if (moved) {
       let { header } = tabs[pending.to];
@@ -282,7 +294,7 @@ export function createRowArchive(context) {
         from: 'task',
         to: 'history',
         row: row.row,
-        stored: withOwnNotes(row.stored, state.strayed[name]),
+        stored: withOwnNotes(row.stored, tabs.task.header, state.strayed[name]),
         read: row.stored,
       });
       alert.forget('archive_blocked');
@@ -403,6 +415,7 @@ export function createRowArchive(context) {
     let from = back ? /** @type {const} */ ('task') : found.length ? /** @type {const} */ ('history') : null;
     let problem = tabsProblem(tabs, from) ?? (found.length > 1 ? `${name} is there more than once.` : null);
     if (problem) return { ok: false, reason: 'blocked', message: problem };
+    if (notes && !isDeepStrictEqual(tabs[notes.to].header, notes.header)) return { ok: false, reason: 'header_changed' };
     let row = found[0] ?? backups.find(name);
     if (!row) return { ok: false, reason: 'no_backup' };
     if (!from && !isDeepStrictEqual(row.header, tabs.task.header)) return { ok: false, reason: 'header_changed' };
@@ -412,7 +425,7 @@ export function createRowArchive(context) {
       from,
       to: back ? 'history' : 'task',
       row: row.row,
-      stored: from ? withOwnNotes(row.stored, notes) : row.stored,
+      stored: from ? withOwnNotes(row.stored, notes?.header, notes) : row.stored,
       read: row.stored,
     });
     if (state.stopped !== stopped) return { ok: false, reason: 'restored_row_differs', message: state.stopped.message };

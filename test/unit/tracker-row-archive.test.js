@@ -588,11 +588,102 @@ describe('automatic archiving of finished tracker rows', () => {
       assert.deepEqual(await queue.restoreArchived('T-9'), { ok: true });
     });
 
+    it('still takes it back after a poll that saw another column name', async () => {
+      for (let column of [1, 4]) {
+        let renamed = HEADER.map((name, index) => (index === column ? 'Renamed' : name));
+        for (let tab of [google.state.grid, google.state.history]) tab[0] = renamed;
+        await polls(queue, 1).catch(() => {});
+        for (let tab of [google.state.grid, google.state.history]) tab[0] = HEADER;
+      }
+      assert.deepEqual(await queue.restoreArchived('T-9'), { ok: true });
+    });
+
+    it('does not take it back under other columns', async () => {
+      google.state.grid[1][4] = 'In use again';
+      for (let tab of [google.state.grid, google.state.history]) tab[0] = [...HEADER, 'More'];
+      assert.deepEqual(await queue.restoreArchived('T-9'), {
+        ok: false,
+        reason: 'header_changed',
+      });
+      assert.deepEqual(taskIds(), ['T-9']);
+    });
+
+    it('archives it with the notes it has under other columns', async () => {
+      let there = google.state.grid[1];
+      for (let tab of [google.state.grid, google.state.history]) tab.forEach((cells, index) => { tab[index] = [index ? '' : 'More', ...cells]; });
+      await polls(createQueue({ archiveBy: '' }), 1);
+      await polls(createQueue(), 2);
+      assert.deepEqual(google.state.history.find(cells => cells[2] === 'T-9')?.slice(1, 11), there.slice(0, 10));
+    });
+
     it('archives it with the note that the owner wrote there since', async () => {
       google.state.grid[1][4] = ruled('Other', { note: 'Newer note' });
       await polls(createQueue({ archiveBy: '' }), 1);
       await polls(createQueue(), 2);
       assert.deepEqual(google.state.history.find(cells => cells[1] === 'T-9')[4], ruled('Other', { note: 'Newer note' }));
+    });
+  });
+
+  describe('after a shift made an archiving take another row', () => {
+    let queue;
+    let file;
+    let ownNote = () => google.state.grid.find(cells => cells[1] === 'T-2')?.[4];
+
+    beforeEach(async () => {
+      let intended = row(1);
+      intended[4] = NOTED;
+      let other = row(2, OPEN);
+      other[4] = ruled('Other', { note: 'Another note' });
+      useSheet([intended, other]);
+      queue = createQueue();
+      await polls(queue, 1);
+      google.state.beforeNextWrite = () => google.state.grid.splice(1, 0, google.state.grid.pop());
+      await polls(queue, 1);
+      assert.deepEqual(historyIds(), ['T-2']);
+      file = queueFile('-archive.json');
+    });
+
+    it('says when a restore takes the row back and what to do otherwise', () => {
+      assert.match(alerts.at(-1).message, /only while it is unchanged\. If it answers row_present, move the row by hand/);
+    });
+
+    it('brings it back with its own note although a text was changed there', async () => {
+      google.state.history[1][5] = 'Edited there';
+      await polls(queue, 1);
+      assert.deepEqual(await queue.restoreArchived('T-2'), { ok: true });
+      assert.deepEqual(ownNote(), ruled('Other', { note: 'Another note' }));
+      assert.equal(google.state.grid.find(cells => cells[1] === 'T-2')[5], 'Edited there');
+    });
+
+    for (let column of [1, 11]) {
+      it(`keeps its own note while the column ${HEADER[column]} has another name for one poll`, async () => {
+        let renamed = HEADER.map((name, index) => (index === column ? 'Renamed' : name));
+        for (let tab of [google.state.grid, google.state.history]) tab[0] = renamed;
+        await polls(queue, 1).catch(() => {});
+        assert.equal((await queue.restoreArchived('T-2')).ok, false);
+        for (let tab of [google.state.grid, google.state.history]) tab[0] = HEADER;
+        assert.deepEqual(await queue.restoreArchived('T-2'), { ok: true });
+        assert.deepEqual(ownNote(), ruled('Other', { note: 'Another note' }));
+      });
+    }
+
+    it('keeps its own note while the history tab cannot be read', async () => {
+      let { history } = google.state;
+      google.state.history = null;
+      await polls(queue, 1);
+      google.state.history = history;
+      assert.ok(!reasons().includes('archive_failed'));
+      assert.deepEqual(await queue.restoreArchived('T-2'), { ok: true });
+      assert.deepEqual(ownNote(), ruled('Other', { note: 'Another note' }));
+    });
+
+    it('ignores a damaged mark', async () => {
+      let state = JSON.parse(fs.readFileSync(file, 'utf8'));
+      state.strayed['T-2'] = null;
+      fs.writeFileSync(file, JSON.stringify(state));
+      await polls(createQueue(), 1);
+      assert.ok(!reasons().includes('archive_failed'));
+      assert.deepEqual(await createQueue().restoreArchived('T-2'), { ok: true });
     });
   });
 
