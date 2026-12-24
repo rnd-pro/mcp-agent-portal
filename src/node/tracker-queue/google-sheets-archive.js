@@ -236,6 +236,7 @@ export function createSheetArchive({ transport, sheet, historySheet, headerRow }
      */
     async moveRow({ stored, read, source, savedRow, target }) {
       if (source) await assertUnchanged(source, read);
+      let written = stored.map(cell => cellInRow(cell, savedRow, target.row));
       // As wide as both tabs are: a text that somebody writes beside the header right now comes along and is seen.
       let width = Math.max(stored.length, Math.min(source?.columns ?? 0, target.columns ?? 0));
       let area = ({ sheetId, row }) => ({
@@ -271,7 +272,9 @@ export function createSheetArchive({ transport, sheet, historySheet, headerRow }
               },
             },
           ] : [
-            cellsWrite(target.sheetId, target.row, stored.map(cell => cellInRow(cell, savedRow, target.row)), WRITTEN_PARTS),
+            // Without text runs the first write clears the link of a whole cell, so the format comes after it.
+            cellsWrite(target.sheetId, target.row, written, WRITTEN_PARTS.filter(part => part !== 'userEnteredFormat')),
+            cellsWrite(target.sheetId, target.row, written, ['userEnteredFormat']),
           ]),
         ]);
       } catch (error) {

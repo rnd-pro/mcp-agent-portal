@@ -460,6 +460,38 @@ describe('automatic archiving of finished tracker rows', () => {
     assert.deepEqual(google.state.grid[1][3], richRow()[3]);
   });
 
+  it('writes the link of a whole cell and links inside a text from the backup', async () => {
+    let linked = row(1);
+    linked[4] = ruled('Work 1', {
+      format: {
+        textFormat: {
+          bold: true,
+          link: { uri: 'https://example.test/whole' },
+        },
+      },
+    });
+    linked[5] = ruled('See one and two', {
+      textFormatRuns: [
+        {
+          startIndex: 4,
+          format: { link: { uri: 'https://example.test/one' } },
+        },
+        { startIndex: 7 },
+        {
+          startIndex: 12,
+          format: { link: { uri: 'https://example.test/two' } },
+        },
+      ],
+    });
+    useSheet([linked]);
+    let queue = createQueue();
+    await polls(queue, 2);
+    google.state.history.pop();
+    assert.deepEqual(await queue.restoreArchived('T-1'), { ok: true });
+    assert.deepEqual(google.state.grid[1], linked);
+    assert.deepEqual(alerts, []);
+  });
+
   it('stops when a shift moved an empty row instead', async () => {
     useSheet([row(1)]);
     let queue = createQueue();
@@ -645,6 +677,7 @@ describe('automatic archiving of finished tracker rows', () => {
 
     it('says when a restore takes the row back and what to do otherwise', () => {
       assert.match(alerts.at(-1).message, /only while it is unchanged\. If it answers row_present, move the row by hand/);
+      assert.match(alerts.at(-1).message, /header_changed means that the columns differ/);
     });
 
     it('brings it back with its own note although a text was changed there', async () => {

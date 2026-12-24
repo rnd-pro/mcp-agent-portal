@@ -211,7 +211,7 @@ export function createRowArchive(context) {
     if (problem) {
       state.stopped = {
         at: now(),
-        message: `Archiving stopped after the move of ${pending.name}: ${problem}. Nothing more is moved until the setting was off for one poll. POST /api/tracker-queue/restore takes a row that moved by mistake back by the name given here, from the task tab only while it is unchanged. If it answers row_present, move the row by hand. The rows as they were, with their notes, are saved in ${backups.dir}.`,
+        message: `Archiving stopped after the move of ${pending.name}: ${problem}. Nothing more is moved until the setting was off for one poll. POST /api/tracker-queue/restore takes a row that moved by mistake back by the name given here, from the task tab only while it is unchanged. If it answers row_present, move the row by hand; header_changed means that the columns differ from those at that time: change them back or move the row by hand. The rows as they were, with their notes, are saved in ${backups.dir}.`,
       };
     } else if (moved) {
       let { header } = tabs[pending.to];

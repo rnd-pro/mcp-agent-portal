@@ -66,6 +66,17 @@ export function createFakeRowMoves({ state, sheet, sheetId, displayed }) {
     textFormatRuns: data => ({ textFormatRuns: data.textFormatRuns }),
   };
 
+  // Google clears the link of a whole cell when a write names the text runs and has none for the cell.
+  function withoutLink(cell) {
+    if (!cell.format?.textFormat?.link) return cell;
+    let format = structuredClone(cell.format);
+    delete format.textFormat.link;
+    return {
+      ...cell,
+      format,
+    };
+  }
+
   let columnCount = tab => state.columnCounts?.[tab] ?? COLUMN_COUNT;
 
   // Relative references move with the cell, as in a paste.
@@ -109,8 +120,9 @@ export function createFakeRowMoves({ state, sheet, sheetId, displayed }) {
     updateCells(tabs, { start, rows: [{ values }], fields }) {
       let into = tabs[start.sheetId][start.rowIndex];
       values.forEach((data, index) => {
-        let changed = fields.split(',').map(name => PARTS[name]?.(data) ?? {});
-        into[index] = cellOf(Object.assign(partsOf(into[index]), ...changed));
+        let names = fields.split(',');
+        let cell = Object.assign(partsOf(into[index]), ...names.map(name => PARTS[name]?.(data) ?? {}));
+        into[index] = cellOf(names.includes('textFormatRuns') && !data.textFormatRuns ? withoutLink(cell) : cell);
       });
     },
   };
