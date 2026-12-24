@@ -526,6 +526,22 @@ describe('automatic archiving of finished tracker rows', () => {
     });
   });
 
+  it('leaves a row that an archiving moved by mistake where somebody put it back by hand', async () => {
+    useSheet([
+      row(1),
+      row(2, OPEN),
+    ]);
+    let queue = createQueue();
+    await polls(queue, 1);
+    google.state.beforeNextWrite = () => google.state.grid.splice(1, 0, google.state.grid.pop());
+    await polls(queue, 1);
+    google.state.grid.push(google.state.history.pop());
+    assert.deepEqual(await queue.restoreArchived('T-2'), {
+      ok: false,
+      reason: 'row_present',
+    });
+  });
+
   it('restores none of two equal rows without an ID or number', async () => {
     let twin = row(1, {
       'Task ID': '',
@@ -625,7 +641,7 @@ describe('automatic archiving of finished tracker rows', () => {
       HEADER,
       ...[2, 3, 4].map(number => {
         let cells = row(number, { Related: formula(`=D${number}`, 'Done') });
-        cells[11] = number === 2 ? formula('=SEQUENCE(3)', '1') : filledByFormula(String(number - 1));
+        cells[11] = number === 2 ? formula('={1;2;3}', '1') : filledByFormula(String(number - 1));
         return cells;
       }),
     ]),
