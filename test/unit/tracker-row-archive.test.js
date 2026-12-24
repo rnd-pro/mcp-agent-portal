@@ -541,6 +541,7 @@ describe('automatic archiving of finished tracker rows', () => {
     beforeEach(async () => {
       let other = row(9);
       other[4] = ruled('Other', { note: 'Another note' });
+      other[11] = formula('=NOW()', '0');
       useSheet([row(1)], [HEADER, other]);
       queue = createQueue();
       await polls(queue, 2);
@@ -582,8 +583,16 @@ describe('automatic archiving of finished tracker rows', () => {
     });
 
     it('still takes it back after polls that saw it as it was', async () => {
+      google.state.grid[1][11] = formula('=NOW()', '1');
       await polls(queue, 3);
       assert.deepEqual(await queue.restoreArchived('T-9'), { ok: true });
+    });
+
+    it('archives it with the note that the owner wrote there since', async () => {
+      google.state.grid[1][4] = ruled('Other', { note: 'Newer note' });
+      await polls(createQueue({ archiveBy: '' }), 1);
+      await polls(createQueue(), 2);
+      assert.deepEqual(google.state.history.find(cells => cells[1] === 'T-9')[4], ruled('Other', { note: 'Newer note' }));
     });
   });
 
