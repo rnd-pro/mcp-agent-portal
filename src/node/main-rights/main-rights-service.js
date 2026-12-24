@@ -185,8 +185,33 @@ function recordOf(caller, action, { right, target, change, before, after }) {
     taskId: caller.taskId,
     undoneBy: null,
     failed: false,
+    pending: false,
     at: new Date().toISOString(),
   };
+}
+
+// Entries whose change is being made by this process. A pending entry outside this set was left by a process that ended.
+const inProgress = new Set();
+
+/**
+ * Settle the entries a process left pending when it ended between the entry and the change: the real value decides.
+ * @param {RightDeps} deps
+ * @returns {void}
+ */
+function settlePending(deps) {
+  let records = deps.sg.get(MAIN_RIGHTS_STATE_PATH) ?? {};
+  let left = Object.values(records).filter(record => record.pending && !inProgress.has(record.id));
+  // The latest first: whether an undo took place decides whether its change can still be undone.
+  for (let record of left.sort((a, b) => String(b.at).localeCompare(String(a.at)))) {
+    if (record.action === 'apply') {
+      saveRecord(deps.sg, { ...record, pending: false, failed: !stillHolds(deps, record) });
+      continue;
+    }
+    let undone = storedRecord(deps.sg, MAIN_RIGHTS_STATE_PATH, record.undoes);
+    if (undone && stillHolds(deps, undone)) {
+      saveRecord(deps.sg, { ...undone, undoneBy: null }, { ...record, pending: false, failed: true });
+    } else saveRecord(deps.sg, { ...record, pending: false });
+  }
 }
 
 function takePreview(caller, previewId) {
@@ -213,7 +238,9 @@ export function applyPreview(deps, args) {
     let record = null;
     let announce = () => {
       record = recordOf(caller, 'apply', entry);
-      saveRecord(sg, record);
+      inProgress.add(record.id);
+      // Only a right whose result can be read back has a pending entry: a restart ends this process.
+      saveRecord(sg, { ...record, pending: Boolean(HANDLERS[entry.right].holds) });
       journalRight(sg, caller, { action: 'apply', target: entry.target, result: 'accepted' });
     };
     let fail = () => {
@@ -225,19 +252,23 @@ export function applyPreview(deps, args) {
     } catch (error) {
       if (!record) throw error;
       if (stillHolds(deps, entry)) {
+        saveRecord(sg, record);
         journalRight(sg, caller, { action: 'apply', target: entry.target, result: 'failed', reason: 'error_after_change' });
         return { ok: false, applied: true, recordId: record.id, error: `${error.message} The change is in place; undo it with the recordId.` };
       }
       saveRecord(sg, { ...record, failed: true });
       throw error;
+    } finally {
+      inProgress.delete(record?.id);
     }
+    if (HANDLERS[entry.right].holds) saveRecord(sg, record);
     return { ok: true, recordId: record.id, right: entry.right, target: entry.target, after: entry.after };
   });
 }
 
 function appliedRecord(sg, recordId) {
   let record = storedRecord(sg, MAIN_RIGHTS_STATE_PATH, recordId);
-  return record?.action === 'apply' && !record.failed ? record : null;
+  return record?.action === 'apply' && !record.failed && !record.pending ? record : null;
 }
 
 /**
@@ -249,16 +280,18 @@ function appliedRecord(sg, recordId) {
  */
 export function undoRecord(deps, args) {
   let { sg, caller } = deps;
+  settlePending(deps);
   let record = appliedRecord(sg, args.recordId);
   return answered(deps, { action: 'undo', target: record?.target ?? 'record' }, async () => {
     if (!record) throw new RightRefusal('unknown_record', 'No applied change with this id');
     if (record.undoneBy) throw new RightRefusal('already_undone', 'This change was already undone');
     let handler = HANDLERS[record.right];
     if (!handler.undo) throw new RightRefusal('no_undo', rightSpecOf(record.right).undoNote);
-    let undone = recordOf(caller, 'undo', { ...record, before: record.after, after: record.before });
+    let undone = { ...recordOf(caller, 'undo', { ...record, before: record.after, after: record.before }), undoes: record.id };
     let announced = false;
     let announce = () => {
-      saveRecord(sg, undone, { ...record, undoneBy: undone.id });
+      inProgress.add(undone.id);
+      saveRecord(sg, { ...undone, pending: true }, { ...record, undoneBy: undone.id });
       announced = true;
     };
     try {
@@ -266,8 +299,12 @@ export function undoRecord(deps, args) {
     } catch (error) {
       // An undo that did not take place leaves the change open to another undo.
       if (announced && stillHolds(deps, record)) saveRecord(sg, record, { ...undone, failed: true });
+      else if (announced) saveRecord(sg, undone);
       throw error;
+    } finally {
+      inProgress.delete(undone.id);
     }
+    saveRecord(sg, undone);
     journalRight(sg, caller, { action: 'undo', target: record.target, result: 'accepted' });
     return { ok: true, recordId: undone.id, right: record.right, target: record.target, after: record.before };
   });
@@ -275,11 +312,12 @@ export function undoRecord(deps, args) {
 
 /**
  * The latest applied and undone changes, newest last.
- * @param {any} sg state graph
+ * @param {RightDeps} deps
  * @returns {object[]}
  */
-export function rightsHistory(sg) {
-  return Object.values(sg.get(MAIN_RIGHTS_STATE_PATH) ?? {})
+export function rightsHistory(deps) {
+  settlePending(deps);
+  return Object.values(deps.sg.get(MAIN_RIGHTS_STATE_PATH) ?? {})
     .sort((a, b) => String(a.at).localeCompare(String(b.at)))
     .slice(-HISTORY_VIEW_LIMIT);
 }

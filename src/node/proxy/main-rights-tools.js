@@ -43,7 +43,7 @@ export const MAIN_RIGHTS_TOOL = {
 };
 
 const ACTION_HANDLERS = Object.freeze({
-  [MAIN_RIGHT_ACTION.LIST]: async ({ sg }) => ({ ok: true, rights: rightsView(), history: rightsHistory(sg) }),
+  [MAIN_RIGHT_ACTION.LIST]: async deps => ({ ok: true, rights: rightsView(), history: rightsHistory(deps) }),
   [MAIN_RIGHT_ACTION.PREVIEW]: previewRight,
   [MAIN_RIGHT_ACTION.PREPARE]: prepareChange,
   [MAIN_RIGHT_ACTION.APPLY]: applyPreview,

@@ -108,3 +108,66 @@ describe('undo of a record outside the open fields', () => {
     assert.deepEqual(column(), stored);
   });
 });
+
+describe('an entry the ended process left pending', () => {
+  let list = () => harness.call({ action: 'list' });
+
+  /** The state after the process ended between the entry and the change, or right after the change. */
+  function interrupted(records, value) {
+    harness.sg.commit(records.map(record => ({ op: 'set', path: `mainRights/${record.id}`, value: record })), 'test');
+    harness.sg.setSettings({ workspaceLifecycle: { ...harness.sg.getSettings().workspaceLifecycle, reconcileMinutes: value } }, 'test');
+  }
+
+  it('is written pending before the change and settled after it', async () => {
+    let atChange = [];
+    let original = harness.sg.setSettings.bind(harness.sg);
+    mock.method(harness.sg, 'setSettings', (...args) => {
+      atChange.push(Object.values(harness.sg.get('mainRights')).filter(record => record.pending).map(record => record.action));
+      return original(...args);
+    });
+    let { recordId } = await harness.applied(SETTING);
+    await harness.undo(recordId);
+    assert.deepEqual(atChange, [['apply'], ['undo']]);
+    assert.equal(Object.values(harness.sg.get('mainRights')).some(record => record.pending), false);
+  });
+
+  it('cannot be undone while its own change is being made', async () => {
+    let during = null;
+    let original = harness.service.updateWorkflowColumn.bind(harness.service);
+    mock.method(harness.service, 'updateWorkflowColumn', async (...args) => {
+      let result = await original(...args);
+      let [pending] = Object.values(harness.sg.get('mainRights'));
+      during ??= await harness.undo(pending.id);
+      return result;
+    });
+    let applied = await harness.applied(TEXT);
+    assert.equal(during.ok, false);
+    assert.equal(applied.ok, true);
+    assert.equal(column().title, 'Review');
+    assert.equal(entry(applied.recordId).pending, false);
+  });
+
+  it('counts as failed when the change is not in place, and as applied when it is', async () => {
+    let { recordId } = await harness.applied(SETTING);
+    let applied = entry(recordId);
+    interrupted([{ ...applied, pending: true }], 15);
+    assert.deepEqual((await list()).history.map(record => [record.failed, record.pending]), [[true, false]]);
+    assert.equal((await harness.undo(recordId)).ok, false);
+    interrupted([{ ...applied, pending: true }], 20);
+    assert.equal((await harness.undo(recordId)).ok, true);
+    assert.equal(minutes(), 15);
+  });
+
+  it('leaves the change open to undo when the undo did not take place', async () => {
+    let { recordId } = await harness.applied(SETTING);
+    let undone = await harness.undo(recordId);
+    interrupted([{ ...entry(undone.recordId), pending: true }], 20);
+    let again = await harness.undo(recordId);
+    assert.equal(again.ok, true, again.error);
+    assert.equal(minutes(), 15);
+    assert.equal(entry(undone.recordId).failed, true);
+    interrupted([{ ...entry(again.recordId), pending: true }], 15);
+    assert.equal((await harness.undo(recordId)).ok, false);
+    assert.equal(entry(again.recordId).failed, false);
+  });
+});
