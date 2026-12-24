@@ -48,7 +48,10 @@ The updater owns application and data safety. MAIN and the project orchestrators
 interrupted work should resume after checking current results. Completed operations are not replayed.
 The notification remains in MAIN's durable inbox while MAIN is unavailable.
 
-If the helper is interrupted, close the desktop and ensure no helper is still running. Read
+If the helper gives up while it still waits for the desktop to exit (about 30 s), nothing was replaced: the
+running backend cancels the handover and accepts work again.
+
+If the helper is interrupted later, close the desktop and ensure no helper is still running. Read
 `<state>/runtime-continuity/desktop-handover.json` for the work directory and phase. From the
 copied runtime, invoke the following with the actual absolute paths.
 

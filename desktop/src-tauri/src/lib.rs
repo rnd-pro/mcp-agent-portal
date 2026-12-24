@@ -6,10 +6,12 @@ mod desktop_handover;
 mod managed_restart;
 mod restart_log;
 mod settings;
+mod supervisor_failure;
 
 use managed_restart::Restarts;
 use settings::Settings;
 use std::sync::{Arc, Mutex};
+use supervisor_failure::FailureReport;
 use symbiote_desktop::supervisor::Supervisor;
 use symbiote_desktop::DesktopExt;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -121,11 +123,14 @@ fn menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 /// Follows the records the backend and the update helper leave for this app: a restart, and the end of the app.
+/// Tells the person when the supervisor gave up; the attempts of one managed restart are over by then.
 fn watch_records(app: &tauri::AppHandle, settings: &Settings, supervisor: Arc<Supervisor>) {
     let state = settings.state_dir.clone();
     let managed = settings.managed_bundle.is_some();
     let handle = app.clone();
+    let mut failure = FailureReport::new(&state);
     std::thread::spawn(move || loop {
+        let mut handover = false;
         if managed {
             match desktop_handover::read(&state) {
                 Ok(Some(record))
@@ -139,10 +144,14 @@ fn watch_records(app: &tauri::AppHandle, settings: &Settings, supervisor: Arc<Su
                     handle.exit(1);
                     return;
                 }
-                _ => {}
+                Ok(Some(record)) => handover = !desktop_handover::terminal(&record),
+                Ok(None) => {}
             }
         }
         handle.state::<Restarts>().serve(&state, &supervisor);
+        if failure.observe(&supervisor.status().state, handover) {
+            show_status_page(&handle);
+        }
         std::thread::sleep(std::time::Duration::from_millis(250));
     });
 }
