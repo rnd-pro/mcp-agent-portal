@@ -8,7 +8,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
 import { writeJsonAtomic } from '../ops/file-lock.js';
 import { createArchiveBackups, PRIVATE_FILE } from './archive-backups.js';
 import { judgeMove, rowHash, rowName, rowPlaces, rowPosition, rowsNamed } from './archive-rules.js';
-import { RowMoveError, rowProblem } from './google-sheets-archive.js';
+import { isFormula, RowMoveError, rowContent, rowProblem } from './google-sheets-archive.js';
 
 /** @typedef {import('./archive-rules.js').SheetTabs} SheetTabs */
 
@@ -26,8 +26,9 @@ import { RowMoveError, rowProblem } from './google-sheets-archive.js';
 
 /**
  * @typedef {object} ArchiveState
- * @property {Record<string, string>} seen the rows that could move at the last poll, by name with a hash of their texts
- * @property {Record<string, { hash: string, reason: string }>} kept rows that stay until their texts change
+ * @property {Record<string, string>} seen the rows that could move at the last poll, by name with a hash of their content
+ * @property {Record<string, { hash: string, shown: string, reason: string }>} kept rows that stay until their content changes;
+ *   `shown`: a hash of their texts, which saves the look at the formulas
  * @property {PendingMove|null} pending a move that is not compared yet
  * @property {{ at: number, message: string }|null} stopped
  * @property {Record<string, { own: string[], written: string[] }>} strayed rows that moved by mistake: their notes, and
@@ -35,6 +36,9 @@ import { RowMoveError, rowProblem } from './google-sheets-archive.js';
  */
 
 /** @typedef {{ held: { taskId: string, reason: string }[], stopped: string|null }} ArchiveStatus */
+
+// A restore reads the tabs again when somebody edits or shifts the row meanwhile.
+const RESTORE_TRIES = 3;
 
 let notesOf = stored => stored.map(cell => cell.note ?? '');
 
@@ -49,10 +53,12 @@ let notesOf = stored => stored.map(cell => cell.note ?? '');
  * @param {ReturnType<typeof import('./tracker-alert.js').createTrackerAlert>} context.alert
  * @param {import('./tracker-continuity.js').RuntimeFence|null} context.fence
  * @param {() => boolean} context.held
+ * @param {() => boolean} context.writeOpen whether a write to the sheet is not confirmed yet; it is looked for by its row
+ * @param {string} [context.ownColumn] a column the queue keeps up to date itself, so that its text is no change
  * @param {() => number} context.now
  */
 export function createRowArchive(context) {
-  let { source, installationId, identity, fields, finishedRows, stateFile, alert, fence, held, now } = context;
+  let { source, installationId, identity, fields, finishedRows, stateFile, alert, fence, held, writeOpen, ownColumn, now } = context;
   let { archive } = source;
   let backups = createArchiveBackups(stateFile.replace(/\.json$/, '-backup'), now);
   /** @type {ArchiveStatus} */
@@ -85,13 +91,23 @@ export function createRowArchive(context) {
     alert('archive_blocked', `No row is archived: ${message}`);
   }
 
-  // As the source reads a row: the first column wins for a repeated name.
-  function hashOf(header, cells) {
-    let texts = {};
+  // By column as the source reads a row: the first one wins for a repeated name.
+  function byColumn(header, values) {
+    let result = {};
     header.forEach((name, index) => {
-      if (name && !Object.hasOwn(texts, name)) texts[name] = cells[index];
+      if (name && name !== ownColumn && !Object.hasOwn(result, name)) result[name] = values[index];
     });
-    return rowHash(texts);
+    return result;
+  }
+
+  let contentHash = (header, row) => rowHash(byColumn(header, rowContent(row)));
+  let shownHash = fieldTexts => rowHash(byColumn(Object.keys(fieldTexts), Object.values(fieldTexts)));
+
+  // The rules saw the texts of the poll. A formula may show something else by now.
+  function agrees(task, header, { cells, stored }) {
+    let texts = Object.entries(byColumn(header, cells));
+    let formulas = byColumn(header, stored);
+    return texts.every(([name, text]) => isFormula(formulas[name]) || task.fields[name] === text);
   }
 
   function headerProblem({ task, history }) {
@@ -137,13 +153,15 @@ export function createRowArchive(context) {
       };
     } else if (moved) {
       let { header } = tabs[pending.to];
-      let [{ cells }] = rowsNamed(tabs[pending.to], pending.name, identity);
+      let [row] = rowsNamed(tabs[pending.to], pending.name, identity);
       state.kept[pending.name] = {
-        hash: hashOf(header, cells),
+        hash: contentHash(header, row),
+        shown: shownHash(byColumn(header, row.cells)),
         reason: 'it was brought back and has not changed since',
       };
       delete state.strayed[pending.name];
     }
+    if (!problem && pending.backup) backups.keepOnly(pending.backup, pending.name);
     save(state);
     if (problem) alert('archive_stopped', state.stopped.message);
     else if (moved) console.error(`[tracker-queue] moved the row of ${pending.name} to the ${pending.to} tab`);
@@ -153,15 +171,16 @@ export function createRowArchive(context) {
    * The one way a row moves, in both directions.
    * @param {ArchiveState} state
    * @param {SheetTabs} tabs
-   * @param {{ name: string, from: 'task'|'history'|null, to: 'task'|'history', row: number, stored: object[] }} move
+   * @param {{ name: string, from: 'task'|'history'|null, to: 'task'|'history', row: number, stored: object[], read?: object[] }} move
+   *   `read`: the cells as read, when others shall be written
    */
-  async function transfer(state, tabs, { name, from, to, row, stored }) {
+  async function transfer(state, tabs, { name, from, to, row, stored, read = stored }) {
     let cells = stored.map(cell => cell.formattedValue ?? '');
-    let problem = from && rowProblem({ row, cells, stored });
+    let problem = from && rowProblem({ row, cells, stored }, archive.headerRow);
     if (problem) throw new RowMoveError(problem, { row: true });
     let { header, rows, sheetId } = tabs[from ?? to];
     let backup = from && backups.save(header, rows.map(item => ({
-      name: rowName(header, item.cells, identity),
+      name: rowName(header, item, identity),
       row: item.row,
       stored: item.stored,
     })));
@@ -179,8 +198,10 @@ export function createRowArchive(context) {
     try {
       await archive.moveRow({
         stored,
+        read,
         savedRow: row,
         source: from && {
+          tab: from,
           sheetId,
           row,
         },
@@ -202,30 +223,24 @@ export function createRowArchive(context) {
     settle(state, await archive.readTabs());
   }
 
-  async function archiveRow(state, { taskId: name }) {
-    let tabs = await archive.readTabs();
-    let problem = tabsProblem(tabs, 'task');
-    if (problem) {
-      blocked(problem);
-      return;
-    }
-    let [shown] = rowsNamed(tabs.task, name, identity);
-    if (!shown) return;
+  async function archiveRow(state, tabs, { name, row, hash, shown }) {
     try {
-      if (hashOf(tabs.task.header, shown.cells) !== state.seen[name]) throw new RowMoveError('The row changed while it was read.', { row: true });
       await transfer(state, tabs, {
         name,
         from: 'task',
         to: 'history',
-        row: shown.row,
-        stored: shown.stored,
+        row: row.row,
+        stored: row.stored,
       });
       alert.forget('archive_blocked');
     } catch (error) {
       if (error.code !== 'row_move_blocked') throw error;
+      // The next poll looks again.
+      if (error.changed) return;
       if (error.row) {
         state.kept[name] = {
-          hash: state.seen[name],
+          hash,
+          shown,
           reason: error.message,
         };
         save(state);
@@ -234,30 +249,72 @@ export function createRowArchive(context) {
     }
   }
 
+  // The rows whose content, with the formulas, is the same as at the last poll. A row that stays is held again.
+  function stableRows(state, { header, rows }, tasks) {
+    let before = state.seen;
+    let known = structuredClone(state.kept);
+    state.seen = {};
+    let stable = [];
+    for (let task of tasks) {
+      let name = task.taskId;
+      let [row] = rowsNamed({ header, rows }, name, identity);
+      if (!row || !agrees(task, header, row)) continue;
+      let hash = contentHash(header, row);
+      let shown = shownHash(task.fields);
+      let kept = state.kept[name];
+      if (kept?.hash === hash) {
+        kept.shown = shown;
+        status.held.push({
+          taskId: name,
+          reason: kept.reason,
+        });
+        continue;
+      }
+      state.seen[name] = hash;
+      if (before[name] === hash) stable.push({
+        name,
+        row,
+        hash,
+        shown,
+      });
+    }
+    if (!isDeepStrictEqual([before, known], [state.seen, state.kept])) save(state);
+    return stable;
+  }
+
   async function pass(state, { tasks, archive: history }) {
-    let hashes = new Map(tasks.map(task => [task.taskId, rowHash(task.fields)]));
     let finished = finishedRows(tasks).map(({ task, reason }) => {
       let kept = state.kept[task.taskId];
       return {
         task,
-        reason: reason ?? (kept?.hash === hashes.get(task.taskId) ? kept.reason : null),
+        reason: reason ?? (kept && kept.shown === shownHash(task.fields) ? kept.reason : null),
       };
     });
     status.held = finished.filter(({ reason }) => reason).map(({ task, reason }) => ({
       taskId: task.taskId,
       reason,
     }));
-    if (state.stopped || held()) return;
+    if (state.stopped || held() || writeOpen()) return;
     if (!history) {
       blocked('the history tab is missing or cannot be read.');
       return;
     }
-    let before = state.seen;
     let movable = finished.filter(({ reason }) => !reason).map(({ task }) => task);
-    state.seen = Object.fromEntries(movable.map(task => [task.taskId, hashes.get(task.taskId)]));
-    if (!isDeepStrictEqual(before, state.seen)) save(state);
-    let stable = movable.find(task => before[task.taskId] === hashes.get(task.taskId));
-    if (stable) await archiveRow(state, stable);
+    if (!movable.length) {
+      if (Object.keys(state.seen).length) {
+        state.seen = {};
+        save(state);
+      }
+      return;
+    }
+    let tabs = await archive.readTabs();
+    let problem = tabsProblem(tabs, 'task');
+    if (problem) {
+      blocked(problem);
+      return;
+    }
+    let [next] = stableRows(state, tabs.task, movable);
+    if (next) await archiveRow(state, tabs, next);
   }
 
   async function runOnce(listing) {
@@ -277,6 +334,33 @@ export function createRowArchive(context) {
     status.stopped = state.stopped?.message ?? null;
     if (state.stopped) alert('archive_stopped', state.stopped.message);
     backups.prune();
+  }
+
+  async function restoreOnce(state, name) {
+    let tabs = await archive.readTabs();
+    if (rowsNamed(tabs.task, name, identity).length) return { ok: false, reason: 'row_present' };
+    let found = rowsNamed(tabs.history, name, identity);
+    let from = found.length ? /** @type {const} */ ('history') : null;
+    let problem = tabsProblem(tabs, from) ?? (found.length > 1 ? `${name} is there more than once.` : null);
+    if (problem) return { ok: false, reason: 'blocked', message: problem };
+    let row = found[0] ?? backups.find(name);
+    if (!row) return { ok: false, reason: 'no_backup' };
+    if (!from && !isDeepStrictEqual(row.header, tabs.task.header)) return { ok: false, reason: 'header_changed' };
+    let notes = state.strayed[name];
+    let stored = notes && from && isDeepStrictEqual(notesOf(row.stored), notes.written)
+      ? row.stored.map(({ note: _, ...cell }, index) => (notes.own[index] ? { ...cell, note: notes.own[index] } : cell))
+      : row.stored;
+    let { stopped } = state;
+    await transfer(state, tabs, {
+      name,
+      from,
+      to: 'task',
+      row: row.row,
+      stored,
+      read: row.stored,
+    });
+    if (state.stopped !== stopped) return { ok: false, reason: 'restored_row_differs', message: state.stopped.message };
+    return { ok: true };
   }
 
   return {
@@ -300,44 +384,26 @@ export function createRowArchive(context) {
       }
     },
     /**
-     * Moves a row from the history tab back to the task tab as it is now. Only a row that is on neither tab is written
-     * from its last backup.
+     * Moves a row from the history tab back to the task tab as it is now, wherever it stands there. Only a row that is
+     * on neither tab is written from its last backup.
      * @param {string} name a task ID, or the name an alert gave a row without one
      * @returns {Promise<{ ok: boolean, reason?: string, message?: string }>}
      */
     async restore(name) {
       if (!archive?.readTabs) return { ok: false, reason: 'archive_unsupported' };
       let state = load();
-      // The next poll compares that move first.
+      // The next poll compares that move, or finds that write, first.
       if (state.pending) return { ok: false, reason: 'move_unsettled' };
-      let tabs = await archive.readTabs();
-      if (rowsNamed(tabs.task, name, identity).length) return { ok: false, reason: 'row_present' };
-      let found = rowsNamed(tabs.history, name, identity);
-      let from = found.length ? /** @type {const} */ ('history') : null;
-      let problem = tabsProblem(tabs, from) ?? (found.length > 1 ? `${name} is there more than once.` : null);
-      if (problem) return { ok: false, reason: 'blocked', message: problem };
-      let row = found[0] ?? backups.find(name);
-      if (!row) return { ok: false, reason: 'no_backup' };
-      if (!from && !isDeepStrictEqual(row.header, tabs.task.header)) return { ok: false, reason: 'header_changed' };
-      let notes = state.strayed[name];
-      let stored = notes && from && isDeepStrictEqual(notesOf(row.stored), notes.written)
-        ? row.stored.map(({ note: _, ...cell }, index) => (notes.own[index] ? { ...cell, note: notes.own[index] } : cell))
-        : row.stored;
-      let { stopped } = state;
-      try {
-        await transfer(state, tabs, {
-          name,
-          from,
-          to: 'task',
-          row: row.row,
-          stored,
-        });
-      } catch (error) {
-        if (error.code !== 'row_move_blocked') throw error;
-        return { ok: false, reason: 'blocked', message: error.message };
+      if (writeOpen()) return { ok: false, reason: 'write_unsettled' };
+      for (let tries = 1; ; tries += 1) {
+        try {
+          return await restoreOnce(state, name);
+        } catch (error) {
+          if (error.code !== 'row_move_blocked') throw error;
+          if (error.changed && tries < RESTORE_TRIES) continue;
+          return { ok: false, reason: 'blocked', message: error.message };
+        }
       }
-      if (state.stopped !== stopped) return { ok: false, reason: 'restored_row_differs', message: state.stopped.message };
-      return { ok: true };
     },
   };
 }

@@ -110,5 +110,22 @@ describe('tracker tasks whose row a person moved or whose event is refused', () 
       ], 'test');
     }
     assert.equal(dispatcher.rests(CARD_ID), true);
+    let child = columnId => sg.commit([
+      {
+        op: 'set',
+        path: 'workflowCards/child',
+        value: {
+          ...harness.service.getCard(CARD_ID),
+          id: 'child',
+          parentCardId: CARD_ID,
+          columnId,
+          metadata: {},
+        },
+      },
+    ], 'test');
+    child('ready');
+    assert.equal(dispatcher.rests(CARD_ID), false, 'an open card below');
+    child('rejected');
+    assert.equal(dispatcher.rests(CARD_ID), true, 'accepted beside a rejected child');
   });
 });

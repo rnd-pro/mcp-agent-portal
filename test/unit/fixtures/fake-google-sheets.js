@@ -111,7 +111,7 @@ export function formula(text, shown = '', error = undefined) {
 /**
  * A cell with a format, a validation rule, a note or smart chips of its own.
  * @param {string|number|object} value
- * @param {{ format?: object, validation?: object, note?: string, chipRuns?: object[] }} rules
+ * @param {{ format?: object, validation?: object, note?: string, chipRuns?: object[], textFormatRuns?: object[] }} rules
  */
 export function ruled(value, rules) {
   return {

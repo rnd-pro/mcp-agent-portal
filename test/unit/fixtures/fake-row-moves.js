@@ -32,7 +32,7 @@ export function createFakeRowMoves({ state, sheet, sheetId, displayed }) {
   }
 
   function cellData(cell, index) {
-    let { value, format, validation, note, chipRuns } = partsOf(cell);
+    let { value, format, validation, note, chipRuns, textFormatRuns } = partsOf(cell);
     let shown = displayed(value, index);
     if (value?.formula) shownBy.set(withoutRows(value.formula), value.shown);
     let own = value?.formula ? { formulaValue: value.formula }
@@ -45,6 +45,7 @@ export function createFakeRowMoves({ state, sheet, sheetId, displayed }) {
       ...(validation ? { dataValidation: validation } : {}),
       ...(note ? { note } : {}),
       ...(chipRuns ? { chipRuns } : {}),
+      ...(textFormatRuns ? { textFormatRuns } : {}),
     };
   }
 
@@ -61,6 +62,7 @@ export function createFakeRowMoves({ state, sheet, sheetId, displayed }) {
     dataValidation: data => ({ validation: data.dataValidation }),
     note: data => ({ note: data.note }),
     chipRuns: data => ({ chipRuns: data.chipRuns }),
+    textFormatRuns: data => ({ textFormatRuns: data.textFormatRuns }),
   };
 
   // Relative references move with the cell, as in a paste.
@@ -85,12 +87,13 @@ export function createFakeRowMoves({ state, sheet, sheetId, displayed }) {
       let from = tabs[source.sheetId][source.startRowIndex] ?? [];
       let into = tabs[destination.sheetId][destination.startRowIndex];
       for (let index = 0; index < source.endColumnIndex; index += 1) {
-        let { value, format, validation, chipRuns } = partsOf(from[index]);
+        let { value, format, validation, chipRuns, textFormatRuns } = partsOf(from[index]);
         into[index] = cellOf({
           ...partsOf(into[index]),
           ...(pasteType === 'PASTE_NORMAL' ? {
             value: shifted(value, destination.startRowIndex - source.startRowIndex),
             format,
+            textFormatRuns,
             chipRuns: state.pasteDropsChips ? undefined : chipRuns,
           } : { validation }),
         });

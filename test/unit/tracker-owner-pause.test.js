@@ -488,6 +488,7 @@ describe('tracker queue owner pause on the plugin and its routes', () => {
     await startPlugin(writeRows([]));
     await waitFor(() => plugin.queueStatus().lastPoll);
     assert.equal((await answer('cross-site')).statusCode, 403);
+    assert.equal((await answer()).statusCode, 403, 'a program without a page');
     let { statusCode, body } = await answer('same-origin');
     assert.equal(statusCode, 409);
     assert.deepEqual(body, {

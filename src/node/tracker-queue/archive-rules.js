@@ -2,18 +2,20 @@
 // texts and local records decide; no model is asked.
 import crypto from 'node:crypto';
 
-import { rowDifference } from './google-sheets-archive.js';
+import { rowContent, rowDifference } from './google-sheets-archive.js';
 import { isMirrorTaskId } from './mirror-rows.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 /** @typedef {import('./google-sheets-archive.js').SheetTab} SheetTab */
+/** @typedef {import('./google-sheets-archive.js').SheetRow} SheetRow */
 /** @typedef {{ task: SheetTab, history: SheetTab }} SheetTabs */
 /** @typedef {{ id: string, number: string }} NameColumns */
 
 const DONE = 'done';
 const REJECTED = 'rejected';
 const FULL_PROGRESS = /^100(?:[.,]0+)?\s*%?$/;
-const CLAIM_TEXT = /\S+ #[0-9a-f]+ until \S+/;
+// As formatClaim() writes it. A sentence with a number and a day is none.
+const CLAIM_TEXT = /\S+@\S+ #[0-9a-f]+ until \d{4}-\d\d-\d\dT\d\d:\d\d/;
 const HOLDING_STATES = new Set([
   'claiming',
   'claimed',
@@ -55,7 +57,7 @@ export function createArchiveRules(context) {
       if (!FULL_PROGRESS.test(textOf(task.fields, fields.progress))) return 'its progress is not 100 %';
     }
     // Any column: another machine may keep its claims elsewhere, and its board cannot be asked.
-    let claimed = Object.keys(task.fields).find(name => CLAIM_TEXT.test(task.fields[name]));
+    let claimed = task.claim ? fields.claim : Object.keys(task.fields).find(name => CLAIM_TEXT.test(task.fields[name]));
     if (claimed) return `"${claimed}" holds a claim`;
     let notification = textOf(task.fields, fields.notification);
     if (waitingTexts.some(text => notification.startsWith(text))) return 'its notification waits for the owner';
@@ -93,14 +95,15 @@ export function createArchiveRules(context) {
 }
 
 /**
- * How alerts and the restore call a row: its task ID, else its number, else a hash of its texts.
+ * How alerts and the restore call a row: its task ID, else its number, else a hash of its content.
  * @param {string[]} header
- * @param {string[]} cells
+ * @param {SheetRow} row
  * @param {NameColumns} columns
  */
-export function rowName(header, cells, { id, number }) {
-  let taskNumber = plainNumber(cells[header.indexOf(number)]);
-  return cells[header.indexOf(id)]?.trim() || (taskNumber ? `#${taskNumber}` : `row:${rowHash(cells).slice(0, 12)}`);
+export function rowName(header, row, { id, number }) {
+  let taskNumber = plainNumber(row.cells[header.indexOf(number)]);
+  return row.cells[header.indexOf(id)]?.trim()
+    || (taskNumber ? `#${taskNumber}` : `row:${rowHash(rowContent(row)).slice(0, 12)}`);
 }
 
 /**
@@ -110,7 +113,7 @@ export function rowName(header, cells, { id, number }) {
  * @param {NameColumns} columns
  */
 export function rowsNamed({ header, rows }, name, columns) {
-  return rows.filter(({ cells }) => rowName(header, cells, columns) === name);
+  return rows.filter(row => rowName(header, row, columns) === name);
 }
 
 /**
@@ -137,9 +140,9 @@ export function rowPlaces(tabs, columns) {
   let repeated = [];
   for (let tab of /** @type {const} */ (['task', 'history'])) {
     let { header, rows } = tabs[tab];
-    for (let { cells } of rows) {
-      let name = rowName(header, cells, columns);
-      let number = plainNumber(cells[header.indexOf(columns.number)]);
+    for (let row of rows) {
+      let name = rowName(header, row, columns);
+      let number = plainNumber(row.cells[header.indexOf(columns.number)]);
       for (let key of new Set([name, ...(number ? [`#${number}`] : [])])) {
         if (Object.hasOwn(places, key) && !key.startsWith('row:')) repeated.push(key);
         places[key] = {
@@ -158,7 +161,8 @@ export function rowPlaces(tabs, columns) {
 /**
  * Compares both tabs with their state before a move: every name and number once, the moved row whole, the others on
  * the tab they were on.
- * @param {{ name: string, to: 'task'|'history', row: number, stored: object[], places: ReturnType<typeof rowPlaces>['places'] }} move
+ * @param {{ name: string, to: 'task'|'history', row: number, stored: object[], answered: boolean,
+ *   places: ReturnType<typeof rowPlaces>['places'] }} move
  * @param {SheetTabs} tabs
  * @param {NameColumns} columns
  * @returns {{ moved: boolean, strayed: string[], problem: string|null }} `strayed`: rows that moved instead
@@ -167,13 +171,19 @@ export function judgeMove(move, tabs, columns) {
   let { places, repeated } = rowPlaces(tabs, columns);
   let others = Object.entries(move.places).filter(([, place]) => place.name !== move.name);
   let strayed = [...new Set(others.filter(([key, { tab }]) => places[key] && places[key].tab !== tab).map(([, { name }]) => name))];
-  let gone = others.filter(([key]) => !places[key] && !key.startsWith('row:')).map(([key]) => key);
   let moved = places[move.name]?.tab === move.to;
+  // One request cannot take a row away, only a person can, who had time for it while an answer was missing.
+  let gone = move.answered
+    ? others.filter(([key]) => !places[key] && !key.startsWith('row:')).map(([key]) => key) : [];
+  // The archive got another row than the intended one, and that row cannot be recognised as an earlier one.
+  let unknown = moved || move.to === 'task' ? []
+    : [...new Set(Object.entries(places).filter(([key, { tab }]) => tab === move.to && !move.places[key]).map(([, { name }]) => name))];
   let [row] = rowsNamed(tabs[move.to], move.name, columns);
   let difference = moved ? rowDifference(tabs[move.to].header, move, row) : null;
   let problem = null;
   if (strayed.length) problem = `${strayed.join(', ')} changed the tab as well or instead`;
   else if (repeated.length) problem = `${repeated.join(', ')} is there more than once`;
+  else if (unknown.length) problem = `${unknown.join(', ')} is new on the ${move.to} tab`;
   else if (gone.length) problem = `${gone.join(', ')} is gone`;
   else if (move.places[move.name] && !places[move.name]) problem = 'its row is on neither tab';
   else if (difference) problem = `the ${difference} differs from before`;

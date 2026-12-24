@@ -345,6 +345,8 @@ export function createTrackerQueue(options) {
   let rowArchive = createRowArchive({
     source, installationId, identity, fields, alert, fence, now,
     held: claimsHeld,
+    writeOpen: () => Boolean(journal.openWrites().length || journal.artifactWrite()),
+    ownColumn: options.artifacts?.column,
     stateFile: path.join(stateDir, `${sourceKey}-archive.json`),
     finishedRows: createArchiveRules({
       fields, notifications, dispatcher, journal,
@@ -414,6 +416,7 @@ export function createTrackerQueue(options) {
       });
       if (!release) return { ok: false, reason: 'busy' };
       try {
+        journal.reload();
         return await rowArchive.restore(name);
       } finally {
         release();

@@ -1,5 +1,5 @@
 // The rows a move could take away, saved on this machine before it: every row of the tab it deletes from, because
-// Sheets deletes by row number and rows may shift at that moment.
+// Sheets deletes by row number and rows may shift at that moment. Once the move is compared, only its own row is kept.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -38,6 +38,17 @@ export function createArchiveBackups(dir, now) {
         rows,
       }, PRIVATE_FILE);
       return file;
+    },
+    /**
+     * @param {string} file
+     * @param {string} name
+     */
+    keepOnly(file, name) {
+      let { header, rows } = read(file);
+      writeJsonAtomic(path.join(dir, file), {
+        header,
+        rows: rows.filter(item => item.name === name),
+      }, PRIVATE_FILE);
     },
     /** @param {string} file */
     drop(file) {
