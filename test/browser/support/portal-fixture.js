@@ -58,7 +58,7 @@ function projectGraphAnswer(repos, payload) {
       }
     };
     walk(args.path, '');
-    let imports = args.include?.includes('imports') ? { I: {} } : {};
+    let imports = args.include?.includes('imports') ? { I: { 'src/index.js': ['./new-file.js'] } } : {};
     return text({ n: {}, X: {}, ...imports, L: {}, s: { files: Object.values(files).flat().length }, f: files, a: {} });
   }
   if (payload?.name === 'compact' && inside && fs.statSync(args.path).isFile()) {
@@ -70,10 +70,12 @@ function projectGraphAnswer(repos, payload) {
 
 /**
  * Start a local Portal in the test preload's isolated home.
- * @param {{ twoProjects?: boolean }} [options] Move the third card to a second open project for tab comparisons.
+ * @param {object} [options]
+ * @param {boolean} [options.twoProjects] Move the third card to a second open project for tab comparisons.
+ * @param {(payload: any) => Promise<void> | void} [options.beforeAnswer] Delays a Project Graph answer.
  * @returns {Promise<{base: string, server: import('node:http').Server, projectId: string, secondProjectId?: string, stop: () => Promise<void>}>}
  */
-export async function startPortalFixture({ twoProjects = false } = {}) {
+export async function startPortalFixture({ twoProjects = false, beforeAnswer } = {}) {
   let home = os.homedir();
   if (!fs.existsSync(path.join(ROOT, 'dist/web/index.html'))) {
     throw new Error('dist/web is missing: run npm run build first');
@@ -87,6 +89,7 @@ export async function startPortalFixture({ twoProjects = false } = {}) {
   let { server, proxyManager } = startWebServer(repos);
   proxyManager.requestFromChild = async (serverName, method, payload) => {
     if (serverName === 'agent-pool') return { content: [{ type: 'text', text: '{}' }] };
+    await beforeAnswer?.(payload);
     return projectGraphAnswer(repos, payload);
   };
   if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
