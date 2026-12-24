@@ -18,6 +18,15 @@ export function journalEvents(stateGraph) {
 }
 
 /**
+ * @param {object} stateGraph
+ * @param {string} id
+ * @returns {object|null}
+ */
+export function journalEvent(stateGraph, id) {
+  return stateGraph.get(`${COLLECTION}/${id}`) ?? null;
+}
+
+/**
  * The typed records an event carries (its side effects of one type).
  * @param {object} event
  * @param {string} type

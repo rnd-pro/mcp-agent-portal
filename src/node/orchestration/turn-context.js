@@ -16,6 +16,7 @@ import { createProjectOrchestrators, isOrchestratorAgent } from '../project-orch
 import { estimateTokens, resolveContextBudget } from '../resource-policy/context-budget.js';
 import { lastConversationMessage } from '../chat-events/chat-event.js';
 import { runtimeSnapshot } from '../runtime-snapshot/index.js';
+import { startedChanges } from '../main-rights/started-change.js';
 import { isRuntimeSignal, runtimeSignalText } from './runtime-signals.js';
 
 const RELATION_TEXT = {
@@ -125,6 +126,17 @@ export function checkpointPromptBlock(checkpoint, { allowanceTokens, card }) {
   };
 }
 
+/** Results of the running turn's own restarts and updates that the turn of another card has taken from the inbox. */
+function ownResultsTaken(stateGraph, inboxes, events) {
+  let runs = Object.values(stateGraph.get('workflowRuns') ?? {});
+  let current = runs.find(run => run.id === inboxes.read(MAIN_SCOPE).runId);
+  if (!current) return [];
+  let earlier = runs.filter(run => run.cardId === current.cardId && run.id !== current.id)
+    .sort((a, b) => a.startedAt - b.startedAt);
+  return startedChanges(stateGraph, earlier).results
+    .filter(result => !events.some(event => event.payload?.journalId === result.journalId));
+}
+
 // How MAIN treats conditions between tasks. Project orchestrators never read it.
 const START_CONDITIONS = [
   'Before you create or start work, read every condition in the task text, its context and stage text and its related tasks, and compare the task with the other open tasks. State the decision: start, wait or ask.',
@@ -193,12 +205,14 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let current = prompt?.role === 'user' && prompt.text === chatPrompt ? messages.lastIndexOf(prompt) : messages.length;
   let historyTokens = estimateTokens(messages.slice(target.session.startIndex ?? 0, current).map(message => message.text ?? '').join('\n'));
   let events = orchestration.inboxes?.pending(target.scope) ?? [];
-  let eventsText = events.length
-    ? `New events for this turn:\n${events.map(event => {
-      if (target.scope === MAIN_SCOPE && isRuntimeSignal(event)) return line(runtimeSignalText(event.payload));
-      return line(`${event.type}${event.taskId ? ` (${event.taskId})` : ''}: ${event.id}`);
-    }).join('\n')}\n\n`
-    : '';
+  let eventLines = events.map(event => {
+    if (main && isRuntimeSignal(event)) return line(runtimeSignalText(event.payload));
+    return line(`${event.type}${event.taskId ? ` (${event.taskId})` : ''}: ${event.id}`);
+  });
+  if (main && orchestration.inboxes) {
+    eventLines.push(...ownResultsTaken(stateGraph, orchestration.inboxes, events).map(result => line(runtimeSignalText(result))));
+  }
+  let eventsText = eventLines.length ? `New events for this turn:\n${eventLines.join('\n')}\n\n` : '';
   let runtimeText = runtimeSnapshot.promptText(main ? { kind: 'main' } : { kind: 'project', projectId: target.projectId ?? '' });
   let turnTokens = estimateTokens(runtimeText) + estimateTokens(eventsText) + estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context) + estimateTokens(args.prompt);
   let card = cardId => stateGraph.get(`workflowCards/${cardId}`) ?? null;

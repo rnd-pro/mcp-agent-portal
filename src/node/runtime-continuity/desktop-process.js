@@ -7,24 +7,16 @@ const PS_TIMEOUT_MS = 5_000;
 const START_TOLERANCE_MS = 3_000;
 
 /**
- * Whether the recorded process still runs. `gone` is a proof (no process with this PID, or one with another start
- * time); `unknown` means the PID is in use and the process table does not tell by what.
- * @param {{pid: number, startedAt: number, name: string}} identity
+ * The start identity of a process, or null when the process table does not tell it.
+ * @param {number} pid
  * @param {{ps?: string, timeoutMs?: number}} [options]
- * @returns {'running'|'gone'|'unknown'}
+ * @returns {{pid: number, startedAt: number, name: string}|null}
  */
-export function processState(identity, { ps = '/bin/ps', timeoutMs = PS_TIMEOUT_MS } = {}) {
-  if (!identity) throw new Error('Missing process identity.');
-  try {
-    process.kill(identity.pid, 0);
-  } catch (error) {
-    if (error.code === 'ESRCH') return 'gone';
-    if (error.code !== 'EPERM') throw error;
-  }
+export function readIdentity(pid, { ps = '/bin/ps', timeoutMs = PS_TIMEOUT_MS } = {}) {
   let output;
   try {
     // The absolute start time: an elapsed time shifts by the time a loaded host needs for `ps`.
-    output = execFileSync(ps, ['-p', String(identity.pid), '-o', 'lstart=', '-o', 'comm='], {
+    output = execFileSync(ps, ['-p', String(pid), '-o', 'lstart=', '-o', 'comm='], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: timeoutMs,
@@ -36,13 +28,36 @@ export function processState(identity, { ps = '/bin/ps', timeoutMs = PS_TIMEOUT_
       },
     }).trim();
   } catch {
-    return 'unknown';
+    return null;
   }
   let match = /^\w{3}\s+(\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.+)$/.exec(output);
   let startedAt = match ? Date.parse(`${match[1]} UTC`) : NaN;
-  if (!Number.isFinite(startedAt)) return 'unknown';
-  if (Math.abs(startedAt - identity.startedAt) > START_TOLERANCE_MS) return 'gone';
-  return path.basename(match[2]) === identity.name ? 'running' : 'unknown';
+  return Number.isFinite(startedAt) ? {
+    pid,
+    startedAt,
+    name: path.basename(match[2]),
+  } : null;
+}
+
+/**
+ * Whether the recorded process still runs. `gone` is a proof (no process with this PID, or one with another start
+ * time); `unknown` means the PID is in use and the process table does not tell by what.
+ * @param {{pid: number, startedAt: number, name: string}} identity
+ * @param {Parameters<typeof readIdentity>[1]} [options]
+ * @returns {'running'|'gone'|'unknown'}
+ */
+export function processState(identity, options) {
+  if (!identity) throw new Error('Missing process identity.');
+  try {
+    process.kill(identity.pid, 0);
+  } catch (error) {
+    if (error.code === 'ESRCH') return 'gone';
+    if (error.code !== 'EPERM') throw error;
+  }
+  let current = readIdentity(identity.pid, options);
+  if (!current) return 'unknown';
+  if (Math.abs(current.startedAt - identity.startedAt) > START_TOLERANCE_MS) return 'gone';
+  return current.name === identity.name ? 'running' : 'unknown';
 }
 
 /**

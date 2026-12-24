@@ -11,6 +11,7 @@ import { resumeIntake } from '../plugins/tracker-queue/index.js';
 import { admissionHold, clearAdmissionHold } from './admission-hold.js';
 import { currentBuildIdentity } from './build-identity.js';
 import { verifyDesktopCandidate } from './desktop-candidate.js';
+import { takeHelperLock } from './desktop-helper-lock.js';
 import { handoverFile, readHandover, treeDigest, writeDurable } from './desktop-recovery.js';
 import { continuityDir, readGeneration } from './generation.js';
 import { DRAIN_DEADLINE_MS } from './managed-restart.js';
@@ -24,6 +25,7 @@ const exec = promisify(execFile);
 export const HELPER_FILES = Object.freeze([
   'desktop-helper.js',
   'desktop-recovery.js',
+  'desktop-helper-lock.js',
   'desktop-process.js',
 ]);
 /**
@@ -62,37 +64,59 @@ function recordCancelled(record, reason) {
   });
 }
 
+let lastNamed = null;
+/** The backend checks again every few seconds: name a state once. */
+function nameOnce(message) {
+  if (message.key !== lastNamed) console.warn(`[desktop-handover] ${message.text}`);
+  lastNamed = message.key;
+}
+
+/** What the helper leaves only after the switch was asked for. */
+function switchArtifacts(record) {
+  return [path.join(record.workDir, 'snapshot.json'), record.previousBundle, record.failedBundle]
+    .filter(file => file && fsSync.existsSync(file));
+}
+
 /**
- * End a handover whose backend ended during the drain. Nothing was replaced: only that backend could ask for the switch,
- * and the helper gives up when nobody does. The lock of the helper keeps a waiting helper and the offline recovery out.
- * @param {{stateDir: string, own: {generation: number, commit: string|null}}} options the running backend
+ * End a handover whose backend ended during the drain, whatever version runs now (a person can have installed another
+ * one). The update replaced nothing: only that backend could ask for the switch, and the helper gives up when nobody
+ * does. The lock of the helper keeps a waiting helper and the offline recovery out.
+ * @param {{stateDir: string, own: {generation: number}}} options the running backend
  * @returns {boolean} whether this call ended the handover
  */
 export function cancelInterruptedDrain({ stateDir, own }) {
   let interrupted = () => {
     let record = readHandover(stateDir);
     return record?.phase === 'draining' && record.stateDir === stateDir && own.generation > record.fromGeneration
-      && own.commit === record.previousCommit && record.previousProcess
-      && ['gone', 'reused'].includes(processState(record.previousProcess)) ? record : null;
+      && record.previousProcess && ['gone', 'reused'].includes(processState(record.previousProcess)) ? record : null;
   };
   let record = interrupted();
   if (!record) return false;
-  let lock = path.join(record.workDir, 'helper.lock');
-  let fd;
-  try {
-    fd = fsSync.openSync(lock, 'wx', 0o600);
-  } catch (error) {
-    if (error.code === 'EEXIST') return false;
-    throw error;
+  let [artifact] = switchArtifacts(record);
+  if (artifact) {
+    nameOnce({
+      key: artifact,
+      text: `${record.id} stays open: it is recorded as draining, but ${artifact} exists. See desktop/RECOVERY.md.`,
+    });
+    return false;
+  }
+  let { release, removed, holder } = takeHelperLock(record.workDir);
+  if (removed) console.warn(`[desktop-handover] removed the lock of an ended helper: ${removed.text}`);
+  if (!release) {
+    if (holder?.state === 'unknown') {
+      nameOnce({
+        key: holder.file,
+        text: `${record.id} stays open: the end of the helper is not proven: ${holder.text}. See desktop/RECOVERY.md.`,
+      });
+    }
+    return false;
   }
   try {
-    fsSync.writeFileSync(fd, String(process.pid));
     record = interrupted();
     if (record) recordCancelled(record, 'The backend ended during the drain.');
     return Boolean(record);
   } finally {
-    fsSync.closeSync(fd);
-    fsSync.unlinkSync(lock);
+    release();
   }
 }
 

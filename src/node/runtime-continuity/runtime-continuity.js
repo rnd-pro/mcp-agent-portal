@@ -214,12 +214,8 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
         claimedAt: claimed.claimedAt,
         health: healthWithoutCommit,
       });
-      let own = {
-        generation: claimed.generation,
-        commit: claimed.commit,
-      };
       if (readHandover(stateDir)?.phase === 'draining' && !admissionHold() && (await healthWithoutCommit()).ok) {
-        cancelInterruptedDrain({ stateDir, own });
+        cancelInterruptedDrain({ stateDir, own: claimed });
       }
       if (!admissionHold()) results.report();
       await results.reportSupervisorFailure(healthWithoutCommit);
