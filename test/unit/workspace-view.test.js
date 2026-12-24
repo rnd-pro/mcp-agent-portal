@@ -8,6 +8,7 @@ import { createWorkflowBoardService } from '../../src/node/workflow-board-servic
 import { projectTabSummary } from '../../src/node/project-tab-summary.js';
 import { createProjectTabs } from '../../src/node/project-tabs.js';
 import { updateConfig } from '../../src/node/config-store.js';
+import { runtimeSnapshot } from '../../src/node/runtime-snapshot/index.js';
 import { workspaceView } from '../../src/node/workspace-view.js';
 
 function openGraph(root = mkdtempSync(join(homedir(), 'workspace-view-'))) {
@@ -208,12 +209,19 @@ test('an open board shows and ends the low disk warning without a commit', (t) =
       },
     };
   });
+  let freeMb = 1024;
+  let checks = new Set();
+  t.mock.method(runtimeSnapshot, 'diskFreeMb', () => freeMb);
+  t.mock.method(runtimeSnapshot, 'subscribe', (listener) => {
+    checks.add(listener);
+    return () => checks.delete(listener);
+  });
+  let runCheck = () => {
+    for (let listener of [...checks]) listener();
+  };
   warnBelow(0);
   t.mock.timers.enable({
-    apis: [
-      'setInterval',
-      'Date',
-    ],
+    apis: ['Date'],
     now: Date.now() + 120_000,
   });
   let graph = openGraph();
@@ -222,9 +230,11 @@ test('an open board shows and ends the low disk warning without a commit', (t) =
   assert.equal(snapshots.at(-1).board.lowDisk, null);
   warnBelow(Number.MAX_SAFE_INTEGER);
   t.mock.timers.tick(60_000);
+  runCheck();
   assert.ok(Number.isInteger(snapshots.at(-1).board.lowDisk.freeGb));
   warnBelow(0);
   t.mock.timers.tick(60_000);
+  runCheck();
   assert.equal(snapshots.at(-1).board.lowDisk, null);
   assert.equal(snapshots.length, 3);
   stop();

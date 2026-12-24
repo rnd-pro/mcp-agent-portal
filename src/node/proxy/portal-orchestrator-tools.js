@@ -7,6 +7,7 @@ import {
   parseTaskStateResult,
 } from './orchestration-development-map.js';
 import { extractFinalAgentResponse } from './task-router.js';
+import { runtimeStatusView } from '../runtime-snapshot/status-view.js';
 import { answerTurns, boundedAnswer } from '../run-answer-turns.js';
 import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
@@ -190,7 +191,7 @@ export const ORCHESTRATOR_META_TOOLS = [
   },
   {
     name: 'get_orchestrator_status',
-    description: 'Get Agent Portal orchestrator state, public MCP surface, internal runtime health, active chat counts, systemLoad capacity summary, MCP client/proxy telemetry, and a development map. Returns a bounded compact development map by default; pass detail:"full" for the complete map (subagentMap, taskMap, toolMap, activityMap, promptHintMap) — large, may exceed an agent context budget.',
+    description: 'Get Agent Portal orchestrator state, public MCP surface, internal runtime health, active chat counts, systemLoad capacity summary, MCP client/proxy telemetry, and a development map. Returns a bounded compact development map by default; pass detail:"full" for the complete map (subagentMap, taskMap, toolMap, activityMap, promptHintMap) — large, may exceed an agent context budget. runtimeSnapshot holds the timed computer and work picture (the prompt block as text, plus the snapshot object); MAIN sees all projects, a project orchestrator its own, any other caller computer totals; detail:"full" lists every process.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1431,6 +1432,7 @@ export async function handlePortalOrchestratorTool(
       mcpClients: proxyManager.getMcpClientSummary?.() || null,
       developmentMap: args?.detail === 'full' ? developmentMap : compactDevelopmentMap(developmentMap),
       staleProcesses: summarizeStaleProcesses(taskState.staleProcesses),
+      runtimeSnapshot: runtimeStatusView({ stateGraph: sg, proxyManager, context: options.context ?? null }, { full: args?.detail === 'full' }),
     });
   }
 

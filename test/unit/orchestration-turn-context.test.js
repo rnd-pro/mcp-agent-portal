@@ -77,7 +77,8 @@ describe('orchestrator turn context and budget', () => {
     assert.equal(refusal, null);
     assert.equal(turnContext.scope, 'main');
     assert.equal(turnContext.restored, true);
-    assert.match(args.prompt, /^Orchestration checkpoint \(MAIN, all projects\)/);
+    assert.match(args.prompt, /^Runtime snapshot at /);
+    assert.match(args.prompt, /\nOrchestration checkpoint \(MAIN, all projects\)/);
     assert.match(args.prompt, /\[route:T-9\] T-9 runs as card routed; reason: ready \(sources: tracker:fixture#row9@rev1/);
     assert.match(args.prompt, /What is open\?$/);
   });
@@ -124,7 +125,8 @@ describe('orchestrator turn context and budget', () => {
     await service.orchestrateWorkItem({ cardId: 'third', force: true });
     let compacted = pool.calls.at(-1);
     assert.equal(compacted.session_id, undefined);
-    assert.match(compacted.prompt, /^Orchestration checkpoint \(project site\)/);
+    assert.match(compacted.prompt, /^Runtime snapshot at .*project site/);
+    assert.match(compacted.prompt, /\nOrchestration checkpoint \(project site\)/);
     record = service.projectOrchestrators()[0];
     assert.equal(record.lastTurn.context.compacted.replacedSessionId, 'session-1');
     assert.equal(record.lastTurn.context.restored, true);

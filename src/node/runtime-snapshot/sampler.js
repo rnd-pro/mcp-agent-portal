@@ -1,0 +1,132 @@
+// The one 60-second check of the runtime snapshot. Readings run in a worker thread so that a slow host command never
+// blocks the app; one request is in flight at a time. A worker that fails or does not answer in time is replaced at
+// the next tick, and the last reading stays available with its own time and the reason.
+import { Worker } from 'node:worker_threads';
+
+const SAMPLE_INTERVAL_MS = 60_000;
+const SAMPLE_TIMEOUT_MS = 20_000;
+
+/**
+ * @typedef {object} SampleReading
+ * @property {object} host host signals (agent-pool host-signals.js)
+ * @property {number} readAt epoch ms of the host reading
+ * @property {object[]|null} rows process rows (process-identity.js); null when the process table was not read
+ * @property {number|null} tableReadAt epoch ms of the process table; null when it was not read
+ * @property {string|null} tableError why the process table was not read
+ * @property {number} durationMs time the readers took inside the worker
+ */
+
+/**
+ * @param {object} [options]
+ * @param {number} [options.intervalMs]
+ * @param {number} [options.timeoutMs]
+ * @param {() => {on: Function, postMessage: Function, terminate: Function, unref: Function}} [options.createWorker]
+ * @param {() => number} [options.now]
+ * @returns {{start: () => void, stop: () => void, tick: () => void, latest: () => SampleReading|null, failure: () => string|null, subscribe: (listener: (reading: SampleReading) => void) => () => void}}
+ */
+export function createRuntimeSampler({
+  intervalMs = SAMPLE_INTERVAL_MS,
+  timeoutMs = SAMPLE_TIMEOUT_MS,
+  createWorker = () => new Worker(new URL('./sampler-worker.js', import.meta.url)),
+  now = () => Date.now(),
+} = {}) {
+  let worker = null;
+  let timer = null;
+  let pending = null;
+  let last = null;
+  let failureText = null;
+  let listeners = new Set();
+
+  function fail(reason) {
+    if (pending) clearTimeout(pending.timer);
+    pending = null;
+    failureText = `${reason} (${new Date(now()).toISOString().slice(11, 19)}Z)`;
+  }
+
+  function stopWorker() {
+    let stale = worker;
+    worker = null;
+    stale?.terminate();
+  }
+
+  function spawn() {
+    let next = createWorker();
+    next.on('message', message => {
+      if (next !== worker) return;
+      onMessage(message);
+    });
+    next.on('error', error => {
+      if (next !== worker) return;
+      worker = null;
+      fail(`sampler worker stopped: ${error.message}`);
+    });
+    next.on('exit', code => {
+      if (next !== worker) return;
+      worker = null;
+      if (pending) fail(`sampler worker exited with code ${code}`);
+    });
+    next.unref();
+    return next;
+  }
+
+  function onMessage(message) {
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pending = null;
+    if (message.error) {
+      failureText = `reader failed: ${message.error}`;
+      return;
+    }
+    last = {
+      host: message.host,
+      readAt: message.hostReadAt,
+      rows: message.rows,
+      tableReadAt: message.tableReadAt,
+      tableError: message.tableError,
+      durationMs: message.durationMs,
+    };
+    failureText = message.tableError ? `process table not read: ${message.tableError}` : null;
+    for (let listener of [...listeners]) listener(last);
+  }
+
+  function tick() {
+    if (pending) return;
+    try {
+      worker ??= spawn();
+    } catch (error) {
+      fail(`sampler worker did not start: ${error.message}`);
+      return;
+    }
+    pending = {
+      timer: setTimeout(() => {
+        stopWorker();
+        fail(`no reading within ${timeoutMs / 1000} s; the sampler restarts at the next tick`);
+      }, timeoutMs),
+    };
+    pending.timer.unref();
+    worker.postMessage('sample');
+  }
+
+  return {
+    start() {
+      if (timer) return;
+      tick();
+      timer = setInterval(tick, intervalMs);
+      timer.unref();
+    },
+    stop() {
+      clearInterval(timer);
+      timer = null;
+      if (pending) clearTimeout(pending.timer);
+      pending = null;
+      stopWorker();
+    },
+    tick,
+    latest: () => last,
+    failure: () => failureText,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}

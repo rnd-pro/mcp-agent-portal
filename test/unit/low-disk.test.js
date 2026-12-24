@@ -16,11 +16,13 @@ describe('low disk warning', () => {
   let freeMb;
   let reads;
   let watch;
+  let subscribers;
 
   beforeEach(() => {
-    mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1000 });
+    mock.timers.enable({ apis: ['Date'], now: 1000 });
     freeMb = 40 * GB;
     reads = 0;
+    subscribers = new Set();
     watch = createLowDiskWatch({
       readFreeMb: () => {
         reads += 1;
@@ -28,8 +30,16 @@ describe('low disk warning', () => {
         return freeMb;
       },
       readThresholdMb: () => 15 * GB,
+      subscribe: listener => {
+        subscribers.add(listener);
+        return () => subscribers.delete(listener);
+      },
     });
   });
+
+  function runtimeCheck() {
+    for (let listener of [...subscribers]) listener();
+  }
 
   afterEach(() => mock.timers.reset());
 
@@ -56,7 +66,7 @@ describe('low disk warning', () => {
     assert.equal(after('error'), low);
   });
 
-  it('reads at most once a minute, and in the background only while it is followed', () => {
+  it('reads at most once a minute, and is checked at the runtime snapshot tick only while it is followed', () => {
     let told = 0;
     watch.current();
     watch.current();
@@ -67,14 +77,13 @@ describe('low disk warning', () => {
       watch.follow(() => { told += 1; }),
       watch.follow(() => {}),
     ];
+    assert.equal(subscribers.size, 1, 'one subscription serves every follower');
     freeMb = 10 * GB;
-    mock.timers.tick(60_000);
-    mock.timers.tick(60_000);
+    runtimeCheck();
+    runtimeCheck();
     assert.equal(told, 1, 'an unchanged state is not told again');
     for (let stop of stops) stop();
-    let before = reads;
-    mock.timers.tick(300_000);
-    assert.equal(reads, before);
+    assert.equal(subscribers.size, 0);
   });
 
   it('takes the threshold from the host settings', () => {
@@ -105,9 +114,8 @@ describe('low disk warning', () => {
     assert.equal(readConfig().agentPortal.hostResources.lowDiskWarningMb, 5000);
   });
 
-  it('measures the real disk', () => {
-    let low = createLowDiskWatch({ readThresholdMb: () => Number.MAX_SAFE_INTEGER }).current();
-    assert.ok(Number.isInteger(low.freeGb));
+  it('reports nothing before the runtime snapshot has a disk reading', () => {
+    assert.equal(createLowDiskWatch({ readThresholdMb: () => Number.MAX_SAFE_INTEGER }).current(), null);
   });
 
   it('notifies once for each episode, whichever board shows it', () => {

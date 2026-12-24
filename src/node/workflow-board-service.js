@@ -12553,6 +12553,7 @@ export function createWorkflowBoardService(opts = {}) {
         workflowBoardId: card.boardId,
         workflowCardId: card.id,
         workflowRunId: run.id,
+        workflowAgent: desiredAgent,
         workItemId: card.id,
         workflow: {
           boardId: card.boardId,

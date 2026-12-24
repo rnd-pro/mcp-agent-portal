@@ -15,6 +15,7 @@ import { proposalRecordingPrompt } from '../improvement-proposals/recording-tria
 import { createProjectOrchestrators, isOrchestratorAgent } from '../project-orchestrators.js';
 import { estimateTokens, resolveContextBudget } from '../resource-policy/context-budget.js';
 import { lastConversationMessage } from '../chat-events/chat-event.js';
+import { runtimeSnapshot } from '../runtime-snapshot/index.js';
 
 const RELATION_TEXT = {
   depends_on: {
@@ -203,7 +204,8 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
       return line(`${event.type}${event.taskId ? ` (${event.taskId})` : ''}: ${event.id}`);
     }).join('\n')}\n\n`
     : '';
-  let turnTokens = estimateTokens(eventsText) + estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context) + estimateTokens(args.prompt);
+  let runtimeText = runtimeSnapshot.promptText(main ? { kind: 'main' } : { kind: 'project', projectId: target.projectId ?? '' });
+  let turnTokens = estimateTokens(runtimeText) + estimateTokens(eventsText) + estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context) + estimateTokens(args.prompt);
   let card = cardId => stateGraph.get(`workflowCards/${cardId}`) ?? null;
   let mainBlock = target.scope === MAIN_SCOPE ? checkpointPromptBlock(checkpoint, {
     allowanceTokens: budget.tokens - turnTokens,
@@ -237,6 +239,7 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
       history: args.session_id ? historyTokens : 0,
       turn: turnTokens,
       checkpoint: block?.tokens ?? 0,
+      runtime: estimateTokens(runtimeText),
     },
   };
   let mandatoryTokens = turnTokens + (block?.mandatoryTokens ?? 0);
@@ -249,9 +252,11 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
       },
     };
   }
-  // Operational memory: the checkpoint and the events that woke this turn; everything older is read on demand.
-  if (block) args.prompt = `${block.text}\n\n${eventsText}${args.prompt}`;
-  else if (eventsText) args.prompt = `${eventsText}${args.prompt}`;
+  // The runtime snapshot leads every orchestrator turn, also the fallback brief of a resumed session without transcript.
+  // Operational memory follows: the checkpoint and the events that woke this turn; everything older is read on demand.
+  if (block) args.prompt = `${runtimeText}\n\n${block.text}\n\n${eventsText}${args.prompt}`;
+  else args.prompt = `${runtimeText}\n\n${eventsText}${args.prompt}`;
+  if (args.fallback_prompt) args.fallback_prompt = `${runtimeText}\n\n${args.fallback_prompt}`;
   return {
     turnContext,
     refusal: null,
