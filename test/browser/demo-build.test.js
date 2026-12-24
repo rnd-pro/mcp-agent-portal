@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { findChrome, launchChrome } from './support/chrome.js';
+import { trackPage } from './support/settled-page.js';
 
 const BUILD_SCRIPT = fileURLToPath(new URL('../../demo/build.js', import.meta.url));
 const TYPES = {
@@ -23,7 +24,9 @@ const TYPES = {
   '.js': 'text/javascript',
   '.json': 'application/json',
 };
-const SETTLE_MS = 3000;
+// Page time in which a late problem still counts; idle time is skipped, see support/settled-page.js.
+const LOAD_WINDOW_MS = 3000;
+const CLICK_WINDOW_MS = 500;
 const CONTENT_MS = 10_000;
 const VIEWS = {
   dashboard: 'Setup CI pipeline',
@@ -31,6 +34,7 @@ const VIEWS = {
   'workflow-board': 'Search in the project file tree',
   settings: 'Server Lifecycle',
 };
+const WORKSPACE_TEXT = `location.hash + ' ' + (document.querySelector('pg-workspace:not([hidden])')?.innerText ?? '')`;
 
 let chromePath = findChrome();
 
@@ -67,12 +71,15 @@ async function serve(root, base) {
 describe('demo build', { skip: chromePath ? false : 'Chrome not found (set CHROME_PATH)' }, () => {
   let out;
   let chrome;
+  let tracker;
+  /** @type {Set<string>} */
+  let built = new Set();
 
   before(async () => {
     out = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-demo-build-'));
     chrome = await launchChrome(chromePath);
     await chrome.page.viewport(1440, 900);
-    await chrome.page.send('Network.enable');
+    tracker = await trackPage(chrome.page);
   });
 
   after(async () => {
@@ -92,15 +99,22 @@ describe('demo build', { skip: chromePath ? false : 'Chrome not found (set CHROM
     let text = '';
     for (let deadline = Date.now() + CONTENT_MS; !text.includes(content) && Date.now() < deadline;) {
       if (text) await chrome.page.delay(100);
-      text = await chrome.page.evaluate(`location.hash + ' ' + (document.querySelector('pg-workspace:not([hidden])')?.innerText ?? '')`);
+      text = await chrome.page.evaluate(WORKSPACE_TEXT);
     }
     return text;
   }
 
-  /** @param {string} base */
+  /**
+   * Serves the build for a base; tests with the same base share one build.
+   * @param {string} base
+   */
   function buildAndServe(base) {
-    execFileSync(process.execPath, [BUILD_SCRIPT, '--out', out, '--base', base], { stdio: 'pipe' });
-    return serve(out, base);
+    let root = path.join(out, encodeURIComponent(base));
+    if (!built.has(base)) {
+      execFileSync(process.execPath, [BUILD_SCRIPT, '--out', root, '--base', base], { stdio: 'pipe' });
+      built.add(base);
+    }
+    return serve(root, base);
   }
 
   /**
@@ -124,7 +138,12 @@ describe('demo build', { skip: chromePath ? false : 'Chrome not found (set CHROM
     });
     chrome.page.on('Network.webSocketCreated', ({ url }) => problems.push(`outside socket: ${url}`));
     site.missing.length = 0;
-    await chrome.page.open(`${site.url}#${view}`, SETTLE_MS);
+    await tracker.open(`${site.url}#${view}`);
+    await tracker.settle({
+      read: WORKSPACE_TEXT,
+      windowMs: LOAD_WINDOW_MS,
+      label: `${site.url}#${view}`,
+    });
     return [
       ...problems,
       ...site.missing.map(file => `missing file: ${file}`),
@@ -148,15 +167,21 @@ describe('demo build', { skip: chromePath ? false : 'Chrome not found (set CHROM
 
   it('switches the theme with the header controls and keeps it after a reload', async () => {
     let site = await buildAndServe('/p/x/y/');
-    let theme = () => chrome.page.evaluate(`({
+    let read = `({
       scheme: getComputedStyle(document.documentElement).colorScheme,
       background: getComputedStyle(document.body).backgroundColor,
       stored: localStorage.getItem('agentPortal.theme'),
-    })`);
+    })`;
+    let theme = () => chrome.page.evaluate(read);
     let click = async selector => {
+      let since = await tracker.now();
       await chrome.page.evaluate(`document.querySelector('${selector}').click()`);
-      await chrome.page.delay(500);
-      return theme();
+      return tracker.settle({
+        read,
+        windowMs: CLICK_WINDOW_MS,
+        since,
+        label: `click on ${selector}`,
+      });
     };
     try {
       await visit(site, 'dashboard');
