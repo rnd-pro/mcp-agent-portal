@@ -3,9 +3,11 @@
 //! symbiote-desktop plugin from symbiote-ui; what is specific to Agent Portal is here. See ../README.md.
 
 mod desktop_handover;
+mod managed_restart;
 mod restart_log;
 mod settings;
 
+use managed_restart::Restarts;
 use settings::Settings;
 use std::sync::{Arc, Mutex};
 use symbiote_desktop::supervisor::Supervisor;
@@ -31,9 +33,12 @@ fn show_status_page(app: &tauri::AppHandle) {
     }
 }
 
-fn restart_backend(app: &tauri::AppHandle) {
+/// Restarts the backend from the menu: through its own drain, or by force when it cannot do that.
+fn restart_backend(app: &tauri::AppHandle, forced: bool) {
+    let mut log_file = None;
     if let Some(resolved) = app.try_state::<Resolved>() {
         if let Ok(settings) = &resolved.0 {
+            log_file = Some(settings.log_file.clone());
             if settings.managed_bundle.is_some() {
                 match desktop_handover::read(&settings.state_dir) {
                     Ok(None) => {}
@@ -47,9 +52,18 @@ fn restart_backend(app: &tauri::AppHandle) {
         }
     }
     if let Some(service) = app.services().find(None) {
+        let app = app.clone();
         std::thread::spawn(move || {
-            if let Err(error) = service.restart() {
-                eprintln!("agent portal: {error}");
+            let result = if forced {
+                app.state::<Restarts>().force(&service)
+            } else {
+                match service.status().url {
+                    Some(url) => managed_restart::request(&url),
+                    None => Err("no backend runs".into()),
+                }
+            };
+            if let (Err(error), Some(file)) = (result, log_file) {
+                restart_log::append(&file, &format!("restart from the menu: {error}"));
             }
         });
     }
@@ -71,7 +85,14 @@ fn menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         Some("CmdOrCtrl+Shift+R"),
     )?;
-    let backend = Submenu::with_items(app, "Harness", true, &[&status, &restart])?;
+    let force_restart = MenuItem::with_id(
+        app,
+        "force-restart",
+        "Force Restart Backend",
+        true,
+        None::<&str>,
+    )?;
+    let backend = Submenu::with_items(app, "Harness", true, &[&status, &restart, &force_restart])?;
     let edit = Submenu::with_items(
         app,
         "Edit",
@@ -99,23 +120,13 @@ fn menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     Menu::with_items(app, &[&app_menu, &edit, &backend])
 }
 
-/// Starts the backend and shows its page whenever it runs at a new address (a restart picks a new free port).
-fn start_backend(app: &tauri::AppHandle, settings: &Settings) -> Result<(), String> {
-    let mut switch = None;
-    if let Some(bundle) = &settings.managed_bundle {
-        let lease = desktop_handover::SupervisorLease::acquire(&settings.state_dir)?;
-        switch = desktop_handover::startup(&settings.state_dir, bundle)?;
-        if let Some(record) = &switch {
-            if matches!(record.phase.as_str(), "candidate_starting" | "restoring")
-                && record.generation.is_none()
-            {
-                return Err("The desktop generation is missing.".into());
-            }
-        }
-        app.manage(lease);
-        let state = settings.state_dir.clone();
-        let handle = app.clone();
-        std::thread::spawn(move || loop {
+/// Follows the records the backend and the update helper leave for this app: a restart, and the end of the app.
+fn watch_records(app: &tauri::AppHandle, settings: &Settings, supervisor: Arc<Supervisor>) {
+    let state = settings.state_dir.clone();
+    let managed = settings.managed_bundle.is_some();
+    let handle = app.clone();
+    std::thread::spawn(move || loop {
+        if managed {
             match desktop_handover::read(&state) {
                 Ok(Some(record))
                     if matches!(record.phase.as_str(), "stop_desktop" | "stop_for_restore") =>
@@ -130,8 +141,26 @@ fn start_backend(app: &tauri::AppHandle, settings: &Settings) -> Result<(), Stri
                 }
                 _ => {}
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        });
+        }
+        handle.state::<Restarts>().serve(&state, &supervisor);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    });
+}
+
+/// Starts the backend and shows its page whenever it runs at a new address (a restart picks a new free port).
+fn start_backend(app: &tauri::AppHandle, settings: &Settings) -> Result<(), String> {
+    let mut switch = None;
+    if let Some(bundle) = &settings.managed_bundle {
+        let lease = desktop_handover::SupervisorLease::acquire(&settings.state_dir)?;
+        switch = desktop_handover::startup(&settings.state_dir, bundle)?;
+        if let Some(record) = &switch {
+            if matches!(record.phase.as_str(), "candidate_starting" | "restoring")
+                && record.generation.is_none()
+            {
+                return Err("The desktop generation is missing.".into());
+            }
+        }
+        app.manage(lease);
     }
     let (mut config, options) = settings.service();
     if let Some(record) = switch {
@@ -146,6 +175,7 @@ fn start_backend(app: &tauri::AppHandle, settings: &Settings) -> Result<(), Stri
     }
     let supervisor = Supervisor::with_options(config, options);
     app.services().add(Arc::clone(&supervisor));
+    watch_records(app, settings, Arc::clone(&supervisor));
     let shown = Mutex::new(None::<String>);
     let handle = app.clone();
     let restart_log = restart_log::RestartLog::new(settings.log_file.clone());
@@ -184,6 +214,7 @@ fn start_backend(app: &tauri::AppHandle, settings: &Settings) -> Result<(), Stri
 pub fn run() {
     tauri::Builder::default()
         .plugin(symbiote_desktop::init())
+        .manage(Restarts::default())
         .setup(|app| {
             let resolved = Settings::resolve(app.handle()).and_then(|settings| {
                 start_backend(app.handle(), &settings)?;
@@ -198,7 +229,8 @@ pub fn run() {
             app.set_menu(menu(app)?)?;
             app.on_menu_event(|app, event| match event.id().as_ref() {
                 "status" => show_status_page(app),
-                "restart" => restart_backend(app),
+                "restart" => restart_backend(app, false),
+                "force-restart" => restart_backend(app, true),
                 _ => {}
             });
             Ok(())
