@@ -13,6 +13,7 @@ import { createDesktopUpdateMonitor } from './desktop-update-monitor.js';
 import { createRuntimeDrain } from './drain.js';
 import { createChangeResults } from './change-results.js';
 import { claimGeneration, createGenerationFence, readGeneration } from './generation.js';
+import { identityChecks } from './identity-checks.js';
 import { createLoadReconciler } from './load-reconcile.js';
 import { createManagedRestart, readManagedRestart } from './managed-restart.js';
 import { operationalHealth } from './operational-health.js';
@@ -153,28 +154,17 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     }
   }
 
-  function identityChecks() {
-    let identity = runtimeIdentity();
+  function ownershipChecks(needsCommit = true) {
     let owner = null;
     try {
       owner = readGeneration(stateDir);
     } catch { /* An unreadable generation cannot prove ownership. */ }
-    let processIdentity = identity.process;
-    let validProcess = Number.isSafeInteger(processIdentity?.pid) && processIdentity.pid === process.pid
-      && Number.isFinite(processIdentity.startedAt) && typeof processIdentity.name === 'string'
-      && processIdentity.name.length > 0;
-    let current = Boolean(validProcess && identity.commit && Number.isSafeInteger(identity.generation)
-      && identity.generation > 0 && owner?.generation === identity.generation && owner.commit === identity.commit
-      && owner.activationId === identity.activationId && owner.process?.pid === processIdentity.pid
-      && owner.process.startedAt === processIdentity.startedAt && owner.process.name === processIdentity.name
-      && fence?.isCurrent());
-    let schema = Number.isSafeInteger(identity.stateSchema) && identity.stateSchema > 0
-      && Number.isSafeInteger(owner?.stateSchema) && owner.stateSchema > 0
-      && identity.stateSchema >= owner.stateSchema;
-    return [
-      { name: 'generation', state: current ? 'ok' : 'failed', detail: null },
-      { name: 'schema', state: schema ? 'ok' : 'failed', detail: null },
-    ];
+    return identityChecks({
+      identity: runtimeIdentity(),
+      owner,
+      fenceCurrent: Boolean(fence?.isCurrent()),
+      needsCommit,
+    });
   }
 
   function desktopHandover() {
@@ -209,6 +199,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     wake: () => proxyManager.workflowBoardService?.reconcileTick?.requestTick(),
   });
 
+  let healthWithoutCommit = () => health({ needsCommit: false });
   let settling = false;
   async function settleRestart() {
     if (settling) return;
@@ -216,9 +207,9 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     try {
       await managedRestart.settle({
         claimedAt: claimed.claimedAt,
-        health,
+        health: healthWithoutCommit,
       });
-      await results.reportSupervisorFailure(health);
+      await results.reportSupervisorFailure(healthWithoutCommit);
     } catch (error) {
       console.error('[runtime-continuity] restart or failure record unavailable:', error.message);
     } finally {
@@ -232,7 +223,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
   let recheck = setInterval(() => {
     try {
       if (desktopTrialHeld()) return;
-      if (identityChecks().some(check => check.state !== 'ok')) return;
+      if (ownershipChecks(false).some(check => check.state !== 'ok')) return;
       try {
         if (!admissionHold()) results.report();
         handoverError = null;
@@ -242,6 +233,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
         handoverError = message;
       }
       settleRestart();
+      if (!claimed.commit) return;
       let tasks = Object.entries(stateGraph.get('tasks') ?? {}).filter(([, task]) =>
         task?.status === 'running'
         && ['process_alive', 'process_unverified'].includes(task.continuity?.outcome));
@@ -314,12 +306,13 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
 
   /**
    * The health the activator gates on. Verified desktop trials defer watcher and pool checks.
+   * @param {{needsCommit?: boolean}} [options]
    * @returns {Promise<{ok: boolean, checks: Array<{name: string, state: string, detail: string|null}>}>}
    */
-  async function health() {
+  async function health({ needsCommit = true } = {}) {
     let held = desktopTrialHeld();
     let deferred = held && verifiedDesktopTrial();
-    let identity = identityChecks();
+    let identity = ownershipChecks(needsCommit);
     let checks = [
       {
         name: 'state',
