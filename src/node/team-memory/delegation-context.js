@@ -11,11 +11,13 @@ import { agentToolName } from '../google-workspace/workspace-service.js';
 import { resolveTaskScope, taskScopeSummary, withRunAccess } from '../google-workspace/task-scope.js';
 import { delegatingGrant, intakeCapabilityGrant } from '../resource-policy/capability-grant.js';
 import { accessNotes, deriveToolRecord, readCatalog } from '../resource-policy/tool-record.js';
+import { isWorkingChat } from '../orchestration/chat-access.js';
 import { toolEntries } from '../../../packages/agent-pool-mcp/src/runner/tool-record.js';
 import { prepareRunContext } from './run-preparation.js';
 import { cloudTeamMemory } from './team-memory-agents.js';
 
 const PREPARATIONS = 'runPreparations';
+const BOARD_SOURCE = 'workflow-board';
 
 function workItemOfChat(stateGraph, chat) {
   let goal = chat?.activeGoalId ? stateGraph.getChatGoal?.(chat.activeGoalId) : null;
@@ -28,16 +30,24 @@ function workItemOfChat(stateGraph, chat) {
   };
 }
 
-// MAIN keeps its present rights, and so do an audit, a consultation and a chat of the owner. A chat that a working run
-// delegates to works under the same limits as its parent.
-function isWorkingRun(stateGraph, args, { contextChatId, contextChat, source }, readOnly) {
-  if (readOnly) return false;
+/**
+ * MAIN, an audit and a consultation keep their present rights. Every other run is held to the linked files for the tools
+ * that reach no others, and works under the limits of a working role when it has a stage or its chat was created by one.
+ * @param {object} stateGraph
+ * @param {object} args
+ * @param {object} options
+ * @returns {{working: boolean, linkedOnly: boolean}}
+ */
+function runLimits(stateGraph, args, { contextChatId, contextChat, source }) {
   // A caller of delegate_task can name the group role itself; the board's own is trusted.
-  if (source === 'workflow-board' && args.resource_group_role === 'main') return false;
-  if (contextChatId && contextChatId === stateGraph.get('orchestrationMain')?.chatId) return false;
-  if (args.stage && !['audit', 'consult', 'delegate'].includes(args.stage)) return true;
-  let parentChatId = contextChat?.parentChatId ?? null;
-  return Boolean(parentChatId) && stateGraph.get(`${PREPARATIONS}/${parentChatId}`)?.scope?.working === true;
+  let main = (source === BOARD_SOURCE && args.resource_group_role === 'main')
+    || Boolean(contextChatId && contextChatId === stateGraph.get('orchestrationMain')?.chatId);
+  let exempt = main || ['audit', 'consult'].includes(args.stage);
+  let staged = Boolean(args.stage) && args.stage !== 'delegate';
+  return {
+    working: !exempt && (staged || isWorkingChat(stateGraph, contextChatId, contextChat)),
+    linkedOnly: !exempt,
+  };
 }
 
 /**
@@ -51,7 +61,7 @@ async function scopeWithAccess(scope, args, { connectedTools = null, toolMode = 
   return withRunAccess(scope, {
     tools: deriveToolRecord(args, {
       scope,
-      tools: await readCatalog(connectedTools),
+      catalog: await readCatalog(connectedTools),
       toolMode,
       refusedFolders: handedFolders?.refused,
     }),
@@ -73,7 +83,8 @@ function googleGrantOf(workspace) {
     let scope = workspace.agentScope ?? null;
     let grant = scope?.enabled ? scope.grant(route) : null;
     let tools = route.working ? toolEntries(route.tools) : [];
-    let unusable = product => tools.length > 0
+    let unlisted = route.working && Boolean(route.tools?.groups.length) && !route.tools.groups.some(group => group.names.length);
+    let unusable = product => unlisted || tools.length > 0
       && !tools.some(tool => tool.callable && tool.name.startsWith(agentToolName(product, '')));
     let levels = Object.fromEntries(PRODUCTS.map(product => [
       product,
@@ -100,7 +111,7 @@ function googleGrantOf(workspace) {
  * @param {ReturnType<typeof cloudTeamMemory>|null} [options.teamMemory] default: the installation's
  * @param {object|null} [options.workspace] default: the google-workspace plugin service
  * @param {object} [options.config] portal config
- * @param {(() => Promise<object[]>)|null} [options.connectedTools] the hub's catalog, for the tool record
+ * @param {(() => Promise<import('../resource-policy/tool-record.js').Catalog>)|null} [options.connectedTools] the hub's catalog, for the tool record
  * @param {string|null} [options.toolMode] `plan` when the read-only delegate tool was called
  * @param {{paths: string[], refused: string[]}|null} [options.handedFolders] folders the board handed over to the card
  * @returns {Promise<{ preparation: object, refusal: { reason: string, message: string }|null }>}
@@ -118,6 +129,8 @@ export async function prepareDelegationContext(stateGraph, args, options) {
     unavailable = error;
   }
   let workItem = args.work_item ?? workItemOfChat(stateGraph, options.contextChat);
+  // Only the board knows which links of a card count; a goal's text can come from an agent.
+  if (workItem && options.source !== BOARD_SOURCE) workItem = { ...workItem, linkedFiles: [] };
   let project = options.projectId ? stateGraph.get(`projects/${options.projectId}`) ?? {
     id: options.projectId,
   } : null;
@@ -142,7 +155,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
     projectId: options.projectId ?? null,
     workItem,
     readOnly: guard.readOnly,
-    working: isWorkingRun(stateGraph, args, options, guard.readOnly),
+    ...runLimits(stateGraph, args, options),
     capabilities: capabilityGrant,
   }), args, options);
   let result = await prepareRunContext({

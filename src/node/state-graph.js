@@ -1940,7 +1940,10 @@ export class StateGraph extends EventEmitter {
 
   // Delete a chat (graph + file).
   deleteChat(chatId, source = 'system') {
-    this.commit([{ op: 'delete', path: `chats/${chatId}` }], source);
+    this.commit([
+      { op: 'delete', path: `chats/${chatId}` },
+      ...(this.get(`chatAccess/${chatId}`) ? [{ op: 'delete', path: `chatAccess/${chatId}` }] : []),
+    ], source);
     this._queueChatDelete(chatId);
   }
 

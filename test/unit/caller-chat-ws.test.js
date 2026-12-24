@@ -1,9 +1,14 @@
+import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { createProjectRoutes } from '../../src/node/server/api-routes-projects.js';
+import { isWorkingChat } from '../../src/node/orchestration/chat-access.js';
+import { _routeToolCall } from '../../src/node/server/web-server.js';
 import { ChatWsServer } from '../../src/node/proxy/chat-ws-server.js';
 import { getStateGraph } from '../../src/node/state-graph.js';
-import { setVerifiedRunLookup } from '../../src/node/server/agent-identity-resolver.js';
+import { getTaskSecretStore } from '../../packages/agent-pool-mcp/src/runner/task-secret-store.js';
+import { setVerifiedRunLookup, TASK_SECRET_HEADER } from '../../src/node/server/agent-identity-resolver.js';
 
 const AGENT_CALLER = { type: 'agent_run', name: 'backend-engineer', taskId: 'task-ws-agent', runId: 'run-ws', main: false };
 
@@ -48,4 +53,95 @@ describe('a chat send from an identified agent run keeps its chat within its lim
     assert.deepEqual(rows.map(row => [row.result, row.reason]), [['refused', 'approval_mode']]);
   });
 
+});
+
+describe('what a chat keeps of the caller that wrote it', () => {
+  const FILE = 'owner-brief-document-0001';
+  const LINK = `https://docs.google.com/document/d/${FILE}/edit`;
+  const OWNER_CALLER = {
+    type: 'owner_page',
+    name: 'owner',
+  };
+  let worker = {
+    verifiedSlug: 'backend-engineer',
+    verifiedTaskId: 'task-ws-agent',
+    verifiedScope: {
+      schema: 'task-scope/v1',
+      fingerprint: 'f1',
+      stage: 'execute',
+      working: true,
+    },
+    caller: AGENT_CALLER,
+  };
+
+  it('records the files the owner links, and nothing from an agent that writes to the same chat', async () => {
+    let sg = getStateGraph();
+    let { id: chatId } = sg.createChat({ name: 'links', approval_mode: 'plan' }, 'test');
+    let ownerFiles = () => sg.get(`chatAccess/${chatId}`)?.ownerFiles;
+    await server._handleChatSend(null, { chatId, prompt: `Read ${LINK}` }, { caller: { ...AGENT_CALLER } }).catch(() => {});
+    assert.equal(ownerFiles(), undefined);
+    await server._handleChatSend(null, { chatId, prompt: `Read ${LINK}` }, { caller: OWNER_CALLER }).catch(() => {});
+    assert.deepEqual(ownerFiles(), [FILE]);
+    sg.deleteChat(chatId, 'test');
+    assert.equal(sg.get(`chatAccess/${chatId}`) ?? null, null);
+  });
+
+  it('records the limits of the run that creates a chat, by the tool or by the route', async () => {
+    let sg = getStateGraph();
+    let proxy = {
+      projectRoot: '/tmp',
+      servers: new Map(),
+      broadcastMonitor() {},
+    };
+    for (let [context, working] of [[worker, true], [{ caller: OWNER_CALLER }, false]]) {
+      let result = await _routeToolCall(proxy, 'create_chat', { name: 'made' }, { context });
+      let { chatId } = JSON.parse(result.content[0].text);
+      assert.equal(isWorkingChat(sg, chatId, sg.getChat(chatId)), working);
+      assert.equal(sg.get(`chatAccess/${chatId}`).working, working);
+    }
+  });
+
+  it('gives an agent no way to move a chat under another parent over HTTP', async () => {
+    let sg = getStateGraph();
+    let routes = createProjectRoutes({
+      stateGraph: sg,
+    });
+    let { secret } = getTaskSecretStore().mint({
+      taskId: 'task-ws-agent',
+      serverAssignedSlug: 'backend-engineer',
+      scope: worker.verifiedScope,
+    });
+    async function post(route, body) {
+      let req = Object.assign(new EventEmitter(), {
+        method: 'POST',
+        url: route,
+        socket: {
+          remoteAddress: '127.0.0.1',
+        },
+        headers: {
+          [TASK_SECRET_HEADER]: secret,
+        },
+      });
+      process.nextTick(() => {
+        req.emit('data', JSON.stringify(body));
+        req.emit('end');
+      });
+      let answer = {};
+      await routes[`POST ${route}`](req, {
+        writeHead: (status) => {
+          answer.status = status;
+        },
+        end: (text) => {
+          answer.body = JSON.parse(text);
+        },
+      });
+      return answer;
+    }
+    let { id: owned } = sg.createChat({ name: 'owned' }, 'test');
+    let created = await post('/api/chats', { name: 'by agent' });
+    assert.equal(sg.get(`chatAccess/${created.body.id}`).working, true);
+    let moved = await post('/api/chats/update', { id: created.body.id, parentChatId: owned });
+    assert.equal(moved.status, 403);
+    assert.equal(sg.getChat(created.body.id).parentChatId ?? null, null);
+  });
 });

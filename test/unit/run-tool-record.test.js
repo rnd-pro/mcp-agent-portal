@@ -2,25 +2,35 @@
 // the run guard, carried by the task scope, and followed by the allowed tools, the run guard, the hub and the status.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { preparationEvent } from '../../src/node/chat-events/config-events.js';
-import { LINKED_FILE_TOOLS } from '../../src/node/google-workspace/agent-scope.js';
+import { callerRoute, createAgentScope, LINKED_FILE_TOOLS, normalizeAgentScope } from '../../src/node/google-workspace/agent-scope.js';
+import { AGENT_ROUTE_META, createAgentServer } from '../../src/node/google-workspace/agent-servers.js';
+import { recordCreatedChat } from '../../src/node/orchestration/chat-access.js';
 import { META_TOOLS } from '../../src/node/proxy/mcp-multiplexer.js';
 import { callableTools, filterPublicMcpTools } from '../../src/node/proxy/mcp-tool-visibility.js';
+import { handlePortalOrchestratorTool } from '../../src/node/proxy/portal-orchestrator-tools.js';
+import { readCatalog } from '../../src/node/resource-policy/tool-record.js';
+import { TASK_SECRET_HEADER } from '../../src/node/server/agent-identity-resolver.js';
 import { touchesLimitState } from '../../src/node/server/state-write-guard.js';
-import { _routeToolCall } from '../../src/node/server/web-server.js';
+import { _routeToolCall, startWebServer } from '../../src/node/server/web-server.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { prepareDelegationContext, recordPreparation } from '../../src/node/team-memory/delegation-context.js';
 import { taskScopeOf } from '../../packages/agent-pool-mcp/src/runner/agent-access.js';
 import { claudeRunGuard, decideToolUse } from '../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
 import { narrowedToolList, refusedTool, toolEntries } from '../../packages/agent-pool-mcp/src/runner/tool-record.js';
+import { getTaskSecretStore } from '../../packages/agent-pool-mcp/src/runner/task-secret-store.js';
 import { getGlobalConfigPath } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 
 const LINKED_DOC = 'linked-brief-doc-00000001';
 const TEAM_FOLDER = 'team-memory-folder-0001';
+const TEAM_DOC = 'team-memory-document-01';
+const OTHER_DOC = 'file-of-another-task-01';
+const TRACKER = 'tracker-sheet-0000000001';
 const HUB = 'mcp__agent-portal__';
 const GROUP = 'fixture-group';
 const PROFILE = {
@@ -31,7 +41,7 @@ const READ_TOOLS = ['google_docs_read_doc', 'google_drive_read_file_content'];
 const LINKED_TOOLS = LINKED_FILE_TOOLS.map(name => `google_drive_${name}`);
 const ROLE_LISTS = {
   main: ['workflow_board', ...READ_TOOLS],
-  orchestrate: ['workflow_board', ...READ_TOOLS],
+  orchestrate: ['workflow_board', ...READ_TOOLS, ...LINKED_TOOLS],
   execute: READ_TOOLS,
   design: [...READ_TOOLS, ...LINKED_TOOLS],
 };
@@ -129,7 +139,7 @@ describe('tool record of a run', () => {
     }));
   }
 
-  async function prepare({ stage = 'execute', role = stage, linked = false, enabled = false, args = {}, options = {} } = {}) {
+  async function prepare({ stage = 'execute', role = stage, linked = false, released = true, enabled = false, args = {}, options = {} } = {}) {
     let call = {
       agent_slug: 'engineer',
       stage,
@@ -145,6 +155,7 @@ describe('tool record of a run', () => {
         title: 'Summarize the brief',
         body: linked ? `https://docs.google.com/document/d/${LINKED_DOC}/edit` : 'No link.',
         acceptance: ['Done'],
+        linkedFiles: linked && released ? [LINKED_DOC] : [],
       },
       ...args,
     };
@@ -155,9 +166,17 @@ describe('tool record of a run', () => {
       source: 'workflow-board',
       teamMemory: MEMORY,
       workspace: null,
-      connectedTools: async () => catalog(),
+      connectedTools: async () => ({
+        tools: catalog(),
+        failed: [],
+      }),
       config: {
         plugins: {
+          'tracker-queue': {
+            source: {
+              spreadsheetId: TRACKER,
+            },
+          },
           'google-workspace': {
             agentScope: {
               enabled,
@@ -180,6 +199,11 @@ describe('tool record of a run', () => {
       verifiedSlug: 'engineer',
       verifiedTaskId: 'task-1',
       verifiedScope: scope,
+      caller: {
+        type: 'agent_run',
+        name: 'engineer',
+        taskId: 'task-1',
+      },
     };
   }
 
@@ -230,7 +254,7 @@ describe('tool record of a run', () => {
           assert.equal(Boolean(entry.layer && entry.reason), !entry.callable, label);
         }
         assert.ok(entries.some(entry => entry.callable));
-        for (let name of LINKED_TOOLS) assert.equal(hub.has(name), role === 'design' && linked, `${role} ${name}`);
+        for (let name of LINKED_TOOLS) assert.equal(hub.has(name), role !== 'execute' && linked, `${role} ${name}`);
       }
     }
   });
@@ -238,7 +262,6 @@ describe('tool record of a run', () => {
   it('is information only for an audit and for MAIN: their list and hub stay as they are', async () => {
     for (let { scope } of [
       await prepare({ stage: 'audit' }),
-      await prepare({ stage: 'execute', args: { read_only: true } }),
       await prepare({ stage: 'orchestrate', role: 'main' }),
     ]) {
       assert.equal(scope.working, false);
@@ -339,23 +362,297 @@ describe('tool record of a run', () => {
     }]), true);
   });
 
-  it('binds a chat that a working run delegates to, and no chat of the owner', async () => {
-    let { preparation } = await prepare();
-    recordPreparation(sg, 'parent', preparation);
-    let delegated = parentChatId => prepare({
+  function prepareChat(chatId, args = {}, enabled = false) {
+    return prepare({
       stage: null,
-      role: 'subagent',
+      role: 'orchestrate',
+      enabled,
+      linked: true,
+      args,
       options: {
-        contextChatId: 'child',
-        contextChat: {
-          parentChatId,
-        },
+        source: 'chat',
+        contextChatId: chatId,
+        contextChat: sg.getChat(chatId) ?? sg.get(`chats/${chatId}`),
       },
     });
-    assert.equal((await delegated('parent')).scope.working, true);
-    assert.equal((await delegated(null)).scope.working, false);
-    assert.equal((await delegated('unknown')).scope.working, false);
+  }
+
+  it('keeps a chat under the limits of the run that created it, whatever its parent does later', async () => {
+    let { scope, preparation } = await prepare();
+    let owner = sg.createChat({ name: 'Owner' });
+    let parent = sg.createChat({ name: 'Parent' });
+    recordPreparation(sg, parent.id, preparation);
+    let created = {};
+    for (let [name, context, parentChatId] of [
+      ['byWorker', contextOf(scope), parent.id],
+      ['byWorkerWithoutParent', contextOf(scope), null],
+      ['byWorkerUnderOwner', contextOf(scope), owner.id],
+      ['byAudit', contextOf((await prepare({ stage: 'audit' })).scope), parent.id],
+    ]) {
+      created[name] = sg.createChat({ name, parentChatId }).id;
+      recordCreatedChat(sg, created[name], context);
+    }
+    recordPreparation(sg, parent.id, {
+      ...preparation,
+      scope: {
+        ...preparation.scope,
+        working: false,
+      },
+    });
+    for (let name of ['byWorker', 'byWorkerWithoutParent', 'byWorkerUnderOwner']) {
+      assert.equal((await prepareChat(created[name])).scope.working, true, name);
+    }
+    assert.equal((await prepareChat(created.byAudit)).scope.working, false);
+    assert.equal((await prepareChat(owner.id)).scope.working, false);
+    let unrecorded = sg.createChat({ name: 'Older child', parentChatId: owner.id }).id;
+    assert.equal((await prepareChat(unrecorded)).scope.working, true, 'an unknown creator gets the tighter limits');
+    for (let path of [`chatAccess/${created.byWorker}`, 'chatAccess', `chats/${created.byWorker}/parentChatId`]) {
+      assert.equal(touchesLimitState([{
+        op: 'set',
+        path,
+        value: null,
+      }]), true, path);
+    }
+    let moved = await handlePortalOrchestratorTool(proxy, 'update_chat', {
+      chatId: created.byWorker,
+      parentChatId: owner.id,
+    }, 'mcp-http', {
+      stateGraph: sg,
+      context: contextOf(scope),
+    });
+    assert.equal(moved.isError, true);
+    assert.equal(sg.getChat(created.byWorker).parentChatId, parent.id);
   });
+
+  // What the Google server of the hub answers a run for one file: the reason of the refusal, or null.
+  async function googleAnswer(scope, tool, fileId) {
+    let service = {
+      client: () => ({
+        listTools: async () => GOOGLE_TOOLS.drive.map(name => ({
+          name,
+          annotations: {
+            readOnlyHint: true,
+          },
+        })),
+        callToolRaw: async () => ({
+          content: [],
+        }),
+      }),
+    };
+    let server = createAgentServer(service, 'drive', {
+      scope: createAgentScope({
+        scope: normalizeAgentScope({
+          enabled: scope.enforced,
+          allow: scope.enforced ? {
+            folders: [TEAM_FOLDER],
+          } : {},
+        }, {
+          trackerIds: [TRACKER],
+        }),
+        parentsOf: async id => (id === TEAM_DOC ? [TEAM_FOLDER] : []),
+        revisionOf: async () => '1',
+      }),
+    });
+    let result = await server.request('tools/call', {
+      name: `google_drive_${tool}`,
+      arguments: {
+        fileId,
+      },
+      _meta: {
+        [AGENT_ROUTE_META]: callerRoute(contextOf(scope), sg),
+      },
+    });
+    return result.structuredContent?.refused ?? null;
+  }
+
+  it('gives metadata and download of unlinked files to no owner chat and no read-only run, with the scope on or off', async () => {
+    let chat = sg.createChat({ name: 'Owner' });
+    for (let enabled of [false, true]) {
+      let ownerChat = (await prepareChat(chat.id, {}, enabled)).scope;
+      assert.equal(ownerChat.working, false);
+      let readOnly = (await prepare({ enabled, linked: true, args: { read_only: true } })).scope;
+      assert.equal(readOnly.working, true);
+      assert.equal(readOnly.readOnly, true);
+      for (let tool of LINKED_FILE_TOOLS) {
+        for (let id of [LINKED_DOC, TEAM_DOC, OTHER_DOC]) {
+          assert.ok(await googleAnswer(ownerChat, tool, id), `owner chat ${tool} ${id} enabled=${enabled}`);
+        }
+        assert.equal(await googleAnswer(readOnly, tool, LINKED_DOC), null);
+        assert.equal(await googleAnswer(readOnly, tool, TEAM_DOC), 'not_linked');
+        assert.equal(await googleAnswer(readOnly, tool, TRACKER), 'file_denied');
+        for (let context of [{ stage: 'audit' }, { stage: 'consult' }, { stage: 'orchestrate', role: 'main' }]) {
+          let { scope } = await prepare({ ...context, enabled });
+          assert.equal(await googleAnswer(scope, tool, TEAM_DOC), null, `${JSON.stringify(context)} keeps its path`);
+        }
+      }
+      assert.equal(await googleAnswer(ownerChat, 'read_file_content', TEAM_DOC), null, 'the present read of a chat');
+      assert.equal(await googleAnswer(readOnly, 'read_file_content', TRACKER), 'file_denied', `enabled=${enabled}`);
+    }
+    let main = sg.createChat({ name: 'MAIN' });
+    sg.commit([{
+      op: 'set',
+      path: 'orchestrationMain',
+      value: {
+        chatId: main.id,
+      },
+    }], 'test');
+    let { scope } = await prepareChat(main.id, {}, true);
+    assert.equal(scope.working || scope.linkedOnly, false);
+    assert.equal(await googleAnswer(scope, 'download_file_content', TEAM_DOC), null, 'the MAIN chat keeps its path');
+  });
+
+  it('holds a scope of an older run to its linked files by its stage', async () => {
+    let { linkedOnly, working, ...older } = (await prepare({ enabled: true })).scope;
+    assert.equal(linkedOnly && working, true);
+    assert.equal(await googleAnswer(older, 'download_file_content', TEAM_DOC), 'nothing_linked');
+    assert.equal(await googleAnswer({ ...older, stage: 'audit' }, 'download_file_content', TEAM_DOC), null);
+  });
+
+  it('names a link without a trusted source and opens it with no tool', async () => {
+    for (let enabled of [false, true]) {
+      let { scope, call } = await prepare({
+        role: 'design',
+        linked: true,
+        released: false,
+        enabled,
+      });
+      assert.deepEqual([scope.taskFiles, scope.unreleasedFiles], [[], [LINKED_DOC]]);
+      assert.match(call.run_context, new RegExp(`not released to this run: ${LINKED_DOC}`));
+      assert.equal(await googleAnswer(scope, 'download_file_content', LINKED_DOC), 'nothing_linked');
+      if (enabled) assert.equal(await googleAnswer(scope, 'read_file_content', LINKED_DOC), 'outside_scope');
+    }
+    let claimed = await prepare({
+      linked: true,
+      options: {
+        source: 'mcp',
+      },
+    });
+    assert.deepEqual(claimed.scope.taskFiles, [], 'only the board says which links count');
+  });
+
+  it('says that a role without a list calls nothing, and counts the tools instead of naming them', async () => {
+    writeGroup({});
+    let { scope, preparation, call } = await prepare();
+    let [group] = scope.tools.groups;
+    assert.deepEqual([group.callable, group.layer, group.names, group.count], [false, 'role_list', [], catalog().length]);
+    assert.deepEqual(preparation.scope.tools.providers[0].refused, [{
+      layer: 'role_list',
+      reason: group.reason,
+      count: catalog().length,
+    }]);
+    assert.match(call.run_context, /can call \(claude\): none/);
+  });
+
+  it('does not call a listed tool unknown while a server fails to list its tools', async () => {
+    writeGroup({
+      execute: ['google_docs_raed_doc', ...READ_TOOLS],
+    });
+    let warningsWith = async failed => (await prepare({
+      options: {
+        connectedTools: async () => ({
+          tools: catalog(),
+          failed,
+        }),
+      },
+    })).scope.tools.warnings.map(warning => warning.code);
+    assert.deepEqual(await warningsWith([]), ['unknown_tool']);
+    assert.deepEqual(await warningsWith(['google-docs']), []);
+  });
+
+  it('does not wait for a hub that never answers', async () => {
+    assert.equal(await readCatalog(() => new Promise(() => {}), 10), null);
+  });
+
+  it('connects the hub to the record: its catalog, its tool list and its discovery follow the calling run', async (t) => {
+    // Held, so that no background service starts; then released for the requests of the test only.
+    let desktopTrial = {
+      port: 0,
+      held: true,
+    };
+    let { server, proxyManager } = startWebServer(dir, {
+      desktopTrial,
+    });
+    t.after(() => {
+      proxyManager.stopAll();
+      server.close();
+    });
+    await once(server, 'listening');
+    desktopTrial.held = false;
+    let pending = 0;
+    let most = 0;
+    let failing = null;
+    proxyManager.servers = proxy.servers;
+    proxyManager.requestFromChild = async (name, method, params) => {
+      most = Math.max(most, pending += 1);
+      await new Promise(resolve => setImmediate(resolve));
+      pending -= 1;
+      if (name === failing) throw new Error('no answer');
+      return proxy.requestFromChild(name, method, params);
+    };
+    let connected = await proxyManager.connectedTools();
+    assert.deepEqual(connected.failed, []);
+    assert.equal(most, proxy.servers.size, 'the servers are asked at the same time');
+    let named = connected.tools.map(tool => tool.name);
+    for (let product of Object.keys(GOOGLE_TOOLS)) {
+      for (let tool of googleTools(product)) assert.ok(named.includes(tool.name), tool.name);
+    }
+    failing = 'google-docs';
+    assert.deepEqual((await proxyManager.connectedTools()).failed, ['google-docs']);
+    failing = null;
+
+    writeGroup({
+      execute: ['discover_tools', ...READ_TOOLS],
+    });
+    let { scope } = await prepare();
+    let { secret } = getTaskSecretStore().mint({
+      taskId: 'task-1',
+      serverAssignedSlug: 'engineer',
+      scope,
+    });
+    let listed = await hubTools(server.address().port, secret);
+    assert.ok(listed.includes('google_docs_read_doc'));
+    assert.equal(listed.includes('google_drive_search_files'), false);
+    assert.ok((await hubTools(server.address().port)).includes('google_drive_search_files'), 'a caller without a record');
+    let found = await _routeToolCall(proxyManager, 'discover_tools', {}, {
+      context: contextOf(scope),
+    });
+    assert.deepEqual(JSON.parse(found.content[0].text).tools.map(tool => tool.name).sort(), [...READ_TOOLS].sort());
+  });
+
+  async function hubTools(port, secret) {
+    let session = null;
+    let send = async (method, params = {}) => {
+      let response = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          ...(secret ? { [TASK_SECRET_HEADER]: secret } : {}),
+          ...(session ? { 'mcp-session-id': session } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method,
+          params,
+        }),
+      });
+      session = response.headers.get('mcp-session-id') ?? session;
+      let text = await response.text();
+      return JSON.parse(text.startsWith('{') ? text : text.split('data: ')[1]);
+    };
+    await send('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: {
+        name: 'test',
+        version: '1',
+      },
+    });
+    let answer = await send('tools/list');
+    assert.ok(answer.result, JSON.stringify(answer));
+    return answer.result.tools.map(tool => tool.name);
+  }
 
   it('starts without a record when the catalog cannot be read', async () => {
     let { scope } = await prepare({

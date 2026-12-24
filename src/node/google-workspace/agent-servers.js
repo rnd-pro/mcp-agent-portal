@@ -1,4 +1,4 @@
-import { EXPECTED_REVISION_ARGUMENT, fileIdsOf, isWorkingRoute } from './agent-scope.js';
+import { EXPECTED_REVISION_ARGUMENT, fileIdsOf, isLinkedOnlyRoute, isWorkingRoute } from './agent-scope.js';
 import { toolResultValue } from './mcp-client.js';
 import { agentToolName } from './workspace-service.js';
 
@@ -77,7 +77,7 @@ function scopedListing(result, scope, route) {
  * installation's Google sign-in. Without a sign-in it lists no tools and a call answers with the reason.
  * With an enabled agent scope (agent-scope.js) every call is checked against the calling route the hub
  * passes in `_meta`, listings are filtered, and authorized writes are revision-guarded and read back. The calls of a
- * working role are checked with the scope off too.
+ * working role and of every run held to its linked files are checked with the scope off too.
  * @param {ReturnType<import('./workspace-service.js').createWorkspaceService>} service
  * @param {import('./permissions.js').WorkspaceProduct} product
  * @param {object} [options]
@@ -174,7 +174,8 @@ export function createAgentServer(service, product, { scope = null, readBack = n
       if (!name.startsWith(prefix)) throw new Error(`Unknown tool ${name}.`);
       let toolName = name.slice(prefix.length);
       try {
-        if (scope && (scope.enabled || isWorkingRoute(params._meta?.[AGENT_ROUTE_META]))) return await scopedCall(toolName, params);
+        let route = params._meta?.[AGENT_ROUTE_META];
+        if (scope && (scope.enabled || isWorkingRoute(route) || isLinkedOnlyRoute(route))) return await scopedCall(toolName, params);
         return await client.callToolRaw(toolName, params.arguments ?? {});
       } catch (error) {
         return errorResult(error.message);

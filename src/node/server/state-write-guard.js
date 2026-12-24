@@ -1,7 +1,7 @@
 // State that an agent run may not write through any state transport: the limits the owner decides (settings), the
 // board and runtime records of the workflow (every root starting with `workflow`, including the journal), the records
 // that decide which orchestrator is MAIN, the task records that hold a run's verified limits, the run preparations that
-// record its scope and grants, and the limit fields of chats. Agents change the board through the board tool instead, and
+// record its scope and grants, what the server knows of a chat's access, and the limit fields of chats. Agents change the board through the board tool instead, and
 // chats through their own routes.
 const LIMIT_STATE_PATHS = [
   'settings/agentPortal',
@@ -11,11 +11,12 @@ const LIMIT_STATE_PATHS = [
   'tasks',
   'mainRights',
   'runPreparations',
+  'chatAccess',
 ];
 
 const LIMIT_STATE_ROOT_PREFIX = 'workflow';
 
-const CHAT_LIMIT_FIELDS = Object.freeze(['approval_mode', 'resource_group', 'pendingTaskId']);
+const CHAT_LIMIT_FIELDS = Object.freeze(['approval_mode', 'resource_group', 'pendingTaskId', 'parentChatId']);
 
 const REPLACING_OPS = new Set(['set', 'replace']);
 

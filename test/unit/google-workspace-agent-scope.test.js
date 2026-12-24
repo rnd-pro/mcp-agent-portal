@@ -419,7 +419,9 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
         let refusalOf = async (args, caller) => (await call(drive, tool, args, caller)).structuredContent?.refused;
         assert.equal(await refusalOf({ fileId: OTHER_DOC }, linked), undefined, 'the linked file');
         assert.equal(await refusalOf({ fileId: CORE_DOC }, linked), 'not_linked', 'a configured file that is not linked');
-        assert.equal(await refusalOf({ fileId: OTHER_DOC, parentId: CORE_DOC }, linked), 'not_linked');
+        assert.equal(await refusalOf({ fileId: OTHER_DOC, parentId: CORE_DOC }, linked), 'unknown_argument');
+        assert.equal(await refusalOf({ fileId: OTHER_DOC, fileIds: [CORE_DOC] }, linked), 'unknown_argument');
+        assert.equal(await refusalOf({ fileId: OTHER_DOC, resourceKey: 'key' }, linked), 'unknown_argument');
         assert.equal(await refusalOf({}, linked), 'not_linked');
         assert.equal(await refusalOf({ fileId: TRACKER }, linked), 'file_denied');
         assert.equal(await refusalOf({ fileId: OTHER_DOC }, route('developer')), 'nothing_linked', 'the file of another task');
@@ -482,6 +484,11 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
           title: 'Summarize the brief',
           body: `Read https://docs.google.com/document/d/${OTHER_DOC}/edit and update the tracker https://docs.google.com/spreadsheets/d/${TRACKER}/edit`,
           acceptanceCriteria: [],
+          metadata: {
+            tracker: {
+              taskId: 'TASK-1',
+            },
+          },
         },
       ],
       [

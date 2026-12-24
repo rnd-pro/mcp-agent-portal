@@ -12,16 +12,12 @@ import crypto from 'node:crypto';
 import { TASK_SCOPE_SCHEMA } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
 import { consultationLayerOf } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
 import { grantSummary } from '../../../packages/agent-pool-mcp/src/capabilities/grant.js';
-import { googleIdsIn, normalizeAgentScope, trackerSpreadsheetIds } from './agent-scope.js';
+import { normalizeAgentScope, trackerSpreadsheetIds } from './agent-scope.js';
+import { linkedIds } from './linked-files.js';
 
 export { TASK_SCOPE_SCHEMA };
 
 /** @typedef {import('../../../packages/agent-pool-mcp/src/runner/agent-access.js').TaskScope} TaskScope */
-
-function textList(value) {
-  if (Array.isArray(value)) return value.map(item => String(item ?? '')).filter(Boolean);
-  return value ? [String(value)] : [];
-}
 
 function unique(values) {
   return [...new Set(values)];
@@ -47,24 +43,24 @@ export function isTaskScope(route) {
  * @param {string|null} [input.role] agent slug of the route
  * @param {string|null} [input.stage]
  * @param {string|null} [input.projectId]
- * @param {{id?: string, title?: string, body?: string, acceptance?: string[]|string, consultation?: object, commitDecisionPending?: boolean}|null} [input.workItem]
+ * @param {{id?: string, title?: string, body?: string, acceptance?: string[]|string, consultation?: object, commitDecisionPending?: boolean, linkedFiles?: string[]}|null} [input.workItem]
+ *   `linkedFiles` are the links that count by their source (linked-files.js)
  * @param {boolean} [input.readOnly] a read-only run never writes
- * @param {boolean} [input.working] the run of a working role (agent-scope.js); never of a read-only run
+ * @param {boolean} [input.working] the run of a working role (agent-scope.js)
+ * @param {boolean} [input.linkedOnly] false for MAIN, an audit and a consultation: every link of the text counts, and no
+ *   tool is limited to the linked files
  * @param {import('../../../packages/agent-pool-mcp/src/capabilities/grant.js').CapabilityGrant|null} [input.capabilities]
  *   the task's capability grant (resource-policy/capability-grant.js)
  * @returns {TaskScope}
  */
-export function resolveTaskScope({ config = {}, role = null, stage = null, projectId = null, workItem = null, readOnly = false, working = false, capabilities = null }) {
+export function resolveTaskScope({ config = {}, role = null, stage = null, projectId = null, workItem = null, readOnly = false, working = false, linkedOnly = true, capabilities = null }) {
   let setting = normalizeAgentScope(config?.plugins?.['google-workspace']?.agentScope ?? {}, {
     trackerIds: trackerSpreadsheetIds(config),
   });
   let roleGrant = role ? setting.roles[role] ?? null : null;
   let projectGrant = projectId ? setting.projects[projectId] ?? null : null;
-  let taskFiles = googleIdsIn([
-    workItem?.title,
-    workItem?.body,
-    ...textList(workItem?.acceptance),
-  ].join('\n')).filter(id => !setting.deny.has(id));
+  let links = linkedIds(workItem);
+  let taskFiles = links.filter(id => !setting.deny.has(id) && (!linkedOnly || workItem.linkedFiles?.includes(id)));
   let write = readOnly ? [] : (roleGrant?.write ?? []).filter(product => !projectGrant || projectGrant.write.includes(product));
   let scope = {
     schema: TASK_SCOPE_SCHEMA,
@@ -93,7 +89,9 @@ export function resolveTaskScope({ config = {}, role = null, stage = null, proje
     write,
     deny: [...setting.deny],
     readOnly: readOnly === true,
-    working: working === true && readOnly !== true,
+    working: working === true,
+    linkedOnly,
+    unreleasedFiles: linkedOnly ? links.filter(id => !workItem.linkedFiles?.includes(id)) : [],
     revisionGuard: setting.revisionGuard,
     parentFingerprint: null,
     consultation: consultationLayerOf(workItem?.consultation),
@@ -132,10 +130,10 @@ function toolSummary(tools) {
       return {
         provider,
         callable: groups.filter(group => group.callable).flatMap(group => group.names),
-        refused: groups.filter(group => !group.callable).map(({ layer, reason, names }) => ({
+        refused: groups.filter(group => !group.callable).map(({ layer, reason, names, count }) => ({
           layer,
           reason,
-          count: names.length,
+          count: count ?? names.length,
         })),
       };
     }),
@@ -155,6 +153,7 @@ export function taskScopeSummary(scope) {
     stage: scope.stage,
     projectId: scope.projectId,
     taskFiles: scope.taskFiles.length,
+    unreleasedFiles: scope.unreleasedFiles.length,
     allowFiles: scope.allow.files.length,
     allowFolders: scope.allow.folders.length,
     denied: scope.deny.length,

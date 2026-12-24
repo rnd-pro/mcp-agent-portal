@@ -5,6 +5,7 @@ import { createRowProjects } from './row-project.js';
 import { trackerGroup } from '../resource-policy/execution-groups.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { TASK_NUMBER_COLUMN } from './tracker-rows.js';
+import { TRACKER_ROW } from '../google-workspace/linked-files.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 
@@ -122,6 +123,7 @@ export function createBoardDispatcher(options) {
     principal: daemonPrincipal({
       channel: 'daemon',
     }),
+    textSource: TRACKER_ROW,
   };
 
   function existingCard(cardId) {

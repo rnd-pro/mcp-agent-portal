@@ -6,8 +6,8 @@ import { claudeRunGuard, decideToolUse, isAuditGuard } from '../../../packages/a
 import { loadConfig } from '../../../packages/agent-pool-mcp/src/runner/config.js';
 import { groupToolList, runApprovalMode } from '../../../packages/agent-pool-mcp/src/runner/run-profile.js';
 import { listEntryNames, toolEntries, TOOL_LAYERS } from '../../../packages/agent-pool-mcp/src/runner/tool-record.js';
-import { getGroup, groupRoleKey, resolveGroupRole } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
-import { googleToolRefusal, LINKED_FILE_TOOLS } from '../google-workspace/agent-scope.js';
+import { resolveRunGroup } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
+import { googleToolRefusal, isRestricted, LINKED_FILE_TOOLS } from '../google-workspace/agent-scope.js';
 import { PRODUCTS } from '../google-workspace/permissions.js';
 import { agentToolName } from '../google-workspace/workspace-service.js';
 
@@ -24,17 +24,19 @@ export const TOOL_WARNINGS = Object.freeze({
 });
 
 /** @typedef {{name: string, inputSchema?: any, annotations?: {readOnlyHint?: boolean}}} CatalogTool */
+/** @typedef {{tools: CatalogTool[], failed: string[]}} Catalog the hub's tools, and the servers that did not list theirs */
 
 /**
  * The hub's catalog, or null when it cannot be read in time: the run then starts without a record.
- * @param {(() => Promise<CatalogTool[]>)|null|undefined} connectedTools
- * @returns {Promise<CatalogTool[]|null>}
+ * @param {(() => Promise<Catalog>)|null|undefined} connectedTools
+ * @param {number} [timeoutMs]
+ * @returns {Promise<Catalog|null>}
  */
-export async function readCatalog(connectedTools) {
+export async function readCatalog(connectedTools, timeoutMs = CATALOG_TIMEOUT_MS) {
   if (!connectedTools) return null;
   let timer;
   let late = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(null), CATALOG_TIMEOUT_MS);
+    timer = setTimeout(() => resolve(null), timeoutMs);
   });
   try {
     return await Promise.race([connectedTools(), late]);
@@ -46,12 +48,14 @@ export async function readCatalog(connectedTools) {
 }
 
 /**
- * What the run context says about the tools and folders of a working role.
+ * What the run context says about the tools and folders of a working role, and about links that do not count in any run.
  * @param {import('../google-workspace/task-scope.js').TaskScope} scope
  * @returns {string[]}
  */
 export function accessNotes(scope) {
-  if (!scope.working) return [];
+  let unreleased = scope.unreleasedFiles.filter(id => !scope.allow.files.includes(id));
+  let withheld = unreleased.length ? [`Google files named in the task but not released to this run: ${unreleased.join(', ')}. The links did not come from the owner, the tracker row or the parent card. Do not try to open them; name them in your answer if the task needs them.`] : [];
+  if (!scope.working) return withheld;
   let entries = toolEntries(scope.tools);
   let notes = [...new Set(entries.map(entry => entry.provider))].map((provider) => {
     let own = entries.filter(entry => entry.provider === provider);
@@ -61,12 +65,15 @@ export function accessNotes(scope) {
       ? `all connected ones${refused.length ? ` except ${refused.join(', ')}` : ''}` : callable.join(', ') || 'none';
     return `Portal tools this run can call (${provider}): ${text}. Every other one is refused, through call_tool too.`;
   });
+  for (let group of (scope.tools?.groups ?? []).filter(item => item.count)) {
+    notes.push(`Portal tools this run can call (${group.provider}): none, ${group.reason}.`);
+  }
   let linkedOnly = LINKED_FILE_TOOLS.map(tool => agentToolName('drive', tool))
     .filter(name => entries.some(entry => entry.name === name && entry.callable));
   if (linkedOnly.length) notes.push(`${linkedOnly.join(', ')}: only for the files linked in this task.`);
   let folders = (scope.folders ?? []).filter(folder => folder.handedOver).map(folder => folder.path);
   if (folders.length) notes.push(`Folders handed over to this card, for reading only: ${folders.join(', ')}.`);
-  return notes;
+  return [...notes, ...withheld];
 }
 
 function googleProductOf(name) {
@@ -123,8 +130,9 @@ function decideTool(tool, { guard, roleList, scope }) {
     }, {
       enabled: scope.enforced,
       working: scope.working,
+      linkedOnly: scope.linkedOnly,
       taskFiles: scope.taskFiles,
-      restricted: scope.allow.files.length > 0 || scope.allow.folders.length > 0,
+      restricted: isRestricted(scope),
       write: new Set(scope.write),
     });
     if (refusal) return refused(TOOL_LAYERS.GOOGLE_SCOPE, refusal.message, refusal.reason);
@@ -136,11 +144,13 @@ function decideTool(tool, { guard, roleList, scope }) {
   };
 }
 
-function listWarnings(roleList, tools, decisions, scope) {
+function listWarnings(roleList, { tools, failed }, decisions, scope) {
   let warnings = [];
   for (let entry of roleList.filter(item => item.startsWith('mcp__'))) {
     let named = tools.filter(tool => listEntryNames(entry, tool.name));
     if (!named.length) {
+      // The name may belong to a server that did not answer.
+      if (failed.length) continue;
       warnings.push({
         code: TOOL_WARNINGS.UNKNOWN,
         name: entry,
@@ -187,24 +197,17 @@ function groupsOf(provider, decisions) {
   return [...groups.values()];
 }
 
-function resourceGroupOf(args) {
-  let group = args.resource_group ? getGroup(args.cwd ?? process.cwd(), args.resource_group) : null;
-  if (!group) return null;
-  let stage = args.stage || args.role || args.agent || args.agent_slug;
-  return resolveGroupRole(group, groupRoleKey(group, args.resource_group_role, stage, args.agent_slug || args.agent));
-}
-
 /**
  * Derive the tool record of a run from its delegate_task arguments, route resolved.
  * @param {object} args
  * @param {object} run
  * @param {import('../google-workspace/task-scope.js').TaskScope} run.scope the task scope, without the record
- * @param {CatalogTool[]|null} run.tools the hub's catalog
+ * @param {Catalog|null} run.catalog
  * @param {string|null} [run.toolMode] `plan` when the read-only delegate tool was called
  * @param {string[]} [run.refusedFolders] handed-over folders that no longer pass their check
  * @returns {import('../../../packages/agent-pool-mcp/src/runner/tool-record.js').ToolRecord|null}
  */
-export function deriveToolRecord(args, { scope, tools, toolMode = null, refusedFolders = [] }) {
+export function deriveToolRecord(args, { scope, catalog, toolMode = null, refusedFolders = [] }) {
   let routes = args.route ? [args.route] : (args.resource_group_routes ?? []).map(entry => entry.route);
   let providers = [...new Set(routes.filter(route => route && !route.refused).map(route => route.provider).filter(Boolean))];
   let warnings = refusedFolders.map(name => ({
@@ -212,13 +215,14 @@ export function deriveToolRecord(args, { scope, tools, toolMode = null, refusedF
     name,
     layer: null,
   }));
-  if (!tools) {
+  if (!catalog) {
     return warnings.length ? {
       groups: [],
       warnings,
     } : null;
   }
-  let resourceGroup = resourceGroupOf(args);
+  let resourceGroup = resolveRunGroup(args.cwd ?? process.cwd(), args.resource_group, args).group;
+  let { tools } = catalog;
   let groups = [];
   for (let provider of providers) {
     let guard = claudeRunGuard({
@@ -239,14 +243,25 @@ export function deriveToolRecord(args, { scope, tools, toolMode = null, refusedF
       resourceGroup,
     });
     let list = groupToolList(resourceGroup, provider);
-    let applies = provider === ROLE_LIST_PROVIDER && mode !== 'yolo' && list.length > 0;
+    let applies = provider === ROLE_LIST_PROVIDER && mode !== 'yolo';
+    if (applies && !list.length) {
+      groups.push({
+        provider,
+        callable: false,
+        layer: TOOL_LAYERS.ROLE_LIST,
+        reason: 'the role has no list of allowed tools',
+        names: [],
+        count: tools.length,
+      });
+      continue;
+    }
     let decisions = new Map(tools.map(tool => [tool.name, decideTool(tool, {
       guard,
       roleList: applies ? list : null,
       scope,
     })]));
     groups.push(...groupsOf(provider, decisions));
-    if (applies) warnings.push(...listWarnings(list, tools, decisions, scope));
+    if (applies) warnings.push(...listWarnings(list, catalog, decisions, scope));
   }
   return {
     groups,

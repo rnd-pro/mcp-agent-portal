@@ -33,6 +33,7 @@ import {
   refusedToolResult,
   splitMcpHealthStatus,
 } from '../proxy/mcp-tool-visibility.js';
+import { recordCreatedChat } from '../orchestration/chat-access.js';
 import {
   buildDevelopmentMap,
   compactDevelopmentMap,
@@ -320,6 +321,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
   let serverDemoMode = createServerDemoMode({ projectRoot });
   let requestGuard = createRequestGuard({ publicHost: serverDemoMode.enabled });
   let proxyManager = new MCPProxyManager(projectRoot, { deferStartupEffects: Boolean(desktopTrial) });
+  proxyManager.connectedTools = () => _connectedTools(proxyManager);
   proxyManager.setToolCallRouter((toolName, args, options) => _routeToolCall(proxyManager, toolName, args, { ...options, projectRoot }));
   proxyManager.initStateSync();
   if (!desktopTrial) projectTabsFor(getPortalStateGraph()).watchChildCards();
@@ -542,7 +544,6 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     servicesStarted = true;
     let port = server.address().port;
     if (desktopTrial) projectTabsFor(getPortalStateGraph()).watchChildCards();
-    proxyManager.connectedTools = () => _connectedTools(proxyManager);
     proxyManager.portalMcpUrl = `http://127.0.0.1:${port}/mcp`;
     let projectName = path.basename(projectRoot);
     Object.assign(networkAccessStatus, createNetworkAccessStatus(port, networkAccess));
@@ -623,19 +624,28 @@ async function _collectAllTools(proxyManager) {
   return allTools;
 }
 
+/**
+ * @param {MCPProxyManager} proxyManager
+ * @returns {Promise<string[]>} the servers that did not list their tools
+ */
 async function _refreshToolCache(proxyManager) {
-  for (let serverName of proxyManager.servers.keys()) {
+  let failed = [];
+  await Promise.all([...proxyManager.servers.keys()].map(async (serverName) => {
     if (!isPublicMcpToolServer(serverName)) {
       _toolCache.delete(serverName);
-      continue;
+      return;
     }
+    // Only a server's first listing sets its place, which decides the owner of a name two servers share.
+    if (!_toolCache.has(serverName)) _toolCache.set(serverName, { tools: [], ts: 0 });
     try {
       let result = await proxyManager.requestFromChild(serverName, 'tools/list', {});
-      if (result?.tools) {
-        _toolCache.set(serverName, { tools: result.tools, ts: Date.now() });
-      }
-    } catch {}
-  }
+      if (result?.tools) _toolCache.set(serverName, { tools: result.tools, ts: Date.now() });
+      else failed.push(serverName);
+    } catch {
+      failed.push(serverName);
+    }
+  }));
+  return failed;
 }
 
 /**
@@ -798,6 +808,7 @@ async function _routePortalToolCall(proxyManager, toolName, args = {}, options =
       agentIcon: args.agentIcon || null,
       agentColor: args.agentColor || null,
     }, 'mcp');
+    recordCreatedChat(sg, chat.id, options.context);
     proxyManager.broadcastMonitor({ jsonrpc: '2.0', method: 'patch', params: { path: 'chats.created', value: chat } });
     let fullChat = sg.getChat(chat.id) || { id: chat.id };
     return jsonTextResult({
@@ -853,6 +864,10 @@ async function _routePortalToolCall(proxyManager, toolName, args = {}, options =
 
 async function _collectChildTools(proxyManager) {
   await _refreshToolCache(proxyManager);
+  return _cachedChildTools();
+}
+
+function _cachedChildTools() {
   let tools = [];
   for (let [server, cached] of _toolCache) {
     if (!isPublicMcpToolServer(server)) continue;
@@ -863,11 +878,14 @@ async function _collectChildTools(proxyManager) {
 
 // The catalog a run's tool record is derived from: a fresh listing, so no server drops out with an expired cache entry.
 async function _connectedTools(proxyManager) {
-  let children = await _collectChildTools(proxyManager);
-  return filterPublicMcpTools([
-    ...withProposalActions(META_TOOLS),
-    ...children.map(item => item.tool),
-  ]);
+  let failed = await _refreshToolCache(proxyManager);
+  return {
+    tools: filterPublicMcpTools([
+      ...withProposalActions(META_TOOLS),
+      ..._cachedChildTools().map(item => item.tool),
+    ]),
+    failed,
+  };
 }
 
 /**

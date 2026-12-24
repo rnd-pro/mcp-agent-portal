@@ -72,6 +72,7 @@ import { getAgentList } from './adapters/index.js';
 import { readConfig } from './config-store.js';
 import { pluginServices } from './plugins/plugin-services.js';
 import { googleIdsIn } from './google-workspace/agent-scope.js';
+import { trustedLinks, withLinkedFiles } from './google-workspace/linked-files.js';
 import { resolveTaskScope } from './google-workspace/task-scope.js';
 import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
@@ -754,7 +755,8 @@ function checkedSkillSelections(board, value) {
  * consultation settings, the task layer of its consultation modes (task-scope.js).
  * @param {object} card
  */
-function cardWorkItem(card) {
+function cardWorkItem(card, cardOf) {
+ * @param {(cardId: string) => any} cardOf
   return {
     id: card.id,
     title: card.title,
@@ -765,6 +767,7 @@ function cardWorkItem(card) {
     commitDecisionPending: Boolean(card.metadata?.commitDecisionPending),
   };
 }
+    linkedFiles: trustedLinks(card, cardOf),
 
 function guidanceFingerprint(text) {
   return text ? crypto.createHash('sha256').update(text).digest('hex') : null;
@@ -2115,6 +2118,13 @@ export function createWorkflowBoardService(opts = {}) {
     let trusted = daemonWrite || principal.kind === 'human';
     for (let [key, id] of [['rootCardId', rootStampFor(card, current, trusted)], ['countedUnder', countedUnderFor(card, current, trusted)]]) {
       if (id) card.metadata[key] = id;
+    let stamps = withLinkedFiles(card.metadata.callerStamps, {
+      ...write,
+      current,
+      card,
+      parent: !current && parentCardId ? stateGraph.get(`workflowCards/${parentCardId}`) : null,
+    }, stateGraph);
+    if (stamps) card.metadata.callerStamps = stamps;
       else delete card.metadata[key];
     }
     // A corrected card may start again.
@@ -10812,6 +10822,8 @@ export function createWorkflowBoardService(opts = {}) {
     return {
       ok: true,
       ...result,
+      textSource: context.textSource,
+      input: args,
       card: orchestration.ok ? (orchestration.result?.card ?? result.card) : result.card,
       orchestration,
       sideEffects: orchestration.sideEffects || [],
@@ -10975,6 +10987,8 @@ export function createWorkflowBoardService(opts = {}) {
 
   function childItemsFromArgs(args = {}) {
     let value = args.childItems ?? args.child_items ?? args.children ?? args.items ?? args.subtasks;
+      textSource: context.textSource,
+      input: patch,
     if (!Array.isArray(value) || value.length === 0) {
       throw new Error('Workflow decomposition requires a non-empty childItems array.');
     }
@@ -11094,7 +11108,7 @@ export function createWorkflowBoardService(opts = {}) {
         ownerAuthorized: claimed && mayApprove,
         claim: claimed && !mayApprove ? (childCaller ?? {}) : null,
       });
-      return normalizeWorkflowCardInput({
+      let child = normalizeWorkflowCardInput({
         ...item,
         id,
         boardId: parent.boardId,
@@ -11134,6 +11148,8 @@ export function createWorkflowBoardService(opts = {}) {
       principal,
     }, cardOrderingDeps);
     if (refusal) return { ok: false, reason: 'card_ordering_refused', detail: refusal, cardId };
+      child.metadata.callerStamps = withLinkedFiles(child.metadata.callerStamps, { caller: childCaller, card: child, parent }, stateGraph);
+      return child;
     // Processed-idea close: the parent's own work is the decomposition. Once it has spawned children,
     // auto-close it to the terminal column (resolved by automation.action, never a hardcoded id) so it
     // leaves the active lanes instead of lingering. Opt-out via board automation; only when children
@@ -12768,7 +12784,7 @@ export function createWorkflowBoardService(opts = {}) {
       agent_slug: desiredAgent,
       context_mode: args.context_mode === 'off' ? 'off' : 'auto',
       ...workItemRoutingArgs(card, routedStage),
-      work_item: cardWorkItem(card),
+      work_item: cardWorkItem(card, id => stateGraph.get(`workflowCards/${id}`)),
       ...(fallbackPrompt ? { fallback_prompt: fallbackPrompt } : {}),
     };
     // The orchestrator runs in the project checkout and reviews the files earlier runs left in the card worktree.
@@ -16070,7 +16086,7 @@ export function createWorkflowBoardService(opts = {}) {
             read_only: true,
             context_mode: 'auto',
             admission_project: card.projectId ?? null,
-            work_item: cardWorkItem(card),
+            work_item: cardWorkItem(card, id => stateGraph.get(`workflowCards/${id}`)),
           }, {
             source: WORKFLOW_SOURCE,
             approvalRole: stageApprovalRole(columnAutomation(board, columnIdByAction(board, 'audit')), { agent }),

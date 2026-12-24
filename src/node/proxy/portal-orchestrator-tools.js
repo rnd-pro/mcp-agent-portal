@@ -102,7 +102,6 @@ export const ORCHESTRATOR_META_TOOLS = [
         approval_mode: { type: 'string', enum: ['yolo', 'auto_edit', 'plan'], description: 'Approval mode.' },
         resource_group: { type: 'string', description: 'Resource group.' },
         projectId: { type: 'string', description: 'Project ID.' },
-        parentChatId: { type: 'string', description: 'Parent chat ID.' },
         chatType: { type: 'string', description: 'Chat type.' },
         activeGoalId: { type: 'string', description: 'Active goal ID.' },
         goalIntentActive: { type: 'boolean', description: 'Whether goal intent mode is active.' },
@@ -1274,6 +1273,7 @@ export async function handlePortalOrchestratorTool(
     if (!chatId) return errorResult('Missing chatId.');
     let { chatId: _chatId, chat_id: _chat_id, id: _id, agent_slug, pendingTaskId, pending_task_id, ...updates } = args;
     if (agent_slug && !updates.agent) updates.agent = agent_slug;
+    if (updates.parentChatId !== undefined) return errorResult('The parent of a chat is set when the chat is created.');
     let stored = sg.getChat(chatId) ?? {};
     let chatLimit = guardChatLimits({
       sg,
