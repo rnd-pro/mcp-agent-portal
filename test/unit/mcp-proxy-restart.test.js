@@ -18,6 +18,10 @@ process.stdin.on('data', (chunk) => {
     let message = JSON.parse(buffer.slice(0, index));
     buffer = buffer.slice(index + 1);
     if (message.id === undefined) continue;
+    if (message.params?.name === 'settle-stdout') {
+      let params = { taskId: 'fixture-task', type: 'done' };
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/task/event', params }) + '\\n');
+    }
     if (message.params?.name === 'settle') {
       for (let type of ['event', 'done']) {
         let params = { taskId: 'fixture-task', type };
@@ -93,6 +97,23 @@ test('private settlement wakes the board once after routing without forwarding t
   await proxy.requestFromChild('agent-pool', 'tools/call', { name: 'settle' });
   await wake.promise;
   assert.deepEqual(trace, ['event', 'done', 'wake']);
+});
+
+test('a task event on stdout is taken from the server named agent-pool only', async t => {
+  let script = path.join(tmpDir, 'stdout-server.js');
+  fs.writeFileSync(script, FIXTURE);
+  let { MCPProxyManager } = await import('../../src/node/proxy/mcp-proxy.js');
+  let proxy = new MCPProxyManager(tmpDir);
+  t.after(() => proxy.stopAll());
+  let routed = [];
+  proxy.taskRouter.route = msg => routed.push(msg.params.taskId);
+  let env = { AGENT_PORTAL_BUNDLED_SERVERS: '0' };
+  for (let [name, expected] of [['other', []], ['agent-pool', ['fixture-task']]]) {
+    proxy.servers.set(name, { command: process.execPath, args: [script], agents: 0, crashes: 0, env });
+    proxy.spawnServer(name);
+    await proxy.requestFromChild(name, 'tools/call', { name: 'settle-stdout' });
+    assert.deepEqual(routed, expected, name);
+  }
 });
 
 test('a child server gets the hub address of this backend, not its listening port', async t => {
