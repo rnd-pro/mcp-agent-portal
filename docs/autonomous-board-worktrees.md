@@ -241,9 +241,11 @@ the delivered files, because that one is opened as a whole to every card of the 
 root it lies below the evidence folder of the base repo in the same way.
 
 - `tools/`: binary parts of a tool result (from 1000 characters of base64 that its object names as binary, or
-  that decodes to a known file kind or readable text; an image up to 1 MB
-  stays in the answer), and of an answer above 40,000 characters in all, structured content included, its
-  largest texts first until the rest fits. The agent gets path, size, type and SHA-256 in their place. A JSON text
+  that decodes to a known file kind or readable text; an MCP image item up to 1 MB stays in the answer), and of an
+  answer above 40,000 characters in all, structured content included, its largest texts first until the rest fits.
+  Shorter base64 becomes a file only in a content field (`content`, `contents`, `data`, `body`, `blob`, `bytes`,
+  `base64`, `base64Content`) whose object describes a file: a binary media type, or `encoding: "base64"`. For PDF, ZIP,
+  office files, PNG, JPEG, GIF and WebP the bytes must also start as such a file does. The agent gets path, size, type and SHA-256 in their place. A JSON text
   that is stored whole is the original byte for byte; where only some fields are stored, nothing else in it
   changes. Structured content that only repeats a text is left out. This holds for a run of a working role on a card with Claude Code, the only provider that
   can be given a folder to read. MAIN, audits, consultations, other providers and a chat without a card get the

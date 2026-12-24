@@ -297,7 +297,20 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     let retry = await service.completeCard(args);
     assert.equal(retry.idempotent, true, JSON.stringify(retry));
     assert.equal(service.getCard('explicit').version, card.version);
+
+    assert.ok(Object.hasOwn(card.metadata, 'releasedArtifactRevision'), 'its worktree is released');
+    let endAudit = startAnotherAudit('explicit');
+    assert.equal((await service.completeCard(args)).error, 'audit_required');
+    endAudit();
+    assert.equal((await service.completeCard(args)).idempotent, true);
   });
+
+  /** A second audit of the card that still runs. */
+  function startAnotherAudit(cardId) {
+    let run = { id: 'run-other-audit', cardId, status: 'running', startedAt: now, updatedAt: now, taskIds: [], roleRouting: { stage: 'audit' } };
+    sg.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: run }], 'test:audit');
+    return () => sg.commit([{ op: 'delete', path: `workflowRuns/${run.id}` }], 'test:audit');
+  }
 
   it('rejects a stale PASS, untrusted commit evidence and another agent making a decision', async () => {
     createService();
@@ -412,15 +425,15 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
 
   it('never accepts a board PASS signed by an implementer or by the daemon', () => {
     let card = { metadata: { executedByAgents: ['backend-engineer'] } };
-    assert.equal(commitAuditOf(card, { audit: { status: 'passed', signedBy: 'backend-engineer', artifactRevision: 'r' } }), null);
-    assert.equal(commitAuditOf(card, { audit: { status: 'passed', signedBy: 'daemon', artifactRevision: 'r' } }), null);
+    assert.equal(commitAuditOf(card, { audit: { status: 'passed', signedBy: 'backend-engineer', artifactRevision: 'r' } }, []), null);
+    assert.equal(commitAuditOf(card, { audit: { status: 'passed', signedBy: 'daemon', artifactRevision: 'r' } }, []), null);
     assert.equal(commitAuditOf(card, { audit: {
       status: 'passed', signedBy: 'daemon', artifactRevision: 'r',
       boardAuditRun: true, runId: 'audit-run', waiver: { approver: 'owner' },
-    } }), null);
-    assert.equal(commitAuditOf(card, { audit: { status: 'failed', signedBy: 'code-reviewer', artifactRevision: 'r' } }), null);
+    } }, []), null);
+    assert.equal(commitAuditOf(card, { audit: { status: 'failed', signedBy: 'code-reviewer', artifactRevision: 'r' } }, []).status, 'failed');
     assert.deepEqual(
-      commitAuditOf(card, { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: 'r', at: 5 } }),
+      commitAuditOf(card, { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: 'r', at: 5 } }, []),
       { status: 'approved', artifactRevision: 'r', commit: null, signedBy: 'code-reviewer', source: 'board', at: 5 },
     );
   });
@@ -428,7 +441,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
   it('keeps the owner independent audit as the audit the gate reads', () => {
     let owner = { status: 'approved', artifactRevision: 'owner-rev' };
     let card = { metadata: { independentAudit: owner } };
-    assert.equal(commitAuditOf(card, { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: 'r' } }), owner);
+    assert.equal(commitAuditOf(card, { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: 'r' } }, []), owner);
   });
 
   it('records an explicit COMPLETION_PROOF: FAIL of the audit run as a failed audit check', async () => {
@@ -437,11 +450,13 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
       runFinalText: 'The criterion is not met.\n\nCOMPLETION_PROOF: FAIL the criterion is not met',
       signed: false,
     });
+    sg.merge('workflowRuns/run-failed-audit', { auditRevision: { artifactRevision: 'reviewed-revision' } });
 
     await drive();
 
     assert.equal(checksOf('failed-audit').audit.status, 'failed');
     assert.equal(checksOf('failed-audit').audit.runId, 'run-failed-audit');
+    assert.equal(checksOf('failed-audit').audit.artifactRevision, 'reviewed-revision');
     assert.equal(service.getCard('failed-audit').columnId, 'quality-audit');
     let recordedAt = checksOf('failed-audit').audit.at;
 
@@ -526,6 +541,10 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     } }], 'test:invalid-manifest');
     assert.equal((await service.completeCard(args)).error, 'approval_stale');
     sg.commit([{ op: 'set', path: 'workflowCards/lost-record', value: approvedCard }], 'test:restore');
+    let endAudit = startAnotherAudit(card.id);
+    let audited = await service.commitCardForCard({ cardId: card.id });
+    assert.deepEqual([audited.error, audited.reason], ['approval_stale', 'the landed commit no longer matches the reviewed approval']);
+    endAudit();
     let result = await service.completeCard(args);
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.deepEqual(result.commitDecision.commits, [sha]);
@@ -2145,15 +2164,15 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     let card = { metadata: { independentAudit: owner, executedByAgents: ['backend-engineer'] } };
     let boardOlder = { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: 'r', at: 50 } };
     let boardNewer = { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: 'r', at: 200 } };
-    assert.equal(commitAuditOf(card, boardOlder, 'r'), owner);
-    assert.equal(commitAuditOf(card, boardNewer, 'r').source, 'board');
-    assert.equal(commitAuditOf(card, boardNewer, 'r').at, 200);
+    assert.equal(commitAuditOf(card, boardOlder, [], 'r'), owner);
+    assert.equal(commitAuditOf(card, boardNewer, [], 'r').source, 'board');
+    assert.equal(commitAuditOf(card, boardNewer, [], 'r').at, 200);
   });
 
   it('the owner audit of another revision does not stand in for a board PASS of the revision', () => {
     let card = { metadata: { independentAudit: { status: 'approved', artifactRevision: 'owner-rev', completedAt: 300 } } };
     let checks = { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: 'r', at: 200 } };
-    assert.equal(commitAuditOf(card, checks, 'r').source, 'board');
-    assert.equal(commitAuditOf(card, checks, 'owner-rev').artifactRevision, 'owner-rev');
+    assert.equal(commitAuditOf(card, checks, [], 'r').source, 'board');
+    assert.equal(commitAuditOf(card, checks, [], 'owner-rev').artifactRevision, 'owner-rev');
   });
 });

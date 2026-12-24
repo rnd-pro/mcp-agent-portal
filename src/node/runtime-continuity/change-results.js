@@ -39,10 +39,11 @@ export function supervisorFailureFile(stateDir) {
 
 /** Whether this backend is the one an ended handover left in place. */
 function handoverApplies(record, claimed) {
+  // The update never reached the switch, so no generation was given out for it. The version that runs can be another one
+  // that a person installed.
+  if (record.phase === 'cancelled') return claimed.generation >= record.fromGeneration;
   let commit = record.phase === 'committed' ? record.commit : record.previousCommit;
   if (!commit || claimed.commit !== commit) return false;
-  // The old backend goes on: the update never reached the switch, so no generation was given out for it.
-  if (record.phase === 'cancelled') return claimed.generation >= record.fromGeneration;
   return Number.isSafeInteger(record.generation) && claimed.generation >= record.generation
     && (claimed.generation === record.generation
       ? claimed.activationId === record.id

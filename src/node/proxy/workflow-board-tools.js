@@ -30,7 +30,7 @@ const ACTIONS = {
   },
   get_board: {
     method: 'getWorkflowBoard',
-    description: 'Get one board projection with columns, cards, optional events, runtime data, or a compact status view. Each root card (no parentCardId, or rootCardId===id) carries a per-root realization rollup (card.realization: {total,done,rejected,active,blocked} over the root subtree) that rides the existing projection passthrough.',
+    description: 'Get one board projection, or with cardId only that card with its runs and events. The board comes with columns, cards, optional events, runtime data, or a compact status view. Each root card (no parentCardId, or rootCardId===id) carries a per-root realization rollup (card.realization: {total,done,rejected,active,blocked} over the root subtree) that rides the existing projection passthrough.',
     required: [],
   },
   create_board: {
@@ -848,9 +848,14 @@ function validateActionArgs(action, args = {}) {
   return { ok: true };
 }
 
+// A board read that names a card. The live backend would answer it with the whole board.
+function readsOneCard(action, args) {
+  return ['get_board', 'queue'].includes(action) && Boolean(args.cardId);
+}
+
 function serviceArgsForAction(action, args = {}) {
   let common = cleanUndefined({
-    boardId: args.boardId || DEFAULT_WORKFLOW_BOARD_ID,
+    boardId: args.boardId || (readsOneCard(action, args) ? undefined : DEFAULT_WORKFLOW_BOARD_ID),
     projectId: args.projectId,
     goalId: args.goalId,
     chatId: args.chatId,
@@ -1334,7 +1339,7 @@ async function runWorkflowBoardTool(proxyManager, toolName, args, source, option
   // write. Read-only actions may still use the live backend for a cross-process board read (no
   // mutation, so no privilege to launder). The local-UI loopback-human path on the route is
   // untouched: a real local browser with no forwarded principal stays human.
-  let resolveOptions = ACTIONS[action]?.mutates || (action === 'get_board' && args.cardId)
+  let resolveOptions = ACTIONS[action]?.mutates || readsOneCard(action, args)
     ? { ...options, disableLiveWorkflowBackend: true }
     : options;
 

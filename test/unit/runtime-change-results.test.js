@@ -11,6 +11,7 @@ import { createOrchestratorInboxes } from '../../src/node/orchestration/orchestr
 import { runtimeSignalText } from '../../src/node/orchestration/runtime-signals.js';
 import { createChangeResults, supervisorFailureFile } from '../../src/node/runtime-continuity/change-results.js';
 import { cancelAbandonedHandover, cancelInterruptedDrain } from '../../src/node/runtime-continuity/desktop-handover.js';
+import { takeHelperLock } from '../../src/node/runtime-continuity/desktop-helper-lock.js';
 import { handoverFile, readHandover, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
 import { commitOnMain } from '../../src/node/runtime-continuity/development-releases.js';
 import { managedRestartFile } from '../../src/node/runtime-continuity/managed-restart.js';
@@ -142,9 +143,10 @@ describe('the result of a restart or an update', () => {
     handover({ phase: 'rolled_back', generation: 4 });
     results.report();
     assert.equal(entry().pending, true, 'another generation than the restored one reports nothing');
-    handover({ phase: 'rolled_back', generation: 3 });
+    handover({ phase: 'rolled_back', generation: 3, reason: 'Desktop health gate failed.' });
     results.report();
     assert.deepEqual([entry().failed, signals()[0].outcome], [true, 'rolled_back']);
+    assert.match(runtimeSignalText(signals()[0]), /rolled_back.*Desktop health gate failed\./);
   });
 
   it('ends an update the app never carried out, and releases its hold', async () => {
@@ -189,7 +191,7 @@ describe('the result of a restart or an update', () => {
     let workDir = path.join(stateDir, 'work');
     let lock = path.join(workDir, 'helper.lock');
     fs.mkdirSync(workDir);
-    let own = { generation: 5, commit: COMMIT };
+    let own = { generation: 5 };
     let after = (change, backend = own) => {
       handover({ phase: 'draining', workDir, previousProcess: ended, ...change });
       return [cancelInterruptedDrain({ stateDir, own: backend }), readHandover(stateDir).phase];
@@ -197,18 +199,96 @@ describe('the result of a restart or an update', () => {
     let untouched = [false, 'draining'];
     assert.deepEqual(after({ previousProcess: readProcessIdentity(process.pid) }), untouched, 'the former backend runs');
     assert.deepEqual(after({ previousProcess: null }), untouched);
-    assert.deepEqual(after({}, { ...own, commit: 'c'.repeat(40) }), untouched, 'another version runs');
-    assert.deepEqual(after({}, { ...own, generation: 4 }), untouched);
+    assert.deepEqual(after({}, { generation: 4 }), untouched);
+    for (let name of ['snapshot.json', 'previous.app', 'failed.app']) {
+      let left = path.join(workDir, name);
+      fs.writeFileSync(left, '');
+      let bundles = { previousBundle: path.join(workDir, 'previous.app'), failedBundle: path.join(workDir, 'failed.app') };
+      assert.deepEqual(after(bundles), untouched, `${name} shows a switch`);
+      fs.unlinkSync(left);
+    }
     assert.deepEqual(after({ phase: 'stop_desktop' }), [false, 'stop_desktop'], 'the helper decides from here on');
-    fs.writeFileSync(lock, '1');
+    fs.writeFileSync(lock, JSON.stringify(readProcessIdentity(process.pid)));
     assert.deepEqual(after({}), untouched, 'a recovery holds the lock');
     fs.unlinkSync(lock);
     assert.deepEqual(after({}), [true, 'cancelled']);
-    assert.equal(fs.existsSync(lock), false);
+    assert.deepEqual(fs.readdirSync(workDir), []);
+    // Another version, which a person installed after the crash, ends it and delivers the result too.
+    results = createChangeResults({
+      stateDir,
+      stateGraph: graph,
+      claimed: () => /** @type {any} */ ({ commit: 'c'.repeat(40), generation: 5, activationId: null }),
+      wake: () => {},
+    });
     results.report();
     results.report();
     assert.deepEqual([signals().length, entry().pending, entry().failed], [1, false, true]);
     assert.match(runtimeSignalText(signals()[0]), /cancelled.*ended during the drain/);
+  });
+
+  it('names a lock left behind once, and removes it only when its process is proven gone', (t) => {
+    let warned = t.mock.method(console, 'warn', () => {});
+    let { pid } = spawnSync(process.execPath, ['-e', '']);
+    let own = readProcessIdentity(process.pid);
+    let workDir = path.join(stateDir, 'left');
+    let lock = path.join(workDir, 'helper.lock');
+    fs.mkdirSync(workDir);
+    let cancel = (content) => {
+      handover({ phase: 'draining', workDir, previousProcess: { pid, startedAt: Date.now(), name: 'node' } });
+      fs.writeFileSync(lock, content);
+      let tenMinutesAgo = Date.now() / 1000 - 600;
+      fs.utimesSync(lock, tenMinutesAgo, tenMinutesAgo);
+      let ended = [cancelInterruptedDrain({ stateDir, own: { generation: 5 } }), cancelInterruptedDrain({ stateDir, own: { generation: 5 } })];
+      let texts = warned.mock.calls.map(call => String(call.arguments[0]));
+      warned.mock.resetCalls();
+      return { ended, texts, kept: fs.existsSync(lock) };
+    };
+    // A lock of an earlier version names only the PID, here one that is in use: nothing tells by what.
+    let unproven = cancel(String(process.pid));
+    assert.deepEqual([unproven.ended, unproven.kept, unproven.texts.length], [[false, false], true, 1]);
+    assert.ok(unproven.texts[0].includes(`${lock} (PID ${process.pid}, 10 min old)`), unproven.texts[0]);
+    assert.deepEqual(cancel('').ended, [false, false], 'an unreadable lock stays');
+    assert.deepEqual(cancel(JSON.stringify(own)), { ended: [false, false], texts: [], kept: true }, 'its helper works');
+    for (let gone of [String(pid), JSON.stringify({ ...own, startedAt: own.startedAt - 60_000 })]) {
+      let removed = cancel(gone);
+      assert.deepEqual([removed.ended, removed.kept, removed.texts.length], [[true, false], false, 1]);
+      assert.match(removed.texts[0], /removed the lock of an ended helper: .*helper\.lock \(PID \d+, 10 min old\)/);
+    }
+  });
+
+  it('leaves a handover alone that changed while it took the lock', (t) => {
+    let workDir = path.join(stateDir, 'changed');
+    fs.mkdirSync(workDir);
+    let { pid } = spawnSync(process.execPath, ['-e', '']);
+    let draining = { phase: 'draining', workDir, previousProcess: { pid, startedAt: Date.now(), name: 'node' } };
+    handover(draining);
+    let link = fs.linkSync;
+    t.mock.method(fs, 'linkSync', (from, to) => {
+      handover({ ...draining, phase: 'stop_desktop' });
+      link(from, to);
+    });
+    assert.equal(cancelInterruptedDrain({ stateDir, own: { generation: 5 } }), false);
+    assert.equal(readHandover(stateDir).phase, 'stop_desktop');
+    assert.deepEqual(fs.readdirSync(workDir), [], 'its lock is released');
+  });
+
+  it('puts the lock back that another process took while the one of an ended helper was removed', (t) => {
+    let workDir = path.join(stateDir, 'taken');
+    let lock = path.join(workDir, 'helper.lock');
+    fs.mkdirSync(workDir);
+    let { pid } = spawnSync(process.execPath, ['-e', '']);
+    fs.writeFileSync(lock, String(pid));
+    let other = JSON.stringify(readProcessIdentity(process.pid));
+    let rename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      fs.writeFileSync(`${lock}.other`, other);
+      rename(`${lock}.other`, lock);
+      rename(from, to);
+    });
+    let taken = takeHelperLock(workDir);
+    assert.deepEqual([taken.release, taken.holder.pid, taken.holder.state], [null, process.pid, 'running']);
+    assert.equal(fs.readFileSync(lock, 'utf8'), other);
+    assert.deepEqual(fs.readdirSync(workDir), ['helper.lock']);
   });
 
   it('writes a failure without a readable time', () => {

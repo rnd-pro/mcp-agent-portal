@@ -196,15 +196,17 @@ exec /bin/ps "$@"
       started.push(identity);
       return identity;
     };
-    let options = { graceMs: 600, proofMs: 400 };
+    // An end that is proven returns at once, whatever the limit; only the unproven ones take the whole time.
+    let patient = { graceMs: 60_000, proofMs: 60_000 };
+    let options = { graceMs: 200, proofMs: 200 };
     let ending = await start('process.exit(0)');
-    assert.equal(await withFailingPs(0, () => stopProcess(ending, options), 2), 'stopped');
+    assert.equal(await withFailingPs(0, () => stopProcess(ending, patient), 2), 'stopped');
     let staying = await start('{}');
     assert.equal(await withFailingPs(0, () => stopProcess(staying, options)), 'unknown');
     assert.equal(await withFailingPs(1, () => stopProcess(staying, options)), 'unproven');
     assert.equal(processExists(staying.pid), true, 'a process that is not proven the same is not killed');
-    let late = await start('setTimeout(() => process.exit(0), 900)');
-    assert.equal(await withFailingPs(1, () => stopProcess(late, { graceMs: 300, proofMs: 5_000 })), 'stopped');
+    let late = await start('setTimeout(() => process.exit(0), 500)');
+    assert.equal(await withFailingPs(1, () => stopProcess(late, { ...patient, graceMs: 0 })), 'stopped');
   });
 
   it('ends a hanging candidate before it starts the previous release, also without the process table', async () => {
