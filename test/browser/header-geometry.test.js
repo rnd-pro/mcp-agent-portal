@@ -6,7 +6,7 @@
  * pane headers keep their geometry while the view's data request is held (loading) or answered with 500 (error). In
  * the views marked everyPanelHeader each shown panel opens with a pane, list-detail or tree header.
  * A state counts only once its request is held or failed and the panel shows it (`shown`). Active Tasks and Peer Review
- * have no loading or error display, there the request is the only proof.
+ * have no loading or error display and no load request of their own: there only the shell's requests are held or failed.
  * Geometry only, no screenshots.
  * Needs a local Chrome (CHROME_PATH) and a built dist/web: npm run test:browser.
  */

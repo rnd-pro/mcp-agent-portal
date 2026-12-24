@@ -2,8 +2,8 @@
 // have loaded, every timer due inside the observed window has run, no finite animation runs, and the value the test
 // reads stays equal over several frames. The window is not waited for: while nothing else is pending the page's clock
 // skips to the next timer, and in short steps when a frame loop runs, so a change one second after the load is still
-// seen. Not on this clock: animations (their real end is awaited), workers, and what counts frames instead of time.
-// The limit is an error.
+// seen. Not on this clock: animations (their real end is awaited), workers, socket messages after the first, and what
+// counts frames instead of time. The limit is an error.
 const FRAMES = 5;
 const LIMIT_MS = 20_000;
 const FRAME_LOOP_STEP_MS = 100;
