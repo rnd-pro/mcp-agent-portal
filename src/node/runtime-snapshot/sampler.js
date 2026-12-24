@@ -1,10 +1,12 @@
 // The one 60-second check of the runtime snapshot. Readings run in a worker thread so that a slow host command never
 // blocks the app; one request is in flight at a time. A worker that fails or does not answer in time is replaced at
-// the next tick, and the last reading stays available with its own time and the reason.
+// a later tick, once it has exited: a command that cannot be killed keeps one thread, never one more at each tick.
+// The last reading stays available with its own time and the reason.
 // A subscriber that throws is logged; the other subscribers and the next check go on.
 import { Worker } from 'node:worker_threads';
 
-import { clock, shortReason } from './snapshot.js';
+import { reportFailure } from './failure.js';
+import { clock } from './snapshot.js';
 
 const SAMPLE_INTERVAL_MS = 60_000;
 const SAMPLE_TIMEOUT_MS = 20_000;
@@ -15,7 +17,7 @@ const SAMPLE_TIMEOUT_MS = 20_000;
  * @property {number} readAt epoch ms of the host reading
  * @property {object[]|null} rows process rows (process-identity.js); null when the process table was not read
  * @property {number|null} tableReadAt epoch ms of the process table; null when it was not read
- * @property {string|null} tableError why the process table was not read
+ * @property {string|null} tableError why the process table was not read, without private details
  * @property {number} durationMs time the readers took inside the worker
  */
 
@@ -34,6 +36,7 @@ export function createRuntimeSampler({
   now = () => Date.now(),
 } = {}) {
   let worker = null;
+  let ending = null;
   let timer = null;
   let pending = null;
   let last = null;
@@ -46,7 +49,7 @@ export function createRuntimeSampler({
       try {
         listener(value);
       } catch (error) {
-        console.error(`[runtime-snapshot] A subscriber failed: ${shortReason(error)}`);
+        reportFailure('a subscriber failed', error);
       }
     }
   }
@@ -59,9 +62,10 @@ export function createRuntimeSampler({
   }
 
   function stopWorker() {
-    let stale = worker;
+    if (!worker) return;
+    ending = worker;
     worker = null;
-    stale?.terminate();
+    ending.terminate();
   }
 
   function spawn() {
@@ -72,10 +76,12 @@ export function createRuntimeSampler({
     });
     next.on('error', error => {
       if (next !== worker) return;
+      ending = worker;
       worker = null;
-      fail(`sampler worker stopped: ${error.message}`);
+      fail(reportFailure('sampler worker stopped', error));
     });
     next.on('exit', code => {
+      if (next === ending) ending = null;
       if (next !== worker) return;
       worker = null;
       if (pending) fail(`sampler worker exited with code ${code}`);
@@ -87,7 +93,7 @@ export function createRuntimeSampler({
   function onMessage(message) {
     if (!pending) return;
     if (message.error) {
-      fail(`reader failed: ${message.error}`);
+      fail(reportFailure('reader failed', message.error));
       return;
     }
     clearTimeout(pending.timer);
@@ -97,26 +103,30 @@ export function createRuntimeSampler({
       readAt: message.hostReadAt,
       rows: message.rows,
       tableReadAt: message.tableReadAt,
-      tableError: message.tableError,
+      tableError: message.tableError ? reportFailure('process table not read', message.tableError) : null,
       durationMs: message.durationMs,
     };
-    failureText = message.tableError ? `process table not read: ${message.tableError}` : null;
+    failureText = last.tableError;
     notify(listeners, last);
     notify(checkListeners);
   }
 
   function tick() {
     if (pending) return;
+    if (ending) {
+      fail('the previous sampler worker has not ended yet');
+      return;
+    }
     try {
       worker ??= spawn();
     } catch (error) {
-      fail(`sampler worker did not start: ${error.message}`);
+      fail(reportFailure('sampler worker did not start', error));
       return;
     }
     pending = {
       timer: setTimeout(() => {
         stopWorker();
-        fail(`no reading within ${timeoutMs / 1000} s; the sampler restarts at the next tick`);
+        fail(`no reading within ${timeoutMs / 1000} s; the sampler restarts once its worker has ended`);
       }, timeoutMs),
     };
     pending.timer.unref();

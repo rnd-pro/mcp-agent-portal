@@ -5,6 +5,12 @@
 export const SAMPLE_LIMIT_MS = 150_000;
 export const UPDATE_LIMIT_MS = 2 * 60 * 60_000;
 const PROMPT_LIST_CAP = 3;
+const PROMPT_TEXT_LIMIT = 6_000;
+const FULL_TEXT_LIMIT = 40_000;
+const UNATTRIBUTED_TEXT_CAP = 20;
+const NAME_LIMIT = 80;
+// Room for the closing line with its notes.
+const NOTE_ROOM = 300;
 export const STATUS_LIST_CAP = 5;
 
 /**
@@ -40,7 +46,7 @@ export const STATUS_LIST_CAP = 5;
  * @property {{tests: {running: Reading, queued: Reading}, builds: {running: Reading, queued: Reading}, servers: {running: Reading}, items: RuntimeItem[], otherProjects: number}} operations
  * @property {{items: RuntimeItem[], totals: {running: Reading, leftOver: Reading}, notAttributed: Reading, unattributed: Array<{pid: number, startedAt: number, name: string}>, otherProjects: number}} browsers
  * @property {{version: Reading, commit: Reading, update: {state: Reading, checkedAt: Reading}}} app
- * @property {{items: object[], otherProjects: number}} pausedRuns paused workflow runs: state and observed end times
+ * @property {{count: Reading, items: object[], otherProjects: number}} pausedRuns paused workflow runs: state and observed end times
  * @property {{kind: 'main'}|{kind: 'project', projectId: string}|{kind: 'totals'}} scope
  */
 
@@ -82,6 +88,35 @@ export function clock(ms) {
 }
 
 /**
+ * A recorded name (project, task, card, agent, run) as one short line: whatever it holds, it cannot start a line of
+ * its own in a prompt, reorder the text or fill the context.
+ * @param {unknown} value
+ * @param {number} [limit]
+ * @returns {string|null}
+ */
+export function nameText(value, limit = NAME_LIMIT) {
+  if (value === null || value === undefined) return null;
+  let characters = [...String(value).slice(0, limit * 8).replace(/[\p{C}\p{Z}]+/gu, ' ').trim()];
+  if (!characters.length) return 'unreadable name';
+  return characters.length > limit ? `${characters.slice(0, limit - 1).join('')}…` : characters.join('');
+}
+
+/**
+ * @template {object} T
+ * @param {T} item
+ * @returns {T}
+ */
+function withSafeNames(item) {
+  let next = /** @type {any} */ ({ ...item });
+  for (let field of ['projectId', 'taskId', 'cardId', 'agent', 'runId']) {
+    if (field in next) next[field] = nameText(next[field]);
+  }
+  if (next.taskIds) next.taskIds = next.taskIds.slice(0, 20).map(taskId => nameText(taskId));
+  if (next.lease) next.lease = { ...next.lease, runId: nameText(next.lease.runId) };
+  return next;
+}
+
+/**
  * The clock of a time, with its date when it is not the day of `now`.
  * @param {number|null} ms
  * @param {number} now
@@ -110,31 +145,32 @@ function amount(value, unit) {
  * @returns {string}
  */
 export function readingText(item, now, { limitMs, format = value => String(value) }) {
-  if (item.value === null) return `unknown (${item.reason})`;
+  if (item.value === null) return `unknown (${nameText(item.reason, 120)})`;
   if (item.at === null) return `${format(item.value)} (time unknown)`;
   let old = freshness(item, now, limitMs) === 'old';
-  return `${format(item.value)} (${clock(item.at)}${old ? ', old' : ''})`;
+  return `${format(item.value)} (${clockAt(item.at, now)}${old ? ', old' : ''})`;
 }
 
 /**
  * The snapshot as the scope may see it. MAIN sees every project; a project orchestrator sees the computer's totals
  * and only its own project's items, and only a count of the rest; a caller that cannot be verified sees totals only.
+ * Names are made safe here, so neither the text nor the status answer holds a raw one.
  * @param {RuntimeSnapshot} snapshot
  * @param {{kind: 'main'}|{kind: 'project', projectId: string}|{kind: 'totals'}} scope
  * @returns {RuntimeSnapshot}
  */
 export function scopeRuntimeSnapshot(snapshot, scope) {
-  if (scope.kind === 'main') return { ...snapshot, scope };
-  let own = item => scope.kind === 'project' && item.projectId === scope.projectId;
-  let split = list => list.filter(own);
+  let own = item => scope.kind === 'main' || (scope.kind === 'project' && item.projectId === scope.projectId);
+  let split = list => list.filter(own).map(withSafeNames);
   let agents = split(snapshot.agents.items);
   let operations = split(snapshot.operations.items);
   let browsers = split(snapshot.browsers.items);
   let pausedRuns = split(snapshot.pausedRuns.items);
   return {
     ...snapshot,
-    scope,
+    scope: scope.kind === 'project' ? { ...scope, projectId: nameText(scope.projectId) } : scope,
     pausedRuns: {
+      ...snapshot.pausedRuns,
       items: pausedRuns,
       otherProjects: snapshot.pausedRuns.items.length - pausedRuns.length,
     },
@@ -151,7 +187,7 @@ export function scopeRuntimeSnapshot(snapshot, scope) {
     browsers: {
       ...snapshot.browsers,
       items: browsers,
-      unattributed: [],
+      unattributed: scope.kind === 'main' ? snapshot.browsers.unattributed : [],
       otherProjects: snapshot.browsers.items.length - browsers.length,
     },
   };
@@ -178,22 +214,12 @@ export function limitRuntimeItems(snapshot, cap = STATUS_LIST_CAP) {
 }
 
 /**
- * The cause of a failure on one short line.
- * @param {unknown} error
- * @returns {string}
- */
-export function shortReason(error) {
-  let text = error instanceof Error ? error.message : String(error);
-  return text.split('\n', 1)[0].slice(0, 160) || 'no reason given';
-}
-
-/**
  * The block for a turn or a status reader when the snapshot could not be built.
- * @param {unknown} error
+ * @param {string} reason a fixed text (reportFailure)
  * @returns {string}
  */
-export function unknownRuntimeText(error) {
-  return `Runtime snapshot at unknown time: the state of the computer and of the work is unknown (${shortReason(error)}). Unknown means not measured, never zero.`;
+export function unknownRuntimeText(reason) {
+  return `Runtime snapshot at unknown time: the state of the computer and of the work is unknown (${reason}). Unknown means not measured, never zero.`;
 }
 
 const STATE_ORDER = { left_over: 0, running: 1, unknown: 2, queued: 3 };
@@ -209,16 +235,17 @@ function orderedItems(snapshot) {
 
 /**
  * @param {RuntimeItem} item
+ * @param {number} now
  * @returns {string}
  */
-function itemText(item) {
+function itemText(item, now) {
   let owner = [
     item.projectId ? `project ${item.projectId}` : null,
     item.taskId ? `task ${item.taskId}` : null,
     item.cardId ? `card ${item.cardId}` : null,
   ].filter(Boolean).join(', ') || 'owner not recorded';
   let subject = item.kind === 'agent' ? `agent ${item.agent ?? 'unknown'}` : `${item.kind}`;
-  let process = item.pid ? `, pid ${item.pid} started ${clock(item.startedAt)}` : '';
+  let process = item.pid ? `, pid ${item.pid} started ${clockAt(item.startedAt, now)}` : '';
   let state = {
     left_over: `left over from its finished run: ${subject}`,
     running: `running ${subject}`,
@@ -229,22 +256,17 @@ function itemText(item) {
 }
 
 /**
- * Paused runs as one count line and their own item lines, apart from the process lists. A held lease is not an
- * occupied slot, and the text says so.
- * @param {{items: object[], otherProjects: number}} group
+ * The count line of the paused runs. A held lease is not an occupied slot, and the text says so.
+ * @param {{count: Reading, items: object[], otherProjects: number}} group
  * @param {number} now
- * @param {boolean} full
- * @returns {string[]}
+ * @returns {string}
  */
-function pausedLines(group, now, full) {
-  let total = group.items.length + group.otherProjects;
+function pausedCountLine(group, now) {
   let awaiting = group.items.filter(item => item.state === 'paused, awaiting resume').length;
   let pausing = group.items.filter(item => item.state.startsWith('pausing')).length;
-  let cap = full ? Infinity : PROMPT_LIST_CAP;
-  let shown = group.items.slice(0, cap).map(item => `- ${pausedText(item, now)}`);
-  let hidden = group.items.length - shown.length;
-  let head = `- Paused runs: ${total}${total ? ` (awaiting resume ${awaiting}, pausing ${pausing})` : ''}; a held lease does not mean an occupied agent slot${group.otherProjects ? `, ${group.otherProjects} not in this project` : ''}`;
-  return [head, ...shown, ...(hidden > 0 ? [`  +${hidden} more paused runs, see get_orchestrator_status.`] : [])];
+  let states = group.items.length ? `, awaiting resume ${awaiting}, pausing ${pausing}` : '';
+  let others = group.otherProjects ? `, ${group.otherProjects} not in this project` : '';
+  return `- Paused runs: ${readingText(group.count, now, { limitMs: SAMPLE_LIMIT_MS, format: String })}${states}${others}; a held lease does not mean an occupied agent slot`;
 }
 
 /**
@@ -276,8 +298,24 @@ function pausedText(item, now) {
 }
 
 /**
+ * The item lines that fit into `room` characters.
+ * @param {string[]} lines
+ * @param {number} room
+ * @returns {string[]}
+ */
+function linesWithin(lines, room) {
+  let used = 0;
+  let end = lines.findIndex(line => {
+    used += line.length + 1;
+    return used > room;
+  });
+  return end === -1 ? lines : lines.slice(0, end);
+}
+
+/**
  * The block for the orchestrator prompt and for status readers: about 15 lines, one line per group. Item lines are
- * capped in the prompt and complete with `full`.
+ * capped in the prompt and longer with `full`. The text has a fixed limit: the totals always stay, item lines that do
+ * not fit are left out with a note.
  * @param {RuntimeSnapshot} snapshot already scoped
  * @param {number} now
  * @param {{full?: boolean}} [options]
@@ -286,40 +324,51 @@ function pausedText(item, now) {
 export function renderRuntimeSnapshotText(snapshot, now, { full = false } = {}) {
   let scopeText = {
     main: 'all projects',
-    project: `${snapshot.scope.projectId ? `project ${snapshot.scope.projectId}` : 'this project'}; computer totals; items not in this project counted only`,
+    project: `${'projectId' in snapshot.scope && snapshot.scope.projectId ? `project ${snapshot.scope.projectId}` : 'this project'}; computer totals; items not in this project counted only`,
     totals: 'computer totals only; the caller could not be verified',
   }[snapshot.scope.kind];
   let sample = { limitMs: SAMPLE_LIMIT_MS };
   let items = orderedItems(snapshot);
   let cap = full ? Infinity : PROMPT_LIST_CAP;
-  let lists = items.slice(0, cap).map(item => `- ${itemText(item)}`);
-  let hidden = items.length - lists.length;
+  // Items have no time of their own: they were seen when the snapshot was taken.
+  let seen = now - snapshot.takenAt > SAMPLE_LIMIT_MS ? ` (seen ${clockAt(snapshot.takenAt, now)}, old)` : '';
+  let pausedItems = snapshot.pausedRuns.items;
+  let lists = [
+    ...pausedItems.slice(0, cap).map(item => `- ${pausedText(item, now)}${seen}`),
+    ...items.slice(0, cap).map(item => `- ${itemText(item, now)}${seen}`),
+  ];
+  let hidden = items.length + pausedItems.length - lists.length;
   let unattributed = snapshot.browsers.unattributed;
-  let shownUnattributed = unattributed.slice(0, cap);
-  let unattributedText = shownUnattributed.map(entry => `browser pid ${entry.pid} started ${clock(entry.startedAt)} (${entry.name})`).join('; ');
+  let shownUnattributed = unattributed.slice(0, Math.min(cap, UNATTRIBUTED_TEXT_CAP));
+  let unattributedText = shownUnattributed.map(entry => `browser pid ${entry.pid} started ${clockAt(entry.startedAt, now)} (${nameText(entry.name)})${seen}`).join('; ');
   let unattributedMore = unattributed.length - shownUnattributed.length;
   let otherAgents = snapshot.agents.otherProjects ? `, ${snapshot.agents.otherProjects} not in this project` : '';
   let otherBrowsers = snapshot.browsers.otherProjects ? `, ${snapshot.browsers.otherProjects} not in this project` : '';
   let update = snapshot.app.update;
   let checked = update.checkedAt.value === null
     ? `unknown (${update.checkedAt.reason})`
-    : `${clock(update.checkedAt.at)}${freshness(update.checkedAt, now, UPDATE_LIMIT_MS) === 'old' ? ', old' : ''}`;
+    : `${clockAt(update.checkedAt.at, now)}${freshness(update.checkedAt, now, UPDATE_LIMIT_MS) === 'old' ? ', old' : ''}`;
   let operations = snapshot.operations;
-  let paused = pausedLines(snapshot.pausedRuns, now, full);
-  return [
-    `Runtime snapshot at ${clock(snapshot.takenAt)}, ${scopeText}. Values sampled over ${SAMPLE_LIMIT_MS / 1000} s ago are old; the update check is old after ${UPDATE_LIMIT_MS / 3_600_000} h. Unknown means not measured, never zero.`,
+  let limit = full ? FULL_TEXT_LIMIT : PROMPT_TEXT_LIMIT;
+  let totals = [
+    `Runtime snapshot at ${clockAt(snapshot.takenAt, now)}, ${scopeText}. Values sampled over ${SAMPLE_LIMIT_MS / 1000} s ago are old; the update check is old after ${UPDATE_LIMIT_MS / 3_600_000} h. Unknown means not measured, never zero.`,
     `- Processor: load ratio per CPU ${readingText(snapshot.cpu.loadRatio, now, { ...sample, format: value => value.toFixed(2) })}`,
     `- Memory: available ${readingText(snapshot.memory.availableMb, now, { ...sample, format: value => amount(value, 'MB') })} of ${readingText(snapshot.memory.totalMb, now, { limitMs: Infinity, format: value => amount(value, 'MB') })}; Swap: used ${readingText(snapshot.swap.usedMb, now, { ...sample, format: value => amount(value, 'MB') })} of ${readingText(snapshot.swap.totalMb, now, { limitMs: Infinity, format: value => amount(value, 'MB') })}`,
     `- Disk: free ${readingText(snapshot.disk.freeMb, now, { ...sample, format: value => amount(value, 'MB') })}`,
     `- Agents running: ${readingText(snapshot.agents.running, now, { ...sample, format: String })} on this computer${otherAgents}`,
     `- Queue waiting for an agent slot: ${readingText(snapshot.queue.waiting, now, { ...sample, format: String })}`,
-    ...paused,
+    pausedCountLine(snapshot.pausedRuns, now),
     `- Operations registered with Agent Pool: tests ${readingText(operations.tests.running, now, { ...sample, format: value => `${value} running` })}, ${readingText(operations.tests.queued, now, { ...sample, format: value => `${value} queued` })}; builds ${readingText(operations.builds.running, now, { ...sample, format: value => `${value} running` })}, ${readingText(operations.builds.queued, now, { ...sample, format: value => `${value} queued` })}; servers ${readingText(operations.servers.running, now, { ...sample, format: value => `${value} running` })}${operations.otherProjects ? `, ${operations.otherProjects} not in this project` : ''}`,
     `- Browsers: ${readingText(snapshot.browsers.totals.running, now, { ...sample, format: value => `${value} running` })}, ${readingText(snapshot.browsers.totals.leftOver, now, { ...sample, format: value => `${value} left over from finished runs` })}${otherBrowsers}`,
     `- Not attributed browsers: ${readingText(snapshot.browsers.notAttributed, now, { ...sample, format: String })}${unattributedText ? `; ${unattributedText}${unattributedMore > 0 ? ` (+${unattributedMore} more)` : ''}` : (snapshot.scope.kind === 'main' ? '' : ' (pids listed for the Workspace Coordinator only)')}`,
-    `- App: version ${readingText(snapshot.app.version, now, { limitMs: Infinity, format: String })}, commit ${readingText(snapshot.app.commit, now, { limitMs: Infinity, format: String })}; update state ${readingText(update.state, now, { limitMs: UPDATE_LIMIT_MS, format: String })}, checked ${checked}`,
+    `- App: version ${readingText(snapshot.app.version, now, { limitMs: Infinity, format: nameText })}, commit ${readingText(snapshot.app.commit, now, { limitMs: Infinity, format: nameText })}; update state ${readingText(update.state, now, { limitMs: UPDATE_LIMIT_MS, format: String })}, checked ${checked}`,
     `- Sampler: last reading ${readingText(snapshot.sampler.durationMs, now, { ...sample, format: value => `took ${Math.round(value)} ms in the worker` })}, joined in ${readingText(snapshot.sampler.joinMs, now, { ...sample, format: value => `${Math.round(value)} ms on the app thread` })}${snapshot.sampler.failure ? `; failure now: ${snapshot.sampler.failure}` : ''}`,
-    ...lists,
-    `Lists give no permission to stop anything; a process not attributed is never safe to stop by this view.${hidden > 0 ? ` +${hidden} more, see get_orchestrator_status.` : ''}`,
+  ];
+  let shown = linesWithin(lists, limit - totals.join('\n').length - NOTE_ROOM);
+  let left = lists.length - shown.length;
+  return [
+    ...totals,
+    ...shown,
+    `Lists give no permission to stop anything; a process not attributed is never safe to stop by this view.${hidden > 0 ? ` +${hidden} more, see get_orchestrator_status.` : ''}${left > 0 ? ` Shortened to ${limit} characters: ${left} item lines left out.` : ''}`,
   ].join('\n');
 }

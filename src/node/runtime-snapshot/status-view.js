@@ -2,6 +2,7 @@
 // from arguments or the session URL: the task's chat must be the chat of MAIN or of a project orchestrator, and the
 // caller must be an orchestrator role on a task that has not completed. Any other caller gets computer totals only.
 import { createProjectOrchestrators, isOrchestratorAgent } from '../project-orchestrators.js';
+import { reportFailure } from './failure.js';
 import { runtimeSnapshot } from './index.js';
 import {
   limitRuntimeItems,
@@ -62,7 +63,7 @@ export function runtimeStatusView({ stateGraph, proxyManager = null, context = n
   } catch (error) {
     return {
       scope: { kind: 'totals' },
-      text: unknownRuntimeText(error),
+      text: unknownRuntimeText(reportFailure('snapshot could not be built', error)),
       snapshot: null,
     };
   }

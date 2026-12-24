@@ -9,6 +9,7 @@ import { validatePolicyDocument } from '../../src/node/resource-policy/policy-ed
 import { resolveContextBudget } from '../../src/node/resource-policy/context-budget.js';
 import { prepareOrchestratorTurn } from '../../src/node/orchestration/turn-context.js';
 import { runtimeSnapshot } from '../../src/node/runtime-snapshot/index.js';
+import { taskBinding } from '../../src/node/runtime-snapshot/task-binding.js';
 
 // The context of a project orchestrator turn: the budget from the resource policy, the checkpoint restore
 // of a new session, the replacement of a resumed session that outgrew the budget, and the park when the
@@ -74,8 +75,21 @@ describe('orchestrator turn context and budget', () => {
       chatId: main.chatId,
     });
     assert.equal(refusal, null);
-    assert.match(args.prompt, /^Runtime snapshot at .* is unknown \(damaged record\)/);
+    assert.match(args.prompt, /^Runtime snapshot at .* is unknown \(snapshot could not be built \(Error\)\)/);
     assert.match(args.prompt, /What is open\?$/);
+  });
+
+  it('records the agent of a started run, which the runtime snapshot shows', async () => {
+    writePolicy({});
+    harness = createBoardHarness();
+    harness.readyCard('named');
+    await harness.service.orchestrateWorkItem({ cardId: 'named', force: true });
+    let [taskId] = harness.runOf('named').taskIds;
+    assert.deepEqual(taskBinding(harness.sg)(taskId), {
+      projectId: 'site',
+      cardId: 'named',
+      agent: 'orchestrator',
+    });
   });
 
   it('starts a MAIN chat turn from the MAIN checkpoint', () => {

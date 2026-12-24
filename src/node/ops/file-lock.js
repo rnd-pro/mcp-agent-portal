@@ -148,7 +148,7 @@ export function withFileLockSync(lockPath, fn, options = {}) {
 }
 
 /**
- * Write JSON atomically (tmp file + rename).
+ * Write JSON atomically (tmp file + rename). A failed write leaves no tmp file behind.
  * @param {string} filePath
  * @param {unknown} value
  * @param {{ mode?: number, dirMode?: number }} [options] permissions for a private file and its new directory
@@ -159,6 +159,15 @@ export function writeJsonAtomic(filePath, value, options = {}) {
     ...(options.dirMode ? { mode: options.dirMode } : {}),
   });
   let tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(value, null, 2), options.mode ? { mode: options.mode } : undefined);
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(value, null, 2), options.mode ? { mode: options.mode } : undefined);
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // The write failure is the one to report.
+    }
+    throw error;
+  }
 }

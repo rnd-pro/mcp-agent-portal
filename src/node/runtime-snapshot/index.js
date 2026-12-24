@@ -12,6 +12,7 @@ import { readLedgerFile } from '../../../packages/agent-pool-mcp/src/operations/
 import { BUILT_IN_PROFILES } from '../../../packages/agent-pool-mcp/src/operations/profiles.js';
 import { readTaskResult } from '../../../packages/agent-pool-mcp/src/runner/result-store.js';
 import { attributeBrowsers, rootState, runOwnerOfProcess } from './attribution.js';
+import { reportFailure } from './failure.js';
 import { pausedRunsOf } from './paused-run-binding.js';
 import { pausedRunItems } from './paused-runs.js';
 import { createRuntimeSampler } from './sampler.js';
@@ -23,7 +24,6 @@ import {
   renderRuntimeSnapshotText,
   SAMPLE_LIMIT_MS,
   scopeRuntimeSnapshot,
-  shortReason,
   unknownRuntimeText,
 } from './snapshot.js';
 
@@ -145,7 +145,7 @@ function readSlots(dir) {
       running: [],
       leases: [],
       waiting: null,
-      reason: `Agent Pool ledger not readable: ${error.message}`,
+      reason: reportFailure('Agent Pool ledger not readable', error),
     };
   }
   let running = Object.entries(file.slots)
@@ -205,7 +205,7 @@ function appGroup(identity, status, at) {
  * @param {object} input
  * @returns {RuntimeSnapshot}
  */
-function assembleSnapshot({ sample, failure, slots, operations, attribution, identityFailure = null, paused = [], app, at }) {
+function assembleSnapshot({ sample, failure, slots, operations, attribution, identityFailure = null, paused, app, at }) {
   let sampledAt = sample?.readAt ?? null;
   let missing = failure ?? 'not sampled yet';
   let signal = (value, unit) => reading(value?.value ?? null, unit, sampledAt, value?.missing ?? missing);
@@ -225,7 +225,7 @@ function assembleSnapshot({ sample, failure, slots, operations, attribution, ide
   }));
   let agents = slots.agents ?? [];
   let agentsUnknown = agents.filter(slot => slot.state === 'unknown').length;
-  let pausedTasks = new Set(paused.map(item => item.taskId).filter(Boolean));
+  let pausedTasks = new Set(paused.items.map(item => item.taskId).filter(Boolean));
   let agentItems = agents.filter(slot => !pausedTasks.has(slot.taskId)).map(slot => ({
     kind: 'agent',
     pid: slot.identity?.pid ?? null,
@@ -278,7 +278,11 @@ function assembleSnapshot({ sample, failure, slots, operations, attribution, ide
       otherProjects: 0,
     },
     queue: { waiting: slotsUnknown ? reading(null, null, null, slotsUnknown) : reading(slots.waiting, 'waiting', at) },
-    pausedRuns: { items: paused, otherProjects: 0 },
+    pausedRuns: {
+      count: reading(paused.reason ? null : paused.items.length, 'runs', at, paused.reason ?? undefined),
+      items: paused.items,
+      otherProjects: 0,
+    },
     operations: {
       tests: { running: opReading('test', 'running'), queued: opReading('test', 'queued') },
       builds: { running: opReading('build', 'running'), queued: opReading('build', 'queued') },
@@ -355,7 +359,16 @@ export function createRuntimeSnapshotService({
       joinFailure = null;
       join(sample);
     } catch (error) {
-      joinFailure = `reading not processed: ${shortReason(error)} (${clock(now())})`;
+      joinFailure = `${reportFailure('reading not processed', error)} at ${clock(now())}`;
+    }
+  }
+
+  // A failure here leaves the readings of the computer and of the other groups as they are.
+  function pausedGroup(context) {
+    try {
+      return { items: pausedRunItems(pausedRuns(), context), reason: null };
+    } catch (error) {
+      return { items: [], reason: reportFailure('paused runs not readable', error) };
     }
   }
 
@@ -401,10 +414,10 @@ export function createRuntimeSnapshotService({
         persist(records);
         attributionFailure = null;
       } catch (error) {
-        attributionFailure = `attribution failed: ${error.message}`;
+        attributionFailure = reportFailure('browser attribution failed', error);
       }
     }
-    let paused = pausedRunItems(pausedRuns(), {
+    let paused = pausedGroup({
       now: at,
       slots: { running: slots.running, reason: slots.reason },
       table,
@@ -455,7 +468,8 @@ export function createRuntimeSnapshotService({
       return assembleSnapshot({
         sample: null,
         failure: failure ?? 'not sampled yet',
-        slots: { running: [], leases: [], waiting: null, reason: 'not sampled yet' },
+        slots: { running: [], leases: [], waiting: null, reason: failure ?? 'not sampled yet' },
+        paused: { items: [], reason: failure ?? 'not sampled yet' },
         operations: [],
         attribution: null,
         app: appGroup(identity(), appStatus(), now()),
@@ -474,7 +488,7 @@ export function createRuntimeSnapshotService({
       try {
         return renderRuntimeSnapshotText(this.snapshotFor(scope), now());
       } catch (error) {
-        return unknownRuntimeText(error);
+        return unknownRuntimeText(reportFailure('snapshot could not be built', error));
       }
     },
     takenAt: () => latestAt,

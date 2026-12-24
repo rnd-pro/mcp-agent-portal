@@ -15,13 +15,15 @@ claimRuntimeGeneration();
 
 // Only remove port file if it belongs to THIS process (prevents restart race)
 function cleanup() {
-  runtimeSnapshot.stop();
   try {
     const data = readPortFile(projectRoot);
     if (data && data.pid === process.pid) {
       removePortFile(projectRoot);
     }
   } catch { /* non-critical */ }
+  try {
+    runtimeSnapshot.stop();
+  } catch { /* the process ends anyway */ }
 }
 
 process.on('exit', cleanup);

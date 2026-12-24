@@ -4,6 +4,16 @@ import { getStateGraph } from '../state-graph.js';
 import { taskBinding } from './task-binding.js';
 
 /**
+ * The tasks of the run. A damaged list reads as none: the run is then shown in an unknown state.
+ * @param {object} run
+ * @returns {string[]}
+ */
+function taskIdsOf(run) {
+  let taskIds = Array.isArray(run.suspension?.taskIds) ? run.suspension.taskIds : run.taskIds;
+  return Array.isArray(taskIds) ? taskIds.filter(taskId => typeof taskId === 'string') : [];
+}
+
+/**
  * @returns {Array<import('./paused-runs.js').PausedRunInput>}
  */
 export function pausedRunsOf() {
@@ -13,7 +23,7 @@ export function pausedRunsOf() {
   return runs
     .filter(run => run?.status === 'paused')
     .map(run => {
-      let taskIds = Array.isArray(run.suspension?.taskIds) ? run.suspension.taskIds : (run.taskIds ?? []);
+      let taskIds = taskIdsOf(run);
       let owners = taskIds.map(taskId => owner(taskId)).filter(Boolean);
       return {
         runId: run.id,

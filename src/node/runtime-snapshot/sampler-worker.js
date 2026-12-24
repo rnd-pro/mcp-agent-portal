@@ -7,6 +7,13 @@ import { parentPort } from 'node:worker_threads';
 import { hostSignalReader } from '../../../packages/agent-pool-mcp/src/operations/host-signals.js';
 import { readProcessTable } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
 
+// An error crosses to the app as plain data; the app logs it and shows its code only.
+let plain = error => ({
+  code: error.code ?? null,
+  name: error.name,
+  message: error.message,
+});
+
 const readHost = hostSignalReader(os.homedir());
 
 parentPort.on('message', () => {
@@ -17,7 +24,7 @@ parentPort.on('message', () => {
     host = readHost();
     hostReadAt = Date.now();
   } catch (error) {
-    parentPort.postMessage({ error: error.message });
+    parentPort.postMessage({ error: plain(error) });
     return;
   }
   let table = null;
@@ -25,7 +32,7 @@ parentPort.on('message', () => {
   try {
     table = readProcessTable();
   } catch (error) {
-    tableError = error.message;
+    tableError = plain(error);
   }
   parentPort.postMessage({
     host,
