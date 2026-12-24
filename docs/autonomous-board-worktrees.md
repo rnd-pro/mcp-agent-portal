@@ -241,13 +241,19 @@ the delivered files, because that one is opened as a whole to every card of the 
 root it lies below the evidence folder of the base repo in the same way.
 
 - `tools/`: binary parts of a tool result (from 1000 characters of base64; an image up to 1 MB
-  stays in the answer) and text parts of a result above 40,000 characters. The agent gets path, size, type and
-  SHA-256 in their place. This holds for a run of a working role on a card with Claude Code, the only provider that
+  stays in the answer), and of an answer above 40,000 characters in all, structured content included, its
+  largest texts first until the rest fits. The agent gets path, size, type and SHA-256 in their place. A JSON text
+  that is stored whole is the original byte for byte; where only some fields are stored, nothing else in it
+  changes. Structured content that only repeats a text is left out. This holds for a run of a working role on a card with Claude Code, the only provider that
   can be given a folder to read. MAIN, audits, consultations, other providers and a chat without a card get the
   answer unchanged.
 - Cleanup of `tools/`: only when the card is finished (done, rejected or deleted) and 30 days have passed since then.
-  A paused, waiting or unfinished card keeps its files, however old they are, and so does a card whose state cannot
-  be read, or one deleted before the Portal recorded the time. The check runs at most once a day for a repository
+  An unfinished card keeps its files, however old they are. So does a finished one that is held: a pause, the
+  blocked flag or an open question to the owner on it or on any card above it, an open card that depends on it, or
+  a running run. So does a card whose state cannot be read or whose finish time is unknown or in the future, or one
+  deleted before the Portal recorded the time. Directly before a removal every folder from `artifacts/` down is
+  checked again: one that is a link or leads elsewhere is left alone. Between this check and the
+  removal a moment remains in which another process of the same user could still put a link there. The check runs at most once a day for a repository
   folder, when a new tool result is stored in it. The managed cleanup of previews and worktrees refuses every
   path in `artifacts/`, so only this rule acts here.
 - `reports/`: when an orchestrator turn starts, the full report of its card's newest execution and audit if the
@@ -257,6 +263,7 @@ root it lies below the evidence folder of the base repo in the same way.
   their `tools/`. Only recorded decomposition counts, not a parent id somebody wrote into a card.
 - What cannot be stored (disk full, a missing folder, a link on the way, a secret in the content, no answer within
   10 seconds) stays in the answer with the reason. For a report the prompt says why the full copy is missing.
+- `<cardId>+results/` and the folders in it are created for the owner alone (mode 700).
 - One file may have 64 MB. A larger part is refused with the component, the limit and the
   way that is open: the owner [hands the file over](google-workspace.md#folders-handed-over-to-a-card). A
   Google file that Google or its connector refuses because of its size is reported in the same way.

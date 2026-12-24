@@ -365,10 +365,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     if (mcpHttpHandler) return mcpHttpHandler;
     // Lazy-create with live tools from proxy manager
     mcpHttpHandler = createMcpHttpHandler({
-      getTools: async (context) => {
-        let tools = callableTools(await _collectAllTools(proxyManager), context);
-        return _resultsFolder(proxyManager, context) ? withoutOutputSchemas(tools) : tools;
-      },
+      getTools: context => _callerTools(proxyManager, context),
       onToolCall: async (name, args, options) => {
         return _routeToolCall(proxyManager, name, args, { ...options, projectRoot });
       },
@@ -607,6 +604,11 @@ async function _collectAllTools(proxyManager) {
 
 function _resultsFolder(proxyManager, context) {
   return callerResultsFolder(context, proxyManager.workflowBoardService?.resultsFolderOf);
+}
+
+export async function _callerTools(proxyManager, context) {
+  let tools = callableTools(await _collectAllTools(proxyManager), context);
+  return _resultsFolder(proxyManager, context) ? withoutOutputSchemas(tools) : tools;
 }
 
 /**

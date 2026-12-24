@@ -8,13 +8,16 @@ import path from 'node:path';
 
 import { createAgentServer } from '../../src/node/google-workspace/agent-servers.js';
 import { createMcpClient } from '../../src/node/google-workspace/mcp-client.js';
+import { sizeRefusal } from '../../src/node/google-workspace/size-refusals.js';
 import { resolveTaskScope, withRunAccess } from '../../src/node/google-workspace/task-scope.js';
 import { callerResultsFolder, INLINE_TEXT, storedToolResult } from '../../src/node/proxy/stored-tool-results.js';
-import { _routeToolCall } from '../../src/node/server/web-server.js';
+import { _callerTools, _routeToolCall } from '../../src/node/server/web-server.js';
 import { deliverablesFolder } from '../../src/node/workspace-lifecycle/deliverables.js';
 import { pruneToolResults, RESULT_KINDS, resultsFolder, storeResult } from '../../src/node/workspace-lifecycle/stored-results.js';
 
 const MB = 1024 * 1024;
+const LONGEST_REPEAT = 4000;
+const DAY = 24 * 60 * 60 * 1000;
 const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const textResult = text => ({
   content: [{
@@ -96,20 +99,159 @@ describe('large and binary tool results', () => {
     assert.equal(files().length, 2, 'the same content in both parts of the answer is one file');
     let answer = JSON.parse(result.content[0].text);
     assert.equal(answer.title, 'Brief');
-    assert.deepEqual(result.structuredContent, answer);
+    assert.equal('structuredContent' in result, false, 'it only repeats the text');
     assert.deepEqual(read(files().find(name => name.endsWith('.pdf'))), pdf);
     assert.equal(read(files().find(name => name.endsWith('.txt'))).toString(), body);
   });
 
-  it('store a long list whole, one field per line', async () => {
-    let value = Array.from({ length: 3000 }, (item, id) => ({
-      id,
-      title: `Row ${id}`,
+  it('store a long JSON text byte for byte', async () => {
+    let row = '{ "id": 12345678901234567891, "price": 1.50, "title": "caf\\u00e9", "id": 2 }';
+    let text = `[${Array(1000).fill(row).join(', ')}]`;
+    await storedToolResult(textResult(text), 'rows_list', folder);
+    assert.equal(read(files()[0]).toString(), text);
+  });
+
+  it('change nothing but the stored fields of a JSON text, however they are escaped', async () => {
+    let pdf = Buffer.alloc(3000, 255);
+    let body = 'A caf\u00e9 "quoted" \\ line.\n'.repeat(3000);
+    let escaped = JSON.stringify(body).replaceAll('\u00e9', '\\u00e9');
+    let around = (content, notes) => `{ "id": 12345678901234567891,  "price": 1.50, "id": 12345678901234567892, "note": "caf\\u00e9",\n"content": ${content}, "notes": ${notes}, "last": 1E400 }`;
+    let result = await storedToolResult(textResult(around(JSON.stringify(pdf.toString('base64')).replaceAll('/', '\\/'), escaped)), 'files_get', folder);
+    let answer = result.content[0].text;
+    let { content, notes } = JSON.parse(answer);
+    assert.equal(answer, around(JSON.stringify(content), JSON.stringify(notes)));
+    assert.deepEqual(read(files().find(name => name.endsWith('.bin'))), pdf);
+    assert.equal(read(files().find(name => name.endsWith('.txt'))).toString(), body);
+  });
+
+  it('store a JSON text whole when its short fields alone are too long, and name its binary fields', async () => {
+    let value = {
+      content: crypto.randomBytes(3000).toString('base64'),
+      rows: Array.from({ length: 5000 }, (item, id) => `Row ${id}`),
+    };
+    let text = JSON.stringify(value);
+    let result = await storedToolResult(textResult(text), 'rows_list', folder);
+    assert.equal(read(files().find(name => name.endsWith('.json'))).toString(), text);
+    assert.ok(result.content[0].text.includes(files().find(name => name.endsWith('.bin'))));
+    assert.ok(result.content[0].text.length < 4000);
+  });
+
+  describe('keep the limit for the whole answer', () => {
+    let texts = lengths => lengths.map((length, index) => ({
+      type: 'text',
+      text: `${index} ${'word '.repeat(length / 5)}`.slice(0, length),
     }));
-    await storedToolResult(textResult(JSON.stringify(value)), 'rows_list', folder);
-    let text = read(files()[0]).toString();
-    assert.deepEqual(JSON.parse(text), value);
-    assert.ok(text.split('\n').every(line => line.length < 100));
+    let stored = item => item.text.startsWith('[stored as file]');
+
+    it('by storing the largest texts first until the rest fits', async () => {
+      let content = texts([15_000, 30_000, 10_000, 20_000]);
+      let result = await storedToolResult({
+        content,
+      }, 'logs_read', folder);
+      assert.deepEqual(result.content.slice(0, 4).map(stored), [false, true, false, true]);
+      assert.deepEqual([result.content[0], result.content[2]], [content[0], content[2]]);
+      let fits = {
+        content: texts([20_000, 20_000]),
+      };
+      assert.equal(await storedToolResult(fits, 'logs_read', folder), fits);
+    });
+
+    it('by storing JSON texts whole that are each under it', async () => {
+      let rows = name => JSON.stringify(Array.from({ length: 1000 }, (item, id) => `${name} ${id} of the list`));
+      let result = await storedToolResult({
+        content: ['first', 'second', 'third'].map(name => ({
+          type: 'text',
+          text: rows(name),
+        })),
+      }, 'rows_list', folder);
+      assert.equal(result.content.slice(0, 3).filter(stored).length, 2);
+      assert.ok(JSON.stringify(result).length < INLINE_TEXT);
+    });
+
+    it('by one file for many short texts', async () => {
+      let content = texts(Array(300).fill(500));
+      let result = await storedToolResult({
+        content,
+      }, 'logs_read', folder);
+      assert.equal(result.content.length, 2);
+      let all = read(files()[0]).toString();
+      assert.ok(content.every(item => all.includes(item.text)));
+    });
+
+    it('without a structured content that says a stored text again', async () => {
+      let text = 'word '.repeat(6000);
+      let list = Array.from({ length: 1500 }, (item, id) => `Row ${id} of it`);
+      for (let [name, given] of Object.entries({
+        'in one field': {
+          ...textResult(text),
+          structuredContent: {
+            result: text,
+          },
+        },
+        'in one field of several': {
+          content: texts([25_000, 25_000]).concat(textResult(text).content),
+          structuredContent: {
+            result: text,
+            count: 1,
+          },
+        },
+        'as a value': {
+          content: texts([15_000]).concat(textResult(JSON.stringify(list, null, 8)).content),
+          structuredContent: {
+            rows: list,
+            count: 1500,
+          },
+        },
+      })) {
+        let result = await storedToolResult(given, 'logs_read', folder);
+        assert.ok(JSON.stringify(result.structuredContent ?? '').length < LONGEST_REPEAT, name);
+        assert.ok(JSON.stringify(result).length < INLINE_TEXT + 2000, name);
+      }
+    });
+  });
+
+  it('find base64 with line breaks and URL-safe base64, and no ordinary text', async () => {
+    let bytes = crypto.randomBytes(3001);
+    let base64 = bytes.toString('base64');
+    for (let text of [base64.replace(/.{76}/g, '$&\r\n'), base64.replace(/.{64}/g, '$&\n'), bytes.toString('base64url')]) {
+      fs.rmSync(folder.dir, {
+        recursive: true,
+        force: true,
+      });
+      await storedToolResult(textResult(JSON.stringify({
+        content: text,
+      })), 'files_get', folder);
+      assert.deepEqual(read(files()[0]), bytes);
+    }
+    for (let text of ['name\n'.repeat(400), '-'.repeat(2000), 'a_long_name_'.repeat(200), 'a1b2c3d4'.repeat(200)]) {
+      let result = textResult(text);
+      assert.equal(await storedToolResult(result, 'files_get', folder), result);
+    }
+  });
+
+  it('never store the base64 of a file that holds a secret', async () => {
+    let secret = Buffer.from(`${'A line.\n'.repeat(5000)}key: ${['sk', 'a1'.repeat(16)].join('-')}\n`).toString('base64');
+    let text = JSON.stringify({
+      content: secret,
+    });
+    let result = await storedToolResult(textResult(text), 'files_get', folder);
+    assert.equal(result.content[0].text, text);
+    assert.match(result.content[1].text, /contains a secret/);
+    assert.deepEqual(files(), []);
+  });
+
+  it('lie in folders of the owner alone; the folders above keep their mode', async () => {
+    let project = path.dirname(folder.dir);
+    fs.mkdirSync(project, {
+      recursive: true,
+      mode: 0o755,
+    });
+    await storedToolResult(textResult('word '.repeat(INLINE_TEXT)), 'logs_read', folder);
+    let mode = dir => fs.statSync(dir).mode & 0o777;
+    assert.deepEqual([project, folder.dir, path.join(folder.dir, 'tools')].map(mode), [0o755, 0o700, 0o700]);
+    fs.chmodSync(folder.dir, 0o750);
+    await storedToolResult(textResult('other '.repeat(INLINE_TEXT)), 'logs_read', folder);
+    assert.equal(mode(folder.dir), 0o750, 'an existing folder');
   });
 
   it('keep a small image in the answer and store a large one', async () => {
@@ -237,7 +379,7 @@ describe('large and binary tool results', () => {
     t.mock.method(console, 'error', () => {});
     let now = Date.now();
     let project = path.dirname(folder.dir);
-    let daysAgo = days => now - days * 24 * 60 * 60 * 1000;
+    let daysAgo = days => now - days * DAY;
     let place = (...parts) => {
       let file = path.join(project, ...parts);
       fs.mkdirSync(path.dirname(file), {
@@ -252,6 +394,9 @@ describe('large and binary tool results', () => {
       'recent+results': () => daysAgo(29),
       'paused+results': () => null,
       'unknown+results': () => undefined,
+      'zero+results': () => 0,
+      'negative+results': () => -1,
+      'future+results': () => now + 90 * DAY,
       'unreadable+results': () => {
         throw new Error('state is not readable');
       },
@@ -262,13 +407,93 @@ describe('large and binary tool results', () => {
       place('finished+results', 'reports', 'execute-run-1.md'),
       place('finished', 'tools', 'delivered.txt'),
     ];
-    await pruneToolResults(project, (name) => {
-      asked.push(name);
-      return states[name]();
+    await pruneToolResults({
+      ...folder,
+      finishedAt: (name) => {
+        asked.push(name);
+        return states[name]();
+      },
     }, now);
     assert.deepEqual(Object.keys(tools).filter(name => !fs.existsSync(tools[name])), ['finished+results']);
     assert.ok(kept.every(file => fs.existsSync(file)));
     assert.deepEqual(asked.sort(), Object.keys(states).sort());
+  });
+
+  it('are not removed behind a folder that became a link during the cleanup', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    let project = path.dirname(folder.dir);
+    let outside = path.join(root, 'outside');
+    for (let replaced of [project, path.join(project, 'b+results'), path.join(project, 'b+results', 'tools')]) {
+      fs.rmSync(project, {
+        recursive: true,
+        force: true,
+      });
+      fs.rmSync(outside, {
+        recursive: true,
+        force: true,
+      });
+      for (let card of ['a+results', 'b+results']) {
+        for (let dir of [path.join(project, card), path.join(outside, card), path.join(outside)]) {
+          fs.mkdirSync(path.join(dir, 'tools'), {
+            recursive: true,
+          });
+          fs.writeFileSync(path.join(dir, 'tools', 'file.txt'), 'x');
+        }
+      }
+      let kept = fs.readdirSync(outside, {
+        recursive: true,
+      });
+      await pruneToolResults({
+        ...folder,
+        finishedAt: (name) => {
+          if (name === 'b+results') {
+            fs.rmSync(replaced, {
+              recursive: true,
+            });
+            fs.symlinkSync(outside, replaced);
+          }
+          return Date.now() - 31 * DAY;
+        },
+      });
+      assert.deepEqual(fs.readdirSync(outside, {
+        recursive: true,
+      }), kept, replaced);
+    }
+    let real = `${project}-real`;
+    fs.unlinkSync(path.join(project, 'b+results', 'tools'));
+    fs.mkdirSync(path.join(project, 'b+results', 'tools'));
+    fs.renameSync(project, real);
+    fs.symlinkSync(real, project);
+    await pruneToolResults({
+      ...folder,
+      finishedAt: () => Date.now() - 31 * DAY,
+    });
+    assert.ok(fs.existsSync(path.join(real, 'b+results', 'tools')), 'a project folder that is a link from the start');
+  });
+
+  it('are looked through for old ones at most once a day', async (t) => {
+    let asked = 0;
+    let own = {
+      ...folder,
+      finishedAt: () => {
+        asked++;
+        return null;
+      },
+    };
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    let store = async (text) => {
+      await storedToolResult(textResult(text.repeat(INLINE_TEXT)), 'logs_read', own);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    };
+    await store('one ');
+    assert.equal(asked, 1);
+    clock += DAY - 1;
+    await store('two ');
+    assert.equal(asked, 1);
+    clock += 1;
+    await store('three ');
+    assert.equal(asked, 2);
   });
 
   it('above the limit of the Portal are refused by name, with the limit and the handoff', async () => {
@@ -311,9 +536,15 @@ describe('large and binary tool results', () => {
       requestFromChild: async (server, method) => (method === 'tools/list' ? {
         tools: [{
           name: 'notes_read',
+          outputSchema: {
+            type: 'object',
+          },
         }],
       } : textResult('word '.repeat(INLINE_TEXT))),
     };
+    let hasSchema = async scope => 'outputSchema' in (await _callerTools(proxy, context(scope))).find(tool => tool.name === 'notes_read');
+    assert.equal(await hasSchema(own), false, 'the client would check a shortened answer against it');
+    assert.equal(await hasSchema(scopeOf({ working: false, workItemId: 'card-1', folders })), true);
     let call = scope => _routeToolCall(proxy, 'call_tool', {
       name: 'notes_read',
     }, {
@@ -377,14 +608,36 @@ describe('a Google file above a limit', () => {
     }
   });
 
+  it('states a limit only when the answer names it as one', () => {
+    for (let [message, limit] of [
+      ['The file is 25 MB, which exceeds the maximum size of 10 MB', '10 MB'],
+      ['Request payload size exceeds the limit: 10485760 bytes.', '10485760 bytes'],
+      ['The file (25 MB) exceeds the 10 MB limit.', '10 MB'],
+      ['The file size exceeded 25 MB', 'not stated in its answer'],
+      ['File size exceeds the limit of 1,048,576 bytes', 'not stated in its answer'],
+      ['Response too large.', 'not stated in its answer'],
+    ]) assert.ok(sizeRefusal(message)?.includes(`Limit: ${limit}.`), message);
+  });
+
   it('leaves every other refusal as it is', async () => {
-    answer = {
-      result: {
-        ...textResult('File not found.'),
-        isError: true,
-      },
-    };
-    assert.deepEqual(await download(), answer.result);
+    for (let text of [
+      'File not found.',
+      'The value exceeds the maximum page size of 1000',
+      'The response exceeds the maximum page size of 1000',
+      'maximum page size is 100',
+      'fontSize exceeds maximum size 400',
+      'The document fontSize exceeds maximum size 400',
+      'The file name exceeds 255 bytes',
+      'The file exceeds your storage quota of 15 GB',
+    ]) {
+      answer = {
+        result: {
+          ...textResult(text),
+          isError: true,
+        },
+      };
+      assert.deepEqual(await download(), answer.result, text);
+    }
   });
 
   it('passes an ordinary file above 10 MB: this path has no such limit of its own', async () => {

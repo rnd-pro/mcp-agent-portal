@@ -30,7 +30,7 @@ const FAILURES = Object.freeze({
 });
 
 /**
- * When the card of a results folder was closed or deleted; null while it is open or its state cannot be read.
+ * When the card of a results folder was closed or deleted; null while it is open or held, or its state cannot be read.
  * @typedef {(folderName: string) => number|null} FinishedAt
  */
 
@@ -102,14 +102,17 @@ async function secretIn(bytes) {
   return null;
 }
 
-// Makes the folders one by one from `base` down, so that no link on the way leads the file elsewhere.
-async function openFolder({ base, projectsRoot }, dir) {
+// Makes the folders one by one from `base` down, so that no link on the way leads the file elsewhere. Those of the card
+// are its owner's alone.
+async function openFolder({ base, projectsRoot, dir: cardDir }, dir) {
   if (projectsRoot) await prepareDeliverables(projectsRoot);
   else await fs.mkdir(base, { recursive: true });
   let current = base;
   for (let part of ['', ...path.relative(base, dir).split(path.sep)]) {
     current = path.join(current, part);
-    await fs.mkdir(current).catch((error) => {
+    await fs.mkdir(current, current.length < cardDir.length ? {} : {
+      mode: 0o700,
+    }).catch((error) => {
       if (error.code !== 'EEXIST') throw error;
     });
     if (!(await fs.lstat(current)).isDirectory()) throw new NotStored('its folder is a link or a file');
@@ -139,33 +142,48 @@ async function writeWhole(target, bytes) {
   }
 }
 
+// Every folder from `base` down to `dir` is a folder itself and lies where it did when the cleanup began.
+async function assertOwnFolders(base, realBase, dir) {
+  let steps = path.relative(base, dir).split(path.sep);
+  for (let count = 0; count <= steps.length; count++) {
+    let current = path.join(base, ...steps.slice(0, count));
+    if (!(await fs.lstat(current)).isDirectory()) throw new Error(`${current} is a link or a file`);
+  }
+  let real = await fs.realpath(dir);
+  if (real !== path.join(realBase, ...steps)) throw new Error(`it leads to ${real}`);
+}
+
 /**
- * Remove the tool results of cards that were finished 30 days ago. A card whose state is open or cannot be read keeps them.
- * @param {string} project the folder that holds the folders of its cards
- * @param {FinishedAt} finishedAt asked again directly before each folder
+ * Remove the tool results of cards that were finished 30 days ago. A card that is open or held, or whose state cannot be
+ * read, keeps them.
+ * @param {ResultsFolder} folder of any card; all cards beside it are looked at
  * @param {number} [now]
  * @returns {Promise<void>}
  */
-export async function pruneToolResults(project, finishedAt, now = Date.now()) {
+export async function pruneToolResults({ base, dir, finishedAt }, now = Date.now()) {
+  if (!finishedAt) return;
+  let project = path.dirname(dir);
+  let realBase = await fs.realpath(base);
   for (let card of await fs.readdir(project, { withFileTypes: true })) {
     if (!card.isDirectory() || !card.name.endsWith(SUFFIX)) continue;
     let folder = path.join(project, card.name, RESULT_KINDS.TOOLS);
     try {
-      if (!(await fs.lstat(folder)).isDirectory()) continue;
       let at = finishedAt(card.name);
-      if (typeof at === 'number' && now - at > KEPT_DAYS * DAY_MS) await fs.rm(folder, { recursive: true });
+      if (!Number.isFinite(at) || at <= 0 || now - at <= KEPT_DAYS * DAY_MS) continue;
+      await assertOwnFolders(base, realBase, folder);
+      await fs.rm(folder, { recursive: true });
     } catch (error) {
       if (error.code !== 'ENOENT') console.error(`[stored-results] ${folder} is kept: ${error.message}`);
     }
   }
 }
 
-function pruneSometimes({ dir, finishedAt }) {
-  let project = path.dirname(dir);
+function pruneSometimes(folder) {
+  let project = path.dirname(folder.dir);
   let now = Date.now();
-  if (!finishedAt || now - (pruned.get(project) ?? 0) < DAY_MS) return;
+  if (!folder.finishedAt || now - (pruned.get(project) ?? 0) < DAY_MS) return;
   pruned.set(project, now);
-  pruneToolResults(project, finishedAt, now).catch(error => console.error(`[stored-results] cleanup of ${project} failed: ${error.message}`));
+  pruneToolResults(folder, now).catch(error => console.error(`[stored-results] cleanup of ${project} failed: ${error.message}`));
 }
 
 async function write(folder, { kind, name, type, bytes }) {
