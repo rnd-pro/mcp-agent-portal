@@ -39,6 +39,7 @@ import { DEFAULT_WORKFLOW_BOARD_ID } from '../../iso/workflow-board.js';
 import { applyTaskSessionToChat } from '../session-id.js';
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
 import { recordDelegation } from '../server/task-stop-scope.js';
+import { parsedMessage, reportSocketProblems } from './socket-problems.js';
 import { guardChatLimits, requestedChatLimits } from '../server/chat-limit-guard.js';
 
 const INTERNAL_TASK_STATE_TIMEOUT_MS = 5_000;
@@ -585,12 +586,17 @@ export class MCPMultiplexer {
     }, 3000);
 
     if (this.ws) {
+      let report = reportSocketProblems(this.ws, '[multiplexer] client');
       this.ws.on('message', (data) => {
+        let msg = parsedMessage(data);
+        if (!msg) {
+          report('ignored a message that is not a JSON object');
+          return;
+        }
         try {
-          let msg = JSON.parse(data.toString());
           this.handleIdeMessage(msg);
         } catch (err) {
-          console.error('[multiplexer] Failed to parse WS msg:', err);
+          report(`could not handle a message (${err?.name})`);
         }
       });
       this.ws.on('close', () => {

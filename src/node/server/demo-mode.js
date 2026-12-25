@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
+import { reportSocketProblems } from '../proxy/socket-problems.js';
 import {
   adapterTypes,
   chatMessagePage,
@@ -1087,6 +1088,7 @@ export function createServerDemoMode({ projectRoot, env = process.env } = {}) {
     let isMonitor = url.pathname === '/ws/monitor' || /\/[^/]+\/ws\/monitor$/.test(url.pathname);
     if (url.pathname !== '/ws/chat' && url.pathname !== '/ws/state' && !isMonitor) return false;
     wsServer.handleUpgrade(req, socket, head, (ws) => {
+      reportSocketProblems(ws, '[demo] client');
       ws.on('message', (buffer) => {
         let message;
         try { message = JSON.parse(String(buffer)); } catch { return; }

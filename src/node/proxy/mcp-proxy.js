@@ -23,6 +23,7 @@ import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-m
 import { ChatWsServer } from './chat-ws-server.js';
 import { isTerminalTaskNotificationType, TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
+import { parsedMessage, reportSocketProblems } from './socket-problems.js';
 import { describeServerRuntime, resolveServerLaunch } from './bundled-servers.js';
 import { resolveRequestedPort, withoutRequestedPort } from '../server/network-access.js';
 import { portalConfigPath, portalStatePath } from '../ops/portal-paths.js';
@@ -60,19 +61,6 @@ function serverNotRunning(serverName, settings) {
     code: 'server_not_running',
     server: serverName,
   });
-}
-
-/**
- * @param {import('ws').RawData} data
- * @returns {Record<string, any>|null} null for anything but a JSON object
- */
-function parsedMessage(data) {
-  try {
-    let msg = JSON.parse(data.toString());
-    return msg && typeof msg === 'object' && !Array.isArray(msg) ? msg : null;
-  } catch {
-    return null;
-  }
 }
 
 const DISABLED_MCP_SERVERS = new Set(['context-x']);
@@ -1001,6 +989,7 @@ export class MCPProxyManager {
     wss.handleUpgrade(req, socket, head, (ws) => {
       this.#stateClients.add(ws);
       ws._pendingMessages = 0;
+      let report = reportSocketProblems(ws, '[StateWS] client');
 
       let sg = getStateGraph();
       let url = new URL(req.url, 'http://localhost');
@@ -1023,8 +1012,12 @@ export class MCPProxyManager {
 
       // Handle incoming mutations from client
       ws.on('message', (raw) => {
+        let msg = parsedMessage(raw);
+        if (!msg) {
+          report('ignored a message that is not a JSON object');
+          return;
+        }
         try {
-          let msg = JSON.parse(raw.toString());
           if (msg.method === 'commit' && Array.isArray(msg.params?.ops)) {
             let ops = msg.params.ops;
             if (!browserWritable(ops)) return;
@@ -1155,6 +1148,7 @@ export class MCPProxyManager {
     let wss = new WebSocketServer({ noServer: true });
     wss.handleUpgrade(req, socket, head, (ws) => {
       this.monitors.add(ws);
+      reportSocketProblems(ws, '[mcp-proxy] monitor');
       let s = this.servers.get(serverName);
       ws.send(JSON.stringify({
         jsonrpc: '2.0',
@@ -1197,14 +1191,8 @@ export class MCPProxyManager {
           kill: () => ws.close()
         }
       };
-      // One line per connection, and never a part of a message: a JSON error quotes the text it could not read.
-      let reported = false;
-      let report = (problem) => {
-        if (reported) return;
-        reported = true;
-        console.error(`[mcp-proxy] ${remoteId}: ${problem}; further problems of this connection are not logged`);
-      };
-      
+      let report = reportSocketProblems(ws, `[mcp-proxy] ${remoteId}`);
+
       this.servers.set(remoteId, virtualServer);
 
       ws.on('message', (data) => {
@@ -1219,9 +1207,6 @@ export class MCPProxyManager {
           report(`could not handle a message (${error?.name})`);
         }
       });
-
-      // A broken or oversized frame; the socket closes itself after this event.
-      ws.on('error', error => report(`connection error (${/** @type {any} */ (error).code})`));
 
       ws.on('close', () => {
         this.servers.delete(remoteId);

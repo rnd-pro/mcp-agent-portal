@@ -1,6 +1,7 @@
 // @ctx ws-client.ctx
 import WebSocket from 'ws';
 import { MCPMultiplexer } from '../proxy/mcp-multiplexer.js';
+import { parsedMessage, reportSocketProblems } from '../proxy/socket-problems.js';
 
 /**
  * Starts a WebSocket client to connect to a Master node.
@@ -11,6 +12,7 @@ import { MCPMultiplexer } from '../proxy/mcp-multiplexer.js';
  */
 export function startWSClient(url, proxyManager) {
   let ws = new WebSocket(url);
+  let report = reportSocketProblems(ws, '🔴 [WSClient] master');
   let multiplexer = new MCPMultiplexer(proxyManager);
   
   // Replace stdio writing with WebSocket sending
@@ -31,20 +33,20 @@ export function startWSClient(url, proxyManager) {
   });
 
   ws.on('message', (data) => {
+    let msg = parsedMessage(data);
+    if (!msg) {
+      report('ignored a message that is not a JSON object');
+      return;
+    }
     try {
-      let msg = JSON.parse(data.toString());
       multiplexer.handleIdeMessage(msg);
     } catch (err) {
-      console.error('🔴 [WSClient] Failed to parse message from master:', err);
+      report(`could not handle a message (${err?.name})`);
     }
   });
 
   ws.on('close', () => {
     console.error('🟡 [WSClient] Disconnected from master. Reconnecting in 5s...');
     setTimeout(() => startWSClient(url, proxyManager), 5000);
-  });
-  
-  ws.on('error', (err) => {
-    console.error(`🔴 [WSClient] Error: ${err.message}`);
   });
 }
