@@ -74,7 +74,8 @@ export function backendEnv({ home, stateDir, gatewayDir }, extra = {}) {
 }
 
 /**
- * Start a backend that may run no agent provider: only the built-in `mock`, which calls no model.
+ * Start a backend that may run no agent provider: only the built-in `mock`, which calls no model. Its tasks start
+ * without a look at the load and memory of this computer; otherwise a busy one makes them wait.
  * @param {object} [options]
  * @param {string[]} [options.args] arguments of index.js
  * @param {Record<string, string>} [options.env]
@@ -92,6 +93,7 @@ export async function startBackendProcess({ args = [], env: extra = {} } = {}) {
   let port = await freePort();
   let env = backendEnv(folders, {
     AGENT_POOL_PROVIDERS: '',
+    AGENT_POOL_ADMISSION: 'off',
     PORTAL_SECRET_STORE: 'file',
     ...extra,
   });

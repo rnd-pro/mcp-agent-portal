@@ -1254,6 +1254,8 @@ let CLI = {
           if (msg.method === 'chat.delegated') {
             currentTask = msg.params.taskId;
             console.log(`[Task Started: ${currentTask}]`);
+            let waiting = msg.params.text?.match(/^Waiting for capacity.*$/m)?.[0];
+            if (waiting) console.log(waiting);
             if (!flags.sync) {
               // Background mode
               console.log(`Task is running in background. Use 'tasks' or 'task ${currentTask}' to check.`);
@@ -1371,6 +1373,10 @@ if (command === '--help' || command === '-h') {
 } else if (command === '--version' || command === '-v') {
   console.log(pkg.version);
 } else if (command && CLI[command]) {
+  // An interrupted command is no success. The agent runtime this file imports answers both signals with exit code 0, so
+  // these listeners come first.
+  process.prependListener('SIGINT', () => process.exit(130));
+  process.prependListener('SIGTERM', () => process.exit(143));
   CLI[command].handler();
 } else if (command && !command.startsWith('--')) {
   console.error(`Unknown command: ${command}`);

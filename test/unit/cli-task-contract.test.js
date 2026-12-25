@@ -1,6 +1,7 @@
 import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -86,18 +87,22 @@ async function startStubPortal(name) {
   return portal;
 }
 
+function cliEnv() {
+  return {
+    ...process.env,
+    HOME: root,
+    PORTAL_LOCAL_GATEWAY_DIR: path.join(root, '.local-gateway'),
+    PORTAL_MCP_URL: '',
+    AGENT_PORTAL_TASK_SECRET: '',
+  };
+}
+
 /** Run the command line in the folder of the first Portal. */
 function cli(...args) {
   return new Promise((resolve) => {
     execFile(process.execPath, [CLI, ...args], {
       cwd: portals.first.project,
-      env: {
-        ...process.env,
-        HOME: root,
-        PORTAL_LOCAL_GATEWAY_DIR: path.join(root, '.local-gateway'),
-        PORTAL_MCP_URL: '',
-        AGENT_PORTAL_TASK_SECRET: '',
-      },
+      env: cliEnv(),
       timeout: 20_000,
     }, (error, stdout, stderr) => resolve({
       code: error ? error.code ?? error.signal : 0,
@@ -229,6 +234,31 @@ describe('the exit code of a task', () => {
     assert.equal(code, 1);
     assert.doesNotMatch(stdout, /Task Completed/);
     assert.match(stderr, /example refusal/);
+  });
+});
+
+describe('a command that is interrupted while it waits', () => {
+  it('ends with the code of the signal and says what the task waits for', async () => {
+    let waiting = 'Waiting for capacity, starts automatically: example reason';
+    portals.first.chatEvents = [
+      { method: 'chat.delegated', params: { taskId: TASK, text: `Task delegated.\n\n${waiting}\n\nMore.` } },
+    ];
+    for (let [signal, expected] of /** @type {[NodeJS.Signals, number][]} */ ([['SIGTERM', 143], ['SIGINT', 130]])) {
+      let child = spawn(process.execPath, [CLI, 'run', 'example', '--sync'], {
+        cwd: portals.first.project,
+        env: cliEnv(),
+      });
+      let stdout = '';
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk;
+        if (stdout.includes('example reason')) child.kill(signal);
+      });
+      let limit = setTimeout(() => child.kill('SIGKILL'), 20_000);
+      let [code] = await once(child, 'close');
+      clearTimeout(limit);
+      assert.equal(stdout, `[Task Started: ${TASK}]\n${waiting}\n`);
+      assert.equal(code, expected, signal);
+    }
   });
 });
 
