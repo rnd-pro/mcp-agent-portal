@@ -29,6 +29,7 @@ export async function startIsolatedWebServer(mcpServers = {}) {
   return {
     base: `http://127.0.0.1:${port}`,
     port,
+    server,
     proxyManager,
     async stop() {
       proxyManager.stopAll();

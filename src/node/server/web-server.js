@@ -74,6 +74,30 @@ let PACKAGES_DIR = path.join(ROOT_DIR, 'packages');
 let NODE_MODULE_PACKAGE_NAMES = new Set(['symbiote-ui', 'symbiote-engine']);
 const INTERNAL_TASK_STATE_TIMEOUT_MS = 5_000;
 
+/**
+ * The URL of a request, or null for a target that is none, such as `//`.
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {URL|null}
+ */
+function requestUrl(req) {
+  try {
+    return new URL(req.url || '/', 'http://localhost');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Answer an upgrade with an HTTP error. The client may be gone already, and the socket has no other error listener.
+ * @param {import('node:stream').Duplex} socket
+ * @param {string} status
+ */
+function refuseUpgrade(socket, status) {
+  socket.on('error', () => socket.destroy());
+  socket.once('finish', () => socket.destroy());
+  socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+}
+
 function jsonTextResult(value, extra = {}) {
   return {
     ...extra,
@@ -382,7 +406,12 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
   }
 
   let server = http.createServer((req, res) => {
-    let url = new URL(req.url, 'http://localhost');
+    let url = requestUrl(req);
+    if (!url) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid request target' }));
+      return;
+    }
 
     if (networkAccess.lanEnabled && networkAccess.networkAuthRequired !== false
       && !networkAuth.requireNetworkAuthorization(req, res)) {
@@ -498,13 +527,18 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
       socket.destroy();
       return;
     }
+    let url = requestUrl(req);
+    if (!url) {
+      refuseUpgrade(socket, '400 Bad Request');
+      return;
+    }
     // Browsers do not apply CORS to WebSockets, so another page could otherwise drive chats and agents. The
     // IDE and remote-server channels carry every tool and are never opened by a browser page.
     let upgradeRefusal = requestGuard.hostRefusal(req) || requestGuard.ownPageRefusal(req)
       || (req.headers.origin !== undefined && isToolChannelUpgrade(req.url) ? 'tool channel is not open to browser pages' : null);
     if (upgradeRefusal) {
-      console.error(`[http] refused WebSocket ${new URL(req.url || '/', 'http://localhost').pathname} from ${req.headers.origin ?? 'no origin'}: ${upgradeRefusal}`);
-      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      console.error(`[http] refused WebSocket ${url.pathname} from ${req.headers.origin ?? 'no origin'}: ${upgradeRefusal}`);
+      refuseUpgrade(socket, '403 Forbidden');
       return;
     }
     if (networkAccess.lanEnabled && networkAccess.networkAuthRequired !== false
@@ -512,7 +546,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
       socket.destroy();
       return;
     }
-    let pathname = new URL(req.url, 'http://localhost').pathname;
+    let { pathname } = url;
     if (pathname === '/portal/mux') {
       if (mux) mux.upgrade(req, socket, head);
       else socket.destroy();

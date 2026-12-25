@@ -209,8 +209,9 @@ export function createGoogleAccount(options) {
         reject(new Error('Google sign-in timed out.'));
       }, timeoutMs);
       server.on('request', (req, res) => {
-        let url = new URL(req.url ?? '/', 'http://127.0.0.1');
-        if (!url.searchParams.has('state')) {
+        let target = req.url ?? '/';
+        let url = URL.canParse(target, 'http://127.0.0.1') ? new URL(target, 'http://127.0.0.1') : null;
+        if (!url?.searchParams.has('state')) {
           res.writeHead(404).end();
           return;
         }

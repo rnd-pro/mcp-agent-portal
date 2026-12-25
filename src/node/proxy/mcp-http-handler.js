@@ -134,7 +134,7 @@ function handleDelete(req, res) {
  */
 function handleGet(req, res) {
   let sessionId = crypto.randomUUID();
-  let urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  let urlObj = new URL(req.url, 'http://localhost');
   let chatId = urlObj.searchParams.get('chatId');
 
   sessions.set(sessionId, {
@@ -172,7 +172,7 @@ function handleGet(req, res) {
  *  2. Streamable HTTP: POST /mcp with initialize (no session) → inline JSON + Mcp-Session-Id header
  */
 function handlePost(req, res, opts) {
-  let url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  let url = new URL(req.url, 'http://localhost');
   let sessionId = url.searchParams.get('sessionId');
 
   // Streamable HTTP continues sessions via the Mcp-Session-Id header.

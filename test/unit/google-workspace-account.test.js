@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -233,6 +235,10 @@ describe('google workspace account', () => {
       'openid',
       'email',
     ]);
+    // A request that is no URL does not end the wait.
+    let stray = net.connect(Number(new URL(consent.searchParams.get('redirect_uri')).port), '127.0.0.1');
+    stray.end('GET // HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+    assert.match(String((await once(stray, 'data'))[0]), /^HTTP\/1\.1 404/);
     let response = await fetch(google.approve(url, 'tester@example.com'));
     assert.equal(response.status, 200);
 
