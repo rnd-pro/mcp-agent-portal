@@ -174,6 +174,7 @@ pg-settings-panel {
 
 .pg-library-settings,
 .pg-language-settings,
+.pg-theme-gallery-settings,
 .pg-voice-settings,
 .pg-network-settings {
   display: flex;
@@ -208,11 +209,25 @@ pg-settings-panel {
 
 .pg-language-note,
 .pg-language-status,
+.pg-theme-gallery-settings-note,
 .pg-voice-note,
 .pg-library-note {
   font-size: 11px;
   line-height: 1.4;
-  color: var(--sn-sys-on-surface-dim);
+  color: var(--sn-sys-on-surface);
+}
+
+.pg-theme-gallery-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sn-step-5);
+}
+
+.pg-theme-gallery-settings-look {
+  font-size: var(--sn-text-sm);
+  color: var(--sn-sys-on-surface);
 }
 
 .pg-settings-toggle {

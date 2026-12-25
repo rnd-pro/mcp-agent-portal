@@ -56,6 +56,14 @@ export default html`
     </section>
     <section class="stg-section" data-category="appearance">
       <sn-section-header></sn-section-header>
+      <sn-card process-inner-html="false" class="pg-theme-gallery-settings" ref="themeGalleryCard">
+        <span slot="title">${tPortal('themeGallery.settingsTitle')}</span>
+        <div class="pg-theme-gallery-settings-note">${tPortal('themeGallery.settingsHint')}</div>
+        <div class="pg-theme-gallery-settings-row">
+          <span class="pg-theme-gallery-settings-look">${tPortal('themeGallery.settingsLook')}: <span ref="themeGalleryLook"></span></span>
+          <sn-button process-inner-html="false" data-theme-gallery-open ref="themeGalleryOpenBtn">${tPortal('themeGallery.settingsOpen')}</sn-button>
+        </div>
+      </sn-card>
       <sn-card process-inner-html="false" class="pg-language-settings" ref="languageCard">
         <span slot="title">Interface Language</span>
         <sn-field process-inner-html="false" variant="compact">
