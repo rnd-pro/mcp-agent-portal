@@ -13,6 +13,7 @@ import { isCommitForbiddenPath } from '../workflow-commit-policy.js';
 export const CARD_FOLDERS = 'tmp/cards';
 export const ABSENT = 'absent';
 const UNREADABLE = 'unreadable';
+const FOLDER = 'folder';
 
 const COPY_LOCK = 'agent-portal-shared-copy.lock';
 const LOCK_WAIT_MS = 300_000;
@@ -77,7 +78,7 @@ export async function heldAt(dir, ref, paths) {
 
 async function contentAt(location, algorithm) {
   let stat = await fs.lstat(location);
-  if (!stat.isFile() && !stat.isSymbolicLink()) return 'folder';
+  if (!stat.isFile() && !stat.isSymbolicLink()) return FOLDER;
   let bytes = stat.isSymbolicLink() ? Buffer.from(await fs.readlink(location)) : await fs.readFile(location);
   let object = crypto.createHash(algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
   let mode = stat.isSymbolicLink() ? '120000' : stat.mode & 0o100 ? '100755' : '100644';
@@ -221,7 +222,7 @@ async function refusedPaths(paths, take) {
 // Puts what the checkout holds now into the index, also that a path is gone.
 async function indexPresent(dir, paths, env) {
   let refused = await refusedPaths(paths, async part => (
-    await plainGit(['update-index', '--add', '--remove', '--replace', '-z', '--stdin'], dir, { timeout: 120_000, env, input: part.join('\0') })
+    await plainGit(['-c', 'core.safecrlf=false', 'update-index', '--add', '--remove', '--replace', '-z', '--stdin'], dir, { timeout: 120_000, env, input: part.join('\0') })
   ).ok);
   let there = await Promise.all(refused.map(file => fs.lstat(path.join(dir, file)).then(() => true, () => false)));
   return refused.filter((_, index) => there[index]);
@@ -279,6 +280,33 @@ export async function refreshIndex(dir, paths) {
   if (!reset.ok) throw new Error(`the index of ${dir} cannot be refreshed: ${reset.stderr.trim()}`);
 }
 
+/**
+ * Refreshes the index entries of the paths that hold what the present commit holds: after a refresh that failed they would
+ * look changed for ever.
+ * @param {string} dir
+ * @param {string[]} paths
+ * @returns {Promise<void>}
+ */
+export async function refreshUnchanged(dir, paths) {
+  let files = await changedOf(dir, paths);
+  let [now, base] = [await storedNow(dir, files), await heldAt(dir, 'HEAD', files)];
+  let same = files.filter(file => now.get(file) === base.get(file));
+  if (same.length) await refreshIndex(dir, same);
+}
+
+// The files whose bytes Git keeps exactly, found for all files at once.
+async function exactFiles(dir, files, now) {
+  let readable = files.filter(file => ![FOLDER, UNREADABLE].includes(now.get(file)));
+  if (!readable.length) return [];
+  let scratch = await withScratchIndex(dir, async env => {
+    await indexPresent(dir, readable, env);
+    return plainGit(['write-tree'], dir, { env });
+  }, { fromHead: true });
+  if (!scratch.ok || !scratch.value.ok) throw new Error(`the files in ${dir} cannot be saved: ${scratch.reason ?? scratch.value.stderr.trim()}`);
+  let saved = await heldAt(dir, scratch.value.stdout.trim(), readable);
+  return readable.filter(file => saved.get(file) === now.get(file));
+}
+
 // A tree with the exact bytes of the files, or why there is none.
 async function stageExact(dir, files) {
   let scratch = await withScratchIndex(dir, env => stageOnly(dir, files, env), { fromHead: true });
@@ -292,32 +320,41 @@ async function stageExact(dir, files) {
 /**
  * Saves the changed files of a card as a commit on a branch of their own and sets them back in the copy. Call it under the
  * lock, when no run of the card is alive. A file whose bytes cannot be saved exactly stays as it is.
- * @param {{ dir: string, paths: string[], branch: string, message: string,
- *   onSaved: (parked: { branch: string, commit: string, paths: string[] }, left: string[]) => void }} input
- *   `onSaved` records the branch before a file changes, so an interruption loses nothing
+ * @param {{ dir: string, paths: string[], branch: string, message: string, failed?: Map<string, string>,
+ *   onSaved: (parked: { branch: string, commit: string, paths: string[] }) => void }} input
+ *   `failed`: what the files held that could not be parked, by path; they are tried again only with other content or on
+ *   another commit; `onSaved` records the branch before a file changes, so an interruption loses nothing
  * @returns {Promise<{ ok: true, parked: { branch: string, commit: string, paths: string[] }|null, left: string[], reason: string|null }
- *   | { ok: false, reason: string }>} `left`: the changed files that were not saved, with the reason
+ *   | { ok: false, reason: string }>} `left`: the changed files that stay, `reason`: why those tried now do
  */
-export async function parkFiles({ dir, paths, branch, message, onSaved }) {
-  let files = await changedOf(dir, paths);
-  let staged;
-  let left = await refusedPaths(files, async part => (staged = await stageExact(dir, part)).ok);
-  let reason = left.length ? (await stageExact(dir, left)).reason ?? null : null;
-  if (left.length) files = files.filter(file => !left.includes(file));
+export async function parkFiles({
+  dir, paths, branch, message, failed = new Map(), onSaved,
+}) {
+  let changed = await changedOf(dir, paths);
+  let [head, now] = [await commitAt(dir), await heldNow(dir, changed)];
+  let state = file => `${head} ${now.get(file)}`;
+  let tried = changed.filter(file => failed.get(file) !== state(file));
+  let files = await exactFiles(dir, tried, now);
+  let refused = tried.filter(file => !files.includes(file));
+  refused.forEach(file => failed.set(file, state(file)));
+  let left = changed.filter(file => !files.includes(file));
+  let reason = refused.length ? `Git does not keep the exact bytes of ${refused.join(', ')}, or they changed while they were saved` : null;
   if (!files.length) return { ok: true, parked: null, left, reason };
-  if (left.length) staged = await stageExact(dir, files);
+  let staged = await stageExact(dir, files);
   if (!staged.ok) return { ok: false, reason: staged.reason };
   let commit = await commitTree(dir, staged.tree, message);
   let base = await heldAt(dir, 'HEAD', files);
+  // A staged edit would stay in the index. It goes first: until the files are written the edit is still on disk. With a
+  // locked index the parking ends here, before anything is recorded.
+  await refreshIndex(dir, files);
   let created = await plainGit(['update-ref', `refs/heads/${branch}`, commit, ''], dir);
   if (!created.ok) return { ok: false, reason: `the branch ${branch} cannot be made: ${created.stderr.trim()}` };
   let parked = { branch, commit, paths: files };
-  onSaved(parked, left);
-  // A staged edit would stay in the index. It goes first: until the files are written the edit is still on disk.
-  await refreshIndex(dir, files);
+  onSaved(parked);
   let kept = await writeFiles(dir, 'HEAD', base);
   if (kept.length) console.error(`[shared-copy] ${kept.join(', ')} in ${dir} could not be set back; the content is saved on ${branch}`);
-  return { ok: true, parked, left, reason };
+  kept.forEach(file => failed.set(file, state(file)));
+  return { ok: true, parked, left: [...left, ...kept], reason };
 }
 
 // Git removes what stands in the way of a file it writes: a folder with all it holds, or a file where a folder has to be.

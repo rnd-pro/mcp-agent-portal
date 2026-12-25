@@ -5,7 +5,7 @@ import { sanitizeToken } from '../card-worktree-location.js';
 import { writeJsonAtomic } from '../ops/file-lock.js';
 import { cardAlias } from '../workflow-commit-gate.js';
 import {
-  cardFolder, changedIn, changedOf, changedState, filesRevision, heldAt, heldNow, parkFiles, unparkFiles, withCopyLock,
+  cardFolder, changedIn, changedOf, changedState, filesRevision, heldAt, heldNow, parkFiles, refreshUnchanged, unparkFiles, withCopyLock,
 } from './copy-files.js';
 import { claimPaths } from './claim-paths.js';
 import { setCopyLimit } from './copy-limit.js';
@@ -126,22 +126,27 @@ export function createSharedCopies({
     };
   }
 
-  // Saves the changed files of a card that does not run and sets them back. Its claims end in the step that records the
-  // branch, before a file changes: a run that starts now finds no claims and waits.
+  /** @type {Map<string, Map<string, string>>} the files that could not be parked, by copy */
+  let failedParking = new Map();
+
+  // Saves the changed files of a card that does not run and sets them back. Its claims end when the files are back: after an
+  // interruption the edits on disk are still held, and the next request parks them.
   async function park(record, cardId) {
+    if (!failedParking.has(record.id)) failedParking.set(record.id, new Map());
     let result = await parkFiles({
       dir: record.path,
       paths: heldBy(record, cardId),
       branch: `agent-portal-parked/${sanitizeToken(cardAlias(cardId))}-${now()}`,
       message: `chore: park the files of a card\n\nCard: ${cardAlias(cardId)}\n`,
-      onSaved: (parked, left) => {
+      failed: failedParking.get(record.id),
+      onSaved: parked => {
         if (isRunning(cardId)) throw new Error(`a run of card ${cardId} has started`);
-        update(record.id, item => ({ ...withoutAllBut(item, cardId, left), parked: [...item.parked, { cardId, at: now(), ...parked }] }));
+        update(record.id, item => ({ ...item, parked: [...item.parked, { cardId, at: now(), ...parked }] }));
       },
     });
     if (!result.ok) return result.reason;
-    if (!result.parked && !isRunning(cardId)) update(record.id, item => withoutAllBut(item, cardId, result.left));
-    return result.left.length ? `${result.left.join(', ')} cannot be parked: ${result.reason}` : null;
+    if (result.parked || !isRunning(cardId)) update(record.id, item => withoutAllBut(item, cardId, result.left));
+    return result.reason;
   }
 
   function withoutAllBut(record, cardId, left) {
@@ -210,6 +215,7 @@ export function createSharedCopies({
     // A parked file whose place is taken stays on its branch and does not keep the card from its start.
     paths = [...new Set([...paths, ...(await claimPaths(dir, parked)).paths])];
     return withCopyLock(dir, async () => {
+      await refreshUnchanged(dir, paths).catch(error => console.error(`[shared-copy] ${error.message}`));
       await freeIdleHolders(id, claimConflicts(recordOf(id), card.id, paths));
       let changed = new Set(await changedIn(dir));
       // An interrupted parking can leave files in place that are already saved. They are this card's.
@@ -265,6 +271,8 @@ export function createSharedCopies({
     let { paths } = edits ? await claimPaths(record.path, files) : { paths: [] };
     let changed = await changedState(record.path);
     let held = new Set(heldBy(recordOf(record.id), card.id));
+    // The start brings all parked files back, so an open entry means that a parking has begun since.
+    if (edits && recordOf(record.id).parked.some(entry => entry.cardId === card.id && !entry.merge)) return 'Files of the card are being parked.';
     let lost = paths.filter(file => !held.has(file));
     if (edits && (lost.length || !held.size)) return `Files of the card are no longer held for it: ${lost.join(', ') || 'all'}.`;
     update(record.id, item => withRun(item, { runId, cardId: card.id, edits, changed, at: now() }));

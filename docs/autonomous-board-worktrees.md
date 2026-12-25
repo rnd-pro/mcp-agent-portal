@@ -148,7 +148,8 @@ Files instead of copies keep the cards apart:
   macOS: Git does not see it there.
 - Files Git does not keep byte for byte, for example with `eol=crlf`, are not
   parked. They stay in the copy, and a card that needs them waits. The other
-  files of the card are parked.
+  files of the card are parked. The Portal tries them again when their content or
+  the commit of the copy changes, or after its restart.
 - A new file that Git ignores now is no longer held. Its content is saved once,
   the file stays on disk, and the card is told the file and the saved commit.
 - The Portal compares the copy at the start and at the end of a run. A change no
