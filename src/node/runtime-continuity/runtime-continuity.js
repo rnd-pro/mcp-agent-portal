@@ -19,6 +19,7 @@ import { createLoadReconciler } from './load-reconcile.js';
 import { createManagedRestart, readManagedRestart } from './managed-restart.js';
 import { operationalHealth } from './operational-health.js';
 import { scheduleBackendRestart } from '../server/restart-backend.js';
+import { createPublicationOf } from './development-publication-runtime.js';
 import { pauseIntake, queueStatus, resumeIntake } from '../plugins/tracker-queue/index.js';
 
 const RECHECK_MS = 5000;
@@ -204,6 +205,14 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     wake: () => proxyManager.workflowBoardService?.reconcileTick?.requestTick(),
   });
 
+  let publication = createPublicationOf({
+    stateDir,
+    stateGraph,
+    projectRoot,
+    owns: () => ownershipChecks(false).every(check => check.state === 'ok'),
+    reportLast: () => results.report(),
+  });
+
   let healthWithoutCommit = () => health({ needsCommit: false });
   let settling = false;
   async function settleRestart() {
@@ -248,6 +257,10 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       }
       settleRestart();
       if (!claimed.commit) return;
+      // Not while the runtime drains: the next backend goes on with the record.
+      if (!admissionHold()) {
+        publication.tick().catch(error => console.error('[development-publication] record unavailable:', error.message));
+      }
       let tasks = Object.entries(stateGraph.get('tasks') ?? {}).filter(([, task]) =>
         task?.status === 'running'
         && ['process_alive', 'process_unverified'].includes(task.continuity?.outcome));
@@ -362,6 +375,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     managedRestart,
     desktopUpdates,
     desktopHandover,
+    publication,
     health,
     status() {
       return {

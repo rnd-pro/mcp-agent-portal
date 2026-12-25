@@ -65,10 +65,9 @@ function ownerAuditOf(card) {
  * card without an audit run is no audit. Stricter than the commit gate: a later run without a verdict also refuses.
  * @param {any} sg
  * @param {any} card
- * @param {string} commit
- * @returns {{id: string, by: string|null}}
+ * @returns {{id: string, by: string|null, commit: string|null}}
  */
-function auditOf(sg, card, commit) {
+function passedAudit(sg, card) {
   let runs = Object.values(sg.get('workflowRuns') ?? {})
     .filter(run => run.cardId === card.id && (run.roleRouting?.stage ?? run.routing?.stage) === 'audit');
   let { checks, updatedAt: checkedAt } = sg.get(`workflowChecks/${card.id}`) ?? {};
@@ -80,6 +79,11 @@ function auditOf(sg, card, commit) {
   if (!audit || runs.some(run => !run.auditRevision?.passedAt && Number(run.completedAt ?? run.updatedAt) > audit.at)) {
     throw new RightRefusal('audit_superseded', 'A later audit of the card did not pass');
   }
+  return audit;
+}
+
+function auditOf(sg, card, commit) {
+  let audit = passedAudit(sg, card);
   if (audit.commit !== commit) {
     throw new RightRefusal('audit_other_commit', audit.commit
       ? 'The passed audit looked at another commit than the offered update'
@@ -91,9 +95,28 @@ function auditOf(sg, card, commit) {
   };
 }
 
-function testRunsOf(history, commit) {
-  return REQUIRED_TESTS.map(argv => {
+/**
+ * The commit the newest audit of a card passed.
+ * @param {any} sg state graph
+ * @param {unknown} cardId
+ * @returns {string}
+ */
+export function auditedCommit(sg, cardId) {
+  let { commit } = passedAudit(sg, authorizingCard(sg, cardId));
+  if (!commit) throw new RightRefusal('audit_other_commit', 'The passed audit names no commit: audit the final commit in a clean checkout');
+  return commit;
+}
+
+/**
+ * @param {object[]} history
+ * @param {string} commit
+ * @param {{testRunIds: string[], at: number}|null} proven an earlier reading. A run it saw still counts when newer entries
+ *   pushed it out, as long as the history reaches back to that reading: a later failure would be in it.
+ */
+function testRunsOf(history, commit, proven) {
+  return REQUIRED_TESTS.map((argv, index) => {
     let run = commandRunOn(history, { commit, argv });
+    if (!run && proven && history[0]?.endedAt <= proven.at) return proven.testRunIds[index];
     if (run?.exitReason === 'success' && run.exitCode === 0) return run.leaseId;
     throw new RightRefusal(run ? 'tests_failed' : 'tests_missing', run
       ? `The newest run of "${argv.join(' ')}" for this commit did not succeed`
@@ -105,10 +128,10 @@ function testRunsOf(history, commit) {
  * The part of the proof this host stores: a done card, whose newest audit passed exactly this commit, and the required
  * tests of this commit. Read at once, so that nothing can change between this check and what the caller does next.
  * @param {{sg: any, runtime: any, caller: any}} deps
- * @param {{cardId: unknown, commit: string}} wanted
+ * @param {{cardId: unknown, commit: string, proven?: {testRunIds: string[], at: number}|null}} wanted
  * @returns {RuntimeAuthorization}
  */
-export function localProof({ sg, runtime, caller }, { cardId, commit }) {
+export function localProof({ sg, runtime, caller }, { cardId, commit, proven = null }) {
   let card = authorizingCard(sg, cardId);
   if (!isSuccessfulClose(sg.get(`workflowBoards/${card.boardId}`) ?? {}, card.columnId)) {
     throw new RightRefusal('card_not_done', 'The card is not done');
@@ -118,8 +141,19 @@ export function localProof({ sg, runtime, caller }, { cardId, commit }) {
     taskId: caller.taskId,
     commit,
     audit: auditOf(sg, card, commit),
-    testRunIds: testRunsOf(runtime.operationHistory(), commit),
+    testRunIds: testRunsOf(runtime.operationHistory(), commit, proven),
   };
+}
+
+/**
+ * @param {any} runtime
+ * @param {string} commit
+ * @returns {Promise<void>}
+ */
+export async function assertOnMain(runtime, commit) {
+  if (!await runtime.commitOnMain(commit)) {
+    throw new RightRefusal('not_on_main', 'The commit is not on the published main branch');
+  }
 }
 
 /**
@@ -130,8 +164,6 @@ export function localProof({ sg, runtime, caller }, { cardId, commit }) {
  * @returns {Promise<RuntimeAuthorization>}
  */
 export async function authorizeUpdate(deps, wanted) {
-  if (!await deps.runtime.commitOnMain(wanted.commit)) {
-    throw new RightRefusal('not_on_main', 'The commit is not on the published main branch');
-  }
+  await assertOnMain(deps.runtime, wanted.commit);
   return localProof(deps, wanted);
 }

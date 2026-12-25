@@ -20,8 +20,9 @@ function fakeGh(stateFile, fs, crypto) {
   let name = `${method} ${route.split('?')[0]}`;
   fs.appendFileSync(state.log, `${JSON.stringify({ name, fields, args, env: Object.keys(process.env).sort() })}\n`);
   let save = () => {
-    fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify(state));
-    fs.renameSync(`${stateFile}.tmp`, stateFile);
+    let next = `${stateFile}.${process.pid}`;
+    fs.writeFileSync(next, JSON.stringify(state));
+    fs.renameSync(next, stateFile);
   };
   // The rehearsal ends the caller while a call is on its way: before or after GitHub did what it was asked.
   let hold = (when) => {
@@ -134,7 +135,7 @@ function fakeGh(stateFile, fs, crypto) {
 /**
  * Write a small app bundle that passes the checks of the real staging, and the unsigned artifact a build would upload.
  * @param {string} dir new folder
- * @param {{commit: string, version: string, manifestChange?: object}} build
+ * @param {{commit: string, version: string, manifestChange?: Record<string, any>}} build
  * @returns {{artifact: string, manifest: string, payload: string}} file paths
  */
 export function writeUnsignedArtifact(dir, { commit, version, manifestChange = {} }) {
@@ -180,7 +181,7 @@ export function writeUnsignedArtifact(dir, { commit, version, manifestChange = {
   let bytes = fs.readFileSync(payload);
   let manifest = path.join(dir, 'candidate.json');
   fs.writeFileSync(manifest, json({
-    ...identity, notes: 'Synthetic build', payload: { bytes: bytes.length, sha256: sha256(bytes) }, ...manifestChange,
+    ...identity, notes: 'Synthetic build', ...manifestChange, payload: { bytes: bytes.length, sha256: sha256(bytes), ...manifestChange.payload },
   }));
   let artifact = path.join(dir, 'unsigned.zip');
   execFileSync('/usr/bin/zip', ['-q', '-X', '-0', artifact, 'candidate.json', 'candidate.zip'], { cwd: dir });
@@ -189,7 +190,7 @@ export function writeUnsignedArtifact(dir, { commit, version, manifestChange = {
 
 /**
  * @param {string} dir new folder
- * @param {{commit: string, version: string, publicKey: string, manifestChange?: object}} options
+ * @param {{commit: string, version: string, publicKey: string, manifestChange?: Record<string, any>}} options
  */
 export function createFakeGithub(dir, { commit, version, publicKey, manifestChange }) {
   fs.mkdirSync(dir, { recursive: true });
