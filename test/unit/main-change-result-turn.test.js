@@ -417,6 +417,30 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     assert.equal(prompt().split('\n').filter(text => text.includes(CHANGE)).length, 1);
   });
 
+  for (let [right, phase] of [['restart', 'done'], ['update', 'committed']]) {
+    it(`records the result of the ${right} on a card that waits for another task and tells it when the wait ends`, async () => {
+      await harness.service.createWorkItem({ ...item('other'), columnId: 'backlog' });
+      apply(right);
+      await harness.finish('task', 'WAIT_FOR: other | the check needs its result\nWORKFLOW_RESULT: completed');
+      assert.deepEqual(harness.card('task').dependsOn.map(edge => edge.cardId), ['other']);
+      report(right, phase);
+      report(right, phase);
+      await harness.tick();
+      assert.equal(turns(), 1, 'the card waits as its own turn asked');
+      let recorded = harness.service.listEvents({ cardId: 'task', eventTypes: ['notification'] })
+        .filter(event => event.sideEffects.some(effect => effect.handoverId === CHANGE && effect.outcome === phase));
+      assert.equal(recorded.length, 1, 'its history shows the result once');
+      assert.equal(recorded[0].boardId, harness.card('task').boardId);
+      assert.deepEqual(harness.service.listEvents({ cardId: TARGET, eventTypes: ['notification'] })
+        .flatMap(event => event.sideEffects.map(effect => effect.channel)), ['runtime_notice'], 'the target card did not ask');
+
+      await harness.closeDone('other');
+      await harness.tick();
+      assert.equal(turns(), 2);
+      assert.equal(prompt().split('\n').filter(text => text.includes(CHANGE)).length, 1);
+    });
+  }
+
   it('tells a parent with open child cards the result, too', async () => {
     await harness.finish('task', UNDECIDED);
     await split(harness, [item('a', 'shop')], 'parent');
