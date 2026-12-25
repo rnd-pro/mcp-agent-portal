@@ -1078,7 +1078,7 @@ export class StateGraph extends EventEmitter {
   // Copy-on-write for a writer: a new top-level chat with its own messages array. The stored chat and the messages
   // it holds are shared, so a writer must replace a message, never change one in place.
   _chatUpdate(chatId) {
-    let stored = this.readChatSnapshot(chatId);
+    let stored = this.readWorkingChat(chatId);
     if (!stored) return null;
     return { ...stored, messages: Array.isArray(stored.messages) ? [...stored.messages] : [] };
   }
@@ -1468,12 +1468,19 @@ export class StateGraph extends EventEmitter {
 
   // Get full chat data (with messages) from file.
   getChat(chatId) {
-    let chat = this._chatCache.get(chatId) ?? this.readChatSnapshot(chatId);
+    let chat = this.readWorkingChat(chatId);
     return chat ? this._cloneChat(chat) : null;
   }
 
-  // The stored chat itself, for readers that change nothing: neither the chat nor one of its messages. A chat can be
-  // large, so a path that runs per streamed event or per turn reads it here; getChat returns an independent copy.
+  // The newest state of a chat without a copy: what getChat copies. With the session journal it also holds an answer
+  // still being streamed, which the settled chat of readChatSnapshot lacks, so everything that writes a chat back starts
+  // from here. The caller changes neither the chat nor one of its messages; it replaces them. A chat can be large, so
+  // a path that runs per streamed event or per turn reads it here.
+  readWorkingChat(chatId) {
+    return this._chatCache.get(chatId) ?? this.readChatSnapshot(chatId);
+  }
+
+  // Read-only server projections. Never pass the cached object to a writer.
   readChatSnapshot(chatId) {
     if (this._deletedChats.has(chatId)) return null;
     if (this._journal) return this._journal.open(chatId)?.chat ?? null;
@@ -1715,7 +1722,7 @@ export class StateGraph extends EventEmitter {
 
   /**
    * Replace all messages in a chat. The chat takes the messages, not the list: one it already stores (a list built
-   * from readChatSnapshot) is kept as it is, any other is copied.
+   * from readWorkingChat) is kept as it is, any other is copied.
    * @param {string} chatId
    * @param {Record<string, any>[]} messages
    * @param {Record<string, any>|null} [receipt]
@@ -1857,7 +1864,7 @@ export class StateGraph extends EventEmitter {
     let projectId = opts.projectId || opts.project_id || null;
     if (chatId && !projectId) {
       let chatMeta = this.get(`chats/${chatId}`);
-      let chatFile = this.readChatSnapshot(chatId);
+      let chatFile = this.readWorkingChat(chatId);
       projectId = chatMeta?.projectId || chatFile?.projectId || null;
     }
     let goal = {

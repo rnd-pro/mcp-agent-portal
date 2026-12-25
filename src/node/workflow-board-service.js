@@ -12682,7 +12682,7 @@ export function createWorkflowBoardService(opts = {}) {
   // An unpinned route resolves through the same policy, so it keeps the model the executor ran with,
   // unless that run fell back to another provider.
   function executorContinuity(previous, { agent, cwd, model }) {
-    let previousChat = stateGraph.readChatSnapshot(previous.sessionChatId ?? previous.chatId) ?? null;
+    let previousChat = stateGraph.readWorkingChat(previous.sessionChatId ?? previous.chatId) ?? null;
     let previousModel = previous.routing?.model ?? previousChat?.model ?? null;
     return reworkContinuity({
       previous: {
@@ -12878,7 +12878,7 @@ export function createWorkflowBoardService(opts = {}) {
       }], WORKFLOW_SOURCE);
       chatId = projectSession.chatId;
     } else if (chatId) {
-      let existingChat = stateGraph.readChatSnapshot(chatId);
+      let existingChat = stateGraph.readWorkingChat(chatId);
       if (existingChat?.agent && desiredAgent && existingChat.agent !== desiredAgent) {
         parentChatId = existingChat.id;
         chatId = null;
@@ -13186,7 +13186,7 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph.merge(`workflowRuns/${run.id}`, { stageProtocol }, WORKFLOW_SOURCE);
     }
     // A card that waited for capacity re-sends the same prompt: the chat keeps it once.
-    let lastMessage = lastConversationMessage(stateGraph.readChatSnapshot(chatId)?.messages);
+    let lastMessage = lastConversationMessage(stateGraph.readWorkingChat(chatId)?.messages);
     if (!(lastMessage?.role === 'user' && lastMessage.text === prompt)) {
       stateGraph.appendChatMessage(chatId, { role: 'user', text: prompt });
     }

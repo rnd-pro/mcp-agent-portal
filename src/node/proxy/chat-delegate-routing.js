@@ -226,17 +226,17 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   delete next.resourceGroup;
   let createdChat = null;
   let contextChatId = explicitChatId;
-  let contextChat = explicitChatId ? sg.readChatSnapshot(explicitChatId) : null;
+  let contextChat = explicitChatId ? sg.readWorkingChat(explicitChatId) : null;
   let isChildDelegation = Boolean(parentChatId && !explicitChatId);
   let limitRefusal = chatDelegationRefusal(sg, {
     parentChatId,
     chatId: explicitChatId,
-    projectId: next.project_id ?? (parentChatId ? sg.readChatSnapshot(parentChatId)?.projectId : null) ?? null,
+    projectId: next.project_id ?? (parentChatId ? sg.readWorkingChat(parentChatId)?.projectId : null) ?? null,
   });
   if (limitRefusal) return refusedDelegation(next, limitRefusal, { explicitChatId, parentChatId });
 
   if (isChildDelegation) {
-    let parentChat = sg.readChatSnapshot(parentChatId) || sg.get(`chats/${parentChatId}`) || null;
+    let parentChat = sg.readWorkingChat(parentChatId) || sg.get(`chats/${parentChatId}`) || null;
     let inheritedForDefaultAgent = !explicitAgent;
     let childAgent = explicitAgent || DEFAULT_CHAT_AGENT;
     let childResourceGroup = next.resource_group
@@ -267,14 +267,14 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
       goalIntentActive: Boolean(parentChat?.goalIntentActive),
       goalQueueMode: parentChat?.goalQueueMode || null,
     }, source);
-    createdChat = sg.readChatSnapshot(child.id) || { id: child.id };
+    createdChat = sg.readWorkingChat(child.id) || { id: child.id };
     next.chat_id = child.id;
     contextChatId = child.id;
     contextChat = createdChat;
   }
 
   if (!contextChat && parentChatId) {
-    contextChat = sg.readChatSnapshot(parentChatId) || sg.get(`chats/${parentChatId}`) || null;
+    contextChat = sg.readWorkingChat(parentChatId) || sg.get(`chats/${parentChatId}`) || null;
     contextChatId = parentChatId;
   }
 

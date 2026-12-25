@@ -86,7 +86,7 @@ export class TaskRouter {
    */
   _appendEventToChat(chatId, taskId, data) {
     let sg = this._getStateGraph();
-    let chat = sg.readChatSnapshot(chatId);
+    let chat = sg.readWorkingChat(chatId);
     if (!chat) return null;
 
     let msgs = [...(chat.messages || [])];
@@ -303,7 +303,7 @@ export class TaskRouter {
     if (!chatId) return;
 
     let sg = this._getStateGraph();
-    let chat = sg.readChatSnapshot(chatId);
+    let chat = sg.readWorkingChat(chatId);
     if (chat) {
       sg.replaceChatMessages(chatId, closeCancelledMessages(chat.messages || [], taskId));
       sg.appendChatEvent(chatId, cancelledEvent(taskId, {
@@ -332,7 +332,7 @@ export class TaskRouter {
   _persistFinalTaskResult(chatId, taskId, text, startedAt, parsedResult, structured = false) {
     let sg = this._getStateGraph();
     if (sg.sessionSettled?.(chatId, taskId)) return;
-    let chat = sg.readChatSnapshot(chatId);
+    let chat = sg.readWorkingChat(chatId);
     if (!chat) return;
 
     let msgs = [...(chat.messages || [])];
