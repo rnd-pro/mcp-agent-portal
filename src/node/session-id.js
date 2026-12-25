@@ -14,7 +14,7 @@ export function validSessionId(value) {
 /**
  * @typedef {object} TaskSessionStateGraph
  * @property {(path: string) => any} get
- * @property {(chatId: string) => { pendingTaskId?: string|null }|null|undefined} readChatSnapshot
+ * @property {(chatId: string) => { pendingTaskId?: string|null }|null|undefined} readWorkingChat
  * @property {(chatId: string, sessionId: string) => unknown} updateChatSession
  */
 
@@ -26,7 +26,7 @@ export function validSessionId(value) {
  * @param {string} chatId
  */
 export function applyTaskSessionToChat(stateGraph, taskId, chatId) {
-  if (stateGraph.readChatSnapshot(chatId)?.pendingTaskId !== taskId) return;
+  if (stateGraph.readWorkingChat(chatId)?.pendingTaskId !== taskId) return;
   let sessionId = validSessionId(stateGraph.get(`tasks/${taskId}`)?.sessionId);
   if (sessionId) stateGraph.updateChatSession(chatId, sessionId);
 }

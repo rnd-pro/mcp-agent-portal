@@ -200,7 +200,7 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let recording = isOrchestratorAgent(args.agent_slug) && (main || target.projectId) ? proposalRecordingPrompt({ main }) : null;
   if (recording) args.system_prompt = [args.system_prompt, recording].filter(Boolean).join('\n');
   let budget = resolveContextBudget({ projectId: target.projectId });
-  let messages = stateGraph.readChatSnapshot(chatId)?.messages ?? [];
+  let messages = stateGraph.readWorkingChat(chatId)?.messages ?? [];
   let prompt = lastConversationMessage(messages);
   let current = prompt?.role === 'user' && prompt.text === chatPrompt ? messages.lastIndexOf(prompt) : messages.length;
   let historyTokens = estimateTokens(messages.slice(target.session.startIndex ?? 0, current).map(message => message.text ?? '').join('\n'));
