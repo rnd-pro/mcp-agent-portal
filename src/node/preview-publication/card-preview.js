@@ -1,15 +1,14 @@
-import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { readConfig } from '../config-store.js';
 import { removalRequested } from '../../iso/design-preview.js';
+import { makeScratchFolder, removeScratchFolder } from '../scratch-folder.js';
 import { cardAlias } from '../workflow-commit-gate.js';
 import { baseHead } from '../workflow-worktree.js';
 import { previewRequest, snapshotPreview } from './preview-content.js';
 import { PreviewRefusal } from './preview-refusal.js';
-import { createSiteRepository, settingsRefusal } from './site-repository.js';
+import { createSiteRepository, createTurns, settingsRefusal } from './site-repository.js';
 
 // The publication of a card's audited design preview (`commit_card` with `preview`). The host copies the audited
 // folder, publishes it through the site repository and keeps link, source revision, time and the project rule the
@@ -21,14 +20,17 @@ const PROJECT_CONTEXT_REASON = {
   key: 'the Team Memory workspace set for this card\'s project has no context, so the permission was not checked',
 };
 const WAIT_MS = 45_000;
-const LIVE_TIMEOUT_MS = 15 * 60_000;
-const LIVE_PAUSE_MS = 15_000;
-const LIVE_REQUEST_MS = 30_000;
-// The change may be on the site: the card keeps its slug until a repeated request settles it.
-const UNCONFIRMED = new Set([
-  'not_confirmed',
-  'push_failed',
+// In any other state an earlier request may have changed the site without a confirmation.
+const SETTLED = new Set([
+  'published',
+  'removed',
+  'failed',
 ]);
+const COPY_PREFIX = 'portal-preview-';
+const UNVERIFIED = {
+  pending: 'the live site does not show it completely yet',
+  failed: 'the live check found a problem that waiting does not solve',
+};
 
 /**
  * @typedef {object} CardPreviewDeps
@@ -41,47 +43,20 @@ const UNCONFIRMED = new Set([
  */
 
 /**
- * Asks the link as a client without a login, until the site has built the change or the time is over.
- * @param {{ link: string, revision: string|null, fetchImpl: typeof fetch, timeoutMs: number, pauseMs: number }} input `revision` null: the link has to be gone
- * @returns {Promise<string|null>} the remaining problem, or null
- */
-async function liveProblem({ link, revision, fetchImpl, timeoutMs, pauseMs }) {
-  let check = async () => {
-    let page = await fetchImpl(link, {
-      credentials: 'omit',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(LIVE_REQUEST_MS),
-    });
-    if (revision === null) return [404, 410].includes(page.status) ? null : `the removed link still answers HTTP ${page.status}`;
-    if (page.status !== 200) return `the link answers HTTP ${page.status}`;
-    return (await page.text()).includes(revision) ? null : 'the link does not show this revision yet';
-  };
-  let deadline = Date.now() + timeoutMs;
-  for (;;) {
-    let problem = await check().catch(() => 'the site could not be reached');
-    if (!problem || Date.now() + pauseMs > deadline) return problem;
-    await delay(pauseMs);
-  }
-}
-
-/**
  * @param {CardPreviewDeps} deps
- * @param {{ settings?: () => any, site?: ReturnType<typeof createSiteRepository>, fetchImpl?: typeof fetch, waitMs?: number, liveTimeoutMs?: number, livePauseMs?: number }} [options]
+ * @param {{ settings?: () => any, site?: ReturnType<typeof createSiteRepository>, waitMs?: number }} [options]
  */
 export function createCardPreview(deps, {
   settings = () => readConfig().agentPortal?.previewPublication,
   site = createSiteRepository(),
-  fetchImpl = fetch,
   waitMs = WAIT_MS,
-  liveTimeoutMs = LIVE_TIMEOUT_MS,
-  livePauseMs = LIVE_PAUSE_MS,
 } = {}) {
   let { getCard, cardWorktree, auditRefusalOf, projectRuleOf, persistCardMetadata, now } = deps;
   // A finished job stays until a request took its answer, so a failure between two requests is not lost.
   /** @type {Map<string, { key: string, finished: boolean, done: Promise<any> }>} */
   let jobs = new Map();
   // One site build at a time on this host.
-  let siteTurn = Promise.resolve();
+  let inTurn = createTurns();
 
   function recorded(card) {
     return card.metadata?.publication?.preview ?? null;
@@ -111,12 +86,6 @@ export function createCardPreview(deps, {
     };
   }
 
-  function inTurn(work) {
-    let turn = siteTurn.then(work);
-    siteTurn = turn.then(() => {}, () => {});
-    return turn;
-  }
-
   async function assertAudited(card, revision) {
     let refusal = await auditRefusalOf(card, revision);
     if (refusal) throw new PreviewRefusal(refusal.error, refusal.reason ?? 'no passed audit covers the current task and files of this card');
@@ -133,23 +102,56 @@ export function createCardPreview(deps, {
     if (request.kind === 'publish') await assertAudited(card, request.sourceRevision);
   }
 
-  async function perform(card, configured, request) {
+  // What the card records of a request that failed. An unconfirmed preview keeps its slug until a request settles it.
+  function afterFailure(previous, mayBeOnSite, error) {
+    if (mayBeOnSite) return { state: 'not_confirmed' };
+    if (previous.state === 'removed') return previous;
+    if (!previous.state || SETTLED.has(previous.state)) return { state: 'failed' };
+    if (error.isNotOnSite) {
+      return {
+        state: 'failed',
+        link: null,
+      };
+    }
+    return {
+      state: 'not_confirmed',
+      verification: previous.verification ?? null,
+    };
+  }
+
+  // Runs outside the turn: the site may need many minutes to show a change, and others may publish meanwhile.
+  async function verified(card, configured, request, commit) {
+    let verification = await site.verify(configured, request, commit).catch(error => {
+      let cause = error instanceof PreviewRefusal ? error.message : 'the check stopped on an internal error';
+      throw new PreviewRefusal('not_confirmed', `the change is on the site branch, but it could not be verified: ${cause}; ask again to repeat only the check`);
+    });
+    record(card, {
+      verification,
+    });
+    return verification;
+  }
+
+  async function perform(card, configured, request, previous) {
     let removal = request.kind === 'remove';
+    let mayBeOnSite = false;
+    let verification = null;
     try {
-      let { commit, link, repeated } = await inTurn(() => site.deliver(configured, request, () => assertStillAllowed(card.id, configured, request)));
+      let { commit, link, repeated } = await inTurn(() => site.deliver(configured, request, async () => {
+        await assertStillAllowed(card.id, configured, request);
+        mayBeOnSite = true;
+      }));
+      mayBeOnSite = true;
       record(card, {
         state: removal ? 'removing' : 'pushed',
         commit,
         link,
       });
-      let problem = link && await liveProblem({
-        link,
-        revision: removal ? null : request.contentHash,
-        fetchImpl,
-        timeoutMs: liveTimeoutMs,
-        pauseMs: livePauseMs,
-      });
-      if (problem) throw new PreviewRefusal('not_confirmed', `the change is on the site branch, but the live check failed: ${problem}; ask again to repeat the check`);
+      // Without a commit the site never had this preview, so there is nothing to verify.
+      if (commit) verification = await verified(card, configured, request, commit);
+      if (verification && verification.state !== 'verified') {
+        let problems = verification.problems.map(({ check, reason }) => `${check}: ${reason}`).join('; ');
+        throw new PreviewRefusal(`verification_${verification.state}`, `the change is on the site branch, but ${UNVERIFIED[verification.state]}${problems ? ` (${problems})` : ''}; ask again to repeat only the check`);
+      }
       record(card, removal ? {
         state: 'removed',
         link: null,
@@ -169,9 +171,12 @@ export function createCardPreview(deps, {
         preview: recorded(getCard(card.id)),
       };
     } catch (error) {
-      let answer = refused(card, error);
+      let answer = {
+        ...refused(card, error),
+        ...(verification ? { verification } : {}),
+      };
       record(card, {
-        state: UNCONFIRMED.has(answer.error) ? 'not_confirmed' : 'failed',
+        ...afterFailure(previous, mayBeOnSite, error),
         reason: answer.reason,
       });
       return answer;
@@ -194,6 +199,7 @@ export function createCardPreview(deps, {
         slug: request.slug,
         rule: request.rule,
         reason: null,
+        verification: null,
         // Stays until a later publication is confirmed, however the removal ends. A record of an earlier version gets
         // it here, because the reason that shows its removal is cleared.
         ...(request.kind === 'remove' || removalRequested(previous)
@@ -202,7 +208,7 @@ export function createCardPreview(deps, {
       let started = {
         key,
         finished: false,
-        done: perform(card, configured, request).finally(cleanup).catch(error => refused(card, error)).finally(() => {
+        done: perform(card, configured, request, previous).finally(cleanup).catch(error => refused(card, error)).finally(() => {
           started.finished = true;
         }),
       };
@@ -221,7 +227,7 @@ export function createCardPreview(deps, {
       cardId: card.id,
       inProgress: true,
       preview: recorded(getCard(card.id)),
-      next: 'The site is being checked and built. Repeat the same call to wait for the result.',
+      next: 'The site is being built, or its live version is being verified. Repeat the same call to wait for the result.',
     };
   }
 
@@ -234,11 +240,8 @@ export function createCardPreview(deps, {
     }
     let worktree = cardWorktree(card);
     if (!worktree) throw new PreviewRefusal('no_worktree', 'the card has no worktree to take the preview from');
-    let holder = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-preview-'));
-    let cleanup = () => fs.rm(holder, {
-      recursive: true,
-      force: true,
-    });
+    let holder = await makeScratchFolder(COPY_PREFIX);
+    let cleanup = () => removeScratchFolder(holder);
     try {
       let { contentHash, revision, folder } = await snapshotPreview({
         worktreePath: worktree.path,

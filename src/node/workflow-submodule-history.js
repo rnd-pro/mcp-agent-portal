@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { git, plainGit } from './git-command.js';
+import { makeScratchFolder } from './scratch-folder.js';
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 
 // Which commits a submodule pin moves to, and which of them its remote already publishes. A card can write its own
@@ -12,7 +12,6 @@ import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 
 const REMOTE_TIMEOUT = 30_000;
 const SCRATCH_PREFIX = 'card-history-';
-const LEFTOVER_AGE = 3600_000;
 // Any other form reaches a local path, a helper command or an unencrypted host.
 export const REMOTE_URL = /^(?:https:\/\/|ssh:\/\/|[\w.-]+@[\w.-]+:(?!:))[^\s]+$/;
 
@@ -32,28 +31,6 @@ async function recordedUrl(repoRoot, linkPath) {
     : { ok: false, detail: 'only an https or ssh url in the .gitmodules of the base checkout is read' };
 }
 
-function isRunning(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code !== 'ESRCH';
-  }
-}
-
-// A killed process leaves its temporary repository. The folder name carries the process id of its owner.
-async function removeLeftovers() {
-  let names = await fs.readdir(os.tmpdir()).catch(() => []);
-  for (let name of names) {
-    let owner = name.startsWith(SCRATCH_PREFIX) && name.slice(SCRATCH_PREFIX.length).match(/^(\d+)-/);
-    if (!owner || isRunning(Number(owner[1]))) continue;
-    let dir = path.join(os.tmpdir(), name);
-    let stat = await fs.lstat(dir).catch(() => null);
-    if (!stat?.isDirectory() || stat.uid !== process.getuid?.() || Date.now() - stat.mtimeMs < LEFTOVER_AGE) continue;
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
 /**
  * Runs the callback with a Git runner in a temporary repository that holds the objects of the clone and nothing else of it.
  * @template {{ ok: boolean }} T
@@ -65,8 +42,7 @@ async function withHistory(dir, run) {
   let clone = await plainGit(['rev-parse', '--show-object-format', '--path-format=absolute', '--git-path', 'objects'], dir);
   if (!clone.ok) return { ok: false, detail: firstLine(clone) };
   let [format, objects] = clone.stdout.trim().split('\n');
-  await removeLeftovers();
-  let scratch = await fs.mkdtemp(path.join(os.tmpdir(), `${SCRATCH_PREFIX}${process.pid}-`));
+  let scratch = await makeScratchFolder(SCRATCH_PREFIX);
   try {
     let created = await plainGit(['init', '-q', '--bare', '--template=', `--object-format=${format}`, scratch], scratch);
     if (!created.ok) return { ok: false, detail: firstLine(created) };
