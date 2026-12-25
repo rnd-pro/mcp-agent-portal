@@ -1,10 +1,9 @@
-import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { readConfig } from '../config-store.js';
 import { removalRequested } from '../../iso/design-preview.js';
+import { makeScratchFolder, removeScratchFolder } from '../scratch-folder.js';
 import { cardAlias } from '../workflow-commit-gate.js';
 import { baseHead } from '../workflow-worktree.js';
 import { previewRequest, snapshotPreview } from './preview-content.js';
@@ -21,6 +20,13 @@ const PROJECT_CONTEXT_REASON = {
   key: 'the Team Memory workspace set for this card\'s project has no context, so the permission was not checked',
 };
 const WAIT_MS = 45_000;
+// In any other state an earlier request may have changed the site without a confirmation.
+const SETTLED = new Set([
+  'published',
+  'removed',
+  'failed',
+]);
+const COPY_PREFIX = 'portal-preview-';
 const UNVERIFIED = {
   pending: 'the live site does not show it completely yet',
   failed: 'the live check found a problem that waiting does not solve',
@@ -96,6 +102,17 @@ export function createCardPreview(deps, {
     if (request.kind === 'publish') await assertAudited(card, request.sourceRevision);
   }
 
+  // What the card records of a request that failed. An unconfirmed preview keeps its slug until a request settles it.
+  function afterFailure(previous, mayBeOnSite) {
+    if (mayBeOnSite) return { state: 'not_confirmed' };
+    if (previous.state === 'removed') return previous;
+    if (!previous.state || SETTLED.has(previous.state)) return { state: 'failed' };
+    return {
+      state: 'not_confirmed',
+      verification: previous.verification ?? null,
+    };
+  }
+
   // Runs outside the turn: the site may need many minutes to show a change, and others may publish meanwhile.
   async function verified(card, configured, request, commit) {
     let verification = await site.verify(configured, request, commit).catch(error => {
@@ -110,16 +127,19 @@ export function createCardPreview(deps, {
 
   async function perform(card, configured, request, previous) {
     let removal = request.kind === 'remove';
-    let isDelivered = false;
+    let mayBeOnSite = false;
     let verification = null;
     try {
-      let { commit, link, repeated } = await inTurn(() => site.deliver(configured, request, () => assertStillAllowed(card.id, configured, request)));
+      let { commit, link, repeated } = await inTurn(() => site.deliver(configured, request, async () => {
+        await assertStillAllowed(card.id, configured, request);
+        mayBeOnSite = true;
+      }));
+      mayBeOnSite = true;
       record(card, {
         state: removal ? 'removing' : 'pushed',
         commit,
         link,
       });
-      isDelivered = true;
       // Without a commit the site never had this preview, so there is nothing to verify.
       if (commit) verification = await verified(card, configured, request, commit);
       if (verification && verification.state !== 'verified') {
@@ -149,11 +169,8 @@ export function createCardPreview(deps, {
         ...refused(card, error),
         ...(verification ? { verification } : {}),
       };
-      // The change is or may be on the site: the card keeps its slug until a repeated request settles it.
-      let isUnconfirmed = isDelivered || answer.error === 'push_failed';
       record(card, {
-        // A removed preview stays removed, with its evidence, when nothing was pushed.
-        ...(!isUnconfirmed && previous.state === 'removed' ? previous : { state: isUnconfirmed ? 'not_confirmed' : 'failed' }),
+        ...afterFailure(previous, mayBeOnSite),
         reason: answer.reason,
       });
       return answer;
@@ -217,11 +234,8 @@ export function createCardPreview(deps, {
     }
     let worktree = cardWorktree(card);
     if (!worktree) throw new PreviewRefusal('no_worktree', 'the card has no worktree to take the preview from');
-    let holder = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-preview-'));
-    let cleanup = () => fs.rm(holder, {
-      recursive: true,
-      force: true,
-    });
+    let holder = await makeScratchFolder(COPY_PREFIX);
+    let cleanup = () => removeScratchFolder(holder);
     try {
       let { contentHash, revision, folder } = await snapshotPreview({
         worktreePath: worktree.path,

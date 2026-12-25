@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1028,6 +1028,159 @@ describe('publication of an audited card preview', () => {
       }
       assert.equal((await second).state, 'verified', `${holder}: ${(await second).message}`);
       fs.rmSync(locked);
+    }
+  });
+
+  // A git that fails before it reaches the site.
+  let noFetch = async (args, ...rest) => (args[0] === 'fetch' ? { ok: false, stdout: '', stderr: 'offline' } : git(args, ...rest));
+  // A git whose push arrives, but ends without an answer.
+  let lostPush = async (args, ...rest) => {
+    let result = await git(args, ...rest);
+    if (args[0] === 'push') throw new Error('no answer');
+    return result;
+  };
+
+  it('keeps the result and the error of the work when its checkout cannot be removed', async () => {
+    let script = site.show('scripts/preview.mjs').toString();
+    let seen = path.join(root, 'checkouts');
+    let locking = `${script}
+fs.mkdirSync('coverage/locked', { recursive: true });
+fs.writeFileSync('coverage/locked/file', '');
+fs.chmodSync('coverage/locked', 0o555);
+fs.appendFileSync(${JSON.stringify(seen)}, process.cwd() + '\\n');
+`;
+    let warn = mock.method(console, 'warn', () => {});
+    try {
+      await ask();
+      await ask({ remove: true, permission });
+      site.pushOther({ 'scripts/preview.mjs': `${locking}fs.writeFileSync('package.json', '{}');` });
+      assert.equal((await ask(album, {})).error, 'foreign_change');
+      assert.equal(previewOf().state, 'removed');
+      site.pushOther({ 'scripts/preview.mjs': locking });
+      let answer = await ask(album, {});
+      assert.equal(answer.ok, true, answer.reason);
+      assert.equal(previewOf().state, 'published');
+      assert.equal(previewOf().verification.action, 'publish');
+      let logged = warn.mock.calls.filter(({ arguments: [text] }) => String(text).includes('portal-preview-site-'));
+      assert.equal(logged.length, 2);
+      assert.equal(fs.readFileSync(seen, 'utf8').trim().split('\n').length, 2);
+    } finally {
+      mock.restoreAll();
+      let left = fs.existsSync(seen) ? fs.readFileSync(seen, 'utf8').trim().split('\n') : [];
+      for (let dir of left) {
+        fs.chmodSync(path.join(dir, 'coverage/locked'), 0o755);
+        fs.rmSync(path.dirname(dir), { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('counts a removed preview as unconfirmed from the attempt to push it again until a check settles it', async () => {
+    await ask();
+    await ask({ remove: true, permission });
+    let removed = previewOf();
+    start({ gitWith: lostPush });
+    assert.equal((await ask(album, {})).ok, false);
+    assert.equal(previewOf().state, 'not_confirmed', 'the push may have arrived');
+    assert.equal(previewOf().verification, null);
+
+    start();
+    site.setLive(stillOpen);
+    assert.equal((await ask(album, {})).error, 'verification_pending');
+    assert.equal(previewOf().state, 'not_confirmed');
+    assert.notEqual(previewOf().link, removed.link);
+    site.setLive({});
+    assert.equal((await ask(album, {})).ok, true);
+    assert.equal(published().length, 2);
+  });
+
+  it('keeps an unconfirmed preview with its slug when the next request fails before the site', async () => {
+    let unsettled = async gitWith => {
+      start({ gitWith });
+      let answer = await ask();
+      assert.equal(answer.ok, false);
+      assert.equal(previewOf().state, 'not_confirmed');
+      assert.equal((await ask({ ...album, slug: 'other-slug' })).error, 'slug_changed');
+    };
+    await unsettled(lostPush);
+    await unsettled(noFetch);
+    site.setLive(stillOpen);
+    await unsettled(git);
+    let { link, verification } = previewOf();
+    assert.ok(link);
+    await unsettled(noFetch);
+    assert.equal(previewOf().link, link);
+    assert.deepEqual(previewOf().verification, verification);
+
+    site.setLive({});
+    start();
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+    assert.equal(answer.preview.link, link);
+    assert.equal(published().length, 1);
+  });
+
+  it('drops only the records of its own lost checkouts', async () => {
+    let gone = execFileSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8' }).trim();
+    let temp = fs.realpathSync(os.tmpdir());
+    let tag = path.basename(root).slice(-6);
+    let add = dir => {
+      fs.mkdirSync(path.dirname(dir), { recursive: true });
+      gitIn(site.checkout, ['worktree', 'add', '-q', '--detach', dir, 'origin/main']);
+      return dir;
+    };
+    let foreign = add(path.join(root, 'foreign'));
+    fs.writeFileSync(path.join(foreign, 'committed.txt'), 'committed');
+    gitIn(foreign, ['add', '-A']);
+    gitIn(foreign, ['commit', '-q', '-m', 'chore: unreferenced']);
+    let commit = gitIn(foreign, ['rev-parse', 'HEAD']);
+    fs.writeFileSync(path.join(foreign, 'staged.txt'), 'staged');
+    gitIn(foreign, ['add', '-A']);
+    fs.renameSync(foreign, `${foreign}.away`);
+
+    let own = add(path.join(temp, `portal-preview-site-${gone}-${tag}/site`));
+    let others = [
+      add(path.join(temp, `portal-preview-site-${gone}-${tag}/other`)),
+      add(path.join(temp, `portal-preview-site-${process.pid}-${tag}/site`)),
+      add(path.join(temp, `portal-preview-site-${tag}/site`)),
+      add(path.join(root, `portal-preview-site-${gone}-${tag}/site`)),
+    ];
+    let present = add(path.join(temp, `portal-preview-site-${gone}-${tag}p/site`));
+    try {
+      for (let dir of [own, ...others]) fs.rmSync(path.dirname(dir), { recursive: true, force: true });
+      let answer = await ask();
+      assert.equal(answer.ok, true, answer.reason);
+      let listed = gitIn(site.checkout, ['worktree', 'list', '--porcelain']);
+      assert.equal(listed.includes(`${own}\n`), false);
+      for (let dir of [foreign, present, ...others]) assert.ok(listed.includes(`${fs.realpathSync(path.dirname(path.dirname(dir)))}${dir.slice(path.dirname(path.dirname(dir)).length)}\n`), dir);
+      fs.renameSync(`${foreign}.away`, foreign);
+      assert.equal(gitIn(foreign, ['rev-parse', 'HEAD']), commit);
+      assert.equal(gitIn(foreign, ['diff', '--cached', '--name-only']), 'staged.txt');
+      assert.equal(gitIn(foreign, ['show', 'HEAD:committed.txt']), 'committed');
+    } finally {
+      fs.rmSync(path.dirname(present), { recursive: true, force: true });
+    }
+  });
+
+  it('leaves no exit listener of a site command that ended', async () => {
+    let before = process.listenerCount('exit');
+    await ask();
+    site.pushOther({ broken: '' });
+    put({ 'preview/one.webp': 'image one, again\0' });
+    await passAudit();
+    assert.equal((await ask()).error, 'site_command_failed');
+    assert.equal(process.listenerCount('exit'), before);
+  });
+
+  it('removes the copy of a preview that an ended host left', async () => {
+    let gone = execFileSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8' }).trim();
+    let left = fs.mkdtempSync(path.join(os.tmpdir(), `portal-preview-${gone}-`));
+    let day = new Date(Date.now() - 24 * 3600_000);
+    fs.utimesSync(left, day, day);
+    try {
+      assert.equal((await ask()).ok, true);
+      assert.equal(fs.existsSync(left), false);
+    } finally {
+      fs.rmSync(left, { recursive: true, force: true });
     }
   });
 

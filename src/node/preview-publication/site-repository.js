@@ -1,9 +1,10 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { compactRedacted } from '../chat-events/redaction.js';
 import { git as runGit } from '../git-command.js';
 import { runProcessWithWatchdog } from '../ops/process.js';
-import { makeScratchFolder } from '../scratch-folder.js';
+import { hasEndedOwner, makeScratchFolder, removeScratchFolder } from '../scratch-folder.js';
 import { commitMessageRefusal } from '../workflow-commit-gate.js';
 import { liveEvidence, withoutLinks } from './live-evidence.js';
 import { copiedContentHash, ignoredFiles } from './preview-content.js';
@@ -18,6 +19,7 @@ const COMMAND_TIMEOUT_MS = 30 * 60_000;
 const VERIFY_SECONDS = 15 * 60;
 const OUTPUT_LIMIT = 64 * 1024 * 1024;
 const CHECKOUT_PREFIX = 'portal-preview-site-';
+const CHECKOUT_FOLDER = 'site';
 const REMOVED = 'removed';
 const COMMAND_VARIABLE = /^(?:PATH|HOME|USER|LANG|TMPDIR|TEMP|SystemRoot)$/;
 const PUSH_VARIABLE = /^(?!GIT_)[A-Z_][A-Z0-9_]*$/i;
@@ -110,21 +112,32 @@ export function createSiteRepository({ git = runGit } = {}) {
     } : null;
   }
 
+  // Git still lists a checkout whose folder is gone. `git worktree prune` would also drop other people's records, whose
+  // folders may only be out of reach, with their index and unreferenced commits.
+  async function dropLostCheckouts(checkout) {
+    let list = await git(['worktree', 'list', '--porcelain', '-z'], checkout);
+    let dirs = list.stdout.split('\0').filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length));
+    let temp = await fs.realpath(os.tmpdir());
+    for (let dir of dirs) {
+      let holder = path.dirname(dir);
+      if (path.basename(dir) !== CHECKOUT_FOLDER || !hasEndedOwner(path.basename(holder), CHECKOUT_PREFIX)) continue;
+      if (await fs.realpath(path.dirname(holder)).catch(() => null) !== temp) continue;
+      let isMissing = await fs.lstat(dir).then(() => false, error => error.code === 'ENOENT');
+      if (isMissing) await git(['worktree', 'remove', '--force', dir], checkout);
+    }
+  }
+
   // Gives the work a clean temporary checkout of the commit and removes it, however the work ends.
   async function inCheckout(checkout, commit, work) {
     let holder = await makeScratchFolder(CHECKOUT_PREFIX);
-    let dir = path.join(holder, 'site');
+    let dir = path.join(holder, CHECKOUT_FOLDER);
     try {
-      // Git still lists the checkouts whose folders are gone.
-      await git(['worktree', 'prune'], checkout);
+      await dropLostCheckouts(checkout);
       await gitOrFail(['worktree', 'add', '--detach', dir, commit], checkout, 'site_unavailable', 'no clean checkout of the site could be made');
       return await work(dir);
     } finally {
       await git(['worktree', 'remove', '--force', dir], checkout);
-      await fs.rm(holder, {
-        recursive: true,
-        force: true,
-      });
+      await removeScratchFolder(holder);
     }
   }
 
@@ -181,10 +194,10 @@ export function createSiteRepository({ git = runGit } = {}) {
    * Brings one publication or removal to the site branch, once.
    * @param {PreviewSettings} settings
    * @param {SiteRequest} request
-   * @param {() => Promise<void>} assertAllowed throws when the publication may not be pushed any more
+   * @param {() => Promise<void>} beforePush throws when the publication may not be pushed any more; the push follows at once
    * @returns {Promise<SiteResult>}
    */
-  async function deliver(settings, request, assertAllowed) {
+  async function deliver(settings, request, beforePush) {
     let { checkout, branch, pushEnvironment } = settings;
     let { slug, card, link: knownLink } = request;
     let subject = `feat(preview): ${request.kind} ${slug}`;
@@ -235,7 +248,7 @@ export function createSiteRepository({ git = runGit } = {}) {
       }
       let commit = await commitChange(dir, base, settings.paths.map(place), subject, request);
       let push = await inRefTurn(async () => {
-        await assertAllowed();
+        await beforePush();
         return git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], dir, {
           timeout: NETWORK_TIMEOUT_MS,
           env: pushEnvironment,
