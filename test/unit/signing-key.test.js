@@ -98,11 +98,14 @@ describe('signing key', () => {
   it('refuses an access list that allows more than the modes show', { skip: process.platform !== 'darwin' && 'needs macOS' }, () => {
     let chmod = (...args) => assert.equal(spawnSync('/bin/chmod', args).status, 0);
     for (let target of [file, folder]) {
-      chmod('+a', 'everyone deny delete', target);
-      assert.equal(readSigningKey(file).asymmetricKeyType, 'ed25519');
-      chmod('+a', 'everyone allow read', target);
-      assert.throws(() => readSigningKey(file), { code: 'key_permissions' });
-      chmod('-N', target);
+      try {
+        chmod('+a', 'everyone deny delete', target);
+        assert.equal(readSigningKey(file).asymmetricKeyType, 'ed25519');
+        chmod('+a', 'everyone allow read', target);
+        assert.throws(() => readSigningKey(file), { code: 'key_permissions' });
+      } finally {
+        chmod('-N', target);
+      }
     }
   });
 
