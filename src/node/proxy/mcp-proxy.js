@@ -53,13 +53,28 @@ const MAX_CRASHES = 10;
 function serverNotRunning(serverName, settings) {
   let why = !settings
     ? 'it is not installed in this Portal'
-    : settings.spawnError ? `it could not start: ${settings.spawnError}`
-      : settings.startedOnce ? 'it stopped and did not start again' : 'this Portal has not started it';
+    : settings.isRemote ? 'its client disconnected'
+      : settings.spawnError ? `it could not start: ${settings.spawnError}`
+        : settings.startedOnce ? 'it stopped and did not start again' : 'this Portal has not started it';
   return Object.assign(new Error(`Server not running: "${serverName}" (${why}).`), {
     code: 'server_not_running',
     server: serverName,
   });
 }
+
+/**
+ * @param {import('ws').RawData} data
+ * @returns {Record<string, any>|null} null for anything but a JSON object
+ */
+function parsedMessage(data) {
+  try {
+    let msg = JSON.parse(data.toString());
+    return msg && typeof msg === 'object' && !Array.isArray(msg) ? msg : null;
+  } catch {
+    return null;
+  }
+}
+
 const DISABLED_MCP_SERVERS = new Set(['context-x']);
 const MCP_CLIENT_SUMMARY_LIMIT = 12;
 
@@ -707,6 +722,7 @@ export class MCPProxyManager {
     for (let [key, req] of this.pendingRequests) {
       if (key.startsWith(`${serverName}:`)) {
         this.pendingRequests.delete(key);
+        req.watchdog?.stop();
         req.reject(error);
       }
     }
@@ -1181,28 +1197,35 @@ export class MCPProxyManager {
           kill: () => ws.close()
         }
       };
+      // One line per connection, and never a part of a message: a JSON error quotes the text it could not read.
+      let reported = false;
+      let report = (problem) => {
+        if (reported) return;
+        reported = true;
+        console.error(`[mcp-proxy] ${remoteId}: ${problem}; further problems of this connection are not logged`);
+      };
       
       this.servers.set(remoteId, virtualServer);
 
       ws.on('message', (data) => {
+        let msg = parsedMessage(data);
+        if (!msg) {
+          report('ignored a message that is not a JSON object');
+          return;
+        }
         try {
-          let msg = JSON.parse(data.toString());
-          if (msg.id && this.pendingRequests.has(`${remoteId}:${msg.id}`)) {
-            let reqPending = this.pendingRequests.get(`${remoteId}:${msg.id}`);
-            this.pendingRequests.delete(`${remoteId}:${msg.id}`);
-            reqPending.resolve(msg.result || msg);
-            return;
-          }
-          for (let cb of this.multiplexerCallbacks) {
-            cb(remoteId, msg);
-          }
-        } catch (e) {
-          console.error(`[${serverName}] Multiplexer callback error:`, e.message);
+          this.#routeServerMessage(remoteId, msg);
+        } catch (error) {
+          report(`could not handle a message (${error?.name})`);
         }
       });
 
+      // A broken or oversized frame; the socket closes itself after this event.
+      ws.on('error', error => report(`connection error (${/** @type {any} */ (error).code})`));
+
       ws.on('close', () => {
         this.servers.delete(remoteId);
+        this.#rejectPending(remoteId, serverNotRunning(remoteId, virtualServer));
       });
       this.onServerConnected?.(remoteId);
     });

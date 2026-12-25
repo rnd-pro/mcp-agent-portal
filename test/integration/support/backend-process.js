@@ -135,6 +135,7 @@ export async function startBackendProcess({ args = [], env: extra = {} } = {}) {
     project,
     env,
     running,
+    output: () => output,
     registerForCli() {
       fs.writeFileSync(path.join(backendsDir, 'portal.json'), JSON.stringify({
         port,
