@@ -1,6 +1,7 @@
 // @ctx web-server.ctx
 import { portalCycleEnabled } from '../ops/isolation.js';
 import http from 'node:http';
+import { pipeline } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,6 +54,7 @@ import { workspaceView } from '../workspace-view.js';
 import { hostFeed } from '../host-feed.js';
 import { processFeed } from '../process-feed.js';
 import { createChatRunRoute } from './routes/chat-run.js';
+import { runHandler } from './routes/http.js';
 import { createServerDemoMode } from './demo-mode.js';
 import { createRequestGuard } from './request-origin.js';
 import { AGENT_ROUTE_META } from '../google-workspace/agent-servers.js';
@@ -312,9 +314,11 @@ function proxyToBackend(req, res, url, proxyManager) {
     };
     let proxyReq = http.request(options, (proxyRes) => {
       res.writeHead(proxyRes.statusCode, proxyRes.headers);
-      proxyRes.pipe(res);
+      // An answer that breaks off is cut off for the client too.
+      pipeline(proxyRes, res, () => {});
     });
     proxyReq.on('error', () => {
+      if (res.headersSent) return;
       res.writeHead(502);
       res.end(JSON.stringify({ error: 'Backend unavailable' }));
     });
@@ -405,7 +409,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     return mcpHttpHandler;
   }
 
-  let server = http.createServer((req, res) => {
+  let handleRequest = (req, res) => {
     let url = requestUrl(req);
     if (!url) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -483,8 +487,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     // Anthropic-compatible LLM gateway for Claude Code:
     // set ANTHROPIC_BASE_URL=http://<portal>/anthropic
     if (url.pathname.startsWith('/anthropic/')) {
-      anthropicGatewayHandler(req, res);
-      return;
+      return anthropicGatewayHandler(req, res);
     }
 
     if (['/api/chats/run', '/api/chats/command'].includes(url.pathname)
@@ -520,6 +523,9 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
       acceptEncoding: req.headers['accept-encoding'],
       cycle: cycle && Boolean(identityFor(req)),
     });
+  };
+  let server = http.createServer((req, res) => {
+    runHandler(handleRequest, req, res);
   });
 
   server.on('upgrade', (req, socket, head) => {

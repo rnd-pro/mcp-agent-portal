@@ -24,6 +24,7 @@ import {
 } from './mcp-tool-visibility.js';
 import { callerFromTaskSecret, verifiedToolContext } from '../server/agent-identity-resolver.js';
 import { journalInternalToolRefusal } from '../server/caller-audit.js';
+import { runHandler } from '../server/routes/http.js';
 import { getStateGraph } from '../state-graph.js';
 
 // Per-task secret carried by Agent-Pool-spawned agents for verified identity.
@@ -188,7 +189,7 @@ function handlePost(req, res, opts) {
 
   let body = [];
   req.on('data', chunk => body.push(chunk));
-  req.on('end', async () => {
+  let answer = async () => {
     let raw = Buffer.concat(body).toString();
     let msg;
 
@@ -273,6 +274,9 @@ function handlePost(req, res, opts) {
       });
       res.end(JSON.stringify(result));
     }
+  };
+  req.on('end', () => {
+    runHandler(answer, req, res);
   });
 }
 
@@ -285,8 +289,8 @@ function handlePost(req, res, opts) {
  * @returns {Promise<object|null>}
  */
 async function processMessage(msg, req, opts, sessionId) {
-  if (!msg.jsonrpc || msg.jsonrpc !== '2.0') {
-    return { jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC version' } };
+  if (msg?.jsonrpc !== '2.0') {
+    return { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC version' } };
   }
 
   if (msg.id === undefined) return null; // Notification
