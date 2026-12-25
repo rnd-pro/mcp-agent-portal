@@ -1,5 +1,6 @@
 // @ctx adapters-pool.ctx
 import { resolveAdapter } from './registry.js';
+import { continueCapacityWait, endCapacityWait } from '../../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
 import { evaluateHostAdmission, waitForHostAdmission } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
 import { getSlotLedger, isLaunching } from '../../../packages/agent-pool-mcp/src/runner/slot-ledger.js';
 import { resolveProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
@@ -205,9 +206,9 @@ export class AdapterPool {
    * @param {(refusal: object) => void} [options.onWait] called once per new wait reason
    * @param {typeof evaluateHostAdmission} [options.evaluate]
    * @param {number} [options.recheckMs]
-   * @returns {Promise<{ adapter: AdapterInstance|null, refusal: object|null }>} refusal: why it is
+   * @returns {Promise<{ adapter: AdapterInstance|null, refusal: object|null, capacityWait?: object }>} refusal: why it is
    *   still waiting when the wait ended, or a `terminal` one when the provider is not enabled; both
-   *   null when the adapter type is disabled in the adapters config or unknown
+   *   null when the adapter type is disabled in the adapters config or unknown; capacityWait: the record of a wait
    */
   async acquireWhenAdmitted(type, {
     maxWaitMs = 10 * 60_000,
@@ -219,6 +220,7 @@ export class AdapterPool {
     let startedAt = Date.now();
     let adapter = null;
     let refusal = null;
+    let capacityWait = null;
     let decide = () => {
       let disabled = providerRefusal(type);
       if (disabled) {
@@ -234,6 +236,7 @@ export class AdapterPool {
       });
       if (!decision.admitted) {
         refusal = decision;
+        if (!decision.terminal) capacityWait = continueCapacityWait(capacityWait, decision, Date.now(), { kind: 'agent' });
         return decision;
       }
       adapter = this.acquire(type);
@@ -258,10 +261,14 @@ export class AdapterPool {
         this.releaseWaiters.add(wake);
       }),
     });
+    let waited = capacityWait ? {
+      capacityWait: endCapacityWait(capacityWait, Date.now()),
+    } : {};
     if (adapter || !refusal) {
       return {
         adapter,
         refusal: null,
+        ...waited,
       };
     }
     let waiting = {
@@ -271,6 +278,7 @@ export class AdapterPool {
     return {
       adapter: null,
       refusal: waiting,
+      ...waited,
     };
   }
 

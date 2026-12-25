@@ -1,9 +1,9 @@
 // Durable orchestration state of one Portal installation: the logical MAIN session for all projects
 // (`orchestrationMain`: its chat and Claude session) and the checkpoints of MAIN and every project
 // orchestrator. Board and owner turns share MAIN's chat and restore its checkpoint in turn-context.js.
-import { MAIN_SCOPE } from './checkpoint-fold.js';
+import { MAIN_SCOPE, endedLinkId } from './checkpoint-fold.js';
 import { createOrchestrationCheckpoints } from './checkpoints.js';
-import { appendJournalEvent, journalEventId } from './orchestration-journal.js';
+import { appendJournalEvent, journalEvent, journalEventId } from './orchestration-journal.js';
 
 export const MAIN_SCHEMA = 'orchestration-main/v1';
 const MAIN_PATH = 'orchestrationMain';
@@ -157,6 +157,44 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
     return endpoint.taskId ?? endpoint.cardId;
   }
 
+  function isRecorded(id) {
+    return journalEvent(stateGraph, id) !== null;
+  }
+
+  function isClosed(cardId) {
+    let card = sources.card(cardId);
+    return Boolean(card) && ['done', 'rejected'].includes(sources.columnKind(card.boardId, card.columnId));
+  }
+
+  // An earlier version took a refused move for a close and told both cards that their link had ended. Those records stay
+  // in the journal, so MAIN takes them back once; the real end is then told under an id of its own.
+  function reopenWronglyEndedLinks(checkpoint) {
+    let appended = 0;
+    for (let dependency of checkpoint.dependencies) {
+      if (dependency.status === 'resolved' || dependency.counterpart || !dependency.to.cardId) continue;
+      let wrong = isRecorded(endedLinkId(dependency.key, 'resolved'))
+        || (dependency.status === 'open' && isRecorded(endedLinkId(dependency.key, 'rejected')));
+      if (!wrong || (dependency.status === 'open' && isClosed(dependency.to.cardId))) continue;
+      let reason = `${label(dependency.to)} had not ended; the link from ${label(dependency.from)} is open again.`;
+      let correction = {
+        resolved: false,
+        reopened: true,
+        ...(dependency.status === 'rejected' ? { rejected: true } : {}),
+      };
+      appended += recordOnCard(`${dependency.key}:reopened`, dependency.from.cardId, reason, {
+        from: dependency.from,
+        to: dependency.to,
+        relation: dependency.relation,
+        crossProject: dependency.crossProject,
+        ...correction,
+      });
+      if (dependency.crossProject) {
+        appended += recordOnCard(`${dependency.key}:counterpart:reopened`, dependency.to.cardId, reason, counterpartOf(dependency, correction));
+      }
+    }
+    return appended;
+  }
+
   // MAIN sees every root chain close, a project only its own cards. A link MAIN saw end is recorded on
   // the card that holds it as well, and on the other card of a cross-project link, so both projects'
   // checkpoints close it too.
@@ -165,12 +203,14 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
     for (let dependency of checkpoint.dependencies) {
       if (dependency.status === 'open' || dependency.counterpart) continue;
       let resolved = dependency.status === 'resolved';
+      let told = isRecorded(journalEventId('dependency', `${dependency.key}:reopened`))
+        ? `${dependency.status}:after-reopen` : dependency.status;
       let outcome = resolved ? { resolved } : { resolved, rejected: true };
       let ending = `${label(dependency.to)} ${resolved ? 'is done' : 'was rejected'}`;
       let change = resolved
         ? `${label(dependency.from)} no longer ${dependency.relation === 'depends_on' ? 'waits for' : 'tracks'} it`
         : `${label(dependency.from)} gets no result from it`;
-      appended += recordOnCard(`${dependency.key}:${dependency.status}`, dependency.from.cardId, `${ending}; ${change}.`, {
+      appended += recordOnCard(`${dependency.key}:${told}`, dependency.from.cardId, `${ending}; ${change}.`, {
         from: dependency.from,
         to: dependency.to,
         relation: dependency.relation,
@@ -178,7 +218,7 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
         ...outcome,
       });
       if (dependency.crossProject) {
-        appended += recordOnCard(`${dependency.key}:counterpart:${dependency.status}`, dependency.to.cardId, `${ending}; the link from ${label(dependency.from)} is closed.`, counterpartOf(dependency, outcome));
+        appended += recordOnCard(`${dependency.key}:counterpart:${told}`, dependency.to.cardId, `${ending}; the link from ${label(dependency.from)} is closed.`, counterpartOf(dependency, outcome));
       }
     }
     return appended;
@@ -198,7 +238,7 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
   }
 
   function coordinate(checkpoint) {
-    return recordEndedDependencies(checkpoint) + recordCrossProjectLinks(checkpoint);
+    return reopenWronglyEndedLinks(checkpoint) + recordEndedDependencies(checkpoint) + recordCrossProjectLinks(checkpoint);
   }
 
   function consolidateMain() {
