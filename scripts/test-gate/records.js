@@ -29,6 +29,8 @@ const RUN_ID = /^\d{8}T\d{6}Z-[0-9a-f]{6}$/;
  * @property {string} id
  * @property {string} key content key
  * @property {string} operation key of the operation that ran it
+ * @property {string} caller token of the call that started it
+ * @property {string[]} before the runs that had ended when this one started
  * @property {string} gate
  * @property {string[]} files the given files of the fast gate
  * @property {string} commit
@@ -56,9 +58,9 @@ export function isConclusive(record) {
  * @param {RunRecord} record
  * @returns {boolean}
  */
-export function isCompletePass(record) {
-  return record.outcome === 'passed' && record.exitCode === 0 && !record.unknown.length
-    && record.planned.length > 0 && record.planned.every((name) => record.suites.some((suite) => suite.name === name && suite.passed));
+function isCompletePass(record) {
+  return record.outcome === 'passed' && isConclusive(record) && record.planned.length > 0
+    && record.planned.every((name) => record.suites.some((suite) => suite.name === name && suite.passed));
 }
 
 /**
@@ -96,25 +98,35 @@ export class GateRecords {
   read(id) {
     try {
       let record = JSON.parse(fs.readFileSync(path.join(this.runFolder(id), RECORD_FILE), 'utf8'));
-      return record.id === id && Array.isArray(record.suites) && Array.isArray(record.planned) && Array.isArray(record.unknown) ? record : null;
+      return record.id === id && ['suites', 'planned', 'unknown', 'before'].every((name) => Array.isArray(record[name])) ? record : null;
     } catch {
       return null;
     }
   }
 
-  /** @returns {RunRecord[]} by the time they ended, the running ones last */
+  /** @returns {RunRecord[]} oldest first */
   list() {
-    let order = (record) => record.endedAt ?? '~';
-    return this.ids().map((id) => this.read(id)).filter((record) => record !== null)
-      .sort((a, b) => order(a) < order(b) ? -1 : Number(order(a) > order(b)));
+    return this.ids().map((id) => this.read(id)).filter((record) => record !== null);
+  }
+
+  /** @returns {string[]} the runs that do not run any more, also those with a damaged record */
+  endedIds() {
+    return this.ids().filter((id) => this.read(id)?.outcome !== 'running');
   }
 
   /**
-   * @param {(record: RunRecord) => boolean} test
-   * @returns {RunRecord|null} the newest one that ended
+   * A complete pass that started after every other result of its content, and after every damaged record, had ended.
+   * Its own list of them says so, not a clock.
+   * @param {string} key
+   * @returns {RunRecord|null}
    */
-  newestEnded(test) {
-    return this.list().findLast((record) => record.outcome !== 'running' && test(record)) ?? null;
+  reusablePass(key) {
+    let doubts = this.ids().filter((id) => {
+      let record = this.read(id);
+      return !record || (record.key === key && isConclusive(record) && !isCompletePass(record));
+    });
+    return this.list().findLast((record) => record.key === key && isCompletePass(record)
+      && doubts.every((id) => record.before.includes(id))) ?? null;
   }
 
   /** @returns {string} */

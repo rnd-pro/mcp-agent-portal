@@ -12,9 +12,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-import { git, neededGates, readContent } from './test-gate/content.js';
-import { GateRecords, isCompletePass, isConclusive, recordsFolder } from './test-gate/records.js';
-import { EXIT_INTERRUPTED, runGate } from './test-gate/run.js';
+import { environmentHash, git, neededGates, readContent } from './test-gate/content.js';
+import { GateRecords, isConclusive, recordsFolder } from './test-gate/records.js';
+import { EXIT_CHANGED, EXIT_INTERRUPTED, runGate } from './test-gate/run.js';
 import { GATES, suitesOf } from './test-gate/suites.js';
 
 const USAGE = `Usage: npm run test:gate -- [<gate>...] [<test file>...] [options]
@@ -78,9 +78,10 @@ function sayRecord(records, record, how = '') {
  * @param {string[]} context.files
  * @param {number} context.timeout
  * @param {string} operation
+ * @param {string[]} handed the content key, the hash of the environment and the token of this call
  * @returns {Promise<{exitCode: number, duplicate: boolean, leaseId: string|null}>}
  */
-async function runOperation({ root, records, gate, files, timeout }, operation) {
+async function runOperation({ root, records, gate, files, timeout }, operation, handed) {
   let { runOpCli } = await import('../packages/agent-pool-mcp/src/operations/cli.js');
   fs.mkdirSync(records.folder, {
     recursive: true,
@@ -108,6 +109,7 @@ async function runOperation({ root, records, gate, files, timeout }, operation) 
       SCRIPT,
       'inside-operation',
       operation,
+      ...handed,
       gate,
       ...files,
     ]);
@@ -123,23 +125,20 @@ async function runOperation({ root, records, gate, files, timeout }, operation) 
 }
 
 /**
- * The record of an operation with what only the operation knows: a run it stopped wrote no result of its own.
+ * A record with what only its ended operation knows: a run it stopped wrote no result of its own.
  * @param {GateRecords} records
- * @param {string} operation
+ * @param {import('./test-gate/records.js').RunRecord} record
  * @param {number} exitCode of the operation
  */
-function settledRecord(records, operation, exitCode) {
-  let record = records.list().findLast((item) => item.operation === operation);
-  if (!record) return null;
+function settle(records, record, exitCode) {
   let outcome = exitCode === EXIT_TIMEOUT ? 'timeout' : exitCode === EXIT_INTERRUPTED || record.outcome === 'running' ? 'interrupted' : record.outcome;
-  if (outcome === record.outcome) return record;
+  if (outcome === record.outcome) return;
   Object.assign(record, {
     outcome,
     exitCode: exitCode || 1,
     endedAt: record.endedAt ?? new Date().toISOString(),
   });
   records.write(record);
-  return record;
 }
 
 /**
@@ -148,28 +147,40 @@ function settledRecord(records, operation, exitCode) {
  */
 async function passGate(context) {
   let { root, records, gate, files, fresh, stopped } = context;
-  let content = await readContent(root, {
+  let environment = environmentHash();
+  let read = () => readContent(root, {
     gate,
     files: suitesOf(root, gate, files).flatMap(({ commands }) => commands.flatMap((command) => command.files)),
+    environment,
   });
+  let content = await read();
   let alone = fresh || content.unknown.length > 0;
-  let equal = (record) => record.key === content.key;
   let lost = null;
   for (let attempt = 1; !stopped(); attempt++) {
-    let latest = alone ? null : records.newestEnded((record) => equal(record) && isConclusive(record));
-    if (latest && isCompletePass(latest)) {
-      sayRecord(records, latest, ' (reused, same content)');
+    let pass = alone ? null : records.reusablePass(content.key);
+    if (pass) {
+      sayRecord(records, pass, ' (reused, same content)');
       return 0;
     }
     // Equal callers agree on the operation until it ends; after it, a result that is no pass starts a new one.
-    let turn = alone || attempt > JOIN_ATTEMPTS ? crypto.randomUUID() : lost ?? records.newestEnded(equal)?.id ?? 'first';
+    let ended = records.list().filter((record) => record.key === content.key && record.outcome !== 'running').map(({ id }) => id);
+    let turn = alone || attempt > JOIN_ATTEMPTS ? crypto.randomUUID() : lost ?? ended.join();
     let place = crypto.createHash('sha256').update(records.folder).digest('hex').slice(0, 16);
     let operation = `test-gate:${place}:${content.key}:${turn}`;
-    let calledAt = new Date().toISOString();
-    let result = await runOperation(context, operation);
-    let record = settledRecord(records, operation, result.exitCode);
-    let joined = result.duplicate || (record !== null && record.startedAt < calledAt);
-    if (joined && !stopped() && !(record && isConclusive(record))) {
+    let caller = crypto.randomUUID();
+    let result = await runOperation(context, operation, [content.key, environment, caller]);
+    let record = records.list().findLast((item) => item.operation === operation && item.key === content.key) ?? null;
+    let joined = record?.caller !== caller;
+    // This call was stopped, not the run of the other one.
+    if (joined && stopped()) return EXIT_INTERRUPTED;
+    if (record) settle(records, record, result.exitCode);
+    let now = await read();
+    if (now.key !== content.key || now.unknown.join() !== content.unknown.join()) {
+      if (record) sayRecord(records, record);
+      say(`${gate}: the content changed since this call started; there is no result for the checkout as it is now`);
+      return EXIT_CHANGED;
+    }
+    if (record ? joined && !isConclusive(record) : result.duplicate) {
       lost = record ? null : `after-${result.leaseId}`;
       say(`${gate}: the equal run ended without a result, starting again`);
       continue;
@@ -225,13 +236,16 @@ async function main(args) {
   let root = git(process.cwd(), ['rev-parse', '--show-toplevel']).trim();
   let records = new GateRecords(recordsFolder(root));
   if (args[0] === 'inside-operation') {
-    let [, operation, gate, ...files] = args;
+    let [, operation, key, environment, caller, gate, ...files] = args;
     return runGate({
       root,
       records,
       gate,
       files,
       operation,
+      key,
+      environment,
+      caller,
     });
   }
   let { values, positionals } = parseArgs({

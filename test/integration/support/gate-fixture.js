@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const GATE = fileURLToPath(new URL('../../../scripts/test-gate.js', import.meta.url));
+const POOL = fileURLToPath(new URL('../../../packages/agent-pool-mcp/src/operations/cli.js', import.meta.url));
 export const SECRET = 'fixture-secret-value';
 
 const SIGNALS = {
@@ -69,10 +70,16 @@ import { note } from '../../note.js';
 note('integration');
 it('works together', () => {});
 `,
-  'test/browser/four.test.js': `import { it } from 'node:test';
-import { note } from '../../note.js';
+  'test/browser/support/shared.js': `import { it } from 'node:test';
+export let define = () => it('shows a page', () => {});
+`,
+  'test/browser/five.test.js': `import { define } from './support/shared.js';
+define();
+`,
+  'test/browser/four.test.js': `import { note } from '../../note.js';
 note('browser');
-it('shows a page', () => {});
+import { define } from './support/shared.js';
+define();
 `,
 };
 
@@ -187,8 +194,31 @@ export function createGateFixture(test) {
     fs.rmSync(folder, { recursive: true, force: true, maxRetries: 5 });
   });
 
+  /** Keep the shared browser busy until the flag `busy` is gone. */
+  let holdBrowser = () => {
+    fs.writeFileSync(path.join(flags, 'busy'), '');
+    let wait = `let timer = setInterval(() => { if (!fs.existsSync(${JSON.stringify(path.join(flags, 'busy'))})) clearInterval(timer); }, 30);`;
+    let holder = spawn(process.execPath, [POOL, 'op', 'run', '--profile', 'browser', '--', process.execPath, '-e', wait], {
+      env,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    started.push(holder.pid);
+    return new Promise((resolve) => holder.stderr.setEncoding('utf8').on('data', (text) => { if (text.includes('granted')) resolve(); }));
+  };
+
+  /** A second worktree with its own copy of the installed packages. */
+  let addWorktree = () => {
+    let other = path.join(folder, 'other');
+    git(['worktree', 'add', '--quiet', '--detach', other]);
+    fs.cpSync(path.join(root, 'node_modules'), path.join(other, 'node_modules'), { recursive: true });
+    return other;
+  };
+
   return {
     root,
+    env,
+    holdBrowser,
+    addWorktree,
     folder,
     records,
     storedRuns,

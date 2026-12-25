@@ -8,6 +8,7 @@ import { readContent } from './content.js';
 import { suitesOf } from './suites.js';
 
 export const EXIT_INTERRUPTED = 130;
+export const EXIT_CHANGED = 3;
 /** The operation stops what is left of its processes after this one has ended. */
 const STOP_GRACE_MS = 3000;
 const REPORTER = fileURLToPath(new URL('./reporter.js', import.meta.url));
@@ -53,19 +54,27 @@ function testProblem(command, report, root) {
  * @param {string} options.gate
  * @param {string[]} options.files
  * @param {string} options.operation
+ * @param {string} options.key content key the caller expects
+ * @param {string} options.environment hash of the environment of the caller
+ * @param {string} options.caller
  * @returns {Promise<number>} exit status
  */
-export async function runGate({ root, records, gate, files, operation }) {
-  // An equal run can end between the look of the caller at the records and the start of this one.
-  let equal = records.newestEnded((record) => record.operation === operation);
-  if (equal) return equal.exitCode ?? 1;
-
+export async function runGate({ root, records, gate, files, operation, key, environment, caller }) {
   let suites = suitesOf(root, gate, files);
   let testFiles = suites.flatMap(({ commands }) => commands.flatMap((command) => command.files));
-  let content = await readContent(root, {
+  let subject = {
     gate,
     files: testFiles,
-  });
+    environment,
+  };
+  let content = await readContent(root, subject);
+  // The checkout can change while the operation waits; a result of the new content must not carry the old name.
+  if (content.key !== key) return EXIT_CHANGED;
+  // An equal run can end between the look of the caller at the records and the start of this one.
+  let equal = records.list().find((record) => record.operation === operation && record.key === key && record.outcome !== 'running');
+  if (equal) return equal.exitCode ?? 1;
+
+  let before = records.endedIds();
   let id = records.create();
   let folder = records.runFolder(id);
   /** @type {import('./records.js').RunRecord} */
@@ -73,6 +82,8 @@ export async function runGate({ root, records, gate, files, operation }) {
     id,
     key: content.key,
     operation,
+    caller,
+    before,
     gate,
     files,
     commit: content.commit,
@@ -169,10 +180,7 @@ export async function runGate({ root, records, gate, files, operation }) {
     records.write(record);
   }
 
-  let after = await readContent(root, {
-    gate,
-    files: testFiles,
-  });
+  let after = await readContent(root, subject);
   if (after.key !== record.key) record.unknown = [...record.unknown, 'the content changed during the run'];
   else record.unknown = [...new Set([...record.unknown, ...after.unknown])];
   if (interrupted) return EXIT_INTERRUPTED;

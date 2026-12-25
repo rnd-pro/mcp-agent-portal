@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { neededGates, readContent } from '../../scripts/test-gate/content.js';
+import { environmentHash, neededGates, readContent } from '../../scripts/test-gate/content.js';
 import { createGateFixture } from './support/gate-fixture.js';
 
 const FILES = ['test/unit/one.test.js'];
@@ -13,7 +13,7 @@ const FILES = ['test/unit/one.test.js'];
 let fixture;
 beforeEach((t) => { fixture = createGateFixture(t); });
 
-/** @param {{gate?: string, files?: string[]}} [subject] */
+/** @param {{gate?: string, files?: string[], environment?: string}} [subject] */
 let read = (subject) => readContent(fixture.root, {
   gate: 'full',
   files: FILES,
@@ -64,6 +64,39 @@ describe('the content key of a gate', () => {
     });
   }
 
+  it('changes with a file beside the page of the built web client', async () => {
+    fixture.write('dist/web/index.html', 'same');
+    let before = await read();
+    fixture.write('dist/web/added/app.js', '');
+    assert.notEqual((await read()).key, before.key);
+  });
+
+  it('stays with another build time of the same web client', async () => {
+    fixture.write('dist/web/index.html', 'same');
+    fixture.write('dist/web/build-manifest.json', 'one');
+    let before = await read();
+    fixture.write('dist/web/build-manifest.json', 'two');
+    assert.equal((await read()).key, before.key);
+  });
+
+  it('sees what is hidden inside a submodule', async () => {
+    let folder = path.join(fixture.folder, 'repository', 'packages/module');
+    addSubmodule();
+    fs.writeFileSync(path.join(folder, 'part.js'), 'one');
+    fixture.git(['add', 'part.js'], folder);
+    fixture.git(['commit', '--quiet', '-m', 'part'], folder);
+    fixture.commit({});
+    assert.deepEqual((await read()).unknown, []);
+    fixture.git(['update-index', '--assume-unchanged', 'part.js'], folder);
+    fs.writeFileSync(path.join(folder, 'part.js'), 'two');
+    fs.appendFileSync(path.resolve(folder, fixture.git(['rev-parse', '--git-path', 'info/exclude'], folder)), 'private.js\n');
+    fs.writeFileSync(path.join(folder, 'private.js'), '');
+    assert.deepEqual((await read()).unknown, [
+      'packages/module: untracked files (1)',
+      'packages/module: Git is told to hide changes of some files',
+    ]);
+  });
+
   it('changes with the commit of a submodule and with one that is not checked out', async () => {
     addSubmodule();
     let before = await read();
@@ -93,12 +126,17 @@ describe('the content key of a gate', () => {
     });
   }
 
-  it('changes with a variable the tests see', async (t) => {
-    let before = await read();
-    let zone = process.env.TZ;
-    t.after(() => zone === undefined ? delete process.env.TZ : process.env.TZ = zone);
-    process.env.TZ = 'Etc/GMT+7';
-    assert.notEqual((await read()).key, before.key);
+  it('changes with a variable the tests see, not with one of a session', () => {
+    let of = (name) => environmentHash({
+      ...process.env,
+      [name]: 'another',
+    });
+    for (let name of ['TZ', 'TMPDIR', 'PORTAL_FIXTURE', 'AGENT_POOL_ADMISSION']) assert.notEqual(of(name), environmentHash(), name);
+    for (let name of ['AGENT_PORTAL_TASK_SECRET', 'PORTAL_MCP_URL', 'AGENT_POOL_LEDGER_DIR', 'EDITOR']) assert.equal(of(name), environmentHash(), name);
+  });
+
+  it('changes with the environment of the caller', async () => {
+    assert.notEqual((await read({ environment: 'another' })).key, (await read()).key);
   });
 
   it('changes with the browser, for the browser gate only', async () => {
@@ -126,6 +164,10 @@ describe('the content key of a gate', () => {
     },
     'the installed packages have no npm record': () => fs.rmSync(path.join(fixture.root, 'node_modules/.package-lock.json')),
     'the linked package linked is outside this checkout': () => fs.symlinkSync(fixture.folder, path.join(fixture.root, 'node_modules', 'linked')),
+    'the linked package @scope/linked is outside this checkout': () => {
+      fs.mkdirSync(path.join(fixture.root, 'node_modules', '@scope'));
+      fs.symlinkSync(fixture.folder, path.join(fixture.root, 'node_modules', '@scope', 'linked'));
+    },
   })) {
     it(`is not trusted: ${reason}`, async () => {
       change();
@@ -142,10 +184,16 @@ describe('the content key of a gate', () => {
 
 describe('the gates a change needs', () => {
   for (let [file, gates] of Object.entries({
-    'README.md': ['full'],
-    'src/node/other.js': ['full'],
+    'CONTRIBUTING.md': ['full'],
+    'docs/guide.md': ['full'],
+    'desktop/ui/page.html': ['full'],
     'test/unit/two.test.js': ['full'],
-    'src/node/server/routes/http.js': ['browser', 'full'],
+    'test/integration/three.test.js': ['full'],
+    'README.md': ['browser', 'full'],
+    'src/node/state-graph.js': ['browser', 'full'],
+    'src/node/proxy/mcp-proxy.js': ['browser', 'full'],
+    'packages/agent-pool-mcp': ['browser', 'full'],
+    'new-folder/file.js': ['browser', 'full'],
     'web/app.js': ['browser', 'full'],
     'demo/page.html': ['browser', 'full'],
     'packages/symbiote-ui': ['browser', 'full'],

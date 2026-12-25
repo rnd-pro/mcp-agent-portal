@@ -15,23 +15,10 @@ import { delimiter, resolve } from 'node:path';
 
 import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/isolated-run.js';
 import { assertDestination } from '../../packages/agent-pool-mcp/src/isolation/path-guard.js';
+import { RUNNING_PORTAL_VARIABLES } from './running-portal.js';
 
 const { HARNESS_CLEAR_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } = await import('../../packages/agent-pool-mcp/src/runtime/harness-isolation.js');
 const { getPortalStatePath } = await import('../../packages/agent-pool-mcp/src/runtime/paths.js');
-
-const RUNNING_PORTAL_VARIABLES = [
-  'AGENT_POOL_DEPTH',
-  'AGENT_PORTAL_TASK_SECRET',
-  'PORTAL_CONFIG_REQUIRED',
-  'PORTAL_DESKTOP_BUNDLE',
-  'PORTAL_DESKTOP_MANAGED',
-  'PORTAL_DESKTOP_PID',
-  'PORTAL_DESKTOP_TRIAL',
-  'PORTAL_MCP_URL',
-  'PORTAL_MODE',
-  'PORTAL_RUNTIME_ACTIVATION',
-  'PORTAL_RUNTIME_GENERATION',
-];
 
 // TMPDIR can be inside a real checkout. Fixtures may discover only repositories below it.
 let ceiling = resolve(tmpdir());

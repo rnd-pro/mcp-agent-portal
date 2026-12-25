@@ -17,8 +17,10 @@ export default async function* report(source) {
   let skippedSuites = [];
   let failures = [];
   for await (let { type, data } of source) {
+    // The summary of a file comes only when its process ended by itself with all tests done, and names the file itself:
+    // a test can come from a helper.
+    if (type === 'test:summary' && data.file) files.add(data.file);
     if (type !== 'test:pass' && type !== 'test:fail') continue;
-    if (data.file) files.add(data.file);
     let isSuite = data.details?.type === 'suite';
     let skipped = data.skip !== undefined && data.skip !== false;
     let todo = data.todo !== undefined && data.todo !== false;
