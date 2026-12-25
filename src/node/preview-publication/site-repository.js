@@ -112,11 +112,17 @@ export function createSiteRepository({ git = runGit } = {}) {
     } : null;
   }
 
-  // Whether the site branch ever got a commit of this card for the slug.
-  async function hasLanded(checkout, base, { slug, card }) {
-    let format = '--format=%(trailers:key=Card,valueonly,separator=%x2C)';
-    let log = await gitOrFail(['log', format, `--grep=^Preview: ${slug}$`, base], checkout, 'site_unavailable', 'the site history cannot be read');
-    return log.split('\n').includes(card);
+  // Whether the site branch got, or may have got, a commit of this card for the slug. A shallow checkout hides commits, and
+  // a squashed message keeps the lines of a commit where Git reads no trailer.
+  async function mayHaveLanded(checkout, base, { slug, card }) {
+    let shallow = await git(['rev-parse', '--is-shallow-repository'], checkout);
+    if (shallow.stdout.trim() !== 'false') return true;
+    let format = '--format=%(trailers:key=Card,valueonly,separator=%x2C)%x00%B%x00';
+    let log = await gitOrFail(['log', format, `--grep=^[[:space:]]*Preview: ${slug}[[:space:]]*$`, base], checkout, 'site_unavailable', 'the site history cannot be read');
+    let fields = log.split('\0').slice(0, -1);
+    return fields.some((field, index) => (index % 2
+      ? field.split('\n').some(line => line.trim() === `Card: ${card}`)
+      : !field.trim()));
   }
 
   // Git still lists a checkout whose folder is gone. `git worktree prune` would also drop other people's records, whose
@@ -215,8 +221,8 @@ export function createSiteRepository({ git = runGit } = {}) {
     let base = await fetchBranch(settings);
     let lastChange = await lastCommit(checkout, base, ['--', ...own]);
     if (lastChange && lastChange.card !== card) {
-      if (await hasLanded(checkout, base, request)) {
-        throw new PreviewRefusal('slug_taken', 'other work on the site changed this preview after its publication; ask the owner');
+      if (await mayHaveLanded(checkout, base, request)) {
+        throw new PreviewRefusal('slug_taken', `the site shows other work under this slug, and this card may have published there before; ask the owner to restore the preview folder on the site branch in a commit with the trailer "Card: ${card}", then ask again`);
       }
       throw new PreviewRefusal('slug_taken', 'this slug belongs to other work on the site; choose another slug', {
         isNotOnSite: true,

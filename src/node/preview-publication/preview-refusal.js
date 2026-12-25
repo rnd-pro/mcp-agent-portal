@@ -20,5 +20,5 @@ export class PreviewRefusal extends Error {
 export function withoutLinks(text) {
   return String(text ?? '')
     .replace(/https?:\/\/\S+/g, '[link]')
-    .replace(/(?<![\w-])p\/[\w-]{8,}/g, 'p/[share]');
+    .replace(/(?<=^|[^\w-]|%2F)p(?:\\*\/|%2F)[\w-]{8,}/gi, 'p/[share]');
 }

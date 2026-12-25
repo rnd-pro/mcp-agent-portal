@@ -14,6 +14,7 @@ import { cardEvidence } from '../../src/iso/workflow-card-facts.js';
 import { git } from '../../src/node/git-command.js';
 import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
 import { contentHit } from '../../src/node/preview-publication/preview-content.js';
+import { withoutLinks } from '../../src/node/preview-publication/preview-refusal.js';
 import { createSiteRepository } from '../../src/node/preview-publication/site-repository.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { StateGraph } from '../../src/node/state-graph.js';
@@ -1181,7 +1182,7 @@ fs.appendFileSync(${JSON.stringify(seen)}, process.cwd() + '\\n');
 
   it('keeps the slug while the site branch cannot be fetched or its history cannot be read', async () => {
     await loseSlug();
-    let noHistory = async (args, ...rest) => (args.includes('--grep=^Preview: card-album$')
+    let noHistory = async (args, ...rest) => (args.some(arg => /^--grep=.*Preview: card-album/.test(arg))
       ? { ok: false, stdout: '', stderr: 'unreadable' } : git(args, ...rest));
     for (let gitWith of [noFetch, noHistory]) {
       start({ gitWith });
@@ -1195,7 +1196,9 @@ fs.appendFileSync(${JSON.stringify(seen)}, process.cwd() + '\\n');
     site.setLive(stillOpen);
     assert.equal((await ask()).error, 'verification_pending');
     let { link, verification } = previewOf();
-    site.pushOther({ 'apps/card-album/index.html': 'other work' });
+    let page = 'apps/card-album/index.html';
+    let original = site.show(page);
+    site.pushOther({ [page]: 'other work' });
     for (let preview of [album, { remove: true, permission }]) {
       let answer = await ask(preview);
       assert.equal(answer.error, 'slug_taken');
@@ -1206,6 +1209,81 @@ fs.appendFileSync(${JSON.stringify(seen)}, process.cwd() + '\\n');
       assert.deepEqual(previewOf().verification, verification);
       assert.equal((await ask(otherAlbum)).error, 'slug_changed');
     }
+
+    site.setLive({});
+    site.pushOther({ [page]: original });
+    let refused = await ask();
+    assert.equal(refused.error, 'slug_taken', 'a restored folder alone does not name the card');
+    let trailer = refused.reason.match(/"(Card: [^"]+)"/)?.[1];
+    assert.equal(trailer, `Card: ${cardAlias('card')}`);
+    site.pushOther({ [page]: 'other work' });
+    site.pushOther({ [page]: original }, trailer);
+    let settled = await ask();
+    assert.equal(settled.ok, true, settled.reason);
+    assert.equal(settled.preview.link, link);
+    assert.equal(published().length, 1);
+    let removed = await ask({ remove: true, permission });
+    assert.equal(removed.ok, true, removed.reason);
+    assert.equal(previewOf().state, 'removed');
+    assert.equal((await ask(otherAlbum)).ok, true);
+  });
+
+  it('keeps an unconfirmed preview when a shallow checkout hides whether it landed', async () => {
+    site.setLive(stillOpen);
+    assert.equal((await ask()).error, 'verification_pending');
+    site.pushOther({ 'apps/card-album/index.html': 'other work' });
+    gitIn(site.checkout, ['fetch', '-q', '--depth=1', 'origin', 'main']);
+    assert.equal(gitIn(site.checkout, ['log', '--format=%s', 'origin/main']), 'docs: change by someone else');
+    assert.equal((await ask()).error, 'slug_taken');
+    assert.equal(previewOf().state, 'not_confirmed');
+    assert.equal((await ask(otherAlbum)).error, 'slug_changed');
+  });
+
+  it('keeps an unconfirmed preview whose commit was squashed, however the message keeps its lines', async () => {
+    let before = gitIn(site.bare, ['rev-parse', 'main']);
+    site.setLive(stillOpen);
+    assert.equal((await ask()).error, 'verification_pending');
+    let commit = gitIn(site.bare, ['rev-parse', 'main']);
+    let message = gitIn(site.bare, ['log', '-1', '--format=%B', commit]);
+    let squashed = {
+      'in the middle': `${message}\n\nand more work`,
+      indented: `Squashed commit\n\n${message.replace(/^/gm, '    ')}`,
+      'without the card': message.replace(/^Card: .*\n/m, ''),
+      'before the trailers of another card': `${message}\n\nmore work\n\nCard: other-card\nPreview: other-preview`,
+    };
+    for (let [form, text] of Object.entries(squashed)) {
+      let rewritten = gitIn(site.checkout, ['commit-tree', `${commit}^{tree}`, '-p', before, '-m', text]);
+      gitIn(site.checkout, ['push', '-q', '--force', 'origin', `${rewritten}:refs/heads/main`]);
+      site.pushOther({ 'apps/card-album/index.html': 'other work' });
+      assert.equal((await ask()).error, 'slug_taken', form);
+      assert.equal(previewOf().state, 'not_confirmed', form);
+      assert.equal((await ask(otherAlbum)).error, 'slug_changed', form);
+    }
+  });
+
+  it('frees a card whose slug another card published', async () => {
+    await loseSlug();
+    site.pushOther({ 'apps/card-album/index.html': 'published' }, 'Card: other-card\nPreview: card-album');
+    assert.equal((await ask()).error, 'slug_taken');
+    assert.equal(previewOf().state, 'failed');
+  });
+
+  it('hides a share token in every form a path takes', () => {
+    for (let token of ['aB3dEf6hIj9k', 'aB3dEf6hIj9k-_x'.repeat(3).slice(0, 43)]) {
+      let forms = [
+        `dist/p/${token}/card-album`,
+        `p/${token}`,
+        `dist%2Fp%2F${token}%2Fcard-album`,
+        `p%2f${token}`,
+        `{"path":"dist\\/p\\/${token}\\/card-album"}`,
+        `"https:\\/\\/previews.example.com\\/p\\/${token}\\/card-album"`,
+      ];
+      for (let text of forms) {
+        assert.equal(withoutLinks(text).includes(token), false, text);
+        assert.match(withoutLinks(text), /p\/\[share\]/, text);
+      }
+    }
+    assert.equal(withoutLinks('apps/card-album/images/step/one-picture.webp'), 'apps/card-album/images/step/one-picture.webp');
   });
 
   it('stores no share token that the site command, a changed file or the evidence names', async () => {
@@ -1223,7 +1301,7 @@ fs.appendFileSync(${JSON.stringify(seen)}, process.cwd() + '\\n');
       },
       problems: [
         {
-          check: 'assets',
+          check: `assets of p/${token}`,
           reason: `/p/${token}/card-album/one.webp: HTTP 404`,
         },
       ],

@@ -149,14 +149,14 @@ export function createSiteFixture(root) {
   let show = file => execFileSync('git', ['show', `main:${file}`], { cwd: bare, stdio: ['ignore', 'pipe', 'ignore'] });
   let read = file => JSON.parse(show(file).toString('utf8'));
 
-  // Someone else's push to main.
-  function pushOther(files) {
+  // Someone else's push to main, with a trailer if one is given.
+  function pushOther(files, trailer = null) {
     let other = fs.mkdtempSync(path.join(root, 'other-'));
     gitIn(root, ['clone', '-q', bare, other]);
     setIdentity(other);
     write(other, files);
     gitIn(other, ['add', '-A']);
-    gitIn(other, ['commit', '-q', '-m', 'docs: change by someone else']);
+    gitIn(other, ['commit', '-q', '-m', 'docs: change by someone else', ...(trailer ? ['-m', trailer] : [])]);
     gitIn(other, ['push', '-q', 'origin', 'main']);
   }
 

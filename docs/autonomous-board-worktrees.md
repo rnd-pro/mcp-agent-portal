@@ -394,10 +394,15 @@ changed, not what it generated or what it wrote into a shared file.
   makes the preview `published` or `removed`.
 - A request that fails before its push leaves a removed preview `removed` and an
   unconfirmed one `not_confirmed`, with its slug and link. When the fetched site
-  branch shows other work under the slug and never held a commit of this card for it,
-  the state becomes `failed` and another slug is possible. A preview that did land
-  and was replaced by other work stays `not_confirmed`: its link was public, and only
-  a person can settle it on the site.
+  branch shows other work under the slug and its complete history holds no commit of
+  this card for it, the state becomes `failed` and another slug is possible.
+- A preview that landed and was replaced by other work stays `not_confirmed`, because
+  its link was public. The same holds when a shallow site checkout or a squashed
+  message leaves this open. Reverting the other work or deleting the folder is not
+  enough. A person restores the preview folder on the site branch, in a commit that
+  changes the folder and ends with the trailer `Card: <card id>`, as the refusal
+  names it. Then the same request checks the preview again, and it can be removed or
+  replaced as usual.
 - When the host stops, it ends the running site command. The temporary checkout stays;
   the next one made removes it once its host process is gone and it is an hour old.
 - `verification_pending`, `verification_failed` and `not_confirmed` (the check could
