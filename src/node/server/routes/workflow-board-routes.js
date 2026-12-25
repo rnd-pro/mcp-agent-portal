@@ -191,6 +191,23 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       }
     },
 
+    'POST /api/workflow-board/cards/claim-files': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        json(res, { ...await resolveService().claimFiles(body, mutationContext(req)) });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'GET /api/workflow-board/copies': async (req, res) => {
+      try {
+        json(res, await resolveService().getCopiesReport());
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
     'POST /api/workflow-board/cards/commit-review': async (req, res) => {
       try {
         let body = await parseBody(req);

@@ -75,6 +75,7 @@ const EXEMPT_ROUTES = Object.freeze({
   'POST /api/workflow-board/card/controls/apply': 'decides its action inside the handler (runtime activation is process.replace); other card controls are not journaled, follow-up',
   'POST /api/workflow-board/card/controls/preview': 'preview: computes a result and writes nothing',
   'POST /api/workflow-board/cards': 'board card or orchestration command; board and column changes are journaled by the board tool path, card control is not an app or settings write',
+  'POST /api/workflow-board/cards/claim-files': 'board card or orchestration command; board and column changes are journaled by the board tool path, card control is not an app or settings write',
   'POST /api/workflow-board/cards/comment': 'board card or orchestration command; board and column changes are journaled by the board tool path, card control is not an app or settings write',
   'POST /api/workflow-board/cards/commit': 'board card or orchestration command; board and column changes are journaled by the board tool path, card control is not an app or settings write',
   'POST /api/workflow-board/cards/commit-review': 'board card or orchestration command; board and column changes are journaled by the board tool path, card control is not an app or settings write',

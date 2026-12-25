@@ -92,6 +92,7 @@ export function createCardDelivery(deps) {
     hasRuntimeAdvanceOwner,
     persistCardMetadata,
     worktreeOps,
+    sharedCopies,
     ensureBoard,
     releaseTailColumns,
     rejectTerminalColumnId,
@@ -196,11 +197,14 @@ export function createCardDelivery(deps) {
         metadata.commitApproval = { ...metadata.commitApproval, committedSha: commit.sha };
       }
     });
+    sharedCopies.release(card);
   }
 
   // A commit made under the approval whose record was lost (the process ended between the commit and its record):
   // HEAD has the reviewed base as its parent, the reviewed staged tree and the reviewed message. Null otherwise.
   async function headCommitOfApproval(wt, approval, cardId) {
+    // Other cards commit to the shared branch too, so the commit is found by its card and its content.
+    if (wt.shared) return sharedCopies.landed(getCard(cardId), approval);
     if (!approval?.baseSha || !approval?.stagedTree || !approval?.message?.subject) return null;
     let head = await plainGit(['log', '-1', '--format=%H %P %T%x00%B'], wt.path);
     if (!head.ok) return null;
@@ -233,6 +237,7 @@ export function createCardDelivery(deps) {
     let head = await plainGit(['rev-parse', 'HEAD'], wt.path);
     if (!head.ok) return { ok: false, reason: 'cannot read the card HEAD' };
     if (head.stdout.trim() === (approval.baseSha ?? wt.baseSha)) return { ok: true, commit: null };
+    if (wt.shared && !await sharedCopies.landed(card, approval)) return { ok: true, commit: null };
     let audit = commitAuditFor(card, revision);
     if (!approval.baseSha || !approval.stagedTree || !revision
       || approval.artifactRevision !== revision || auditRefusal(audit, revision)
@@ -496,6 +501,8 @@ export function createCardDelivery(deps) {
     let approval = card.metadata?.commitApproval ?? null;
     let approvalId = commitApprovalId(approval);
     let recorded = approvalId ? publicationCommits(card).find(entry => entry.approvalId === approvalId) : null;
+    // The index refresh after the commit may have failed: finding the commit runs it again.
+    if (recorded && wt.shared) await sharedCopies.landed(card, approval);
     if (recorded && card.metadata?.commitDecisionPending) {
       return {
         ok: false,
@@ -535,7 +542,7 @@ export function createCardDelivery(deps) {
         revision,
       });
       if (staleReason) return { ok: false, error: 'approval_stale', cardId: card.id, reason: staleReason };
-      let commitRes = await worktreeOps.commitWorktree({
+      let commitRes = wt.shared ? await sharedCopies.commit(card, approval) : await worktreeOps.commitWorktree({
         worktreePath: wt.path,
         repoRoot,
         baseRef: wt.baseRef ?? null,

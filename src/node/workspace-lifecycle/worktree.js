@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { git } from '../git-command.js';
+import { withinCopyLimit } from '../shared-copy/copy-limit.js';
 import { resolveManagedLayout, resolveWorktreePath } from './layout.js';
 import { prepareManagedLayout } from './managed-folders.js';
 
@@ -48,7 +49,9 @@ export async function createManagedWorktree({ repoRoot, projectsRoot, projectId,
     if (!value || value.startsWith('-')) throw new Error(`${label} "${value}" is not a valid git ref`);
   }
   let worktreePath = await prepareWorktreePath({ projectsRoot, projectId, taskId });
-  let res = await git(['worktree', 'add', '-b', branch, worktreePath, baseRef], repoRoot, { timeout: 120_000 });
+  let limited = await withinCopyLimit(repoRoot, () => git(['worktree', 'add', '-b', branch, worktreePath, baseRef], repoRoot, { timeout: 120_000 }));
+  if (limited.refusal !== null) throw new Error(`No worktree was made: ${limited.refusal}`);
+  let res = limited.value;
   if (!res.ok) {
     throw new Error(`git worktree add failed for branch "${branch}" from "${baseRef}": ${res.stderr.trim() || res.error?.message}`);
   }

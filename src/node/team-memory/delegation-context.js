@@ -65,14 +65,14 @@ function appliesReadDirs({ route, resource_group_routes: routes }) {
  * @param {object} options
  * @param {string[]} releasedFolders
  */
-async function scopeWithAccess(scope, args, { connectedTools = null, toolMode = null, handedFolders = null, resultsFolder = null }, releasedFolders) {
+async function scopeWithAccess(scope, args, { connectedTools = null, toolMode = null, handedFolders = null, resultsFolder = null, sharedCopy = null }, releasedFolders) {
   // An orchestrator only reads, so the files of its card are held like handed-over ones.
   let handed = new Set([...handedFolders?.paths ?? [], ...scope.stage === 'orchestrate' ? resultsFolder?.reports ?? [] : []]);
   if (resultsFolder && scope.working && appliesReadDirs(args) && !readDirRefusal(resultsFolder.dir)) {
     args.read_dirs = [...new Set([...args.read_dirs ?? [], resultsFolder.dir])];
     if (scope.stage === 'orchestrate') handed.add(resultsFolder.dir);
   }
-  return withRunAccess(scope, {
+  return withRunAccess(sharedCopy ? { ...scope, sharedCopy } : scope, {
     tools: deriveToolRecord(args, {
       scope,
       catalog: await readCatalog(connectedTools),
@@ -131,6 +131,7 @@ function googleGrantOf(workspace) {
  * @param {{paths: string[], refused: string[]}|null} [options.handedFolders] folders the board handed over to the card
  * @param {{dir: string, reports: string[]}|null} [options.resultsFolder] the folder of the card's own stored results, and the
  *   report folders among `read_dirs` of an orchestrator
+ * @param {object|null} [options.sharedCopy] the checkout the run shares with other cards, for its guard
  * @returns {Promise<{ preparation: object, refusal: { reason: string, message: string }|null }>}
  */
 export async function prepareDelegationContext(stateGraph, args, options) {

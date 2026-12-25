@@ -89,13 +89,99 @@ card holds its changes in its own tree, invisible to peers. Independent cards ru
 fully in parallel; any real overlap surfaces — serialized — at merge time.
 
 Isolation applies in autonomous mode on a git repo for mutating stages. A
-non-git repo or non-autonomous board falls back to the shared working tree, and
+non-git repo or non-autonomous board works in the project tree, and
 a board can opt out via `automation.worktreeIsolation: false`.
 Project orchestrator turns (orchestrate and scope stages run by the orchestrator
 role) never get a worktree: they resume the project's session in the base repo
 and do not edit files. A provision
-failure degrades transparently — it is recorded on the card and the run falls
-back to the shared tree rather than crashing the reconcile pass.
+failure is recorded on the card, and the run does not start: the card never
+works in the project tree instead.
+
+## One shared copy for all cards
+
+A copy per card costs disk space and merges. A project with
+`workingCopy: "shared"` works in one copy of its repository instead. The default
+is `own`, the worktree per card described above.
+
+- Switch it on with `POST /api/projects/update` and
+  `{"id": "<project id>", "workingCopy": "shared"}`, and back with `"own"`. The
+  first card that starts makes the copy, on the branch `agent-portal-shared`.
+  Cards that already have a copy of their own finish there. After a switch back,
+  cards in the shared copy finish in it, and new cards get their own copy.
+- A repository then has at most two checkouts: the main one and the shared copy.
+  The Portal checks this before every `git worktree add`, also for copies people
+  request in the workspace settings and for the site of a design preview. An old
+  project above the limit still gets its shared copy.
+- The limit belongs to the repository. If two projects have the same one, give
+  both the same setting: while one shares, no card of the other gets a new copy.
+  The answer of `POST /api/projects/update` warns about such projects.
+- A repository with submodules cannot be switched yet. Neither can one with a
+  commit hook of its own, because such a hook can change the files of all cards:
+  an executable `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`
+  or `pre-merge-commit` in its Git folder or in the folder its own
+  `core.hooksPath` names, or a `hook.<name>.event` for one of them in its own
+  configuration. Its cards do not start, and the reason names the hook. The
+  Portal checks again before each commit: a hook installed since makes it refuse,
+  and the edits stay held until a person removes the hook. Hooks of the user or
+  the machine are allowed.
+- Finish or pause the cards in the shared copy before you go back to a Portal
+  version without it: that version does not know the held files. Pausing alone
+  parks nothing until another card needs the file, so check the copy for changes.
+
+Files instead of copies keep the cards apart:
+
+- A card holds exact paths, all of them or none, from the start of its execute
+  run until its commit. The files come from `files` of the card. A card without
+  files does not start and returns to the orchestrator.
+- A run that needs another file calls `workflow_board` with
+  `action: "claim_files"`, `cardId` and `files`. The orchestrator uses the same
+  action for a card before its first run. `replace: true` sets a new list.
+- A card whose file another card holds waits in the queue. Nothing else makes a
+  card wait for another one. If two cards need files of each other, the second
+  request is refused, and the orchestrator decides which goes first.
+- A holder that does not run gives up the files it did not change. The files of
+  a paused or closed card are parked when needed: saved on a branch
+  `agent-portal-parked/...` and set back in the copy. When the card starts again,
+  the files return that nobody committed or changed meanwhile. The others stay on
+  the branch, and the run is told to merge them by hand.
+- A rename that only changes letter case is not possible in a shared copy on
+  macOS: Git does not see it there.
+- Files Git does not keep byte for byte, for example with `eol=crlf`, are not
+  parked. They stay in the copy, and a card that needs them waits. The other
+  files of the card are parked.
+- A new file that Git ignores now is no longer held. Its content is saved once,
+  the file stays on disk, and the card is told the file and the saved commit.
+- The Portal compares the copy at the start and at the end of a run. A change no
+  card holds is then reported on the card and never committed or removed.
+  `claim_files` with `adopt: true` gives it to a card. A change made while no run
+  worked, or one undone before the end of the run, is not reported.
+
+The commit (`commit_review`, then `commit_card`) takes the present commit of the
+shared branch and replaces only the reviewed files. Hooks of the user run on an
+index of their own, but they see the files of all cards. The changes of all cards
+are saved before under `refs/agent-portal/shared-copy/`; paths Git cannot read are
+named in the log. If a held file of a card that does not run changed during the
+commit, that card is told which commit holds the earlier content. The Portal
+writes nothing back. Files of cards that run are not reported, because their
+workers may have made the change. An approval stays valid when other cards
+committed in the meantime, unless one of them touched a reviewed file. The audit
+and its revision cover the files of the card only.
+
+Execute runs get a guard: only Git commands known to read pass, and package
+installs and edits outside the held files are refused. A provider without such a
+hook gets no run there. The guard reads the text of a command to prevent
+mistakes. It is no sandbox: a script can write any file and call Git, and its
+writes are not seen before the run ends.
+
+The files a card produces for itself go to `tmp/cards/<card>/` in the copy.
+Cleanup never removes the shared copy.
+
+`workflow_board` with `action: "copies"`, or `GET /api/workflow-board/copies`,
+lists the checkouts of each such repository, the held files, the waiting cards,
+unassigned and parked changes, and whether the shared commit can be checked and
+integrated in the main checkout now. The main checkout must be clean and unused.
+If it is not, the report says so and the integration waits: the Portal never
+changes or cleans it. People and editors that use it cannot be detected.
 
 ## Which repo a card's worktree is cut from
 

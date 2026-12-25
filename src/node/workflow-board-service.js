@@ -227,6 +227,10 @@ import { readScanSettings, workspaceRootFor } from './workspace-lifecycle/settin
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { cardStopRefusal, guardStop, refuseStop, stoppableTasks } from './server/task-stop-scope.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
+import { createSharedCopies } from './shared-copy/shared-copies.js';
+import { copiesReport } from './shared-copy/copies-report.js';
+import { createRunClaims } from './shared-copy/run-claims.js';
+import { SHARED_PLAN_RULE, sharedAuditLines, sharedCopyHint, sharedCopyRules } from './shared-copy/shared-prompt.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -1157,6 +1161,65 @@ export function createWorkflowBoardService(opts = {}) {
     return gitRepoChecks.get(repoRoot);
   }
 
+  // The cards of a project with `workingCopy: 'shared'` work in one copy of its repository and hold their files there.
+  let sharedCopies = createSharedCopies({
+    stateGraph,
+    now,
+    source: WORKFLOW_SOURCE,
+    owner: worktreeOwner,
+    worktreeRootFor,
+    projectsRootFor: repoRoot => workspaceRootFor(stateGraph, repoRoot),
+    cardOf: cardId => stateGraph.get(`workflowCards/${cardId}`) ?? null,
+    isRunning: cardId => !runsAreOver(getRunsForCard(cardId)),
+    isFinished: card => Boolean(closedAs(card)),
+    pauseOver,
+    notify: addBoardReturn,
+    forgetFiles: (cardId, paths) => {
+      let card = stateGraph.get(`workflowCards/${cardId}`);
+      let isGone = file => paths.includes(path.relative(cardWorktree(card)?.path ?? '', filePathForCardWorktree(file, card)));
+      if (card?.files?.some(isGone)) stateGraph.merge(`workflowCards/${cardId}`, { files: card.files.filter(file => !isGone(file)) }, WORKFLOW_SOURCE);
+    },
+  });
+  let runClaims = createRunClaims({
+    copies: sharedCopies,
+    scopeOf: workerFileScope,
+    getCard,
+    cardIdOf: normalizeCardId,
+    principalOf: resolvePrincipal,
+    controlRefusal: (card, principal) => {
+      let verdict = gate('card.control', principal, { boardId: card.boardId, cardId: card.id });
+      return verdict.ok ? cardDelivery.executorRefusal(card, principal) : verdict;
+    },
+    activeRuns: cardId => getRunsForCard(cardId).filter(run => RUNNING_RUN_STATUSES.has(run.status)),
+    saveFiles: (card, files) => stateGraph.merge(`workflowCards/${card.id}`, { files }, WORKFLOW_SOURCE),
+    notify: addBoardReturn,
+  });
+
+  // The checkouts of every repository that works with a shared copy (shared-copy/copies-report.js).
+  async function getCopiesReport() {
+    let active = Object.values(collectionView(stateGraph, 'workflowRuns'))
+      .filter(run => RUNNING_RUN_STATUSES.has(run.status) && run.workingDir && !isOrchestratorRun(run));
+    let runsIn = dir => active.filter(run => run.workingDir === dir || run.workingDir.startsWith(`${dir}${path.sep}`)).map(run => run.id);
+    let copies = await Promise.all(sharedCopies.records().map(record => copiesReport(record, { runsIn, now: now() })
+      .catch(error => ({ id: record.id, repoRoot: record.repoRoot, error: error.message }))));
+    return { ok: true, copies };
+  }
+
+  // A stopped or paused run can still have a worker that writes.
+  function runsAreOver(runs) {
+    return !runs.some(run => RUNNING_RUN_STATUSES.has(run.status)) && !hasLiveWorker(runs, readStateGraphRuntimeTasks());
+  }
+
+  function addBoardReturn(cardId, kind, detail, eventId) {
+    let card = stateGraph.get(`workflowCards/${cardId}`);
+    if (!card) return;
+    persistCardMetadata(card, metadata => {
+      metadata.returns = coalesceReturnEvents(metadata.returns, normalizeWorkflowReturnEvent({
+        kind, detail,
+      }, { now: now(), correlationId: cardId, raisedBy: 'board', eventId }));
+    });
+  }
+
   // ── Per-card worktree isolation ──────────────────────────────────────────────────────────────────
   // Isolation is an autonomous-mode feature: it is the mode whose audited cards are handed to the project
   // orchestrator for an explicit commit, so the worktree lifecycle (provision → audit → commit → remove) is
@@ -1197,7 +1260,8 @@ export function createWorkflowBoardService(opts = {}) {
     return wt && textOrNull(wt.path) ? wt : null;
   }
 
-  // Does this card currently run in its own isolated worktree? (true once provisioned, until merged.)
+  // Does this card currently run in its own isolated worktree? (true once provisioned, until merged.) Also true in a
+  // shared copy: the card holds its files there, so it needs no other reservation.
   function cardIsIsolated(card) {
     return Boolean(cardWorktree(card));
   }
@@ -1266,11 +1330,21 @@ export function createWorkflowBoardService(opts = {}) {
 
   async function cardArtifactRevision(card) {
     let worktree = cardWorktree(card);
+    if (worktree?.shared) return (await sharedRevision(card))?.key ?? null;
     let head = worktree ? await baseHead(cardBaseRepo(card), worktree.baseRef) : null;
     return workingContentRevision(cardWorkingDir(card), worktree?.baseSha ?? null, head);
   }
 
+  // Null when the shared copy cannot be read, like the revision of any other checkout.
+  async function sharedRevision(card) {
+    return sharedCopies.revisionOf(card).catch(error => {
+      console.error(`[workflow-board] the revision of ${card.id} in the shared copy cannot be read: ${error.message}`);
+      return null;
+    });
+  }
+
   async function auditArtifactRevision(card) {
+    if (cardWorktree(card)?.shared) return sharedRevision(card);
     let revision = await workingRevision(cardWorkingDir(card));
     if (!revision) return null;
     let key = cardWorktree(card) ? await cardArtifactRevision(card) : revision.key;
@@ -1349,8 +1423,8 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   async function ensureCardWorktree(card, board, stage) {
-    if (!worktreeIsolationEnabled(board)) return null;
     let existing = cardWorktree(card);
+    if (!worktreeIsolationEnabled(board) && !existing?.shared && !sharedCopies.isSharedProject(card.projectId)) return null;
     // Provision for ANY execution-class stage (orchestrate/execute/audit/publish), not just the
     // pending-change ones: in the default board the work-doing run is dispatched while the card is still
     // in the `orchestrate` column (it moves the card to in-progress as a side effect), so gating on
@@ -1360,6 +1434,20 @@ export function createWorkflowBoardService(opts = {}) {
       && !EXECUTION_COLUMN_ACTIONS.has(cardColumnAction(board, card))) return null;
     let repoRoot = cardBaseRepo(card);
     if (!(await repoIsGit(repoRoot))) return null;
+    let refuse = reason => {
+      persistCardMetadata(card, (m) => { m.worktreeError = { reason, at: now() }; });
+      onReconcileTickError(new Error(`worktree provision failed for ${card.id}: ${reason}`), board?.id);
+      throw new Error(`Cannot start workflow card ${card.id} without its required Git worktree. Check the reason, Git hooks and worktree permissions, then retry. Reason: ${reason}`);
+    };
+    let shared = await sharedCopies.ensure(card, repoRoot);
+    if (shared && 'error' in shared) refuse(shared.error);
+    if (shared && 'record' in shared) {
+      persistCardMetadata(card, (m) => {
+        m.worktree = shared.record;
+        delete m.worktreeError;
+      });
+      return shared.record;
+    }
     let prov = await worktreeOps.provisionWorktree({
       repoRoot,
       worktreeRoot: worktreeRootFor(repoRoot),
@@ -1371,11 +1459,7 @@ export function createWorkflowBoardService(opts = {}) {
       heldBaseSha: card.metadata?.commitDecisionPending || card.metadata?.commitDecision
         ? existing?.baseSha ?? null : null,
     });
-    if (!prov.ok) {
-      persistCardMetadata(card, (m) => { m.worktreeError = { reason: prov.error, at: now() }; });
-      onReconcileTickError(new Error(`worktree provision failed for ${card.id}: ${prov.error}`), board?.id);
-      throw new Error(`Cannot start workflow card ${card.id} without its required Git worktree. Check the reason, Git hooks and worktree permissions, then retry. Reason: ${prov.error}`);
-    }
+    if (!prov.ok) refuse(prov.error);
     let record = {
       path: prov.path,
       branch: prov.branch,
@@ -1488,6 +1572,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   // Reclaim this installation's finished and orphaned checkouts. Keep branches and active runs.
   async function reconcileWorktreeCleanup(board) {
+    await sharedCopies.reconcile();
     if (!worktreeIsolationEnabled(board)) return { removed: [], reaped: [] };
     let classifier = classifyWorkflowGraph(board);
     let cards = boardWorkCards(board.id);
@@ -1504,6 +1589,8 @@ export function createWorkflowBoardService(opts = {}) {
         await keepOutputsLate(card, wt, isRunning);
         continue;
       }
+      // The shared copy outlives its cards.
+      if (wt.shared) continue;
       if (delivered && !deliveryIsClosed(card, isRunning)) continue;
       // AU14: only the worktree is removed. The card branch stays (a discarded card's branch holds
       // unmerged commits a human may want to inspect; a merged card's branch is the record of its work).
@@ -7973,6 +8060,7 @@ export function createWorkflowBoardService(opts = {}) {
   // branch. A working directory outside Git proves nothing, so it counts as code unless the card declares
   // `metadata.deliverable: 'result'`; an unreadable branch count also counts as code (fail-closed).
   async function cardNeedsPublish(card) {
+    if (cardWorktree(card)?.shared) return sharedCopies.hasWork(card);
     let probe = runReleaseGate(cardWorkingDir(card));
     if (!probe.available) return textOrNull(card.metadata?.deliverable) !== 'result';
     if (probe.hasDiff) return true;
@@ -8821,6 +8909,7 @@ export function createWorkflowBoardService(opts = {}) {
       metadata.outputs = outputs;
     }
     metadata.worktree = withoutOutputsHold(metadata.worktree);
+    if (wt.shared) return { ...card, metadata };
     // The cleanup of a later pass removes the worktree of a held card, once nothing holds it.
     if (finishedCardIsHeld(card) || await cardNeedsPublish(card)) return { ...card, metadata };
     let result = await removeCardWorktree({ ...card, metadata }, wt, { mayRemove: () => !finishedCardIsHeld(card) });
@@ -9702,6 +9791,10 @@ export function createWorkflowBoardService(opts = {}) {
       .filter(run => test(run) && RUNNING_RUN_STATUSES.has(run.status))
       .map(clone);
     let ending = run => TERMINAL_RUN_STATUSES.has(workflowRunStatusFromRuntime(run, runtimeTasks));
+    await sharedCopies.settleRuns(runId => {
+      let run = stateGraph.get(`workflowRuns/${runId}`);
+      return !run || (!RUNNING_RUN_STATUSES.has(run.status) || ending(run)) && !hasLiveWorker([run], runtimeTasks);
+    });
     let readOnlyRuns = runningRuns(run => run.readOnlyCheck?.before);
     let readOnlyResults = readOnlyRuns.length ? await settleReadOnlyChecks(readOnlyRuns, ending) : new Map();
     let folderRuns = runningRuns(run => run.folderCheck);
@@ -10130,7 +10223,8 @@ export function createWorkflowBoardService(opts = {}) {
               (board.columns ?? []).find(column => column.id === latestCard.columnId)?.automation?.action,
             );
             if (nextStatus === 'completed' && columnAction === 'execute' && !isOrchestratorRun(run) && textOrNull(latestCard.metadata?.deliverable) !== 'result') {
-              let probe = runReleaseGate(cardWorkingDir(latestCard));
+              let probe = cardWorktree(latestCard)?.shared ? { available: true, hasDiff: await sharedCopies.hasWork(latestCard) }
+                : runReleaseGate(cardWorkingDir(latestCard));
               if (probe.available && !probe.hasDiff) flags.add('needs_audit');
             }
           }
@@ -11107,7 +11201,7 @@ export function createWorkflowBoardService(opts = {}) {
     let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
     let reviewChecks = await worktreeOps.runCommitReviewChecks({ worktreePath: wt.path, manifest });
     let revision = await cardArtifactRevision(card);
-    let result = await worktreeOps.reviewCardCommit({
+    let reviewInput = {
       worktreePath: wt.path,
       repoRoot,
       targetBranch: wt.baseRef ?? null,
@@ -11117,7 +11211,8 @@ export function createWorkflowBoardService(opts = {}) {
       audit: commitAuditFor(card, revision),
       revision,
       reviewChecks,
-    });
+    };
+    let result = await (wt.shared ? sharedCopies.review(card, reviewInput) : worktreeOps.reviewCardCommit(reviewInput));
     let record = {
       at: now(),
       ok: result.ok,
@@ -12170,6 +12265,8 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function executorRules(card) {
+    let folder = sharedCopies.guardScope(card)?.ownFolder;
+    if (folder) return `${EXECUTOR_SAFETY_BLOCK}\n\n${sharedCopyRules({ cardId: card.id, folder })}`;
     return cardWorktree(card) ? `${EXECUTOR_SAFETY_BLOCK}\n\n${OUTPUT_FILES_RULE}` : EXECUTOR_SAFETY_BLOCK;
   }
 
@@ -12273,7 +12370,7 @@ export function createWorkflowBoardService(opts = {}) {
     // checkout on a dedicated branch. The implementing agent never commits; after its audit the project
     // orchestrator commits the reviewed work through /commit.
     let isolated = cardWorktree(card);
-    let cwdHint = isolated
+    let cwdHint = args.sharedBrief ? sharedCopyHint(args.sharedBrief) : isolated
       ? `\n\nWorking directory: ${isolated.path}`
         + `\nThis is an ISOLATED git worktree on branch \`${isolated.branch}\` (cut from \`${isolated.baseRef}\`).`
         + ' Make your changes here. The project orchestrator decides whether an authorized commit '
@@ -12312,6 +12409,7 @@ export function createWorkflowBoardService(opts = {}) {
         ] : []),
         auditEvidenceBlock(evidence),
         ...auditOutputLines(args.outputs),
+        ...(args.sharedBrief ? sharedAuditLines(args.sharedBrief) : []),
         `- Refresh scoped evidence with workflow_board get_board for cardId=${card.id}`
           + `${card.projectId ? ` and projectId=${card.projectId}` : ''} before deciding the verdict.`,
         '- Verify the work against every acceptance criterion and the relevant hygiene requirements.',
@@ -12448,7 +12546,7 @@ export function createWorkflowBoardService(opts = {}) {
       ...(isOrchestrate ? [
         '- For broad work with independent scopes, use `workflow_board` action `decompose` to create child cards with owners and acceptance criteria before doing or delegating the child work.',
         '- Move ready child cards through the workflow board so their runs, chats, task ids, checks, and transitions remain visible in board state and development maps.',
-        OUTPUT_FILES_PLAN_RULE,
+        sharedCopies.isSharedProject(card.projectId) ? SHARED_PLAN_RULE : OUTPUT_FILES_PLAN_RULE,
         '- Aggregate child-card results only after verifying their evidence against current files and runtime state.',
       ] : [
         '- Never ask the human directly and never advance or park board statuses yourself; return all outcomes and blockers to the orchestrator.',
@@ -12811,6 +12909,9 @@ export function createWorkflowBoardService(opts = {}) {
     let readOnly = readOnlyStageRun({ stage: routedStage, readOnly: requestedReadOnly });
     let worktree = orchestratorTurn || (readOnly && !cardWorktree(card))
       ? null : await ensureCardWorktree(card, board, routedStage);
+    let editsShared = Boolean(worktree?.shared) && !readOnly;
+    let unheld = editsShared ? await runClaims.admit(card, run, routedStage, args) : null;
+    if (unheld) return unheld;
 
     let chatId = textOrNull(card.entityRefs.chatId);
     let parentChatId = null;
@@ -12992,6 +13093,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (leavesSession) stateGraph.merge(`workflowRuns/${run.id}`, { sessionContinuity }, WORKFLOW_SOURCE);
     let resumed = continuity?.resume === true;
     let rework = resumed || (Boolean(research || checklistRound || endedNormally || leavesSession) && Boolean(previousExecutor));
+    let sharedBrief = await sharedCopies.brief(card);
     let stageProtocol = projectSession && projectSession.record.key !== MAIN_SCOPE ? 'tool' : 'directive';
     let ownerGuidance = routedStage === 'execute' ? ownerGuidanceOf(card) : null;
     let workItemArgs = {
@@ -13000,6 +13102,7 @@ export function createWorkflowBoardService(opts = {}) {
       stageProtocol,
       runId: run.id,
       ownerGuidance,
+      sharedBrief,
       reports: routedStage === 'orchestrate' && projectSession?.record.key !== MAIN_SCOPE ? await storeReportsFor(card) : null,
     };
     let plan = card.metadata?.plan?.structured
@@ -13071,13 +13174,13 @@ export function createWorkflowBoardService(opts = {}) {
       if (earlierPlans) fresh.push(earlierPlans);
       fresh.push(reworkDeltaBrief({
         ...reworkInput, reason: delta.reason,
-        opening: checklistRound || leavesSession ? 'This session does not hold the previous executor run. Continue its work in the same worktree.' : null,
+        opening: checklistRound || leavesSession ? 'This session does not hold the previous executor run. Continue its work in the same working directory.' : null,
         plan: null, ownerGuidance: null, handoff: null, planCleared: false,
         ownerGuidanceCleared: false, handoffCleared: false, sessionHoldsBrief: false,
       }));
     }
     let prompt = resumed && routedStage !== 'audit'
-      ? `${reworkDeltaBrief(delta)}\n\n${executorRules(card)}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
+      ? `${reworkDeltaBrief(delta)}${sharedBrief ? sharedCopyHint(sharedBrief) : ''}\n\n${executorRules(card)}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
       : fresh.join('\n\n');
     let fallbackPrompt = resumed ? fresh.join('\n\n') : null;
     // The route comes from the resource policy (prepareDelegateTaskCall resolves it from the project,
@@ -13126,7 +13229,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (requestedReadOnly) delegateArgs.read_only = true;
     // A read-only stage's checkout is pinned now and compared when the run ends (workflow-read-only-check.js).
-    let readOnlyCheck = readOnly ? await pinReadOnlyCheckout(delegateArgs.cwd) : null;
+    let readOnlyCheck = readOnly ? await pinReadOnlyCheckout(delegateArgs.cwd, worktree?.shared ? sharedCopies.heldFiles(card) : null) : null;
     let folderCheck = await pinHandedFolders(handedFolders.paths);
     // D2.1 (parent side): the board declares the server-assigned slug for the spawned task so the
     // portal's connection→{taskId, serverAssignedSlug} principal map can be established when the
@@ -13159,6 +13262,7 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph,
       orchestration,
       handedFolders,
+      sharedCopy: orchestratorTurn ? null : sharedCopies.guardScope(card),
       resultsFolder: {
         dir: resultsFolderOf(card.id).dir,
         reports: reportFolders,
@@ -13193,6 +13297,8 @@ export function createWorkflowBoardService(opts = {}) {
     // A run whose mandatory context cannot be resolved or exceeds the budget is refused before Agent Pool
     // is called; the card parks with the reason.
     let contextRefused = prepared.args.route?.refused && prepared.args.route.kind === 'context';
+    let unready = worktree?.shared && !contextRefused ? await runClaims.begin(card, run, routedStage, args, { edits: editsShared }) : null;
+    if (unready) return unready;
     let result = contextRefused ? {
       isError: true,
       content: [{ type: 'text', text: prepared.args.route.message }],
@@ -13622,6 +13728,7 @@ export function createWorkflowBoardService(opts = {}) {
       return `The ${stage} run of ${card.id} did not start: ${refusal.message} `
         + 'Decide: choose the model again with patch.metadata.modelChoice, or choose another execute role.';
     }
+    if (refusal.kind === 'file_claims') return `The ${stage} run of ${card.id} did not start: ${refusal.message}`;
     if (refusal.kind === 'prompt') {
       return `The ${stage} run of ${card.id} did not start: its task text could not be built (${refusal.message}). `
         + 'Correct the named data, then answer on the card.';
@@ -16277,6 +16384,8 @@ export function createWorkflowBoardService(opts = {}) {
     escalateStaleCards,
     completeCard: cardDelivery.completeCard,
     commitCardForCard: cardDelivery.commitCardForCard,
+    claimFiles: runClaims.claimFiles,
+    getCopiesReport,
     reconcileDeliveredCard: cardDelivery.reconcileDeliveredCard,
     auditBoardLiveness,
     resolveRootConvergenceBreaches,
@@ -16329,6 +16438,7 @@ export function createWorkflowBoardService(opts = {}) {
       isTerminalCard: card => classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId),
       persistCardMetadata,
       worktreeOps,
+      sharedCopies,
       ensureBoard,
       releaseTailColumns,
       rejectTerminalColumnId,
@@ -16416,8 +16526,11 @@ export function createWorkflowBoardService(opts = {}) {
           if (!parentChatId) {
             return { taskId: null, chatId: null, routing: null, error: 'The card has no chat to review from.' };
           }
+          let sharedBrief = await sharedCopies.brief(card);
+          let reviewPrompt = sharedBrief
+            ? `${prompt}${sharedCopyHint(sharedBrief)}\n${sharedAuditLines(sharedBrief).join('\n')}` : prompt;
           let prepared = await prepareDelegateTaskCall(pm, 'delegate_task', {
-            prompt,
+            prompt: reviewPrompt,
             parent_chat_id: parentChatId,
             project_id: card.projectId ?? null,
             cwd: cardWorkingDir(card),
@@ -16432,6 +16545,7 @@ export function createWorkflowBoardService(opts = {}) {
             approvalRole: stageApprovalRole(columnAutomation(board, columnIdByAction(board, 'audit')), { agent }),
             stateGraph,
             orchestration,
+            sharedCopy: sharedCopies.guardScope(card),
           });
           let result = await pm.requestFromChild('agent-pool', 'tools/call', {
             name: 'delegate_task',
