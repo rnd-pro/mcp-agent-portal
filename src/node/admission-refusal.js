@@ -9,6 +9,7 @@ import { PROVIDER_CLI_NAMES, providerCliName } from '../iso/provider-clis.js';
  * @typedef {object} AdmissionRefusal
  * @property {string} reason cooldown | quota | concurrency | host_memory | host_cpu | host_processes | group_capacity |
  *   orchestrator_busy (the project orchestrator session is in another turn) |
+ *   file_claims (another card holds files of the card in the shared copy, until its commit) |
  *   context_unavailable (the mandatory context failed transiently, e.g. a Google Drive 5xx; the card retries)
  *   prompt_failed (the task text could not be built; the card retries a few times)
  *   start_failed (the last orchestrator turns failed to start; the card retries over an hour)
@@ -79,6 +80,7 @@ let scopedReasons = [
   'cooldown',
   'quota',
   'orchestrator_busy',
+  'file_claims',
   // Capacity is free but waiters ranked ahead hold it: the one ahead may be the next card of this pass.
   'queued',
 ];

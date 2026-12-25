@@ -264,6 +264,7 @@ const CAPACITY_CAUSE_CLASSES = {
   start_failed: 'recovery',
   cli_missing: 'owner',
   orchestrator_busy: 'orchestrator',
+  file_claims: 'dependency',
   cooldown: 'quota',
   quota: 'quota',
 };
@@ -392,7 +393,7 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   // 3. Host capacity — queued, and Agent Pool has not admitted it yet; the admission drain retries.
   let capacityWait = capacityWaitFor(card, opts);
   if (capacityWait) {
-    let owner = capacityWait.reason === 'orchestrator_busy' ? 'orchestrator' : 'host';
+    let owner = { orchestrator_busy: 'orchestrator', file_claims: 'upstream' }[capacityWait.reason] ?? 'host';
     let { missingCli } = capacityWait;
     if (missingCli) {
       return {
@@ -2219,6 +2220,7 @@ function normalizeReadOnlyCheck(value) {
     before: textOrNull(value.before),
     after: textOrNull(value.after),
     changed: typeof value.changed === 'boolean' ? value.changed : null,
+    ...(Array.isArray(value.files) ? { files: textArray(value.files) } : {}),
   };
 }
 

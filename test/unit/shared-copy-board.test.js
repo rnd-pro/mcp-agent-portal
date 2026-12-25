@@ -1,0 +1,233 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+
+import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { filesRevision } from '../../src/node/shared-copy/copy-files.js';
+import { StateGraph } from '../../src/node/state-graph.js';
+import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { git, read, temporaryRepo, writeFiles } from '../setup/shared-copy-repo.js';
+
+const PERSON = { principal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }) };
+
+let place;
+let stateGraph;
+let service;
+let calls;
+let clock;
+
+function cardOf(id) {
+  return service.getCard(id);
+}
+
+function createCard(id, files, extra = {}) {
+  return service.createOrUpdateCard({
+    id, title: `Change ${id}`, body: 'Work item.', columnId: 'in-progress', projectId: 'demo', domain: 'backend', owner: 'orchestrator',
+    assignedAgent: 'backend-engineer', acceptanceCriteria: ['Done'], files, actor: 'test', ...extra,
+  }).card;
+}
+
+function start(id, args = {}) {
+  return service.orchestrateWorkItem({ cardId: id, ...args });
+}
+
+function runOf(id) {
+  return Object.values(stateGraph.get('workflowRuns') ?? {}).filter(run => run.cardId === id).at(-1);
+}
+
+// The run of a card ends with an answer, and the board looks at it.
+async function finish(id, output = 'Done.\nWORKFLOW_RESULT: completed') {
+  let run = runOf(id);
+  let tasks = new Map(run.taskIds.map(taskId => [taskId, {
+    id: taskId, status: 'done', completedAt: clock + 1, updatedAt: clock + 1, result: { response: output },
+  }]));
+  await service.reconcileWorkflowRuntimeTasks({ boardId: run.boardId }, tasks, { drive: false });
+}
+
+function copyOf(id) {
+  return cardOf(id).metadata.worktree;
+}
+
+function delegated() {
+  return calls.filter(call => call.name === 'delegate_task').map(call => call.arguments);
+}
+
+beforeEach(() => {
+  place = temporaryRepo();
+  clock = Date.now();
+  calls = [];
+  stateGraph = new StateGraph({
+    snapshotPath: path.join(place.root, 'state.json'), walPath: path.join(place.root, 'state.wal'), chatsDir: path.join(place.root, 'chats'),
+  });
+  stateGraph.commit([{ op: 'set', path: 'projects/demo', value: { id: 'demo', name: 'Demo', path: place.repo, workingCopy: 'shared' } }], 'test');
+  let ids = 0;
+  service = createWorkflowBoardService({
+    stateGraph,
+    now: () => clock++,
+    makeId: prefix => `${prefix}-${++ids}`,
+    projectRoot: place.repo,
+    worktreeRoot: path.join(place.root, 'copies'),
+    proxyManager: {
+      requestFromChild: async (server, _method, payload) => {
+        calls.push(payload);
+        return { content: [{ type: 'text', text: `Started task ${String(calls.length).padStart(8, '0')}-0000-4000-8000-000000000000` }] };
+      },
+      chatWsServer: { taskChatMap: new Map() },
+    },
+    defaultPrincipal: PERSON.principal,
+  });
+  service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
+});
+
+afterEach(async () => {
+  await stateGraph.flushChatWrites();
+  stateGraph.flush();
+  fs.rmSync(place.root, { recursive: true, force: true });
+});
+
+describe('board with one shared copy', () => {
+  it('runs two cards in one copy at once, and tells each what is its own', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    assert.equal((await start('one')).ok, true);
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n' });
+    assert.equal((await start('two')).ok, true);
+
+    assert.equal(copyOf('one').path, copyOf('two').path);
+    assert.equal(git(['worktree', 'list'], place.repo).split('\n').length, 2);
+    let [first, second] = delegated();
+    assert.equal(first.cwd, copyOf('one').path);
+    assert.deepEqual([second.access_scope.sharedCopy.cardId, second.access_scope.sharedCopy.root], ['two', second.cwd]);
+    assert.match(second.prompt, /SHARED Git checkout/);
+    assert.match(second.prompt, /- src\/a\.js \(one\)/);
+    assert.match(second.prompt, /claim_files with cardId=two/);
+    assert.match(second.prompt, /tmp\/cards\/two\//);
+    assert.doesNotMatch(second.prompt, /ISOLATED git worktree/);
+  });
+
+  it('makes a card wait for a held file without a failed run, and starts it after the commit', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/a.js', 'src/b.js']);
+    await start('one');
+    let waiting = await start('two');
+    assert.equal(waiting.waiting, true, JSON.stringify(waiting));
+    assert.equal(waiting.refusal.reason, 'file_claims');
+    assert.equal(runOf('two'), undefined);
+    assert.equal(delegated().length, 1);
+
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n' });
+    await finish('one');
+    await commit('one', ['src/a.js']);
+    assert.equal((await start('two')).ok, true);
+    assert.equal(read(copyOf('two').path, 'src/a.js'), 'a2\n');
+  });
+
+  it('starts no card without files, and returns it to the orchestrator with the reason', async () => {
+    createCard('none', []);
+    await start('none');
+    assert.equal(runOf('none').status, 'failed');
+    assert.equal(delegated().length, 0);
+    assert.match(JSON.stringify(cardOf('none').metadata), /names no files/);
+    assert.equal(cardOf('none').metadata.routeRefusal.kind, 'file_claims');
+  });
+
+  it('holds another file for a running card, and gives files to a card before its first run', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('later', []);
+    await start('one');
+    let worker = { principal: agentPrincipal({ id: 'backend-engineer', label: 'backend-engineer' }), verifiedTaskId: runOf('one').taskIds[0] };
+    let more = await service.claimFiles({ cardId: 'one', files: ['src/c.js'] }, worker);
+    assert.deepEqual(more.held, ['src/a.js', 'src/c.js'], JSON.stringify(more));
+    assert.equal((await service.claimFiles({ cardId: 'one', files: ['src/b.js'], adopt: true }, worker)).error, 'orchestrator_required');
+    assert.equal((await service.claimFiles({ cardId: 'later', files: ['src/b.js'] }, worker)).ok, false, 'a worker claims for its own card only');
+
+    assert.equal((await service.claimFiles({ cardId: 'later', files: ['src/b.js'] }, PERSON)).ok, true);
+    assert.deepEqual(cardOf('later').files, ['src/b.js']);
+    assert.equal((await start('later')).ok, true);
+    assert.equal((await service.claimFiles({ cardId: 'later', files: ['src/c.js'] }, PERSON)).error, 'files_held');
+  });
+
+  it('refuses the request that closes a cycle and asks the orchestrator to decide', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    await start('two');
+    assert.equal((await service.claimFiles({ cardId: 'one', files: ['src/b.js'] }, PERSON)).error, 'files_held');
+    assert.equal((await service.claimFiles({ cardId: 'two', files: ['src/a.js'] }, PERSON)).error, 'files_held_in_a_cycle');
+    let [asked] = cardOf('two').metadata.returns.filter(item => item.kind === 'needs_decision');
+    assert.match(asked.detail, /each need files another of them holds/);
+    assert.deepEqual(cardOf('two').files, ['src/b.js'], 'a refused request leaves the card as it was');
+  });
+
+  async function commit(id, paths) {
+    let revision = (await filesRevision(copyOf(id).path, paths)).key;
+    stateGraph.commit([{ op: 'set', path: `workflowChecks/${id}`, value: {
+      schema: 'workflow-checks/v1', cardId: id, updatedAt: clock, updatedBy: 'test',
+      checks: { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: revision, at: clock } },
+    } }], 'test');
+    let card = cardOf(id);
+    stateGraph.merge(`workflowCards/${id}`, {
+      metadata: { ...card.metadata, commitDecisionPending: { runId: runOf(id).id, at: clock++, owner: 'orchestrator' } },
+    }, 'test');
+    let reviewed = await service.reviewCardCommitForCard({
+      cardId: id, commitReview: { paths, message: { subject: `fix: change ${id}`, body: '' } },
+    }, PERSON);
+    assert.equal(reviewed.committable, true, JSON.stringify(reviewed));
+    let committed = await service.commitCardForCard({ cardId: id }, PERSON);
+    assert.equal(committed.ok, true, JSON.stringify(committed));
+    return committed.commit;
+  }
+
+  it('commits, completes and closes a card beside the edits of another one', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    await start('two');
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n', 'src/b.js': 'half done\n' });
+    await finish('one');
+    let landed = await commit('one', ['src/a.js']);
+    assert.deepEqual(landed.paths, ['src/a.js']);
+    assert.equal((await service.commitCardForCard({ cardId: 'one' }, PERSON)).ok, false, 'the recorded commit waits for the decision');
+    let done = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(read(copyOf('two').path, 'src/b.js'), 'half done\n');
+    let { copies: [report] } = await service.getCopiesReport();
+    assert.deepEqual(report.claims.map(claim => claim.cardId), ['two']);
+    assert.deepEqual([report.shared.ahead, report.integration.ready, report.integration.commit], [1, true, landed.sha]);
+    assert.equal(report.integration.fastForward, true);
+    writeFiles(place.repo, { 'src/c.js': 'a person edits\n' });
+    let { copies: [busy] } = await service.getCopiesReport();
+    assert.equal(busy.integration.ready, false);
+    assert.match(busy.integration.blocked[0], /1 changed files/);
+    assert.equal(read(place.repo, 'src/c.js'), 'a person edits\n');
+  });
+
+  it('judges a read-only run by the files of its card', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n' });
+    await finish('one');
+    await start('two');
+    stateGraph.merge('workflowCards/one', { columnId: 'quality-audit', lifecycle: 'idle', assignedAgent: 'code-reviewer' }, 'test');
+    let audit = await start('one', { read_only: true, force: true });
+    assert.equal(audit.ok, true, JSON.stringify(audit));
+    assert.deepEqual(audit.run.readOnlyCheck.files, ['src/a.js']);
+    assert.match(delegated().at(-1).prompt, /git diff HEAD -- 'src\/a\.js'/);
+    writeFiles(copyOf('two').path, { 'src/b.js': 'edited beside the audit\n' });
+    await finish('one', 'Fine.\nWORKFLOW_RESULT: approved');
+    assert.equal(runOf('one').readOnlyCheck.changed, false);
+  });
+
+  it('gives cards of a project with own copies a copy each, as before', async () => {
+    stateGraph.updateProject('demo', { workingCopy: 'own' }, 'test');
+    createCard('one', []);
+    assert.equal((await start('one')).ok, true);
+    assert.equal(copyOf('one').shared, undefined);
+    assert.equal(copyOf('one').branch, 'agent-portal/one');
+    assert.equal(delegated()[0].access_scope.sharedCopy, undefined);
+    assert.match(delegated()[0].prompt, /ISOLATED git worktree/);
+    assert.deepEqual((await service.getCopiesReport()).copies, []);
+  });
+});

@@ -165,6 +165,9 @@ export function createProjectRoutes(deps = {}) {
       try {
         let { id, ...updates } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
+        if ('workingCopy' in updates && !['own', 'shared'].includes(updates.workingCopy)) {
+          return json(res, { error: 'workingCopy is own (a copy per card) or shared (one copy for all cards)' }, 400);
+        }
         if ('teamMemoryKey' in updates) {
           // The key selects the project context whose standing permissions apply. A plain local request is refused; the
           // headers of the Portal page are not proof against a process that forges them.

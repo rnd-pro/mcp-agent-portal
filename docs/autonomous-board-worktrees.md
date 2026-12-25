@@ -89,13 +89,70 @@ card holds its changes in its own tree, invisible to peers. Independent cards ru
 fully in parallel; any real overlap surfaces — serialized — at merge time.
 
 Isolation applies in autonomous mode on a git repo for mutating stages. A
-non-git repo or non-autonomous board falls back to the shared working tree, and
+non-git repo or non-autonomous board works in the project tree, and
 a board can opt out via `automation.worktreeIsolation: false`.
 Project orchestrator turns (orchestrate and scope stages run by the orchestrator
 role) never get a worktree: they resume the project's session in the base repo
 and do not edit files. A provision
-failure degrades transparently — it is recorded on the card and the run falls
-back to the shared tree rather than crashing the reconcile pass.
+failure is recorded on the card, and the run does not start: the card never
+works in the project tree instead.
+
+## One shared copy for all cards
+
+A copy per card costs disk space and merges. A project with
+`workingCopy: "shared"` works in one copy of its repository instead. The default
+is `own`, the worktree per card described above.
+
+- Switch it on with `POST /api/projects/update` and
+  `{"id": "<project id>", "workingCopy": "shared"}`, and back with `"own"`. The
+  first card that starts makes the copy, on the branch `agent-portal-shared`.
+  Cards that already have a copy of their own finish there. After a switch back,
+  cards in the shared copy finish in it, and new cards get their own copy.
+- A repository then has at most two checkouts: the main one and the shared copy.
+  The Portal checks this before every `git worktree add`, also for copies people
+  request in the workspace settings and for the site of a design preview. An old
+  project above the limit still gets its shared copy.
+- A repository with submodules or with `lint-staged` cannot be switched yet. Its
+  cards do not start, and the reason names this.
+
+Files instead of copies keep the cards apart:
+
+- A card holds exact paths, all of them or none, from the start of its execute
+  run until its commit. The files come from `files` of the card. A card without
+  files does not start and returns to the orchestrator.
+- A run that needs another file calls `workflow_board` with
+  `action: "claim_files"`, `cardId` and `files`. The orchestrator uses the same
+  action for a card before its first run. `replace: true` sets a new list.
+- A card whose file another card holds waits in the queue. Nothing else makes a
+  card wait for another one. If two cards need files of each other, the second
+  request is refused, and the orchestrator decides which goes first.
+- A holder that does not run gives up the files it did not change. The files of
+  a paused or closed card are parked when needed: saved on a branch
+  `agent-portal-parked/...` and set back in the copy. They return when the card
+  starts again. A file that changed since is left for the card to merge.
+- A change no card holds is reported on the card and never committed or removed.
+  `claim_files` with `adopt: true` gives it to a card.
+
+The commit (`commit_review`, then `commit_card`) takes the present commit of the
+shared branch and replaces only the reviewed files. The repository hooks run on
+an index of their own. An approval stays valid when other cards committed in the
+meantime, unless one of them touched a reviewed file. The audit and its revision
+cover the files of the card only.
+
+Execute runs get a guard: Git commands that change the files, the index or the
+branches of others, package installs, and edits outside the held files are
+refused. A provider without such a hook gets no run there. A write by a script is
+not seen before the run ends.
+
+The files a card produces for itself go to `tmp/cards/<card>/` in the copy.
+Cleanup never removes the shared copy.
+
+`workflow_board` with `action: "copies"`, or `GET /api/workflow-board/copies`,
+lists the checkouts of each such repository, the held files, the waiting cards,
+unassigned and parked changes, and whether the shared commit can be checked and
+integrated in the main checkout now. The main checkout must be clean and unused.
+If it is not, the report says so and the integration waits: the Portal never
+changes or cleans it. People and editors that use it cannot be detected.
 
 ## Which repo a card's worktree is cut from
 
