@@ -168,6 +168,21 @@ describe('signing key', () => {
       assert.equal(await codeOf(signing().sign(directory)), 'candidate_invalid');
     });
 
+    it('passes no setting of the backend to the process that reads the key', async () => {
+      let marker = path.join(root, 'loaded');
+      let spy = path.join(root, 'spy.cjs');
+      fs.writeFileSync(spy, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '');`);
+      let before = process.env.NODE_OPTIONS;
+      process.env.NODE_OPTIONS = `${before ?? ''} --require ${JSON.stringify(spy)}`;
+      try {
+        await signing().sign(directory);
+      } finally {
+        if (before === undefined) delete process.env.NODE_OPTIONS;
+        else process.env.NODE_OPTIONS = before;
+      }
+      assert.equal(fs.existsSync(marker), false);
+    });
+
     it('needs no environment and puts no part of the key into its output', () => {
       let signer = scriptOf('sign-desktop-candidate.mjs');
       let run = args => spawnSync(process.execPath, [signer, ...args], { encoding: 'utf8', env: {} });
