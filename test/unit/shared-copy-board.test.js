@@ -240,6 +240,8 @@ describe('board with one shared copy', () => {
     stateGraph.updateProject('demo', { workingCopy: 'own' }, 'test');
     assert.equal((await start('one', { force: true })).ok, true);
     assert.equal(delegated().at(-1).cwd, copyOf('one').path);
+    let [record] = Object.values(stateGraph.get('workflowSharedCopies'));
+    assert.deepEqual(record.runs.map(run => run.cardId), ['one'], 'the run holds its files as before');
   });
 
   it('keeps the record of the copy on a closed card, and the copy', async () => {
