@@ -1,5 +1,6 @@
 // The private key that signs Development candidates: where it may be, and how it is read. Nothing here puts a part of the
 // key, its path or the text of a failed read into an error.
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,7 +16,7 @@ export const SIGNING_KEY_REFUSALS = Object.freeze({
   key_missing: 'There is no signing key.',
   key_exists: 'A signing key already exists. Move it away before a new one is made.',
   key_location: 'The signing key must be outside the candidate, every Git checkout, the projects folder and the Portal state, and its path must have no link.',
-  key_permissions: 'The signing key must be a file of this user with mode 0600 and one name, in a folder of this user with mode 0700.',
+  key_permissions: 'The signing key must be a file of this user with mode 0600 and one name, in a folder of this user with mode 0700, both without an access list that allows more.',
   key_invalid: 'The signing key is no Ed25519 private key.',
 });
 
@@ -70,6 +71,17 @@ function isPrivate(stat, mode) {
   return (stat.mode & 0o7777) === mode && stat.uid === process.getuid?.();
 }
 
+/** Modes do not show a macOS access list. @param {string[]} files @returns {boolean} */
+function hasGrants(files) {
+  if (process.platform !== 'darwin') return false;
+  return / allow /.test(execFileSync('/bin/ls', ['-lden', ...files], {
+    encoding: 'utf8',
+    env: {},
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 10_000,
+  }));
+}
+
 /**
  * @param {string} file absolute path
  * @param {{outside?: string[]}} [options] folders the key must not be in, besides every Git checkout
@@ -86,7 +98,7 @@ export function readSigningKey(file, { outside = [] } = {}) {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     let stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > SIZE_LIMIT || !isPrivate(stat, FILE_MODE)
-      || !isPrivate(fs.lstatSync(folder), FOLDER_MODE)) throw new SigningKeyError('key_permissions');
+      || !isPrivate(fs.lstatSync(folder), FOLDER_MODE) || hasGrants([folder, file])) throw new SigningKeyError('key_permissions');
     bytes = fs.readFileSync(fd);
     let key = crypto.createPrivateKey(bytes);
     if (key.asymmetricKeyType !== 'ed25519') throw new SigningKeyError('key_invalid');

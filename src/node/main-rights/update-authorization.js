@@ -17,7 +17,14 @@ export const REQUIRED_TESTS = Object.freeze([
  * @property {string|null} commit the commit that runs afterwards
  * @property {{id: string, by: string|null}} [audit]
  * @property {string[]} [testRunIds] operation leases
+ *
+ * @typedef {{testRunIds: string[], newestOperation: string|null}} ProvenTests
  */
+
+/** @param {any} runtime @returns {string|null} the newest finished operation, read before a proof to say what it saw */
+export function newestOperation(runtime) {
+  return runtime.operationHistory().at(-1)?.leaseId ?? null;
+}
 
 /**
  * @param {any} sg state graph
@@ -110,13 +117,13 @@ export function auditedCommit(sg, cardId) {
 /**
  * @param {object[]} history
  * @param {string} commit
- * @param {{testRunIds: string[], at: number}|null} proven an earlier reading. A run it saw still counts when newer entries
- *   pushed it out, as long as the history reaches back to that reading: a later failure would be in it.
+ * @param {ProvenTests|null} proven an earlier reading. A run it saw still counts when newer entries pushed it out, as long
+ *   as the newest entry of that reading is still there: the history has no gaps, so a later failure would be in it.
  */
 function testRunsOf(history, commit, proven) {
   return REQUIRED_TESTS.map((argv, index) => {
     let run = commandRunOn(history, { commit, argv });
-    if (!run && proven && history[0]?.endedAt <= proven.at) return proven.testRunIds[index];
+    if (!run && proven && history.some(entry => entry.leaseId === proven.newestOperation)) return proven.testRunIds[index];
     if (run?.exitReason === 'success' && run.exitCode === 0) return run.leaseId;
     throw new RightRefusal(run ? 'tests_failed' : 'tests_missing', run
       ? `The newest run of "${argv.join(' ')}" for this commit did not succeed`
@@ -128,7 +135,7 @@ function testRunsOf(history, commit, proven) {
  * The part of the proof this host stores: a done card, whose newest audit passed exactly this commit, and the required
  * tests of this commit. Read at once, so that nothing can change between this check and what the caller does next.
  * @param {{sg: any, runtime: any, caller: any}} deps
- * @param {{cardId: unknown, commit: string, proven?: {testRunIds: string[], at: number}|null}} wanted
+ * @param {{cardId: unknown, commit: string, proven?: ProvenTests|null}} wanted
  * @returns {RuntimeAuthorization}
  */
 export function localProof({ sg, runtime, caller }, { cardId, commit, proven = null }) {

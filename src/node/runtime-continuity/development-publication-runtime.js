@@ -9,7 +9,6 @@ import { desktopTrustFingerprint, verifyCandidateSignature } from './desktop-can
 import { desktopUpdates } from './desktop-update-controller.js';
 import { createDevelopmentGithub } from './development-github.js';
 import { createDevelopmentPublication } from './development-publication.js';
-import { commitOnMain } from './development-releases.js';
 import { publicHalf, signingKeyFile } from './signing-key.js';
 
 function fingerprintOf(pem) {
@@ -30,6 +29,7 @@ function fingerprintOf(pem) {
  * @param {object} [parts] of the backend that a rehearsal replaces
  * @param {ReturnType<typeof createDevelopmentGithub>} [parts.github]
  * @param {string} [parts.keyFile]
+ * @param {ReturnType<typeof createCandidateSigning>} [parts.signing]
  * @param {any} [parts.runtime] what the steps of the update right use
  * @param {() => boolean} [parts.managed]
  * @param {() => number} [parts.now]
@@ -38,7 +38,8 @@ function fingerprintOf(pem) {
 export function createPublicationOf({ stateDir, stateGraph, projectRoot, owns, reportLast }, {
   github = createDevelopmentGithub(),
   keyFile = signingKeyFile(),
-  runtime = { updates: desktopUpdates, operationHistory, commitOnMain },
+  runtime = { updates: desktopUpdates, operationHistory, commitOnMain: github.commitOnMain },
+  signing = createCandidateSigning({ keyFile, outside: [projectRoot, stateDir] }),
   managed = () => process.env.PORTAL_DESKTOP_MANAGED === '1',
   now,
   pollMs,
@@ -46,7 +47,7 @@ export function createPublicationOf({ stateDir, stateGraph, projectRoot, owns, r
   return createDevelopmentPublication({
     stateDir,
     github,
-    signing: createCandidateSigning({ keyFile, outside: [projectRoot, stateDir] }),
+    signing,
     steps: publicationSteps({ sg: stateGraph, runtime }),
     trustedKey: () => desktopTrustFingerprint(stateDir),
     fingerprintOf,

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import { provisionPublicKey, secretForms, writeUnsignedArtifact } from '../../scripts/diagnostics/development-publication-fake.js';
 import { createCandidateSigning } from '../../src/node/runtime-continuity/candidate-signing.js';
+import { sha256 } from '../../src/node/runtime-continuity/desktop-candidate-manifest.js';
 import { stageDesktopCandidate, verifyCandidateSignature } from '../../src/node/runtime-continuity/desktop-candidate.js';
 import { createSigningKey, readSigningKey } from '../../src/node/runtime-continuity/signing-key.js';
 
@@ -94,6 +95,17 @@ describe('signing key', () => {
     }
   });
 
+  it('refuses an access list that allows more than the modes show', { skip: process.platform !== 'darwin' && 'needs macOS' }, () => {
+    let chmod = (...args) => assert.equal(spawnSync('/bin/chmod', args).status, 0);
+    for (let target of [file, folder]) {
+      chmod('+a', 'everyone deny delete', target);
+      assert.equal(readSigningKey(file).asymmetricKeyType, 'ed25519');
+      chmod('+a', 'everyone allow read', target);
+      assert.throws(() => readSigningKey(file), { code: 'key_permissions' });
+      chmod('-N', target);
+    }
+  });
+
   it('prints only the public half when it is made by the script', () => {
     let made = path.join(root, 'made', 'ed25519.pem');
     let script = [scriptOf('create-signing-key.mjs'), '--key', made];
@@ -120,11 +132,12 @@ describe('signing key', () => {
       provisionPublicKey(stateDir, pair.pem);
     });
 
+    let manifestSha256 = () => sha256(fs.readFileSync(path.join(directory, 'candidate.json')));
     let signing = (options = {}) => createCandidateSigning({ keyFile: file, outside: [stateDir], ...options });
 
     it('signs what the unchanged staging accepts, and only with the trusted key', async () => {
       assert.equal(await signing().fingerprint(), pair.fingerprint);
-      await signing().sign(directory);
+      await signing().sign(directory, manifestSha256());
       let sums = spawnSync('/usr/bin/shasum', ['-a', '256', '-c', 'SHA256SUMS'], { cwd: directory, encoding: 'utf8' });
       assert.equal(sums.status, 0, sums.stdout);
       assert.equal(verifyCandidateSignature(stateDir, directory).commit, BUILD.commit);
@@ -134,12 +147,12 @@ describe('signing key', () => {
       let other = path.join(root, 'other', 'ed25519.pem');
       createSigningKey(other);
       for (let name of ['candidate.sig', 'SHA256SUMS']) fs.rmSync(path.join(directory, name));
-      await signing({ keyFile: other }).sign(directory);
+      await signing({ keyFile: other }).sign(directory, manifestSha256());
       await assert.rejects(stageDesktopCandidate({ stateDir, source: directory }), /Invalid desktop signature/);
     });
 
     it('removes what an ended process left while staging, and no newer copy', async () => {
-      await signing().sign(directory);
+      await signing().sign(directory, manifestSha256());
       let staged = path.join(stateDir, 'runtime-continuity', 'desktop-updates', 'staged');
       let old = path.join(staged, '.incoming-old');
       let fresh = path.join(staged, '.incoming-new');
@@ -153,19 +166,25 @@ describe('signing key', () => {
     it('signs no changed payload, no signed candidate and nothing with an unsafe key', async () => {
       let codeOf = work => work.then(() => null, error => error.code);
       fs.chmodSync(file, 0o644);
-      assert.equal(await codeOf(signing().sign(directory)), 'key_permissions');
+      assert.equal(await codeOf(signing().sign(directory, manifestSha256())), 'key_permissions');
       assert.equal(await codeOf(signing().fingerprint()), 'key_permissions');
       fs.chmodSync(file, 0o600);
-      assert.equal(await codeOf(signing({ outside: [root] }).sign(directory)), 'key_location');
-      assert.equal(await codeOf(signing({ keyFile: path.join(root, 'none', 'x.pem') }).sign(directory)), 'key_missing');
+      assert.equal(await codeOf(signing({ outside: [root] }).sign(directory, manifestSha256())), 'key_location');
+      assert.equal(await codeOf(signing({ keyFile: path.join(root, 'none', 'x.pem') }).sign(directory, manifestSha256())), 'key_missing');
       assert.equal(fs.existsSync(path.join(directory, 'candidate.sig')), false);
       let payload = path.join(directory, 'candidate.zip');
       let bytes = fs.readFileSync(payload);
       fs.appendFileSync(payload, 'x');
-      assert.equal(await codeOf(signing().sign(directory)), 'candidate_invalid');
+      assert.equal(await codeOf(signing().sign(directory, manifestSha256())), 'candidate_invalid');
+      let changed = Buffer.from(bytes);
+      changed[changed.length - 1] ^= 1;
+      fs.writeFileSync(payload, changed);
+      assert.equal(await codeOf(signing().sign(directory, manifestSha256())), 'candidate_invalid', 'the same size');
       fs.writeFileSync(payload, bytes);
-      await signing().sign(directory);
-      assert.equal(await codeOf(signing().sign(directory)), 'candidate_invalid');
+      assert.equal(await codeOf(signing().sign(directory, '0'.repeat(64))), 'manifest_differs');
+      assert.equal(fs.existsSync(path.join(directory, 'candidate.sig')), false);
+      await signing().sign(directory, manifestSha256());
+      assert.equal(await codeOf(signing().sign(directory, manifestSha256())), 'candidate_invalid');
     });
 
     it('passes no setting of the backend to the process that reads the key', async () => {
@@ -175,7 +194,7 @@ describe('signing key', () => {
       let before = process.env.NODE_OPTIONS;
       process.env.NODE_OPTIONS = `${before ?? ''} --require ${JSON.stringify(spy)}`;
       try {
-        await signing().sign(directory);
+        await signing().sign(directory, manifestSha256());
       } finally {
         if (before === undefined) delete process.env.NODE_OPTIONS;
         else process.env.NODE_OPTIONS = before;

@@ -37,17 +37,21 @@ const ENDED = new Set(['handed_over', 'failed']);
  * @property {string} version
  * @property {string} publicKey fingerprint of the trusted key
  * @property {import('../main-rights/update-authorization.js').RuntimeAuthorization} authorization
- * @property {number} provenAt when the authorization was last read again
+ * @property {string|null} newestOperation the newest finished operation the last proof saw
  * @property {number} requestedAt
  * @property {number} phaseAt
  * @property {number} updatedAt
  * @property {{runId: number, attempt: number}|null} build
+ * @property {{runId: number, attempt: number}|null} rebuild the failed attempt that was started again
  * @property {{digest: string, manifestSha256: string, signature: string, signatureSha256: string}|null} candidate
  * @property {{startedAt: number, after: number}|null} publish `after`: the newest older run of the workflow for this build
  * @property {string|null} reason
  *
  * @typedef {object} PublicationSteps what the update right does for the record
- * @property {(record: PublicationRecord) => Promise<void>} prove throws when the commit may not be installed any more
+ * @property {(record: PublicationRecord) => void} assertRequest throws when the record is not what MAIN applied
+ * @property {(record: PublicationRecord) => void} assertStored the same, and that audit and tests still hold
+ * @property {(record: PublicationRecord) => Promise<string|null>} prove the same, and that the commit is on main; resolves
+ *   to the newest operation it saw
  * @property {(record: PublicationRecord) => Promise<void>} stage
  * @property {(record: PublicationRecord) => Promise<void>} install resolves when the handover has begun
  */
@@ -97,15 +101,24 @@ export function createDevelopmentPublication({
   }
 
   function assertIdle() {
-    let record = open();
+    let record;
+    try {
+      record = open();
+    } catch {
+      throw new RightRefusal('publication_unreadable', 'The record of the last publication cannot be read: see desktop/RECOVERY.md');
+    }
     if (record) {
       throw new RightRefusal('publication_in_progress', `Version ${record.version} is being published (${record.phase}); its result comes by itself`);
     }
   }
 
+  function assertOwner() {
+    if (!owns()) throw new Error('Another backend owns this state now.');
+  }
+
   /** @param {PublicationRecord} record @param {Partial<PublicationRecord>} change */
   function save(record, change) {
-    if (!owns()) throw new Error('Another backend owns this state now.');
+    assertOwner();
     let at = now();
     Object.assign(record, change, { updatedAt: at, ...(change.phase ? { phaseAt: at } : {}) });
     writeDurable(publicationFile(stateDir), record);
@@ -159,36 +172,49 @@ export function createDevelopmentPublication({
 
   /**
    * Record an authorized publication. The next tick starts it.
-   * @param {Pick<PublicationRecord, 'id'|'commit'|'version'|'publicKey'|'authorization'>} wanted
+   * @param {Pick<PublicationRecord, 'id'|'commit'|'version'|'publicKey'|'authorization'|'newestOperation'>} wanted
    */
-  function begin({ id, commit, version, publicKey, authorization }) {
+  function begin(wanted) {
     assertIdle();
     reportLast();
     let at = now();
     save(/** @type {PublicationRecord} */ ({
-      id, commit, version, publicKey, authorization,
-      provenAt: at, requestedAt: at, build: null, candidate: null, publish: null, reason: null,
+      ...wanted, requestedAt: at, build: null, rebuild: null, candidate: null, publish: null, reason: null,
     }), { phase: 'review' });
     nextAt = 0;
   }
 
   /** @param {PublicationRecord} record */
   async function prove(record) {
-    await steps.prove(record);
-    save(record, { provenAt: now() });
+    save(record, { newestOperation: await steps.prove(record) });
   }
 
   async function review(record) {
     await prove(record);
     // The build reads the variable at its start, so it is set before the push.
     let head = await github.branchHead();
+    assertOwner();
     await github.setReviewed(record.commit);
+    assertOwner();
     if (head !== record.commit) await github.forwardBranch(record.commit);
+    else if (!record.rebuild) await rebuildFailed(record);
     save(record, { phase: 'building' });
+  }
+
+  /** The branch has the commit since an earlier request: start its failed build again, recorded first and only once. */
+  async function rebuildFailed(record) {
+    let run = await github.buildRun(record.commit);
+    if (run?.status !== 'completed' || run.conclusion === 'success') return;
+    save(record, { rebuild: { runId: run.id, attempt: run.run_attempt } });
+    await github.rerunBuild(run.id);
   }
 
   async function building(record) {
     let run = await github.buildRun(record.commit);
+    if (record.rebuild && run?.id === record.rebuild.runId && run.run_attempt <= record.rebuild.attempt) {
+      if (now() - record.phaseAt <= RUN_APPEARS_MS) return;
+      throw new RightRefusal('build_not_started', `The failed build (run ${run.id}) was started again, but no new attempt appeared`);
+    }
     if (run?.status !== 'completed') return;
     if (run.conclusion !== 'success') throw new RightRefusal('build_failed', `The build ended with ${run.conclusion} (run ${run.id})`);
     save(record, { phase: 'signing', build: { runId: run.id, attempt: run.run_attempt } });
@@ -196,11 +222,13 @@ export function createDevelopmentPublication({
 
   async function sign(record) {
     await prove(record);
-    if (await assertReady() !== record.publicKey) throw new RightRefusal('key_mismatch', 'The trusted key changed after the preview');
     let { commit, version, build } = record;
     fs.rmSync(workDir, { recursive: true, force: true });
     let { digest, manifestSha256 } = await fetchUnsignedCandidate(github, { commit, version, ...build }, workDir);
-    await signing.sign(workDir);
+    if (await assertReady() !== record.publicKey) throw new RightRefusal('key_mismatch', 'The trusted key changed after the preview');
+    // The download takes long: what is stored here can have changed meanwhile.
+    steps.assertStored(record);
+    await signing.sign(workDir, manifestSha256);
     let signed = verifySigned(workDir);
     let signatureFile = path.join(workDir, 'candidate.sig');
     if (signed.commit !== commit || await fileSha256(path.join(workDir, 'candidate.json')) !== manifestSha256) {
@@ -227,6 +255,7 @@ export function createDevelopmentPublication({
       let adopted = latest && (latest.status !== 'completed' || latest.conclusion === 'success');
       if (!adopted) {
         await prove(record);
+        assertOwner();
         await github.setApproved(record.commit);
       }
       save(record, { publish: { startedAt: now(), after: adopted ? latest.id - 1 : latest?.id ?? 0 } });
@@ -302,6 +331,7 @@ export function createDevelopmentPublication({
     working = true;
     let { phase } = record;
     try {
+      steps.assertRequest(record);
       await PHASES[phase](record);
       if (record.phase === phase) failLate(record, null);
     } catch (error) {

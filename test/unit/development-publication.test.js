@@ -1,276 +1,100 @@
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { createFakeGithub, provisionPublicKey, secretForms } from '../../scripts/diagnostics/development-publication-fake.js';
-import { commandHash } from '../../packages/agent-pool-mcp/src/operations/checkout-commit.js';
-import { createChangeResults, changeOutcome } from '../../src/node/runtime-continuity/change-results.js';
-import { stageDesktopCandidate } from '../../src/node/runtime-continuity/desktop-candidate.js';
 import { handoverFile, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
 import { createDevelopmentGithub } from '../../src/node/runtime-continuity/development-github.js';
-import { PHASE_LIMITS_MS, readPublication } from '../../src/node/runtime-continuity/development-publication.js';
-import { createPublicationOf } from '../../src/node/runtime-continuity/development-publication-runtime.js';
-import { createSigningKey } from '../../src/node/runtime-continuity/signing-key.js';
-import { createRightsHarness } from './fixtures/main-rights.js';
+import { PHASE_LIMITS_MS, publicationFile } from '../../src/node/runtime-continuity/development-publication.js';
+import { COMMIT, RELEASE_WRITES, UPDATE, VERSION, publicationSuite } from './fixtures/development-publication.js';
 
-const COMMIT = '1'.repeat(40);
-const VERSION = '99.0.0-alpha.2';
-const UPDATE = Object.freeze({ right: 'update', cardId: 'release' });
-const TEST_RUN = Object.freeze({
-  leaseId: 'op-1', commit: COMMIT, commandHash: commandHash(['npm', 'test']), exitReason: 'success', exitCode: 0, endedAt: 500,
-});
-const RELEASE_WRITES = [
-  'PATCH environments/development-review/variables/REVIEWED_DEVELOPMENT_SHA',
-  'PATCH git/refs/heads/release/development',
-  'PATCH environments/development-publication/variables/APPROVED_DEVELOPMENT_SHA',
-  'POST actions/workflows/development-publish.yml/dispatches',
-];
-
-// MAIN's update right with a commit that has no signed release yet: the real right, record, signer and staging against a
-// local stand-in for the GitHub CLI. Only the handover is replaced.
+// From MAIN's request to the handover: each step once, over restarts and failures.
 describe('publication of an audited commit', () => {
-  let root;
-  let stateDir;
-  let keyFile;
-  let harness;
-  let github;
-  let publication;
-  let results;
-  let world;
-
-  function openPublication() {
-    let runtime = {
-      operationHistory: () => world.operations,
-      commitOnMain: async () => world.onMain,
-      updates: {
-        check: async () => world.offer,
-        async stageDevelopment(offered) {
-          world.stagings++;
-          if (world.stageError) throw world.stageError;
-          let source = path.join(root, `release-${world.stagings}`);
-          fs.mkdirSync(source);
-          let { manifest, payload } = github.read();
-          fs.copyFileSync(manifest, path.join(source, 'candidate.json'));
-          fs.copyFileSync(payload, path.join(source, 'candidate.zip'));
-          fs.writeFileSync(path.join(source, 'candidate.sig'), github.calls().findLast(call => call.name.startsWith('POST')).fields['inputs[signature]']);
-          let { version, commit, digest } = await stageDesktopCandidate({ stateDir, source });
-          assert.equal(offered.digest, digest);
-          return { version, commit, digest };
-        },
-        plan: async ({ digest }) => ({ previewId: 'preview', candidate: { version: VERSION, commit: COMMIT, digest }, plan: { snapshotId: null } }),
-        async start({ commandId, ...input }, { authorization, confirm, onBegun }) {
-          world.beforeConfirm?.();
-          confirm();
-          world.starts.push({ commandId, ...input, authorization });
-          writeDurable(handoverFile(stateDir), { id: commandId, phase: 'draining', stateDir });
-          onBegun();
-        },
-      },
-    };
-    results = createChangeResults({
-      stateDir,
-      stateGraph: harness.sg,
-      claimed: () => /** @type {any} */ ({ commit: 'c'.repeat(40), generation: 4, activationId: null }),
-      wake: () => { world.wakes++; },
-    });
-    publication = createPublicationOf({
-      stateDir,
-      stateGraph: harness.sg,
-      projectRoot: path.join(root, 'projects'),
-      owns: () => world.owns,
-      reportLast: () => results.report(),
-    }, {
-      github: createDevelopmentGithub({ command: github.command }),
-      keyFile,
-      runtime,
-      managed: () => world.managed,
-      now: () => world.now,
-      pollMs: 1000,
-    });
-    Object.assign(harness.stubs, runtime, {
-      publication: () => publication,
-      changeOutcome: id => changeOutcome(stateDir, id),
-    });
-  }
-
-  function releaseCard({ columnId = 'done', audit = {} } = {}) {
-    harness.readyCard('release');
-    let card = harness.sg.get('workflowCards/release');
-    let independentAudit = { id: 'audit-1', taskId: 'task-audit', status: 'approved', completedAt: 1000, reviewer: 'code-reviewer', commit: COMMIT, ...audit };
-    harness.sg.commit([{
-      op: 'set',
-      path: 'workflowCards/release',
-      value: { ...card, columnId, metadata: { ...card.metadata, independentAudit } },
-    }], 'test');
-  }
-
-  beforeEach(() => {
-    harness = createRightsHarness();
-    root = fs.mkdtempSync(path.join(fs.realpathSync(harness.dir), 'publication-'));
-    stateDir = path.join(root, 'state');
-    keyFile = path.join(root, 'keys', 'ed25519.pem');
-    let { pem } = createSigningKey(keyFile);
-    provisionPublicKey(stateDir, pem);
-    github = createFakeGithub(path.join(root, 'github'), { commit: COMMIT, version: VERSION, publicKey: pem });
-    world = {
-      offer: null, operations: [TEST_RUN], onMain: true, managed: true, owns: true, now: 1_000_000, stagings: 0, starts: [], wakes: 0,
-    };
-    openPublication();
-    releaseCard();
-  });
-
-  afterEach(() => harness.close());
-
-  let record = () => readPublication(stateDir);
-  let reason = () => harness.rows().at(-1).reason;
-
-  async function ticks(count = 1) {
-    for (let index = 0; index < count; index++) {
-      world.now += 1500;
-      await publication.tick();
-    }
-  }
-
-  async function toPhase(phase) {
-    for (let index = 0; index < 20 && record().phase !== phase; index++) await ticks();
-    assert.equal(record().phase, phase, record().reason);
-  }
-
-  let history = async () => (await harness.call({ action: 'list' })).history;
-  let told = () => harness.service.orchestration.inboxes.pending('main').filter(event => event.type === 'notification').map(event => event.payload);
+  let suite = publicationSuite();
 
   it('previews what it will do and changes nothing', async () => {
-    let preview = await harness.call({ action: 'preview', ...UPDATE });
+    let preview = await suite.harness.call({ action: 'preview', ...UPDATE });
     assert.equal(preview.ok, true, preview.error);
     assert.deepEqual([preview.change.version, preview.change.commit], [VERSION, COMMIT]);
     let actions = preview.change.actions.join('\n');
     for (let part of ['release/development', 'REVIEWED_DEVELOPMENT_SHA', 'APPROVED_DEVELOPMENT_SHA', `prerelease development-${VERSION}`, 'managed update']) {
       assert.ok(actions.includes(part), part);
     }
-    assert.deepEqual([github.writes(), record()], [[], null]);
+    assert.deepEqual([suite.github.writes(), suite.record()], [[], null]);
   });
 
   it('publishes once and installs, with one id and exactly the allowed calls', async () => {
-    let applied = await harness.applied(UPDATE);
+    let applied = await suite.harness.applied(UPDATE);
     assert.deepEqual([applied.ok, applied.pending], [true, true], applied.error);
-    assert.deepEqual(github.writes(), [], 'the answer comes before the first step');
-    await toPhase('handed_over');
-    await ticks(3);
-    assert.deepEqual(github.writes(), RELEASE_WRITES);
-    let state = github.read();
+    assert.deepEqual(suite.github.writes(), [], 'the answer comes before the first step');
+    await suite.toPhase('handed_over');
+    await suite.ticks(3);
+    assert.deepEqual(suite.github.writes(), RELEASE_WRITES);
+    let state = suite.github.read();
     assert.deepEqual([state.branch, state.variables.REVIEWED_DEVELOPMENT_SHA, state.variables.APPROVED_DEVELOPMENT_SHA], [COMMIT, COMMIT, COMMIT]);
     assert.deepEqual(state.releases.map(release => [release.tag_name, release.prerelease]), [[`development-${VERSION}`, true]]);
-    let [push, dispatch] = [1, 3].map(index => github.calls().filter(call => !call.name.startsWith('GET '))[index].fields);
+    let [push, dispatch] = [1, 3].map(index => suite.github.calls().filter(call => !call.name.startsWith('GET '))[index].fields);
     assert.deepEqual([push.force, dispatch.ref, dispatch['inputs[commit]']], ['false', 'main', COMMIT]);
-    assert.deepEqual([world.starts.length, world.starts[0].commandId, world.starts[0].authorization.taskId], [1, applied.recordId, 'task-main']);
-    assert.equal((await history())[0].pending, true, 'the handover gives the result');
-    assert.equal(fs.existsSync(path.join(stateDir, 'runtime-continuity', 'development-publication')), false);
+    assert.deepEqual([suite.world.starts.length, suite.world.starts[0].commandId, suite.world.starts[0].authorization.taskId], [1, applied.recordId, 'task-main']);
+    assert.equal((await suite.history())[0].pending, true, 'the handover gives the result');
+    assert.equal(fs.existsSync(path.join(suite.stateDir, 'runtime-continuity', 'development-publication')), false);
   });
 
   it('goes on after a restart in each phase', async () => {
-    await harness.applied(UPDATE);
+    await suite.harness.applied(UPDATE);
     for (let phase of ['review', 'building', 'signing', 'publishing', 'verifying', 'installing']) {
-      await toPhase(phase);
-      openPublication();
+      await suite.toPhase(phase);
+      suite.openPublication();
     }
-    await toPhase('handed_over');
-    openPublication();
-    await ticks(2);
-    assert.deepEqual([github.writes(), world.starts.length], [RELEASE_WRITES, 1]);
+    await suite.toPhase('handed_over');
+    suite.openPublication();
+    await suite.ticks(2);
+    assert.deepEqual([suite.github.writes(), suite.world.starts.length], [RELEASE_WRITES, 1]);
   });
 
   it('starts no second publication when the backend ended around the start of the first', async () => {
-    await harness.applied(UPDATE);
-    await toPhase('publishing');
-    await ticks();
-    let stored = record();
+    await suite.harness.applied(UPDATE);
+    await suite.toPhase('publishing');
+    await suite.ticks();
+    let stored = suite.record();
     assert.ok(stored.publish);
     // The start was recorded and never sent: the record ends, and the next call may start it.
-    github.set({ publishRuns: [], releases: [] });
-    openPublication();
-    world.now += 6 * 60_000;
-    await ticks();
-    assert.match(record().reason, /publish_not_started/);
-    assert.equal(github.writes().filter(name => name.startsWith('POST')).length, 1);
-    assert.equal((await harness.applied(UPDATE)).ok, true);
-    await toPhase('handed_over');
-    assert.equal(github.read().releases.length, 1);
-    assert.equal(github.writes().filter(name => name === RELEASE_WRITES[1]).length, 1, 'the branch had the commit already');
+    suite.github.set({ publishRuns: [], releases: [] });
+    suite.openPublication();
+    suite.world.now += 6 * 60_000;
+    await suite.ticks();
+    assert.match(suite.record().reason, /publish_not_started/);
+    assert.equal(suite.github.writes().filter(name => name.startsWith('POST')).length, 1);
+    assert.equal((await suite.harness.applied(UPDATE)).ok, true);
+    await suite.toPhase('handed_over');
+    assert.equal(suite.github.read().releases.length, 1);
+    assert.equal(suite.github.writes().filter(name => name === RELEASE_WRITES[1]).length, 1, 'the branch had the commit already');
   });
 
   it('takes over the running publication of an earlier record', async () => {
-    await harness.applied(UPDATE);
-    await toPhase('publishing');
-    await ticks();
-    writeDurable(path.join(stateDir, 'runtime-continuity', 'development-publication.json'), { ...record(), publish: null });
-    openPublication();
-    await toPhase('handed_over');
-    assert.equal(github.writes().filter(name => name.startsWith('POST')).length, 1);
-  });
-
-  it('refuses before anything is pushed', async () => {
-    let refusals = [];
-    let refused = async (expected, change, undo) => {
-      change();
-      let { ok } = await harness.call({ action: 'preview', ...UPDATE });
-      refusals.push([expected, ok ? 'accepted' : reason()]);
-      undo?.();
-      world = { ...world, operations: [TEST_RUN], onMain: true, managed: true };
-      releaseCard();
-    };
-    await refused('card_not_done', () => releaseCard({ columnId: 'quality-audit' }));
-    await refused('audit_missing', () => releaseCard({ audit: { status: 'changes_requested' } }));
-    await refused('audit_other_commit', () => releaseCard({ audit: { commit: null } }));
-    await refused('tests_missing', () => { world.operations = []; });
-    await refused('tests_failed', () => { world.operations = [TEST_RUN, { ...TEST_RUN, exitReason: 'failed', exitCode: 1 }]; });
-    await refused('not_on_main', () => { world.onMain = false; });
-    await refused('version_not_higher', () => github.set({ packageVersion: '1.0.0-alpha.1' }));
-    await refused('version_not_higher', () => github.set({ packageVersion: null, tags: [`development-${VERSION}`] }));
-    await refused('version_missing', () => github.set({ packageVersion: 'next', tags: [] }));
-    let { variables } = github.read();
-    await refused('github_key_differs', () => github.set({ packageVersion: null, variables: {} }), () => github.set({ variables }));
-    await refused('releases_mutable', () => github.set({ immutable: false }), () => github.set({ immutable: true }));
-    assert.deepEqual(refusals.filter(([expected, code]) => expected !== code), []);
-    assert.equal((await harness.call({ action: 'preview', ...UPDATE })).ok, true);
-    assert.deepEqual([github.writes(), record()], [[], null]);
-  });
-
-  it('is off without a safe key pair, and names the reason', async () => {
-    let off = async () => {
-      let answer = await harness.call({ action: 'preview', ...UPDATE });
-      assert.deepEqual([answer.ok, reason()], [false, 'no_update']);
-      return answer.error;
-    };
-    fs.chmodSync(keyFile, 0o644);
-    assert.match(await off(), /mode 0600/);
-    fs.chmodSync(keyFile, 0o600);
-    fs.renameSync(keyFile, `${keyFile}.moved`);
-    assert.match(await off(), /no signing key/);
-    createSigningKey(keyFile);
-    assert.match(await off(), /does not belong/);
-    let trusted = path.join(stateDir, 'runtime-continuity', 'desktop-updates', 'trusted-public-key.pem');
-    fs.rmSync(trusted);
-    assert.match(await off(), /no trusted public key/);
-    world.managed = false;
-    assert.match(await off(), /not the managed desktop app/);
-    assert.deepEqual(github.calls(), []);
+    await suite.harness.applied(UPDATE);
+    await suite.toPhase('publishing');
+    await suite.ticks();
+    writeDurable(publicationFile(suite.stateDir), { ...suite.record(), publish: null });
+    suite.openPublication();
+    await suite.toPhase('handed_over');
+    assert.equal(suite.github.writes().filter(name => name.startsWith('POST')).length, 1);
   });
 
   it('uses an offered release of the commit instead of a second publication', async () => {
-    world.offer = { version: VERSION, commit: COMMIT, digest: 'a'.repeat(64) };
-    let { change } = await harness.call({ action: 'preview', ...UPDATE });
+    suite.world.offer = { version: VERSION, commit: COMMIT, digest: 'a'.repeat(64) };
+    let { change } = await suite.harness.call({ action: 'preview', ...UPDATE });
     assert.deepEqual([change.digest, change.actions], ['a'.repeat(64), undefined]);
   });
 
   it('refuses a second call while the first one works', async () => {
-    let early = await harness.call({ action: 'preview', ...UPDATE });
-    assert.equal((await harness.applied(UPDATE)).ok, true);
-    assert.equal((await harness.call({ action: 'apply', previewId: early.previewId })).ok, false);
-    assert.equal(reason(), 'publication_in_progress');
-    assert.equal((await harness.call({ action: 'preview', ...UPDATE })).ok, false);
-    assert.equal(reason(), 'publication_in_progress');
-    assert.equal((await history()).length, 1);
+    let early = await suite.harness.call({ action: 'preview', ...UPDATE });
+    assert.equal((await suite.harness.applied(UPDATE)).ok, true);
+    assert.equal((await suite.harness.call({ action: 'apply', previewId: early.previewId })).ok, false);
+    assert.equal(suite.reason(), 'publication_in_progress');
+    assert.equal((await suite.harness.call({ action: 'preview', ...UPDATE })).ok, false);
+    assert.equal(suite.reason(), 'publication_in_progress');
+    assert.equal((await suite.history()).length, 1);
   });
 
   let failures = [
@@ -280,119 +104,181 @@ describe('publication of an audited commit', () => {
     ['the sign-in may not set the variable', { denied: 'PATCH environments' }, /github_denied/, 1],
     ['the digest of the artifact is wrong', { artifactDigest: `sha256:${'f'.repeat(64)}` }, /artifact_digest/, 2],
     ['the publication fails', { publish: 'failure' }, /publish_failed/, 4],
+    ['the release is no prerelease', { release: { prerelease: false } }, /release_differs/, 4],
+    ['an asset has another digest', { release: { assets: ['candidate.json', 'candidate.sig', 'candidate.zip']
+      .map(name => ({ name, state: 'uploaded', digest: `sha256:${'f'.repeat(64)}` })) } }, /release_differs/, 4],
+    ['the artifact is larger than announced', { artifactSize: 10 }, /signing_timeout/, 2],
     ['the release is mutable', { release: { immutable: false } }, /release_differs/, 4],
     ['the release is for another commit', { release: { target_commitish: 'e'.repeat(40) } }, /release_differs/, 4],
   ];
   for (let [name, change, expected, writes] of failures) {
     it(`ends with one result when ${name}`, async () => {
-      github.set(change);
-      let { recordId } = await harness.applied(UPDATE);
-      await toPhase('failed');
-      await ticks(2);
-      results.report();
-      assert.match(record().reason, expected);
-      assert.deepEqual([github.writes(), world.starts.length], [RELEASE_WRITES.slice(0, writes), 0]);
-      let [entry] = await history();
+      suite.github.set(change);
+      let { recordId } = await suite.harness.applied(UPDATE);
+      if (change.artifactSize) {
+        await suite.toPhase('signing');
+        await suite.ticks(2);
+        assert.equal(suite.record().phase, 'signing');
+        suite.world.now += PHASE_LIMITS_MS.signing;
+      }
+      await suite.toPhase('failed');
+      await suite.ticks(2);
+      suite.results.report();
+      assert.match(suite.record().reason, expected);
+      assert.deepEqual([suite.github.writes(), suite.world.starts.length], [RELEASE_WRITES.slice(0, writes), 0]);
+      let [entry] = await suite.history();
       assert.deepEqual([entry.id, entry.pending, entry.failed], [recordId, false, true]);
-      assert.deepEqual(told().map(item => [item.handoverId, item.outcome]), [[recordId, 'cancelled']]);
-      assert.match(told()[0].detail, expected);
-      assert.equal(world.wakes, 1);
+      assert.deepEqual(suite.told().map(item => [item.handoverId, item.outcome]), [[recordId, 'cancelled']]);
+      assert.match(suite.told()[0].detail, expected);
+      assert.equal(suite.world.wakes, 1);
     });
   }
 
-  for (let [field, value, code] of [['commit', 'e'.repeat(40), 'manifest_commit'], ['version', '99.0.0-alpha.3', 'manifest_version'],
-    ['arch', process.arch === 'arm64' ? 'x64' : 'arm64', 'manifest_platform'], ['payload', { sha256: '0'.repeat(64) }, 'payload_hash'],
-    ['payload', { bytes: 9 }, 'artifact_invalid'], ['notes', '', 'artifact_invalid']]) {
-    it(`signs nothing when the manifest has another ${field} (${code})`, async () => {
-      github = createFakeGithub(path.join(root, 'other'), {
-        commit: COMMIT, version: VERSION, publicKey: github.read().variables.DEVELOPMENT_ED25519_PUBLIC_KEY, manifestChange: { [field]: value },
-      });
-      openPublication();
-      await harness.applied(UPDATE);
-      await toPhase('failed');
-      assert.ok(record().reason.includes(code), record().reason);
-      assert.deepEqual([record().candidate, github.writes()], [null, RELEASE_WRITES.slice(0, 2)]);
-    });
-  }
+  it('starts a failed build of an earlier request again, once', async () => {
+    suite.github.set({ build: 'failure' });
+    await suite.harness.applied(UPDATE);
+    await suite.toPhase('failed');
+    suite.github.set({ build: 'success' });
+    assert.equal((await suite.harness.applied(UPDATE)).ok, true);
+    await suite.toPhase('building');
+    assert.deepEqual(suite.record().rebuild, { runId: 100, attempt: 1 });
+    suite.openPublication();
+    await suite.toPhase('handed_over');
+    assert.equal(suite.record().build.attempt, 2);
+    assert.deepEqual(suite.github.writes().filter(name => name.endsWith('/rerun')), ['POST actions/runs/100/rerun']);
+  });
 
-  it('reads the proof again before each step that changes something', async () => {
-    for (let [phase, writes] of [['review', 0], ['signing', 2], ['publishing', 2]]) {
-      github.set({ branch: '0'.repeat(40), buildRuns: [] });
-      let before = github.writes().length;
-      assert.equal((await harness.applied(UPDATE)).ok, true);
-      await toPhase(phase);
-      releaseCard({ audit: { status: 'changes_requested' } });
-      await ticks();
-      assert.match(record().reason, /audit_missing/, phase);
-      assert.equal(github.writes().length - before, writes, phase);
-      releaseCard();
+  it('does not start a build twice when the backend ended around the new start', async () => {
+    suite.github.set({ build: 'failure' });
+    await suite.harness.applied(UPDATE);
+    await suite.toPhase('failed');
+    suite.github.set({ rerun: 'never' });
+    await suite.harness.applied(UPDATE);
+    await suite.toPhase('building');
+    writeDurable(publicationFile(suite.stateDir), { ...suite.record(), phase: 'review' });
+    suite.openPublication();
+    await suite.toPhase('building');
+    await suite.ticks();
+    assert.equal(suite.record().phase, 'building');
+    suite.world.now += 6 * 60_000;
+    await suite.ticks();
+    assert.match(suite.record().reason, /build_not_started/);
+    assert.equal(suite.github.writes().filter(name => name.endsWith('/rerun')).length, 1);
+  });
+
+  it('takes no build of another branch or of a fork', async () => {
+    suite.github.set({ build: 'never' });
+    await suite.harness.applied(UPDATE);
+    await suite.toPhase('building');
+    let run = {
+      id: 1, run_attempt: 1, path: '.github/workflows/development-build.yml', event: 'push', head_branch: 'release/development',
+      head_sha: COMMIT, head_repository: { full_name: 'rnd-pro/mcp-agent-portal' }, status: 'completed', conclusion: 'success',
+    };
+    for (let change of [{ head_branch: 'other' }, { head_repository: { full_name: 'someone/mcp-agent-portal' } }, { event: 'workflow_dispatch' },
+      { path: '.github/workflows/other.yml' }, { head_sha: 'e'.repeat(40) }]) {
+      suite.github.set({ buildRuns: [{ ...run, ...change }] });
+      await suite.ticks();
+      assert.equal(suite.record().phase, 'building', JSON.stringify(change));
+    }
+    suite.github.set({ buildRuns: [run] });
+    await suite.ticks();
+    assert.equal(suite.record().phase, 'signing');
+  });
+
+  it('ends an installation that does not begin in time, and starts none for a handover of the same id', async () => {
+    let { recordId } = await suite.harness.applied(UPDATE);
+    await suite.toPhase('installing');
+    suite.world.now += PHASE_LIMITS_MS.installing + 1;
+    await suite.ticks();
+    assert.match(suite.record().reason, /installing_timeout/);
+    assert.equal(suite.world.starts.length, 0);
+
+    writeDurable(publicationFile(suite.stateDir), { ...suite.record(), phase: 'installing', reason: null });
+    writeDurable(handoverFile(suite.stateDir), { id: recordId, phase: 'draining', stateDir: suite.stateDir });
+    await suite.ticks();
+    assert.deepEqual([suite.record().phase, suite.world.starts.length], ['handed_over', 0]);
+  });
+
+  it('delivers the last result before a new request replaces its record', async () => {
+    suite.github.set({ build: 'failure' });
+    let first = await suite.harness.applied(UPDATE);
+    await suite.toPhase('failed');
+    suite.harness.sg.commit([{ op: 'set', path: `mainRights/${first.recordId}`, value: { ...suite.harness.sg.get(`mainRights/${first.recordId}`), pending: true } }], 'test');
+    let seen = [];
+    suite.world.reportLast = () => seen.push(suite.record().id);
+    await suite.harness.applied(UPDATE);
+    assert.equal(seen[0], first.recordId);
+    assert.notEqual(suite.record().id, first.recordId);
+  });
+
+  it('changes nothing on GitHub once another backend owns the state', async () => {
+    let real = createDevelopmentGithub({ command: suite.github.command });
+    for (let last of ['branchHead', 'setReviewed']) {
+      suite.world.owns = true;
+      suite.world.github = {
+        async [last](...args) {
+          let answer = await real[last](...args);
+          suite.world.owns = false;
+          return answer;
+        },
+      };
+      suite.openPublication();
+      if (!suite.record()) await suite.harness.applied(UPDATE);
+      await suite.ticks();
+      assert.equal(suite.record().phase, 'review');
+      assert.deepEqual(suite.github.writes(), last === 'branchHead' ? [] : RELEASE_WRITES.slice(0, 1));
     }
   });
 
-  it('installs nothing when the proof is gone after the publication', async () => {
-    await harness.applied(UPDATE);
-    world.beforeConfirm = () => releaseCard({ audit: { status: 'changes_requested' } });
-    await toPhase('failed');
-    assert.match(record().reason, /audit_missing/);
-    assert.equal(world.starts.length, 0);
+  it('names a damaged record and leaves the results of other changes alone', async (t) => {
+    let logged = t.mock.method(console, 'error', () => {});
+    let { recordId } = await suite.harness.applied(UPDATE);
+    fs.writeFileSync(publicationFile(suite.stateDir), '{');
+    writeDurable(handoverFile(suite.stateDir), { id: recordId, phase: 'cancelled', stateDir: suite.stateDir, fromGeneration: 4, authorization: {}, reason: 'Test.' });
+    suite.results.report();
+    suite.results.report();
+    assert.deepEqual(suite.told().map(item => item.handoverId), [recordId]);
+    assert.equal(logged.mock.calls.filter(call => /unreadable/.test(call.arguments[0])).length, 1);
+    assert.equal((await suite.harness.call({ action: 'preview', ...UPDATE })).ok, false);
+    assert.equal(suite.reason(), 'publication_unreadable');
   });
 
-  it('keeps a proven test run that newer entries pushed out, unless the history has a gap', async () => {
-    await harness.applied(UPDATE);
-    let other = { leaseId: 'later', commit: null, commandHash: 'x', exitReason: 'success', exitCode: 0 };
-    world.operations = [{ ...other, endedAt: record().provenAt }];
-    await toPhase('signing');
-    world.operations = [{ ...other, endedAt: record().provenAt + 1 }];
-    await ticks();
-    assert.match(record().reason, /tests_missing/);
+  it('waits through a failed or limited lookup of the main branch', async () => {
+    await suite.harness.applied(UPDATE);
+    for (let [limited, times] of [[false, 1], [true, 1]]) {
+      suite.github.set({ offline: limited ? 0 : times, limited: limited ? times : 0 });
+      await suite.ticks();
+      assert.deepEqual([suite.record().phase, suite.github.writes()], ['review', []]);
+    }
+    await suite.toPhase('handed_over');
   });
 
   it('waits through a GitHub outage and ends at the limit of the phase', async () => {
-    await harness.applied(UPDATE);
-    github.set({ offline: 3 });
-    await toPhase('building');
-    github.set({ buildRuns: [{ ...github.read().buildRuns[0], polls: 1000 }] });
-    await ticks(3);
-    assert.equal(record().phase, 'building');
-    world.now += PHASE_LIMITS_MS.building;
-    await ticks();
-    assert.match(record().reason, /building_timeout/);
+    await suite.harness.applied(UPDATE);
+    suite.github.set({ offline: 3 });
+    await suite.toPhase('building');
+    suite.github.set({ buildRuns: [{ ...suite.github.read().buildRuns[0], polls: 1000 }] });
+    await suite.ticks(3);
+    assert.equal(suite.record().phase, 'building');
+    suite.world.now += PHASE_LIMITS_MS.building;
+    await suite.ticks();
+    assert.match(suite.record().reason, /building_timeout/);
   });
 
   it('tries the staging again until the public list shows the release', async () => {
-    await harness.applied(UPDATE);
-    world.stageError = new Error('Development staging failed.');
-    await toPhase('verifying');
-    await ticks(3);
-    assert.equal(record().phase, 'verifying');
-    world.stageError = null;
-    await toPhase('handed_over');
+    await suite.harness.applied(UPDATE);
+    suite.world.stageError = new Error('Development staging failed.');
+    await suite.toPhase('verifying');
+    await suite.ticks(3);
+    assert.equal(suite.record().phase, 'verifying');
+    suite.world.stageError = null;
+    await suite.toPhase('handed_over');
   });
 
   it('does nothing when another backend owns the state', async () => {
-    await harness.applied(UPDATE);
-    world.owns = false;
-    await ticks(3);
-    assert.deepEqual([record().phase, github.writes()], ['review', []]);
-  });
-
-  it('leaves no part of the key in state, records, journal, logs or calls', async (t) => {
-    let logged = [];
-    for (let name of ['log', 'warn', 'error']) t.mock.method(console, name, (...parts) => logged.push(parts.join(' ')));
-    await harness.applied(UPDATE);
-    await toPhase('handed_over');
-    fs.chmodSync(keyFile, 0o644);
-    fs.rmSync(handoverFile(stateDir));
-    github.set({ releases: [], publishRuns: [] });
-    await harness.applied(UPDATE);
-    harness.sg.flush();
-    let files = fs.readdirSync(harness.dir, { recursive: true, withFileTypes: true })
-      .filter(entry => entry.isFile() && !entry.parentPath.startsWith(path.dirname(keyFile)));
-    let text = [...logged, JSON.stringify(harness.sg.get('workflowTransitions')),
-      ...files.map(entry => fs.readFileSync(path.join(entry.parentPath, entry.name), 'latin1'))].join('\n');
-    assert.ok(text.includes(record().candidate.signature), 'the search sees the records');
-    assert.ok(logged.some(line => line.includes(record().publicKey) && line.includes(record().candidate.digest)));
-    for (let secret of secretForms(keyFile)) assert.equal(text.includes(secret), false);
-    assert.equal(github.calls().some(call => call.env.some(name => /^(PORTAL|AGENT)_/.test(name))), false);
+    await suite.harness.applied(UPDATE);
+    suite.world.owns = false;
+    await suite.ticks(3);
+    assert.deepEqual([suite.record().phase, suite.github.writes()], ['review', []]);
   });
 });

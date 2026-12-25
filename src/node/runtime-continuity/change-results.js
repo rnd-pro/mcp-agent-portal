@@ -66,6 +66,20 @@ function handoverApplies(record, claimed) {
  * @param {() => void} options.wake starts MAIN's turn when it can run
  */
 export function createChangeResults({ stateDir, stateGraph, claimed, wake }) {
+  let unreadable = null;
+  /** A damaged record keeps its own result back, not the ones of other changes. */
+  function lastPublication() {
+    try {
+      let publication = readPublication(stateDir);
+      unreadable = null;
+      return publication;
+    } catch (error) {
+      if (unreadable !== error.message) console.error('[development-publication] record unreadable, see desktop/RECOVERY.md:', error.message);
+      unreadable = error.message;
+      return null;
+    }
+  }
+
   return {
     /** Repeated calls send nothing twice: a signal keeps its id. */
     report() {
@@ -77,7 +91,7 @@ export function createChangeResults({ stateDir, stateGraph, claimed, wake }) {
         if (wanted && signalDesktopHandover(stateGraph, handover)) wake();
       }
       // An update that ended before its handover, so no record of a handover tells it.
-      let publication = readPublication(stateDir);
+      let publication = lastPublication();
       if (publication?.phase === 'failed') {
         settleRight(stateGraph, publication.id, false);
         if (signalDesktopHandover(stateGraph, { ...publication, phase: 'cancelled' })) wake();

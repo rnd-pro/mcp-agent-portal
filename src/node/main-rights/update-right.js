@@ -3,8 +3,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { noticeRuntimeChange } from '../orchestration/runtime-signals.js';
 import { DRAIN_DEADLINE_MS } from '../runtime-continuity/managed-restart.js';
 import { runningRuns } from './restart-right.js';
-import { RightRefusal } from './rights.js';
-import { assertOnMain, auditedCommit, authorizeUpdate, localProof } from './update-authorization.js';
+import { MAIN_RIGHTS_STATE_PATH } from './right-record.js';
+import { RightRefusal, storedRecord } from './rights.js';
+import { assertOnMain, auditedCommit, authorizeUpdate, localProof, newestOperation } from './update-authorization.js';
 
 function assertOffered(candidate, offered) {
   if (['digest', 'commit', 'version'].some(field => candidate?.[field] !== offered[field])) {
@@ -31,7 +32,7 @@ function begun(start) {
  * Refuses when the stored proof is no longer the one that was shown.
  * @param {{sg: any, runtime: any, caller: any}} deps
  * @param {import('./update-authorization.js').RuntimeAuthorization} authorization
- * @param {{testRunIds: string[], at: number}|null} [proven]
+ * @param {import('./update-authorization.js').ProvenTests|null} [proven]
  * @returns {void}
  */
 function assertProof(deps, authorization, proven = null) {
@@ -67,8 +68,13 @@ async function installStaged({ sg, runtime: { updates } }, { offered, authorizat
   }));
 }
 
-function provenBy({ authorization, provenAt }) {
-  return { testRunIds: authorization.testRunIds, at: provenAt };
+/** The record is a file of its own. It counts only as what MAIN applied, which the history entry of the right holds. */
+function assertRequest(sg, record) {
+  let change = storedRecord(sg, MAIN_RIGHTS_STATE_PATH, record.id)?.change;
+  if (record.commit !== record.authorization?.commit
+    || ['commit', 'version', 'publicKey', 'authorization'].some(field => !isDeepStrictEqual(record[field], change?.[field]))) {
+    throw new RightRefusal('request_changed', 'The stored publication is not the one MAIN applied');
+  }
 }
 
 function offeredBy({ version, commit, candidate }) {
@@ -82,49 +88,66 @@ function offeredBy({ version, commit, candidate }) {
  * @returns {import('../runtime-continuity/development-publication.js').PublicationSteps}
  */
 export function publicationSteps({ sg, runtime }) {
-  let depsOf = ({ authorization }) => ({ sg, runtime, caller: { taskId: authorization.taskId } });
+  let assertStored = (record) => {
+    assertRequest(sg, record);
+    let { authorization, newestOperation: seen } = record;
+    assertProof({ sg, runtime, caller: { taskId: authorization.taskId } }, authorization, {
+      testRunIds: authorization.testRunIds,
+      newestOperation: seen,
+    });
+  };
+  let prove = async (record) => {
+    assertRequest(sg, record);
+    await assertOnMain(runtime, record.commit);
+    let seen = newestOperation(runtime);
+    assertStored(record);
+    return seen;
+  };
   return {
-    async prove(record) {
-      await assertOnMain(runtime, record.commit);
-      assertProof(depsOf(record), record.authorization, provenBy(record));
-    },
+    assertRequest: record => assertRequest(sg, record),
+    assertStored,
+    prove,
     async stage(record) {
       let offered = offeredBy(record);
       assertOffered(await runtime.updates.stageDevelopment(offered), offered);
     },
     async install(record) {
-      let { id, authorization } = record;
       await installStaged({ sg, runtime }, {
         offered: offeredBy(record),
-        authorization,
-        prepare: () => this.prove(record),
-        confirm: () => assertProof(depsOf(record), authorization, provenBy(record)),
-        announce: () => id,
+        authorization: record.authorization,
+        prepare: () => prove(record),
+        confirm: () => assertStored(record),
+        announce: () => record.id,
       });
     },
   };
 }
 
-/**
- * The publication of the commit the card's audit passed, or null when the signed candidate of that commit is offered
- * already or publishing is off.
- */
-async function publicationPreview(deps, { cardId, candidate }) {
-  let publication = deps.runtime.publication();
-  if (!publication) return null;
-  publication.assertIdle();
+/** @returns {Promise<string|null>} why publishing is off */
+async function publicationOff(publication) {
   try {
     await publication.assertReady();
+    return null;
   } catch (error) {
     if (!(error instanceof RightRefusal)) throw error;
-    if (candidate) return null;
-    throw new RightRefusal('no_update', `No update offered, and automatic publication is off. ${error.message}`);
+    return `Automatic publication is off. ${error.message.replace(/\.$/, '')}.`;
   }
+}
+
+/** The publication of the commit the card's audit passed, or null when the signed candidate of that commit is offered. */
+async function publicationPreview(deps, publication, { cardId, candidate }) {
   let commit = auditedCommit(deps.sg, cardId);
   if (candidate?.commit === commit) return null;
   let authorization = await authorizeUpdate(deps, { cardId, commit });
   let { version, publicKey, actions } = await publication.plan(commit);
   return { target: 'portal.development', change: { version, commit, authorization, publicKey, actions } };
+}
+
+async function candidatePreview(deps, { cardId, candidate }) {
+  if (!candidate) throw new RightRefusal('no_update', 'No update offered');
+  let { version, commit, digest } = candidate;
+  let authorization = await authorizeUpdate(deps, { cardId, commit });
+  return { target: 'portal.development', change: { version, commit, digest, authorization } };
 }
 
 /** Take the publication on. It takes longer than MAIN's run, so the answer is pending and the result comes by itself. */
@@ -137,9 +160,17 @@ async function publish(deps, { version, commit, authorization, publicKey }, anno
     throw new RightRefusal('changed_since', 'The release settings changed after the preview; preview again');
   }
   deps.assertMain();
+  let seen = newestOperation(deps.runtime);
   assertProof(deps, authorization);
   publication.assertIdle();
-  publication.begin({ id: announce(), version, commit, authorization, publicKey });
+  publication.begin({
+    id: announce(),
+    version,
+    commit,
+    authorization,
+    publicKey,
+    newestOperation: seen,
+  });
 }
 
 /**
@@ -151,12 +182,19 @@ async function publish(deps, { version, commit, authorization, publicKey }, anno
 export const updateRight = {
   async preview(deps, { cardId }) {
     let candidate = await deps.runtime.updates.check();
-    let publication = await publicationPreview(deps, { cardId, candidate });
-    if (publication) return publication;
-    if (!candidate) throw new RightRefusal('no_update', 'No update offered');
-    let { version, commit, digest } = candidate;
-    let authorization = await authorizeUpdate(deps, { cardId, commit });
-    return { target: 'portal.development', change: { version, commit, digest, authorization } };
+    let publication = deps.runtime.publication();
+    publication?.assertIdle();
+    let off = publication && await publicationOff(publication);
+    if (publication && !off) {
+      let preview = await publicationPreview(deps, publication, { cardId, candidate });
+      if (preview) return preview;
+    }
+    try {
+      let preview = await candidatePreview(deps, { cardId, candidate });
+      return off ? { ...preview, notes: { publication: off } } : preview;
+    } catch (error) {
+      throw off && error instanceof RightRefusal ? new RightRefusal(error.code, `${error.message}. ${off}`) : error;
+    }
   },
 
   async apply(deps, { change }, { announce }) {

@@ -29,7 +29,7 @@ function runSigner(args) {
 
 /**
  * @param {{keyFile: string, outside: string[]}} options
- * @returns {{fingerprint: () => Promise<string>, sign: (directory: string) => Promise<void>}}
+ * @returns {{fingerprint: () => Promise<string>, sign: (directory: string, manifestSha256: string) => Promise<void>}}
  */
 export function createCandidateSigning({ keyFile, outside }) {
   let common = ['--key', keyFile, ...outside.flatMap(folder => ['--outside', folder])];
@@ -38,9 +38,9 @@ export function createCandidateSigning({ keyFile, outside }) {
     async fingerprint() {
       return JSON.parse(await runSigner(['--check', ...common])).fingerprint;
     },
-    /** Writes candidate.sig and SHA256SUMS into the folder. */
-    async sign(directory) {
-      await runSigner(['--directory', directory, ...common]);
+    /** Writes candidate.sig and SHA256SUMS into the folder, for the manifest with this hash only. */
+    async sign(directory, manifestSha256) {
+      await runSigner(['--directory', directory, '--manifest-sha256', manifestSha256, ...common]);
     },
   };
 }

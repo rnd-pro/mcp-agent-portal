@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 
 import { RightRefusal } from '../main-rights/rights.js';
 import { validVersion } from './desktop-candidate-manifest.js';
+import { containedInMain } from './development-releases.js';
 
 const REPOSITORY = 'rnd-pro/mcp-agent-portal';
 const API = `repos/${REPOSITORY}`;
@@ -130,6 +131,14 @@ export function createDevelopmentGithub({ command = 'gh' } = {}) {
       }
     },
 
+    /** @returns {Promise<boolean>} whether the published main branch contains the commit */
+    async commitOnMain(commit) {
+      if (!/^[a-f0-9]{40}$/.test(commit)) return false;
+      // The second page leaves out the list of changed files.
+      let comparison = await call(`compare/${commit}...main?per_page=1&page=2`, { missing: null });
+      return Boolean(comparison) && containedInMain(commit, comparison);
+    },
+
     /** @returns {Promise<string[]>} every version that has a Development tag or release, a draft included */
     async usedVersions() {
       let list = route => call(route, { args: ['--paginate', '--jq', '.[] | .tag_name // .ref'], raw: true });
@@ -177,6 +186,11 @@ export function createDevelopmentGithub({ command = 'gh' } = {}) {
       let runs = await runsOf(BUILD_WORKFLOW, `event=push&head_sha=${commit}`);
       return runs.filter(run => run.event === 'push' && run.head_sha === commit && run.head_branch === DEVELOPMENT_BRANCH)
         .sort((a, b) => b.id - a.id)[0] ?? null;
+    },
+
+    /** Start a failed build again: the same run gets a new attempt. */
+    async rerunBuild(runId) {
+      await call(`actions/runs/${runId}/rerun`, { args: ['--method', 'POST'], raw: true });
     },
 
     /** @returns {Promise<BuildArtifact|null>} the one unsigned artifact of a build */

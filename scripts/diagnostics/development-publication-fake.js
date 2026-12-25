@@ -64,9 +64,10 @@ function fakeGh(stateFile, fs, crypto) {
     if (conclusion !== 'success') return;
     let digest = bytes => `sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
     state.releases.push({
-      tag_name: tag, draft: false, prerelease: true, immutable: true, target_commitish: commit, ...state.release,
+      tag_name: tag, draft: false, prerelease: true, immutable: true, target_commitish: commit,
       assets: [['candidate.json', manifest], ['candidate.sig', `${signature}\n`], ['candidate.zip', fs.readFileSync(state.payload)]]
         .map(([asset, bytes]) => ({ name: asset, state: 'uploaded', digest: digest(bytes) })),
+      ...state.release,
     });
   };
   // A run is seen once while it works before it is seen as completed.
@@ -82,10 +83,16 @@ function fakeGh(stateFile, fs, crypto) {
     process.stderr.write('error connecting to api.github.com\n');
     process.exit(1);
   }
+  if (state.limited) {
+    state.limited--;
+    return refuse(403, 'API rate limit exceeded');
+  }
   hold('before');
   let variable = /^environments\/([\w-]+)\/variables\/(\w+)$/.exec(route);
   if (state.denied && name.startsWith(state.denied)) return refuse(403, 'Resource not accessible');
   if (name === 'GET contents/package.json') return answer(JSON.stringify({ version: state.packageVersion ?? state.version }));
+  let compared = /^GET compare\/([a-f0-9]{40})\.\.\.main$/.exec(name);
+  if (compared) return answer({ status: state.onMain ? 'ahead' : 'diverged', base_commit: { sha: compared[1] } });
   if (name === 'GET releases') return answer(state.releases.map(release => release.tag_name).join('\n'));
   if (name === 'GET git/matching-refs/tags/development-') return answer(state.tags.map(tag => `refs/tags/${tag}`).join('\n'));
   if (name === 'GET immutable-releases') return answer({ enabled: state.immutable });
@@ -107,6 +114,12 @@ function fakeGh(stateFile, fs, crypto) {
     }
     return answer({ object: { sha: fields.sha } });
   }
+  let rerun = /^POST actions\/runs\/(\d+)\/rerun$/.exec(name);
+  if (rerun) {
+    let run = state.buildRuns.find(item => item.id === Number(rerun[1]));
+    if (state.rerun !== 'never') Object.assign(run, { run_attempt: run.run_attempt + 1, conclusion: state.build, polls: 1 });
+    return answer('');
+  }
   if (name === 'GET actions/workflows/development-build.yml/runs') return answer(seen(state.buildRuns));
   if (name === 'GET actions/workflows/development-publish.yml/runs') return answer(seen(state.publishRuns));
   if (/^GET actions\/runs\/\d+\/artifacts$/.test(name)) {
@@ -114,7 +127,7 @@ function fakeGh(stateFile, fs, crypto) {
     let digest = state.artifactDigest ?? `sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
     return answer({
       total_count: 1,
-      artifacts: [{ id: 7, name: new URLSearchParams(route.split('?')[1]).get('name'), size_in_bytes: bytes.length, digest, expired: false }],
+      artifacts: [{ id: 7, name: new URLSearchParams(route.split('?')[1]).get('name'), size_in_bytes: state.artifactSize ?? bytes.length, digest, expired: false }],
     });
   }
   if (name === 'GET actions/artifacts/7/zip') {
@@ -212,6 +225,7 @@ export function createFakeGithub(dir, { commit, version, publicKey, manifestChan
     build: 'success',
     publish: 'success',
     immutable: true,
+    onMain: true,
     variables: { DEVELOPMENT_ED25519_PUBLIC_KEY: publicKey },
     buildRuns: [],
     publishRuns: [],
@@ -260,4 +274,3 @@ export function secretForms(file) {
   let body = pem.split('\n').filter(line => line && !line.startsWith('-----')).join('');
   return [body, raw.toString('hex'), raw.toString('base64'), String(jwk.d), raw.toString('latin1')];
 }
-

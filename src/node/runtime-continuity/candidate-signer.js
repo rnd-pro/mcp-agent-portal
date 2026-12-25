@@ -9,8 +9,9 @@ import { fileSha256, sha256, validateCandidateManifest } from './desktop-candida
 import { SigningKeyError, publicHalf, readSigningKey } from './signing-key.js';
 
 export const SIGNER_REFUSALS = Object.freeze({
-  usage: 'Use --directory <absolute candidate directory> --key <absolute key file>, or --check --key <absolute key file>. Repeat --outside <folder> for folders the key must not be in.',
+  usage: 'Use --directory <absolute candidate directory> --key <absolute key file> [--manifest-sha256 <expected hash>], or --check --key <absolute key file>. Repeat --outside <folder> for folders the key must not be in.',
   candidate_invalid: 'The candidate is incomplete, invalid, already signed, or its payload differs from the manifest.',
+  manifest_differs: 'The manifest is not the one that was checked.',
 });
 
 class SignerError extends Error {
@@ -30,6 +31,7 @@ function optionsOf(args) {
         check: { type: 'boolean', default: false },
         directory: { type: 'string' },
         key: { type: 'string' },
+        'manifest-sha256': { type: 'string' },
         outside: { type: 'string', multiple: true, default: [] },
       },
     });
@@ -58,10 +60,11 @@ async function readCandidate(dir) {
  * @returns {Promise<string>} what the program prints
  */
 async function sign(args) {
-  let { check, directory, key: keyFile, outside } = optionsOf(args);
+  let { check, directory, key: keyFile, outside, 'manifest-sha256': expected } = optionsOf(args);
   if (check) return JSON.stringify({ fingerprint: publicHalf(readSigningKey(keyFile, { outside })).fingerprint });
   let dir = path.resolve(directory);
   let { bytes, digest } = await readCandidate(dir);
+  if (expected !== undefined && sha256(bytes) !== expected) throw new SignerError('manifest_differs');
   let key = readSigningKey(keyFile, { outside: [dir, ...outside] });
   let line = `${crypto.sign(null, bytes, key).toString('base64')}\n`;
   fs.writeFileSync(path.join(dir, 'candidate.sig'), line, { flag: 'wx' });
