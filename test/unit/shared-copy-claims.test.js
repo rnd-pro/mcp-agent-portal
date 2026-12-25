@@ -228,6 +228,100 @@ describe('files of a shared copy', () => {
     assert.deepEqual(withoutClaims(record, 'a', ['one']).waits, [{ cardId: 'c', paths: ['two'], holders: ['b'], at: 2 }]);
   });
 
+  it('keeps the claim of a card until its files are back when the index is locked', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    let dir = a.metadata.worktree.path;
+    let lock = path.join(git(['rev-parse', '--absolute-git-dir'], dir), 'index.lock');
+    await copies.hold(a, ['src/a.js', 'src/new.js']);
+    writeFiles(dir, { 'src/a.js': 'a2\n', 'src/new.js': 'new\n' });
+    fixture.paused.add('a');
+    fs.writeFileSync(lock, '');
+    await assert.rejects(copies.hold(b, ['src/a.js']), /stays locked/);
+    assert.deepEqual(copies.heldFiles(a), ['src/a.js', 'src/new.js']);
+    assert.equal(git(['branch', '--list', 'agent-portal-parked/*'], dir), '', 'waiting for the index leaves no branch behind');
+    fs.rmSync(lock);
+
+    // The lock comes back between the record of the branch and the writing of the files.
+    let asked = 0;
+    fixture.running.has = id => {
+      if (id === 'a' && ++asked === 2) fs.writeFileSync(lock, '');
+      return false;
+    };
+    await assert.rejects(copies.hold(b, ['src/a.js'], { adopt: true }), /stays locked/);
+    assert.equal(copies.records()[0].parked.length, 1);
+    assert.equal(read(dir, 'src/a.js'), 'a2\n');
+    assert.deepEqual(copies.heldFiles(a), ['src/a.js', 'src/new.js']);
+    assert.match(await copies.startRun(a, { runId: 'run-a', edits: true, files: ['src/a.js'] }), /being parked/);
+    fs.rmSync(lock);
+
+    assert.equal((await copies.hold(b, ['src/a.js'])).granted, true);
+    assert.equal(read(dir, 'src/a.js'), 'a1\n', 'b gets the file without the edit of a');
+    assert.deepEqual(copies.heldFiles(a), []);
+    copies.release(b);
+    fixture.paused.delete('a');
+    assert.equal((await copies.hold(a, ['src/a.js'])).granted, true);
+    assert.deepEqual([read(dir, 'src/a.js'), read(dir, 'src/new.js')], ['a2\n', 'new\n']);
+    assert.deepEqual(copies.records()[0].parked, []);
+  });
+
+  it('keeps the claim on a file that cannot be put back, and saves it once', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    let dir = a.metadata.worktree.path;
+    await copies.hold(a, ['src/a.js']);
+    writeFiles(dir, { 'src/a.js': 'a2\n' });
+    fixture.paused.add('a');
+    fs.chmodSync(path.join(dir, 'src'), 0o555);
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) assert.equal((await copies.hold(b, ['src/a.js'], { adopt: true })).kind, 'wait');
+    } finally {
+      fs.chmodSync(path.join(dir, 'src'), 0o755);
+    }
+    assert.deepEqual(copies.heldFiles(a), ['src/a.js']);
+    assert.equal(copies.records()[0].parked.length, 1);
+    fixture.paused.delete('a');
+    assert.equal((await copies.hold(a, ['src/a.js'])).granted, true);
+    assert.equal(read(dir, 'src/a.js'), 'a2\n');
+    assert.deepEqual(copies.records()[0].parked, []);
+  });
+
+  it('tries files that cannot be parked together, and again only after a change', async () => {
+    let a = await fixture.card('a');
+    let dir = a.metadata.worktree.path;
+    let files = Array.from({ length: 40 }, (_, index) => `src/crlf-${index}.txt`);
+    await copies.hold(a, files);
+    fs.appendFileSync(path.join(place.repo, '.git/info/attributes'), '*.txt text eol=crlf\n');
+    writeFiles(dir, Object.fromEntries(files.map(file => [file, 'line\r\n'])));
+    fixture.finished.add('a');
+    let trace = path.join(place.root, 'trace.log');
+    // Every attempt to save files ends with a tree.
+    let attempts = async () => {
+      fs.writeFileSync(trace, '');
+      process.env.GIT_TRACE = trace;
+      await copies.reconcile().finally(() => delete process.env.GIT_TRACE);
+      return fs.readFileSync(trace, 'utf8').split('\n').filter(line => /built-in: git write-tree/.test(line)).length;
+    };
+    assert.equal(await attempts(), 1);
+    assert.equal(await attempts(), 0);
+    assert.deepEqual(copies.heldFiles(a), files);
+    writeFiles(dir, { [files[0]]: 'line\n' });
+    assert.equal(await attempts(), 2, 'one to find the files Git keeps, one for the branch');
+    assert.deepEqual(copies.heldFiles(a), files.slice(1));
+    assert.deepEqual(copies.records()[0].parked.map(entry => entry.paths), [[files[0]]]);
+    assert.equal(await attempts(), 0);
+  });
+
+  it('gives out a file that only looks changed because the index is behind', async () => {
+    let b = await fixture.card('b');
+    let dir = b.metadata.worktree.path;
+    let before = git(['rev-parse', 'HEAD'], dir);
+    writeFiles(dir, { 'src/a.js': 'a2\n' });
+    git(['commit', '-qam', 'landed'], dir);
+    git(['read-tree', before], dir);
+    let answer = await copies.hold(b, ['src/a.js']);
+    assert.equal(answer.granted, true, answer.reason);
+    assert.equal(git(['status', '--porcelain'], dir), '');
+  });
+
   it('knows the files of an interrupted parking as those of the card', async () => {
     let [a, b] = [await fixture.card('a'), await fixture.card('b')];
     let dir = a.metadata.worktree.path;
