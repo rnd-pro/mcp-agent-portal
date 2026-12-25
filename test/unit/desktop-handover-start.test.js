@@ -176,6 +176,21 @@ export let verifyDesktopCandidate = async () => (${JSON.stringify({ ...CANDIDATE
     assert.equal(fs.existsSync(installed), true);
   });
 
+  it('names an app folder it cannot list once, and never throws', (t) => {
+    let before = process.env.PORTAL_DESKTOP_MANAGED;
+    t.after(() => {
+      if (before === undefined) delete process.env.PORTAL_DESKTOP_MANAGED;
+      else process.env.PORTAL_DESKTOP_MANAGED = before;
+    });
+    process.env.PORTAL_DESKTOP_MANAGED = '1';
+    let warned = t.mock.method(console, 'warn', () => {});
+    let options = { stateDir: path.join(dir, 'unlisted-state'), bundle: path.join(dir, 'missing', 'Portal.app') };
+    assert.deepEqual([removeAbandonedCopies(options), removeAbandonedCopies(options)], [false, false]);
+    assert.equal(warned.mock.callCount(), 1);
+    fs.mkdirSync(path.join(dir, 'missing'));
+    assert.equal(removeAbandonedCopies(options), true);
+  });
+
   it('removes only unrecorded copies of its own state, and none while a handover is open', (t) => {
     let folder = path.join(dir, 'apps');
     let stateDir = path.join(dir, 'other-state');

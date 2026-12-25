@@ -98,19 +98,23 @@ function commandLock(stateDir) {
 /**
  * The same for a backend that has started, while no handover is open or begins.
  * @param {{stateDir: string, bundle?: string}} options
- * @returns {boolean} whether it could look
+ * @returns {boolean} whether it could look; a failure is named once and holds nothing else up
  */
 export function removeAbandonedCopies({ stateDir, bundle = process.env.PORTAL_DESKTOP_BUNDLE }) {
   if (!bundle || process.env.PORTAL_DESKTOP_MANAGED !== '1') return true;
-  let unlock = commandLock(stateDir);
-  if (!unlock) return false;
+  let unlock = null;
   try {
+    unlock = commandLock(stateDir);
+    if (!unlock) return false;
     let record = readHandover(stateDir);
     if (record && !TERMINAL.has(record.phase)) return false;
     removeUnrecordedCopies(stateDir, bundle);
     return true;
+  } catch (error) {
+    nameOnce({ key: `copies ${error.message}`, text: `left copies of a new app were not looked for: ${error.message}` });
+    return false;
   } finally {
-    unlock();
+    unlock?.();
   }
 }
 
