@@ -12,6 +12,7 @@ import { createProjectRoutes } from './api-routes-projects.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { getStateGraph as getPortalStateGraph } from '../state-graph.js';
 import { createRuntimeRoutes } from './api-routes-runtime.js';
+import { cardFinishedAt } from '../workspace-lifecycle/conversations.js';
 import { createPortalWorkspaceLifecycle, startWorkspaceReconciler } from '../workspace-lifecycle/runtime.js';
 import { normalizeLifecycleSettings } from '../workspace-lifecycle/settings.js';
 import { discoverOpenCodeModels } from '../adapters/index.js';
@@ -603,6 +604,12 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
       createPortalWorkspaceLifecycle(),
       () => normalizeLifecycleSettings(getPortalStateGraph().getSettings().workspaceLifecycle),
       getPortalStateGraph(),
+      {
+        conversationsFinishedAt: cardFinishedAt(
+          getPortalStateGraph(),
+          cardId => proxyManager.workflowBoardService?.resultsFolderOf(cardId),
+        ),
+      },
     );
     // Fire-and-forget: populate OpenCode model cache
     discoverOpenCodeModels().catch(() => {});

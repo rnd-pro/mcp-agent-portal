@@ -4,14 +4,16 @@ import path from 'node:path';
 import { OperationLedger } from '../../../packages/agent-pool-mcp/src/operations/operation-ledger.js';
 import { ACTIVE_STATES } from '../../../packages/agent-pool-mcp/src/operations/lease-scheduler.js';
 import { processExists } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
+import { conversationFolders, conversationTotals } from '../../../packages/agent-pool-mcp/src/runner/conversation-archive.js';
 import { portalStatePath } from '../ops/portal-paths.js';
 import { getStateGraph } from '../state-graph.js';
+import { archiveFinishedConversations } from './conversations.js';
 import { isPublicationInBase } from './durable-outcome.js';
 import { prepareManagedLayout } from './managed-folders.js';
 import { createRegistry } from './registry.js';
 import { createWorkspaceLifecycle } from './service.js';
 import { allManagedRoots } from './exclusion.js';
-import { normalizeLifecycleSettings } from './settings.js';
+import { archivesConversations, normalizeLifecycleSettings } from './settings.js';
 
 const COMPLETION_DEBOUNCE_MS = 2000;
 
@@ -37,6 +39,7 @@ export function createPortalWorkspaceLifecycle(options = {}) {
       repoRoot: entry.repoRoot ?? null,
       publication: stateGraph.get(`workflowCards/${entry.cardId}`)?.metadata?.publication ?? null,
     }),
+    getConversationTotals: () => conversationTotals(conversationFolders().archive),
     ownerId,
   });
 }
@@ -71,10 +74,14 @@ function isDoneCardOp(op) {
  * @param {ReturnType<typeof createWorkspaceLifecycle>} lifecycle
  * @param {() => ReturnType<typeof normalizeLifecycleSettings>} getSettings
  * @param {{ on: Function, off: Function }} stateGraph - emits `commit` with the operations of each change
- * @param {{ completionDebounceMs?: number }} [options]
+ * @param {{ completionDebounceMs?: number, conversationsFinishedAt?: (cardId: string) => number|null }} [options]
+ *   `conversationsFinishedAt` tells when a card was finished; without it no conversation is packed
  * @returns {() => void} stop
  */
-export function startWorkspaceReconciler(lifecycle, getSettings, stateGraph, { completionDebounceMs = COMPLETION_DEBOUNCE_MS } = {}) {
+export function startWorkspaceReconciler(lifecycle, getSettings, stateGraph, {
+  completionDebounceMs = COMPLETION_DEBOUNCE_MS,
+  conversationsFinishedAt,
+} = {}) {
   let stopped = false;
   let timer = null;
   let completionTimer = null;
@@ -87,6 +94,18 @@ export function startWorkspaceReconciler(lifecycle, getSettings, stateGraph, { c
       await lifecycle.reconcile();
     } catch (error) {
       console.error(`[workspace-lifecycle] reconcile failed: ${error.message}. The next pass retries; inventory shows the current state.`);
+    }
+    try {
+      if (!conversationsFinishedAt || stopped || !archivesConversations(getSettings())) return;
+      let { failed } = await archiveFinishedConversations({
+        stateGraph,
+        finishedAt: conversationsFinishedAt,
+      });
+      for (let { sessionId, error } of failed) {
+        console.error(`[workspace-lifecycle] conversation ${sessionId} is kept as it is: ${error}`);
+      }
+    } catch (error) {
+      console.error(`[workspace-lifecycle] packing conversations failed: ${error.message}. The next pass retries.`);
     }
   };
   let pass = () => {
