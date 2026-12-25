@@ -305,6 +305,12 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     },
 
     ...(transport.readCells ? {
+      async holdsText(rowKey, field) {
+        let column = (await readColumns()).get(field);
+        let { blocks: [block] } = await transport.readCells([`${tab}!${rowKey}:${rowKey}`], { computed: true });
+        let cell = block?.rows[0]?.[column - block.column];
+        return !cell?.formula && !cell?.computed && typeof (cell?.value ?? '') === 'string';
+      },
       appendRow: createRowAppend({
         transport,
         sheet,
