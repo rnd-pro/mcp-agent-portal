@@ -5,18 +5,45 @@ import path from 'node:path';
 import './direct-git.js';
 
 // A small site repository with one command for previews, as the publication expects it: a bare origin, the host's
-// checkout of it, and a client that answers from the origin's main branch as the built site would.
+// checkout of it, and a file outside both that says what the live check of the command finds.
 
-const PREVIEW_SCRIPT = `
+let previewScript = liveFile => `
 import fs from 'node:fs';
 import { parseArgs } from 'node:util';
-let { positionals: [action], values: { slug, title, source, revision } } = parseArgs({
+let { positionals: [action], values: { slug, title, source, revision, timeout } } = parseArgs({
   allowPositionals: true,
-  options: { slug: { type: 'string' }, title: { type: 'string' }, source: { type: 'string' }, revision: { type: 'string' } },
+  options: { slug: { type: 'string' }, title: { type: 'string' }, source: { type: 'string' }, revision: { type: 'string' }, timeout: { type: 'string' } },
 });
 let read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 let write = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\\n');
 let config = read('shares.json');
+if (action === 'verify') {
+  let state = () => read(${JSON.stringify(liveFile)});
+  let own = config.shares.filter(item => item.demos.includes(slug));
+  let active = own.some(item => !item.revoked);
+  let page = fs.readFileSync('apps/' + slug + '/index.html', 'utf8');
+  fs.appendFileSync(${JSON.stringify(`${liveFile}.calls`)}, JSON.stringify({ slug, timeout, pid: process.pid, cwd: process.cwd(), env: process.env }) + '\\n');
+  while (state().hold === slug) await new Promise(resolve => setTimeout(resolve, 20));
+  let { exitCode = 0, stderr = '', print, ...result } = state();
+  if (stderr) console.error(stderr);
+  console.log(print ?? JSON.stringify({
+    state: { 0: 'verified', 2: 'pending', 3: 'failed' }[exitCode],
+    action: active ? 'publish' : 'remove',
+    slug,
+    page: '/p/<share>/' + slug + '/',
+    revision: active ? page.match(/preview-revision" content="([^"]+)"/)[1] : null,
+    pageSha256: active ? 'ab'.repeat(32) : null,
+    assetCount: 2,
+    checks: { page: 'passed', assets: 'passed' },
+    problemCount: 0,
+    problems: [],
+    attempts: 1,
+    seconds: 4,
+    checkedAt: '2026-01-02T03:04:05.000Z',
+    ...result,
+  }));
+  process.exit(exitCode);
+}
 let share = config.shares.findLast(item => item.demos.includes(slug) && (action === 'remove' || !item.revoked));
 if (action === 'remove') {
   share.revoked = true;
@@ -96,7 +123,10 @@ export function setIdentity(dir) {
 export function createSiteFixture(root) {
   let bare = path.join(root, 'example/site.git');
   let checkout = path.join(root, 'site');
+  let liveFile = path.join(root, 'live.json');
   let json = value => `${JSON.stringify(value, null, 2)}\n`;
+  let setLive = value => fs.writeFileSync(liveFile, json(value));
+  setLive({});
   fs.mkdirSync(checkout, { recursive: true });
   gitIn(root, ['init', '-q', '--bare', '-b', 'main', bare]);
   gitIn(checkout, ['init', '-q', '-b', 'main']);
@@ -106,7 +136,7 @@ export function createSiteFixture(root) {
     'apps.registry.json': json({ demos: [{ slug: 'older', title: 'Older' }] }),
     'shares.json': json({ shares: [OLD_SHARE] }),
     'apps/older/index.html': '<!doctype html><head></head>older',
-    'scripts/preview.mjs': PREVIEW_SCRIPT,
+    'scripts/preview.mjs': previewScript(liveFile),
   });
   gitIn(checkout, ['add', '-A']);
   gitIn(checkout, ['commit', '-q', '-m', 'chore: start the site']);
@@ -130,17 +160,18 @@ export function createSiteFixture(root) {
     gitIn(other, ['push', '-q', 'origin', 'main']);
   }
 
-  async function serve(address) {
-    let [, token, slug, file] = decodeURIComponent(new URL(address).pathname).match(/^\/p\/([^/]+)\/([^/]+)\/(.*)$/) ?? [];
-    let share = read('shares.json').shares.find(item => item.token === token && !item.revoked && item.demos.includes(slug));
-    return share ? new Response(show(`apps/${slug}/${file || 'index.html'}`)) : new Response('missing', { status: 404 });
+  // Each run of the live check: slug, timeout, process id, folder and environment.
+  function liveCalls() {
+    let file = `${liveFile}.calls`;
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   }
 
   return {
     bare,
     checkout,
     pushOther,
-    serve,
+    setLive,
+    liveCalls,
     read,
     show,
     commits: () => gitIn(bare, ['log', '--format=%s', 'main']).split('\n'),

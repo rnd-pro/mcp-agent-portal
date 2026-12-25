@@ -280,8 +280,8 @@ static build. After the audit PASS the orchestrator asks for its publication wit
 `commit_card` and `preview: {slug, title, path, permission}`. Agents get no push
 right: the host copies the audited folder, lets the configured site command add
 it to a temporary checkout of the site repository, checks that only the declared
-paths changed, commits, pushes without force and opens the link. Implemented in
-`src/node/preview-publication/`.
+paths changed, commits, pushes without force and lets the site command verify the
+live site. Implemented in `src/node/preview-publication/`.
 
 ### Permission
 
@@ -352,18 +352,30 @@ dependencies, with only the basic variables of its environment (`PATH`, `HOME`,
 ```text
 <command> publish --slug=<slug> --title=<title> --source=<folder> --revision=<id>
 <command> remove --slug=<slug>
+<command> verify --slug=<slug> --timeout=<seconds>
 ```
 
 The owner configures this command and trusts it. The host checks which paths it
 changed, not what it generated or what it wrote into a shared file.
 
 - `publish` adds the preview or replaces its earlier version under the same link.
-  The page at the link has to contain `<id>`: the host finds the new version by it.
+  The site keeps `<id>` with it, so that `verify` can name the published version.
 - `remove` makes the link answer 404 or 410.
-- Both have to run the site's checks, leave the source folder as it is and the
+- `publish` and `remove` have to run the site's checks, leave the source folder as it is and the
   change uncommitted, keep other previews and print the link as the last line of
   standard output. Any other exit code than 0 stops the publication; the end of
   standard error becomes the reason.
+- `verify` changes nothing and compares the live site with the checkout, which is the
+  newest site branch and contains the pushed commit. It repeats its requests itself
+  within the timeout. The exit code is 0 for `verified`, 2 for `pending` (the site
+  does not show the change yet) and 3 for `failed` (waiting does not help); any other
+  code means that the check could not run. The last line of standard output is JSON
+  with `state`, `action` (`publish` or `remove`), `slug`, `revision` (`<id>`, or null
+  for a removal), `checks` (name to `passed`, `pending` or `failed`) and `checkedAt`,
+  and optionally `pageSha256`, `assetCount`, `problemCount`, `problems` (`check`,
+  `reason`), `attempts` and `seconds`. It must not contain the link or its token.
+- `verify` is required. The host has no check of its own: without usable evidence for
+  exactly this change it answers `not_confirmed`.
 - Formats, sizes, names and the look of a preview are decided by this command.
 
 ### Behaviour
@@ -376,7 +388,16 @@ changed, not what it generated or what it wrote into a shared file.
 - The site commit names the card and the content hash. A repeated request finds
   it and publishes nothing twice. When the push fails because the branch moved,
   the next request starts from the new state.
-- `inProgress` in the answer means that the site is being built: repeat the same
+- After the push the host runs `verify`, for a removal too. Other publications do not
+  wait for it. The compact evidence is on the card under
+  `metadata.publication.preview.verification` and in the answer. Only `verified`
+  makes the preview `published` or `removed`.
+- When the host stops, it ends the running site command. The temporary checkout stays;
+  the next one made removes it once its host process is gone and it is an hour old.
+- `verification_pending`, `verification_failed` and `not_confirmed` (the check could
+  not run) mean that the change is on the site branch without a confirmation. The
+  same call then repeats only the check.
+- `inProgress` in the answer means that the site is being built or verified: repeat the same
   call. The result is on the card under `metadata.publication.preview`, and the
   link is in the tracker notification.
 - `preview: {remove: true, permission}` takes the preview off the site. After

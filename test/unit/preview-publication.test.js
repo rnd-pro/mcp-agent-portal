@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -16,7 +18,9 @@ import { createSiteRepository } from '../../src/node/preview-publication/site-re
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { finishNotification } from '../../src/node/tracker-queue/board-report.js';
+import { isProcessAlive } from '../../src/node/ops/process.js';
 import { quotedProjectRule } from '../../src/node/team-memory/project-rule.js';
+import { cardAlias } from '../../src/node/workflow-commit-gate.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createSiteFixture, gitIn, setIdentity } from './support/preview-site-fixture.js';
 import './support/skip-disk-barrier.js';
@@ -43,7 +47,7 @@ describe('publication of an audited card preview', () => {
   };
 
   // `gitWith` wraps the host's git, to lose an answer or stop between two steps.
-  function start({ gitWith = git, serve = site.serve, waitMs = 60_000 } = {}) {
+  function start({ gitWith = git, waitMs = 60_000 } = {}) {
     service = createWorkflowBoardService({
       stateGraph,
       projectRoot: root,
@@ -55,10 +59,7 @@ describe('publication of an audited card preview', () => {
       previewPublication: {
         settings: () => settings,
         site: createSiteRepository({ git: gitWith }),
-        fetchImpl: serve,
         waitMs,
-        liveTimeoutMs: 0,
-        livePauseMs: 1,
       },
     });
   }
@@ -749,15 +750,36 @@ describe('publication of an audited card preview', () => {
     let removed = await ask({ remove: true, permission });
     assert.equal(removed.ok, true, removed.reason);
     assert.equal(previewOf().state, 'removed');
-    assert.equal((await site.serve(link)).status, 404);
+    assert.equal(site.read('shares.json').shares.at(-1).revoked, true);
+    assert.equal(previewOf().verification.action, 'remove');
+    assert.equal(previewOf().verification.state, 'verified');
+    assert.equal(previewOf().verification.revision, null);
     assert.equal(site.read('shares.json').shares[0].revoked, false);
     assert.equal((await ask({ remove: true, permission })).repeated, true);
 
+    let before = previewOf();
     assert.equal((await ask()).error, 'owner_decision_required');
+    let { reason, ...kept } = previewOf();
+    assert.match(reason, /only a person/);
+    assert.deepEqual({ ...kept, reason: before.reason }, before, 'a refusal leaves the removal and its evidence');
     let renewed = await ask(album, {});
     assert.equal(renewed.ok, true, renewed.reason);
     assert.notEqual(renewed.preview.link, link);
   });
+
+  let stillOpen = {
+    exitCode: 2,
+    checks: {
+      page: 'pending',
+    },
+    problemCount: 1,
+    problems: [
+      {
+        check: 'page',
+        reason: 'the link: HTTP 200',
+      },
+    ],
+  };
 
   // Every place that shows the link to a person: the artifact lists and column, the card page and the finish message.
   function shownPreview(card) {
@@ -778,36 +800,28 @@ describe('publication of an audited card preview', () => {
   }
 
   it('remembers a requested removal that could not be confirmed, until the preview is published again', async () => {
-    let gone = true;
-    start({
-      serve: async address => (gone ? site.serve(address) : new Response('still here')),
-    });
     let { link } = (await ask()).preview;
     let shown = () => shownPreview(service.getCard('card'));
     assert.deepEqual(shown(), shownAs(link));
 
-    gone = false;
-    assert.equal((await ask({ remove: true, permission })).error, 'not_confirmed');
+    site.setLive(stillOpen);
+    assert.equal((await ask({ remove: true, permission })).error, 'verification_pending');
     assert.equal(previewOf().link, link);
     assert.deepEqual(shown(), shownAs());
 
-    gone = true;
+    site.setLive({});
     assert.equal((await ask({ remove: true, permission })).ok, true);
     let renewed = await ask(album, {});
     assert.deepEqual(shown(), shownAs(renewed.preview.link));
   });
 
   it('knows an unconfirmed removal of an earlier version by the reason it left, and no other failure', async () => {
-    let gone = true;
-    let page = new Response('still here');
-    start({
-      serve: async address => (gone ? site.serve(address) : page.clone()),
-    });
     let { link } = (await ask()).preview;
-    gone = false;
+    site.setLive(stillOpen);
     await ask({ remove: true, permission });
     let card = service.getCard('card');
     let { removalRequestedAt, ...earlier } = card.metadata.publication.preview;
+    earlier.reason = 'the change is on the site branch, but the live check failed: the removed link still answers HTTP 200; ask again to repeat the check';
     let cardWith = preview => ({
       ...card,
       metadata: {
@@ -833,30 +847,276 @@ describe('publication of an audited card preview', () => {
         state,
         removalRequestedAt: null,
       }), 'test');
-      start({
-        serve: async () => new Response('', {
-          status: 503,
-        }),
-      });
-      assert.equal((await ask(album, {})).error, 'not_confirmed');
+      assert.equal((await ask(album, {})).error, 'verification_pending');
       assert.equal(previewOf().reason.includes('removed link'), false);
       assert.deepEqual(shownPreview(service.getCard('card')), shownAs());
     }
   });
 
-  it('reports a link that does not open yet, and settles it on the next request', async () => {
-    let status = 503;
+  it('keeps the evidence of the site command, taken in a clean checkout of the pushed commit', async () => {
+    process.env.EXAMPLE_HOST_SECRET = 'value';
+    let answer = await ask();
+    delete process.env.EXAMPLE_HOST_SECRET;
+    assert.equal(answer.ok, true, answer.reason);
+    let head = gitIn(site.bare, ['rev-parse', 'main']);
+    assert.deepEqual(answer.preview.verification, {
+      state: 'verified',
+      action: 'publish',
+      commit: head,
+      revision: previewOf().contentHash,
+      pageSha256: 'ab'.repeat(32),
+      assetCount: 2,
+      checks: {
+        page: 'passed',
+        assets: 'passed',
+      },
+      problemCount: 0,
+      problems: [],
+      attempts: 1,
+      seconds: 4,
+      checkedAt: '2026-01-02T03:04:05.000Z',
+    });
+    assert.deepEqual(previewOf().verification, answer.preview.verification);
+    let [call, ...others] = site.liveCalls();
+    assert.equal(others.length, 0);
+    assert.equal(call.timeout, '900');
+    assert.equal(call.env.EXAMPLE_HOST_SECRET, undefined);
+    assert.equal(fs.existsSync(call.cwd), false);
+  });
+
+  it('tells a pending check from a failed one, claims no success, and repeats only the check', async () => {
+    let states = {
+      pending: 2,
+      failed: 3,
+    };
+    for (let [state, exitCode] of Object.entries(states)) {
+      site.setLive({
+        exitCode,
+        checks: {
+          page: 'passed',
+          assets: state,
+        },
+        problemCount: 1,
+        problems: [
+          {
+            check: 'assets',
+            reason: 'images/one.webp: HTTP 404',
+          },
+        ],
+      });
+      let answer = await ask();
+      assert.equal(answer.ok, false);
+      assert.equal(answer.error, `verification_${state}`);
+      assert.match(answer.reason, /images\/one\.webp: HTTP 404/);
+      assert.equal(answer.verification.state, state);
+      assert.equal(answer.verification.checks.assets, state);
+      assert.equal(previewOf().state, 'not_confirmed');
+      assert.deepEqual(previewOf().verification, answer.verification);
+      assert.equal(previewOf().publishedAt, undefined);
+      assert.equal(finishNotification(service.getCard('card'), null).notification, undefined);
+      assert.equal(answer.reason.includes(site.read('shares.json').shares.at(-1).token), false);
+      assert.equal(fs.existsSync(site.liveCalls().at(-1).cwd), false);
+    }
+    site.setLive({});
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+    assert.equal(answer.repeated, true);
+    assert.equal(published().length, 1);
+    assert.equal(site.liveCalls().length, 3);
+  });
+
+  it('confirms nothing without evidence for exactly this change', async () => {
+    let answers = [
+      { exitCode: 1, stderr: 'Usage: preview <publish|remove>', print: '' },
+      { print: 'https://previews.example.com/p/other/card-album/' },
+      { print: 'null' },
+      { state: 'pending' },
+      { exitCode: 2, state: 'verified' },
+      { action: 'remove' },
+      { slug: 'older' },
+      { revision: 'another-version' },
+      { checks: {} },
+      { checks: { page: 'pending' } },
+      { checkedAt: 'today' },
+    ];
+    for (let live of answers) {
+      site.setLive(live);
+      let answer = await ask();
+      assert.equal(answer.error, 'not_confirmed', JSON.stringify(live));
+      assert.match(answer.reason, /on the site branch/);
+      assert.equal(previewOf().state, 'not_confirmed');
+      assert.equal(previewOf().verification, null);
+    }
+    site.setLive(answers[0]);
+    assert.match((await ask()).reason, /Usage: preview/);
+    assert.equal(published().length, 1);
+    assert.equal(gitIn(site.checkout, ['worktree', 'list']).split('\n').length, 1);
+  });
+
+  it('does not confirm a change the site branch lost, although the same content is live', async () => {
+    let before = gitIn(site.bare, ['rev-parse', 'main']);
     start({
-      serve: async address => (address.includes('/p/') && status !== 200 ? new Response('', { status }) : site.serve(address)),
+      gitWith: async (args, ...rest) => {
+        let result = await git(args, ...rest);
+        if (args[0] === 'push') {
+          let rewritten = gitIn(site.checkout, ['commit-tree', `${args.at(-1).split(':')[0]}^{tree}`, '-p', before, '-m', 'chore: rewrite']);
+          gitIn(site.checkout, ['push', '-q', '--force', 'origin', `${rewritten}:refs/heads/main`]);
+        }
+        return result;
+      },
     });
     let answer = await ask();
     assert.equal(answer.error, 'not_confirmed');
+    assert.match(answer.reason, /does not hold the change any more/);
+    assert.equal(site.liveCalls().length, 0);
+  });
+
+  it('does not confirm a change when the branch cannot be fetched after the push', async () => {
+    start({
+      gitWith: async (args, ...rest) => {
+        let result = await git(args, ...rest);
+        if (args[0] === 'push') fs.renameSync(site.bare, `${site.bare}.away`);
+        return result;
+      },
+    });
+    let answer = await ask();
+    fs.renameSync(`${site.bare}.away`, site.bare);
+    assert.equal(answer.error, 'not_confirmed');
     assert.equal(previewOf().state, 'not_confirmed');
-    assert.equal(finishNotification(service.getCard('card'), null).notification, undefined);
-    assert.equal(answer.reason.includes(site.read('shares.json').shares.at(-1).token), false);
-    status = 200;
-    assert.equal((await ask()).ok, true);
+    start();
+    assert.equal((await ask()).repeated, true);
     assert.equal(published().length, 1);
+  });
+
+  it('verifies while another publication holds the lock on the remote ref', { timeout: 60_000 }, async () => {
+    let { preview } = await ask();
+    let request = {
+      kind: 'publish',
+      slug: preview.slug,
+      contentHash: preview.contentHash,
+    };
+    let locked = path.join(root, 'ref-locked');
+    let hook = `#!/bin/sh\n[ "$1" = prepared ] && grep -q refs/remotes/origin/main && touch '${locked}' && sleep 2\nexit 0\n`;
+    fs.writeFileSync(path.join(site.checkout, '.git/hooks/reference-transaction'), hook, { mode: 0o755 });
+    for (let holder of ['fetch', 'push']) {
+      let second;
+      let isHeld = false;
+      let repository = createSiteRepository({
+        git: async (args, ...rest) => {
+          let running = git(args, ...rest);
+          if (args[0] === holder && !isHeld) {
+            isHeld = true;
+            while (!fs.existsSync(locked)) await delay(10);
+            second = repository.verify(settings, {
+              ...request,
+              kind: holder === 'push' ? 'remove' : 'publish',
+            }, preview.commit).catch(error => error);
+          }
+          return running;
+        },
+      });
+      if (holder === 'fetch') {
+        site.pushOther({ 'docs/note.md': 'note' });
+        await repository.verify(settings, request, preview.commit);
+      } else {
+        await repository.deliver(settings, {
+          ...request,
+          kind: 'remove',
+          card: cardAlias('card'),
+          rule: preview.rule,
+        }, async () => {});
+      }
+      assert.equal((await second).state, 'verified', `${holder}: ${(await second).message}`);
+      fs.rmSync(locked);
+    }
+  });
+
+  it('ends the site command with the host and removes the checkout it left', { timeout: 60_000 }, async () => {
+    let { preview } = await ask();
+    let calls = site.liveCalls().length;
+    site.setLive({ hold: preview.slug });
+    let request = {
+      kind: 'publish',
+      slug: preview.slug,
+      contentHash: preview.contentHash,
+    };
+    let host = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { createSiteRepository } from ${JSON.stringify(new URL('../../src/node/preview-publication/site-repository.js', import.meta.url).href)};
+      process.on('SIGTERM', () => process.exit());
+      await createSiteRepository().verify(...${JSON.stringify([settings, request, preview.commit])});
+    `], { stdio: 'ignore' });
+    while (site.liveCalls().length === calls) await delay(20);
+    let { pid, cwd } = site.liveCalls().at(-1);
+    let left = path.dirname(cwd);
+    let living = fs.mkdtempSync(path.join(os.tmpdir(), `portal-preview-site-${process.pid}-`));
+    let day = new Date(Date.now() - 24 * 3600_000);
+    try {
+      host.kill('SIGTERM');
+      await once(host, 'exit');
+      while (isProcessAlive(pid)) await delay(20);
+      assert.equal(fs.existsSync(left), true);
+
+      site.setLive({});
+      assert.equal((await ask()).ok, true);
+      assert.equal(fs.existsSync(left), true, 'a young folder may still be in use by a child of the host');
+      for (let dir of [left, living]) fs.utimesSync(dir, day, day);
+      assert.equal((await ask()).ok, true);
+      assert.equal(fs.existsSync(left), false);
+      assert.equal(fs.existsSync(living), true);
+      assert.equal(gitIn(site.checkout, ['worktree', 'list']).split('\n').length, 1);
+    } finally {
+      for (let dir of [left, living]) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('publishes another card while the live check of the first still runs', { timeout: 60_000 }, async () => {
+    let card = service.getCard('card');
+    stateGraph.commit([
+      {
+        op: 'set',
+        path: 'workflowCards/second',
+        value: {
+          ...card,
+          id: 'second',
+        },
+      },
+      {
+        op: 'set',
+        path: 'workflowChecks/second',
+        value: {
+          ...stateGraph.get('workflowChecks/card'),
+          cardId: 'second',
+        },
+      },
+    ], 'test:second');
+    start({ waitMs: 1 });
+    site.setLive({ hold: 'card-album' });
+    let first = await ask();
+    while (!site.liveCalls().length) await delay(20);
+    assert.equal(previewOf().state, 'pushed');
+    let second;
+    do {
+      second = await service.commitCardForCard({
+        cardId: 'second',
+        preview: {
+          ...album,
+          slug: 'second-album',
+        },
+      }, orchestrator);
+    } while (second.inProgress);
+    assert.equal(second.ok, true, second.reason);
+    assert.equal(previewOf().state, 'pushed', 'the first check is still open');
+    assert.equal(first.preview.verification, null);
+
+    site.setLive({});
+    let answer = first;
+    while (answer.inProgress) answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+    do {
+      answer = await ask();
+    } while (answer.inProgress);
+    assert.equal(answer.repeated, true, answer.reason);
+    assert.equal(answer.preview.verification.commit, gitIn(site.bare, ['rev-parse', 'main']), 'a repeated check uses the newest site');
   });
 
   it('answers in time while the site builds and joins the repeated request', async () => {

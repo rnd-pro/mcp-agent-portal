@@ -1,10 +1,11 @@
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { compactRedacted } from '../chat-events/redaction.js';
 import { git as runGit } from '../git-command.js';
 import { runProcessWithWatchdog } from '../ops/process.js';
+import { makeScratchFolder } from '../scratch-folder.js';
 import { commitMessageRefusal } from '../workflow-commit-gate.js';
+import { liveEvidence, withoutLinks } from './live-evidence.js';
 import { copiedContentHash, ignoredFiles } from './preview-content.js';
 import { PreviewRefusal } from './preview-refusal.js';
 
@@ -14,7 +15,9 @@ import { PreviewRefusal } from './preview-refusal.js';
 
 const NETWORK_TIMEOUT_MS = 5 * 60_000;
 const COMMAND_TIMEOUT_MS = 30 * 60_000;
+const VERIFY_SECONDS = 15 * 60;
 const OUTPUT_LIMIT = 64 * 1024 * 1024;
+const CHECKOUT_PREFIX = 'portal-preview-site-';
 const REMOVED = 'removed';
 const COMMAND_VARIABLE = /^(?:PATH|HOME|USER|LANG|TMPDIR|TEMP|SystemRoot)$/;
 const PUSH_VARIABLE = /^(?!GIT_)[A-Z_][A-Z0-9_]*$/i;
@@ -47,18 +50,33 @@ export function settingsRefusal(settings) {
 }
 
 /**
+ * Runs work one at a time, in the order it was asked for.
+ * @returns {<T>(work: () => T|Promise<T>) => Promise<T>}
+ */
+export function createTurns() {
+  let last = Promise.resolve();
+  return work => {
+    let turn = last.then(work);
+    last = turn.then(() => {}, () => {});
+    return turn;
+  };
+}
+
+/**
  * @param {{ git?: typeof runGit }} [options]
  */
 export function createSiteRepository({ git = runGit } = {}) {
+  // A fetch and a push both write the remote ref of the checkout: at the same time one of them would fail on its lock.
+  let inRefTurn = createTurns();
+
   async function gitOrFail(args, cwd, code, reason) {
     let result = await git(args, cwd, { timeout: NETWORK_TIMEOUT_MS });
     if (!result.ok) throw failure(code, reason, result.stderr || result.stdout);
     return result.stdout;
   }
 
-  // A link to an unlisted preview opens it, so no reason repeats one.
   function failure(code, reason, output = '') {
-    let lines = output.replace(/https?:\/\/\S+/g, '[link]').trim().split('\n').slice(-12);
+    let lines = withoutLinks(output).trim().split('\n').slice(-12);
     let detail = compactRedacted(lines.join('\n'), 600);
     return new PreviewRefusal(code, detail ? `${reason}: ${detail}` : reason);
   }
@@ -77,7 +95,7 @@ export function createSiteRepository({ git = runGit } = {}) {
 
   async function fetchBranch({ checkout, branch }) {
     let ref = `refs/remotes/origin/${branch}`;
-    await gitOrFail(['fetch', '--no-tags', 'origin', `+refs/heads/${branch}:${ref}`], checkout, 'site_unavailable', 'the site branch could not be fetched');
+    await inRefTurn(() => gitOrFail(['fetch', '--no-tags', 'origin', `+refs/heads/${branch}:${ref}`], checkout, 'site_unavailable', 'the site branch could not be fetched'));
     return (await gitOrFail(['rev-parse', '--verify', `${ref}^{commit}`], checkout, 'site_unavailable', 'the site branch cannot be read')).trim();
   }
 
@@ -92,14 +110,30 @@ export function createSiteRepository({ git = runGit } = {}) {
     } : null;
   }
 
-  // The site's command changes the checkout, runs the site's checks and prints the link as its last line.
-  async function runSiteCommand({ command: [program, ...args] }, dir, request) {
-    let input = request.kind === 'remove' ? [] : [
-      `--title=${request.title}`,
-      `--source=${request.source}`,
-      `--revision=${request.contentHash}`,
-    ];
-    let { stdout } = await runProcessWithWatchdog(program, [...args, request.kind, `--slug=${request.slug}`, ...input], {
+  // Gives the work a clean temporary checkout of the commit and removes it, however the work ends.
+  async function inCheckout(checkout, commit, work) {
+    let holder = await makeScratchFolder(CHECKOUT_PREFIX);
+    let dir = path.join(holder, 'site');
+    try {
+      // Git still lists the checkouts whose folders are gone.
+      await git(['worktree', 'prune'], checkout);
+      await gitOrFail(['worktree', 'add', '--detach', dir, commit], checkout, 'site_unavailable', 'no clean checkout of the site could be made');
+      return await work(dir);
+    } finally {
+      await git(['worktree', 'remove', '--force', dir], checkout);
+      await fs.rm(holder, {
+        recursive: true,
+        force: true,
+      });
+    }
+  }
+
+  // The command runs in its own process group, so it is ended when the host stops.
+  function runCommand({ command: [program, ...args] }, dir, input) {
+    let hostStop = new AbortController();
+    let abort = () => hostStop.abort();
+    process.once('exit', abort);
+    return runProcessWithWatchdog(program, [...args, ...input], {
       cwd: dir,
       env: Object.fromEntries(Object.entries(process.env).filter(([name]) => COMMAND_VARIABLE.test(name))),
       collect: true,
@@ -107,7 +141,18 @@ export function createSiteRepository({ git = runGit } = {}) {
       timeoutMs: COMMAND_TIMEOUT_MS,
       inactivityMs: COMMAND_TIMEOUT_MS,
       maxBuffer: OUTPUT_LIMIT,
-    }).catch(error => {
+      signal: hostStop.signal,
+    }).finally(() => process.off('exit', abort));
+  }
+
+  // The site's command changes the checkout, runs the site's checks and prints the link as its last line.
+  async function runSiteCommand(settings, dir, request) {
+    let input = request.kind === 'remove' ? [] : [
+      `--title=${request.title}`,
+      `--source=${request.source}`,
+      `--revision=${request.contentHash}`,
+    ];
+    let { stdout } = await runCommand(settings, dir, [request.kind, `--slug=${request.slug}`, ...input]).catch(error => {
       throw failure('site_command_failed', 'the command of the site refused the change or did not run', error.stderr || error.stdout || error.message);
     });
     let link = stdout.trim().split('\n').at(-1);
@@ -172,10 +217,7 @@ export function createSiteRepository({ git = runGit } = {}) {
       };
     }
 
-    let holder = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-preview-site-'));
-    let dir = path.join(holder, 'site');
-    try {
-      await gitOrFail(['worktree', 'add', '--detach', dir, base], checkout, 'site_unavailable', 'no clean checkout of the site could be made');
+    return inCheckout(checkout, base, async dir => {
       let link = await runSiteCommand(settings, dir, request);
       if (request.source && await copiedContentHash(request.source, request).catch(() => null) !== request.contentHash) {
         throw new PreviewRefusal('copy_changed', 'the copied preview changed while the site command ran; ask again');
@@ -192,10 +234,12 @@ export function createSiteRepository({ git = runGit } = {}) {
         };
       }
       let commit = await commitChange(dir, base, settings.paths.map(place), subject, request);
-      await assertAllowed();
-      let push = await git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], dir, {
-        timeout: NETWORK_TIMEOUT_MS,
-        env: pushEnvironment,
+      let push = await inRefTurn(async () => {
+        await assertAllowed();
+        return git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], dir, {
+          timeout: NETWORK_TIMEOUT_MS,
+          env: pushEnvironment,
+        });
       });
       if (!push.ok) {
         throw failure('push_failed', 'the push to the site was refused or gave no answer; ask again, a change that landed is not repeated', `${push.stdout}\n${push.stderr}`);
@@ -205,17 +249,34 @@ export function createSiteRepository({ git = runGit } = {}) {
         link,
         repeated: false,
       };
-    } finally {
-      await git(['worktree', 'remove', '--force', dir], checkout);
-      await fs.rm(holder, {
-        recursive: true,
-        force: true,
-      });
-    }
+    });
+  }
+
+  /**
+   * Lets the site's command compare the live site with the newest state of the site branch. Changes nothing.
+   * @param {PreviewSettings} settings
+   * @param {SiteRequest} request
+   * @param {string} commit the delivered change
+   * @returns {Promise<import('./live-evidence.js').LiveEvidence>}
+   */
+  async function verify(settings, request, commit) {
+    let { checkout } = settings;
+    let base = await fetchBranch(settings);
+    await gitOrFail(['merge-base', '--is-ancestor', commit, base], checkout, 'site_unavailable', 'the site branch does not hold the change any more');
+    let input = ['verify', `--slug=${request.slug}`, `--timeout=${VERIFY_SECONDS}`];
+    let run = await inCheckout(checkout, base, dir => runCommand(settings, dir, input).catch(error => error));
+    let { stdout = '', stderr = '', code, message } = run;
+    let evidence = liveEvidence({
+      code,
+      stdout,
+    }, request, base);
+    if (!evidence) throw failure('site_command_failed', 'the verify command of the site gave no evidence for this change', stderr || stdout || message);
+    return evidence;
   }
 
   return {
     repositoryName,
     deliver,
+    verify,
   };
 }
