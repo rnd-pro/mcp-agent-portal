@@ -1418,8 +1418,8 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   async function ensureCardWorktree(card, board, stage) {
-    if (!worktreeIsolationEnabled(board) && !sharedCopies.isSharedProject(card.projectId)) return null;
     let existing = cardWorktree(card);
+    if (!worktreeIsolationEnabled(board) && !existing?.shared && !sharedCopies.isSharedProject(card.projectId)) return null;
     // Provision for ANY execution-class stage (orchestrate/execute/audit/publish), not just the
     // pending-change ones: in the default board the work-doing run is dispatched while the card is still
     // in the `orchestrate` column (it moves the card to in-progress as a side effect), so gating on

@@ -12,6 +12,7 @@ import { isCommitForbiddenPath } from '../workflow-commit-policy.js';
 
 export const CARD_FOLDERS = 'tmp/cards';
 export const ABSENT = 'absent';
+const UNREADABLE = 'unreadable';
 
 const COPY_LOCK = 'agent-portal-shared-copy.lock';
 const LOCK_WAIT_MS = 300_000;
@@ -74,18 +75,22 @@ export async function heldAt(dir, ref, paths) {
   return held;
 }
 
-async function onDisk(dir, file, algorithm) {
-  let location = path.join(dir, file);
-  let stat = await fs.lstat(location).catch(error => {
-    if (['ENOENT', 'ENOTDIR'].includes(error.code)) return null;
-    throw error;
-  });
-  if (!stat) return ABSENT;
+async function contentAt(location, algorithm) {
+  let stat = await fs.lstat(location);
   if (!stat.isFile() && !stat.isSymbolicLink()) return 'folder';
   let bytes = stat.isSymbolicLink() ? Buffer.from(await fs.readlink(location)) : await fs.readFile(location);
   let object = crypto.createHash(algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
   let mode = stat.isSymbolicLink() ? '120000' : stat.mode & 0o100 ? '100755' : '100644';
   return `${mode} ${object}`;
+}
+
+// One file nobody can read must not keep all cards from working.
+async function onDisk(dir, file, algorithm) {
+  return contentAt(path.join(dir, file), algorithm).catch(error => {
+    if (['ENOENT', 'ENOTDIR'].includes(error.code)) return ABSENT;
+    if (['EACCES', 'EPERM'].includes(error.code)) return UNREADABLE;
+    throw error;
+  });
 }
 
 /**
@@ -183,20 +188,37 @@ async function commitTree(dir, tree, message) {
   return commit.stdout.trim();
 }
 
+// Puts what the checkout holds now into the index, also that a path is gone. Git takes all paths or none, so a refusal is
+// narrowed down to the paths that cause it.
+async function indexPresent(dir, paths, env) {
+  if (!paths.length) return [];
+  let taken = await plainGit(['update-index', '--add', '--remove', '--replace', '--', ...paths], dir, { timeout: 120_000, env });
+  if (taken.ok) return [];
+  if (paths.length > 1) {
+    let half = Math.ceil(paths.length / 2);
+    return [...await indexPresent(dir, paths.slice(0, half), env), ...await indexPresent(dir, paths.slice(half), env)];
+  }
+  // It can have gone away in this moment.
+  return fs.lstat(path.join(dir, paths[0])).then(() => paths, () => []);
+}
+
 /**
  * Saves the present changes of all cards under a private ref, without a change on disk or in the index. Files a commit
  * never carries are left out.
  * @param {string} dir
  * @param {number} at
- * @returns {Promise<string|null>} the saved commit, or null without changes
+ * @returns {Promise<{ commit: string|null, unsaved: string[] }>} no commit without changes; `unsaved`: paths Git cannot take,
+ *   for example a file without the right to read it or a folder that is a repository
  */
 export async function saveState(dir, at) {
-  let paths = (await changedIn(dir)).filter(file => !isCommitForbiddenPath(file));
-  if (!paths.length) return null;
+  let changed = (await changedIn(dir)).filter(file => !isCommitForbiddenPath(file));
+  let unsaved = changed.filter(file => file.endsWith('/'));
+  let paths = changed.filter(file => !file.endsWith('/'));
+  if (!paths.length) return { commit: null, unsaved };
   let scratch = await withScratchIndex(dir, async env => {
     // Unlike a commit, the copy may change meanwhile: what is read here is the state that is kept.
-    let add = await plainGit(['add', '--all', '--', ...paths], dir, { timeout: 120_000, env: { ...env, ...LITERAL } });
-    let tree = add.ok ? await plainGit(['write-tree'], dir, { env }) : add;
+    unsaved.push(...await indexPresent(dir, paths, env));
+    let tree = await plainGit(['write-tree'], dir, { env });
     if (!tree.ok) throw new Error(`the changes in ${dir} cannot be saved: ${tree.stderr.trim()}`);
     return tree.stdout.trim();
   }, { fromHead: true });
@@ -206,7 +228,7 @@ export async function saveState(dir, at) {
   if (!kept.ok) throw new Error(`the saved state cannot be kept: ${kept.stderr.trim()}`);
   let refs = await plainGit(['for-each-ref', '--format=%(refname)', `${SAVED_REFS}/`], dir);
   for (let ref of refs.stdout.split('\n').filter(Boolean).sort().slice(0, -SAVED_STATES)) await plainGit(['update-ref', '-d', ref], dir);
-  return commit;
+  return { commit, unsaved };
 }
 
 /**
@@ -241,19 +263,26 @@ export async function parkFiles({ dir, paths, branch, message, onSaved }) {
   let staged = scratch.ok ? scratch.value : { ok: false, reason: scratch.reason };
   if (!staged.ok) return { ok: false, reason: staged.reason };
   let commit = await commitTree(dir, staged.tree, message);
+  let [saved, now, base] = [await heldAt(dir, commit, files), await heldNow(dir, files), await heldAt(dir, 'HEAD', files)];
+  let moved = files.filter(file => saved.get(file) !== now.get(file));
+  if (moved.length) return { ok: false, reason: `Git does not keep the exact bytes of ${moved.join(', ')}, or they changed while they were saved` };
   let created = await plainGit(['update-ref', `refs/heads/${branch}`, commit, ''], dir);
   if (!created.ok) return { ok: false, reason: `the branch ${branch} cannot be made: ${created.stderr.trim()}` };
-  let [saved, now, base] = [await heldAt(dir, branch, files), await heldNow(dir, files), await heldAt(dir, 'HEAD', files)];
-  let moved = files.filter(file => saved.get(file) !== now.get(file));
-  if (moved.length) return { ok: false, reason: `${moved.join(', ')} changed while it was saved` };
   let parked = { branch, commit, paths: files };
   onSaved(parked);
+  // A staged edit would stay in the index. It goes first: until the files are written the edit is still on disk.
+  await refreshIndex(dir, files);
   await writeFiles(dir, 'HEAD', base);
   return { ok: true, parked };
 }
 
-// Files are written by Git, so modes and links are restored as well.
-async function writeFiles(dir, source, held) {
+/**
+ * Files are written by Git, so modes and links are restored as well.
+ * @param {string} dir
+ * @param {string} source a commit
+ * @param {Map<string, string>} held what the commit holds at the paths to write
+ */
+export async function writeFiles(dir, source, held) {
   let present = [...held].filter(([, value]) => value !== ABSENT).map(([file]) => file);
   if (present.length) {
     let restored = await plainGit(['restore', `--source=${source}`, '--worktree', '--', ...present], dir, { timeout: 120_000, env: LITERAL });

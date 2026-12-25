@@ -16,6 +16,7 @@ import { workingContentRevision } from '../../src/node/project-graph/technical-c
 import { contentHit } from '../../src/node/preview-publication/preview-content.js';
 import { withoutLinks } from '../../src/node/preview-publication/preview-refusal.js';
 import { createSiteRepository } from '../../src/node/preview-publication/site-repository.js';
+import { setCopyLimit } from '../../src/node/shared-copy/copy-limit.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { finishNotification } from '../../src/node/tracker-queue/board-report.js';
@@ -1030,6 +1031,13 @@ describe('publication of an audited card preview', () => {
       assert.equal((await second).state, 'verified', `${holder}: ${(await second).message}`);
       fs.rmSync(locked);
     }
+  });
+
+  it('makes no checkout of a site whose repository works with one shared copy', async () => {
+    let { preview } = await ask();
+    await setCopyLimit(site.checkout, true);
+    let request = { kind: 'publish', slug: preview.slug, contentHash: preview.contentHash };
+    await assert.rejects(createSiteRepository().verify(settings, request, preview.commit), /one shared copy/);
   });
 
   // A git that fails before it reaches the site.

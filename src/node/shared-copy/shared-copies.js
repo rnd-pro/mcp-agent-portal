@@ -10,7 +10,7 @@ import {
 import { claimPaths } from './claim-paths.js';
 import { setCopyLimit } from './copy-limit.js';
 import {
-  changesOfRun, claimConflicts, heldBy, waitCycle, withClaims, withoutClaims, withRun, withWait,
+  changesOfRun, claimConflicts, heldBy, waitCycle, withClaims, withGitNames, withoutClaims, withRun, withWait,
 } from './file-claims.js';
 import { copyIdOf, provisionSharedCopy } from './provision-copy.js';
 import { commitSharedManifest, landedCommit, reviewSharedCommit } from './shared-commit.js';
@@ -254,21 +254,24 @@ export function createSharedCopies({
    */
   async function settleRuns(isOver) {
     for (let { id, path: dir, runs } of Object.values(stateGraph.get(COPIES) ?? {})) {
-      let over = runs.filter(run => isOver(run.runId));
-      if (!over.length) continue;
-      let changed = await changedState(dir).catch(error => {
+      // The board pass that asks also ends the runs of all other projects: a problem of one copy stays with it.
+      try {
+        let over = runs.filter(run => isOver(run.runId));
+        let changed = over.length ? await changedState(dir) : {};
+        for (let run of over) settle(id, run.runId, changed);
+      } catch (error) {
         console.error(`[shared-copy] the changes of ended runs in ${dir} cannot be judged yet: ${error.message}`);
-        return null;
-      });
-      if (changed) for (let run of over) settle(id, run.runId, changed);
+      }
     }
   }
 
   function settle(id, runId, changed) {
     let run = recordOf(id).runs.find(item => item.runId === runId);
     if (!run) return;
-    let result = changesOfRun(recordOf(id), run, changed);
-    update(id, record => {
+    let result;
+    update(id, stored => {
+      let record = withGitNames(stored, Object.keys(changed));
+      result = changesOfRun(record, run, changed);
       let next = { ...record, runs: record.runs.filter(item => item.runId !== runId), waits: record.waits.filter(item => item.cardId !== run.cardId) };
       let known = new Set(next.unassigned.map(entry => entry.path));
       let fresh = result.unassigned.filter(file => !known.has(file));
@@ -323,11 +326,24 @@ export function createSharedCopies({
    * @param {any} card
    * @param {any} approval
    */
-  function commit(card, approval) {
+  async function commit(card, approval) {
     let record = /** @type {StoredCopy} */ (recordOfCard(card));
-    return commitSharedManifest({
-      worktreePath: record.path, branch: record.branch, approval, cardId: card.id, title: card.title, held: heldBy(record, card.id), now: now(),
+    let result = await commitSharedManifest({
+      worktreePath: record.path, branch: record.branch, approval, cardId: card.id, title: card.title,
+      claims: () => recordOf(record.id).claims, now,
+      // Its audited files are final: the run that commits is the one of the orchestrator.
+      isRunning: cardId => cardId !== card.id && isRunning(cardId),
     });
+    let { hookChanges = [], unsaved = [], saved } = result;
+    if (unsaved.length) console.error(`[shared-copy] before the commit of card ${card.id} these paths could not be saved: ${unsaved.join(', ')}`);
+    for (let cardId of new Set(hookChanges.length ? [card.id, ...hookChanges.map(change => change.cardId)] : [])) {
+      let files = hookChanges.filter(change => [change.cardId, card.id].includes(cardId))
+        .map(change => `${change.path} (held by ${change.cardId}, ${change.restored ? 'restored' : 'NOT restored'})`);
+      notify(cardId, 'discovered', `While card ${card.id} was committed, these held files changed, most likely by a commit hook: ${files.join(', ')}. `
+        + `Their content before is in commit ${saved ?? record.branch}. A file that is not restored belongs to a card that runs, or could not be written `
+        + 'back exactly: compare it with that commit.', `commit-hook:${saved ?? result.sha}:${cardId}`);
+    }
+    return result;
   }
 
   /**
@@ -336,7 +352,13 @@ export function createSharedCopies({
    */
   function release(card) {
     let record = recordOfCard(card);
-    if (record) update(record.id, item => ({ ...withoutClaims(item, card.id), parked: item.parked.filter(entry => entry.cardId !== card.id) }));
+    if (!record) return;
+    let committed = new Set(card.metadata?.publication?.commits?.at(-1)?.paths);
+    for (let { branch, paths } of record.parked.filter(entry => entry.cardId === card.id)) {
+      let left = paths.filter(file => !committed.has(file));
+      if (left.length) notify(card.id, 'discovered', `Earlier edits of ${left.join(', ')} are not in the commit of the card. They stay on branch ${branch}.`, `parked-left:${branch}`);
+    }
+    update(record.id, item => ({ ...withoutClaims(item, card.id), parked: item.parked.filter(entry => entry.cardId !== card.id) }));
   }
 
   /**

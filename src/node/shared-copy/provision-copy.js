@@ -6,14 +6,18 @@ import path from 'node:path';
 import { commonGitDir, isCheckoutOf, managedCopyNames } from '../card-worktree-location.js';
 import { markWorktree, readWorktreeOwner, worktreeAdminDir } from '../card-worktree-record.js';
 import { git, plainGit } from '../git-command.js';
+import { writeJsonAtomic } from '../ops/file-lock.js';
 import { excludeInWorktree, excludeLocalArtifacts } from '../workflow-worktree-excludes.js';
 import { excludeWorktreeRoot, linkNodeModules, resolveBaseRef } from '../workflow-worktree.js';
 import { prepareWorktreePath } from '../workspace-lifecycle/worktree.js';
-import { CARD_FOLDERS, changedIn, withCopyLock } from './copy-files.js';
+import { resettingHook } from './commit-hooks.js';
+import { CARD_FOLDERS, changedIn, saveState, withCopyLock } from './copy-files.js';
 import { copiesOf, setCopyLimit, SHARED_BRANCH, withinCopyLimit } from './copy-limit.js';
 
 const COPY_NAME = 'shared';
 const CLAIMS_FILE = 'agent-portal-claims.json';
+// Stands in the common Git folder from before the copy is added until it has its owner.
+const START_MARK = 'agent-portal-shared-copy-start.json';
 
 /**
  * @typedef {object} SharedCopy
@@ -39,6 +43,25 @@ export async function copyIdOf(repoRoot) {
 }
 
 /**
+ * @param {Record<string, any>|null|undefined} projects
+ * @param {string} id
+ * @returns {Promise<string[]>} the other projects with the repository of this one that have another setting
+ */
+export async function copySettingWarnings(projects, id) {
+  let setting = project => project.workingCopy ?? 'own';
+  let changed = projects?.[id];
+  let repository = changed?.path && (await copyIdOf(changed.path))?.repository;
+  let warnings = [];
+  for (let project of Object.values(projects ?? {})) {
+    if (!repository || project.id === id || !project.path || setting(project) === setting(changed)) continue;
+    if ((await copyIdOf(project.path))?.repository !== repository) continue;
+    warnings.push(`Project ${project.name ?? project.id} has the same repository and workingCopy=${setting(project)}. While one of them shares a copy, `
+      + 'no card of the other gets a new copy. Give both the same setting.');
+  }
+  return warnings;
+}
+
+/**
  * Why the cards of a repository cannot share a copy yet, or null.
  * @param {string} repoRoot
  * @returns {Promise<string|null>}
@@ -49,8 +72,9 @@ async function unsupportedReason(repoRoot) {
   if (modules.stdout.split('\0').some(line => line.startsWith('160000 '))) return 'it has submodules, whose files cannot be held one by one yet';
   let manifest = await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8').then(JSON.parse).catch(() => null);
   // After a failed check it resets the whole checkout and applies a stash: an edit of another card in that moment is lost.
-  let usesResets = manifest && (manifest['lint-staged'] || manifest.dependencies?.['lint-staged'] || manifest.devDependencies?.['lint-staged']);
-  return usesResets ? 'its commit hook uses lint-staged, which resets the files of the whole checkout' : null;
+  let named = manifest && (manifest['lint-staged'] || manifest.dependencies?.['lint-staged'] || manifest.devDependencies?.['lint-staged']);
+  let tool = named ? 'lint-staged' : await resettingHook(repoRoot);
+  return tool ? `its commit hook uses ${tool}, which resets the files of the whole checkout` : null;
 }
 
 // Nothing of a card is in the copy: it may follow the base. Otherwise its commit stays.
@@ -72,6 +96,7 @@ async function followBase(copyPath, baseRef, isFree) {
 export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot, owner, mayFollow, knownBase }) {
   let named = await copyIdOf(repoRoot);
   if (!named) return { ok: false, reason: `${repoRoot} is no Git repository` };
+  let startMark = path.join(named.repository, START_MARK);
   let unsupported = await unsupportedReason(repoRoot);
   if (unsupported) return { ok: false, reason: `${repoRoot} cannot have a shared copy: ${unsupported}. Set the project back to own copies` };
   await setCopyLimit(repoRoot, true);
@@ -89,7 +114,9 @@ export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot
       if (!await isCheckoutOf(repoRoot, copyPath, SHARED_BRANCH)) {
         return { ok: false, reason: `the shared copy ${copyPath} is missing or is not on ${SHARED_BRANCH}. Its work stays in Git; connect or restore the folder` };
       }
-      if (await readWorktreeOwner(copyPath) !== owner) return { ok: false, reason: `${copyPath} belongs to another installation` };
+      let marked = await readWorktreeOwner(copyPath);
+      if (!marked && await isOwnStart(copyPath)) await finishStart(main, copyPath, baseRef);
+      else if (marked !== owner) return { ok: false, reason: `${copyPath} belongs to another installation` };
     } else {
       copyPath = await add(main, baseRef);
     }
@@ -118,11 +145,37 @@ export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot
     let target = projectsRoot
       ? await prepareWorktreePath({ projectsRoot, ...await managedCopyNames(main, COPY_NAME) })
       : path.join(worktreeRoot, COPY_NAME);
+    writeJsonAtomic(startMark, { owner, path: target });
+    await addAt(main, target, baseRef);
+    return target;
+  }
+
+  async function addAt(main, target, baseRef) {
     let hasBranch = (await plainGit(['rev-parse', '--verify', '--quiet', `refs/heads/${SHARED_BRANCH}`], main)).ok;
     let added = await git(['worktree', 'add', ...(hasBranch ? [target, SHARED_BRANCH] : ['-b', SHARED_BRANCH, target, baseRef])], main);
     if (!added.ok) throw new Error(`git worktree add failed: ${(added.stderr || added.stdout).trim()}`);
+    await giveOwner(main, target, baseRef);
+  }
+
+  async function giveOwner(main, target, baseRef) {
     await excludeWorktreeRoot(main, path.dirname(target));
     await markWorktree(target, { owner, repoRoot: main, baseRef });
-    return target;
+    if (await readWorktreeOwner(target) !== owner) throw new Error(`the owner of ${target} cannot be written`);
+    await fs.rm(startMark, { force: true });
+  }
+
+  async function isOwnStart(copyPath) {
+    let start = await fs.readFile(startMark, 'utf8').then(JSON.parse).catch(() => null);
+    return start?.owner === owner && await fs.realpath(start.path).catch(() => null) === await fs.realpath(copyPath);
+  }
+
+  // The process ended while this installation made the copy, so no card has worked in it. A checkout that is not whole is
+  // made again.
+  async function finishStart(main, copyPath, baseRef) {
+    if (!(await changedIn(copyPath)).length) return giveOwner(main, copyPath, baseRef);
+    await saveState(copyPath, Date.now());
+    let removed = await git(['worktree', 'remove', '--force', '--force', copyPath], main, { timeout: 60_000 });
+    if (!removed.ok) throw new Error(`the unfinished shared copy ${copyPath} cannot be made again: ${removed.stderr.trim()}`);
+    return addAt(main, copyPath, baseRef);
   }
 }

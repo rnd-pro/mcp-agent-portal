@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
+import { stageOnly } from '../../src/node/shared-copy/copy-files.js';
+import { withScratchIndex } from '../../src/node/workflow-commit-changes.js';
+import { cardAlias } from '../../src/node/workflow-commit-gate.js';
 import { git, read, sharedFixture, temporaryRepo, writeFiles } from '../setup/shared-copy-repo.js';
 
 const CHECKS = { artifacts: { ok: true, detail: 'fixture' } };
@@ -164,6 +168,7 @@ describe('commit of one card in a shared copy', () => {
     assert.equal(git(['rev-parse', 'HEAD'], dir), head);
     let [saved] = git(['for-each-ref', '--format=%(refname)', 'refs/agent-portal/shared-copy/'], dir).split('\n');
     assert.equal(git(['show', `${saved}:src/b.js`], dir), 'b2', 'what the hook overwrote is in the saved state');
+    assert.deepEqual([read(dir, 'src/a.js'), read(dir, 'src/b.js')], ['a2\n', 'b2\n']);
   });
 
   it('keeps the revision of a card while others edit and commit', async () => {
@@ -174,5 +179,84 @@ describe('commit of one card in a shared copy', () => {
     assert.equal(await revision(a), before);
     writeFiles(dir, { 'src/new.js': 'other\n' });
     assert.notEqual(await revision(a), before);
+  });
+
+  it('is not kept from its commit by changes Git cannot save, and names them', async () => {
+    writeFiles(dir, { 'gone.txt': 'x\n', 'locked.txt': 'x\n', 'inner/note.txt': 'x\n' });
+    git(['add', 'gone.txt'], dir);
+    fs.rmSync(path.join(dir, 'gone.txt'));
+    fs.chmodSync(path.join(dir, 'locked.txt'), 0);
+    git(['init', '-q', 'inner'], dir);
+    await review(a, ['src/a.js', 'src/new.js']);
+    let commit = await copies.commit(a, a.metadata.commitApproval);
+    assert.equal(commit.ok, true, commit.reason);
+    assert.deepEqual([...commit.unsaved].sort(), ['inner/', 'locked.txt']);
+    assert.equal(git(['show', `${commit.saved}:src/b.js`], dir), 'b2', 'the other changes are saved');
+  });
+
+  it('lands after another commit ended before the index was refreshed', async () => {
+    await copies.hold(b, ['src/c.js']);
+    fs.rmSync(path.join(dir, 'src/c.js'));
+    await review(b, ['src/b.js', 'src/c.js']);
+    let before = git(['rev-parse', 'HEAD'], dir);
+    record(b, await copies.commit(b, b.metadata.commitApproval));
+    git(['read-tree', before], dir);
+    await review(a, ['src/a.js', 'src/new.js']);
+    let commit = await copies.commit(a, a.metadata.commitApproval);
+    assert.equal(commit.ok, true, commit.reason);
+    assert.deepEqual(filesOf(commit.sha), ['src/a.js', 'src/new.js']);
+  });
+
+  it('gives the other card its files back when a hook rewrites them, and tells both', async () => {
+    installHook('pre-commit', 'for file in src/*.js; do echo "// formatted" >> "$file"; done');
+    await copies.hold(b, ['src/c.js']);
+    await review(a, ['src/a.js', 'src/new.js']);
+    let commit = await copies.commit(a, a.metadata.commitApproval);
+    assert.equal(commit.ok, true, commit.reason);
+    assert.deepEqual(['src/a.js', 'src/b.js', 'src/c.js'].map(file => read(dir, file)), ['a2\n', 'b2\n', 'c1\n']);
+    assert.deepEqual(fixture.notes.map(note => note.cardId).sort(), ['a', 'b']);
+    assert.match(fixture.notes.find(note => note.cardId === 'b').detail, /src\/b\.js \(held by b, restored\)/);
+  });
+
+  it('does not write into a file of a card that runs, and names it', async () => {
+    installHook('pre-commit', 'echo "// formatted" >> src/b.js');
+    fixture.running.add('b');
+    await review(a, ['src/a.js', 'src/new.js']);
+    let commit = await copies.commit(a, a.metadata.commitApproval);
+    assert.equal(commit.ok, true, commit.reason);
+    assert.equal(read(dir, 'src/b.js'), 'b2\n// formatted\n');
+    assert.match(fixture.notes.find(note => note.cardId === 'b').detail, /NOT restored/);
+    assert.equal(git(['show', `${commit.saved}:src/b.js`], dir), 'b2');
+  });
+
+  it('refuses an approval whose base is no longer in the branch', async () => {
+    await review(a, ['src/a.js', 'src/new.js']);
+    git(['commit', '-q', '--amend', '--only', '-m', 'another base'], dir);
+    assert.match((await copies.commit(a, a.metadata.commitApproval)).reason, /no longer contains the reviewed base/);
+  });
+
+  it('takes a commit with other content of the same files for another commit', async () => {
+    await review(a, ['src/a.js', 'src/new.js']);
+    writeFiles(dir, { 'src/a.js': 'other\n' });
+    git(['add', 'src/new.js'], dir);
+    git(['commit', '-q', '--only', '-m', `fix: change a\n\nCard: ${cardAlias('a')}`, 'src/a.js', 'src/new.js'], dir);
+    assert.equal(await copies.landed(a, a.metadata.commitApproval), null);
+  });
+
+  it('stages nothing outside its list', async () => {
+    let staged = await withScratchIndex(dir, async env => {
+      execFileSync('git', ['add', 'src/b.js'], { cwd: dir, env: { ...process.env, ...env } });
+      return stageOnly(dir, ['src/a.js'], env);
+    }, { fromHead: true });
+    assert.equal(staged.value.ok, false);
+    assert.match(staged.value.reason, /outside the list.*src\/b\.js/);
+  });
+
+  it('says on which branch earlier edits stay that the commit does not hold', async () => {
+    fixture.paused.add('b');
+    await copies.hold(a, ['src/b.js']);
+    fixture.paused.delete('b');
+    copies.release(b);
+    assert.match(fixture.notes.at(-1).detail, /src\/b\.js.*agent-portal-parked/);
   });
 });

@@ -230,4 +230,25 @@ describe('board with one shared copy', () => {
     assert.match(delegated()[0].prompt, /ISOLATED git worktree/);
     assert.deepEqual((await service.getCopiesReport()).copies, []);
   });
+
+  it('lets a card finish in the shared copy after a switch back on a board without copies per card', async () => {
+    createCard('one', ['src/a.js']);
+    await start('one');
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n' });
+    await finish('one');
+    service.updateWorkflowBoard({ mode: 'manual' }, { gatedBy: 'board.control' });
+    stateGraph.updateProject('demo', { workingCopy: 'own' }, 'test');
+    assert.equal((await start('one', { force: true })).ok, true);
+    assert.equal(delegated().at(-1).cwd, copyOf('one').path);
+  });
+
+  it('keeps the record of the copy on a closed card, and the copy', async () => {
+    createCard('one', ['src/a.js']);
+    await start('one');
+    await finish('one');
+    stateGraph.merge('workflowCards/one', { columnId: 'rejected', lifecycle: 'idle' }, 'test');
+    await service.reconcileWorkflowRuntimeTasks({ boardId: runOf('one').boardId }, new Map(), { drive: true });
+    assert.equal(copyOf('one').retained, undefined);
+    assert.equal(fs.existsSync(copyOf('one').path), true);
+  });
 });

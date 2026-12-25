@@ -1,6 +1,8 @@
 // Which card may change which path of a shared copy. The record of a copy is plain data and every function here returns a
 // new one, so the caller can read, decide and write it in one step without another card in between.
 
+import { fileKey as keyOf } from '../../../packages/agent-pool-mcp/src/runner/shared-copy-guard.js';
+
 /**
  * @typedef {{ path: string, cardId: string, at: number }} Claim
  * @typedef {{ cardId: string, paths: string[], holders: string[], at: number }} Wait a card that needs held paths
@@ -26,14 +28,6 @@
  *
  * @typedef {{ path: string, cards: string[], at: number }} Unassigned
  */
-
-// On these platforms two names that differ in letter case are one file.
-const CASELESS = ['darwin', 'win32'].includes(process.platform);
-
-function keyOf(path) {
-  let text = path.normalize('NFC');
-  return CASELESS ? text.toLowerCase() : text;
-}
 
 // A file cannot be held beside a file that would need a folder of the same name.
 function overlap(left, right) {
@@ -98,11 +92,28 @@ export function withClaims(record, cardId, paths, at) {
 export function withoutClaims(record, cardId, paths = null) {
   let given = paths && new Set(paths);
   let claims = record.claims.filter(claim => claim.cardId !== cardId || given && !given.has(claim.path));
-  let holders = new Set(claims.map(claim => claim.cardId));
   return {
     ...record,
     claims,
-    waits: record.waits.filter(wait => (given || wait.cardId !== cardId) && wait.holders.some(holder => holders.has(holder))),
+    waits: record.waits.filter(wait => given || wait.cardId !== cardId).flatMap(wait => {
+      let left = claims.filter(claim => wait.paths.some(path => keyOf(path) === keyOf(claim.path)));
+      return left.length ? [{ ...wait, paths: left.map(claim => claim.path), holders: [...new Set(left.map(claim => claim.cardId))] }] : [];
+    }),
+  };
+}
+
+/**
+ * Gives claims the names Git uses: a file can be made in another letter case or Unicode form than it was asked for.
+ * @param {CopyRecord} record
+ * @param {string[]} changed
+ * @returns {CopyRecord}
+ */
+export function withGitNames(record, changed) {
+  let names = new Map(changed.map(path => [keyOf(path), path]));
+  let exact = new Set(changed);
+  return {
+    ...record,
+    claims: record.claims.map(claim => (exact.has(claim.path) ? claim : { ...claim, path: names.get(keyOf(claim.path)) ?? claim.path })),
   };
 }
 
@@ -180,7 +191,8 @@ export function withRun(record, run) {
  * @param {RunStart} run
  * @param {Record<string, string>} changed the changed paths now
  * @returns {{ own: string[], unassigned: string[], foreign: Claim[] }} `own`: changed by this run alone, held by nobody;
- *   `unassigned`: more than one card could have made it; `foreign`: held by a card that did not run in that time
+ *   `unassigned`: more than one card could have made it, or its folder is a file another card holds; `foreign`: held by a
+ *   card that did not run in that time
  */
 export function changesOfRun(record, run, changed) {
   let touched = Object.keys(changed).filter(path => run.changed[path] !== changed[path]);
@@ -188,11 +200,12 @@ export function changesOfRun(record, run, changed) {
   let foreign = record.claims.filter(claim => claim.cardId !== run.cardId && claim.at <= run.at
     && !run.beside.includes(claim.cardId) && touched.some(path => keyOf(path) === keyOf(claim.path)));
   let isSure = run.edits && !run.beside.length;
+  let isOpen = path => !claimConflicts(record, run.cardId, [path]).length;
   // An auditor changes nothing. Beside an editing run the change is judged when that run ends.
   let isJudged = run.edits || !run.beside.length;
   return {
-    own: isSure ? free : [],
-    unassigned: isJudged && !isSure ? free : [],
+    own: isSure ? free.filter(isOpen) : [],
+    unassigned: isJudged ? free.filter(path => !isSure || !isOpen(path)) : [],
     foreign,
   };
 }

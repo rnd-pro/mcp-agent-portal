@@ -119,6 +119,81 @@ describe('files of a shared copy', () => {
     assert.equal(git(['show', `${merge[0].branch}:src/a.js`], dir), 'a2');
   });
 
+  it('gives a paused card nothing in the index either', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    let dir = a.metadata.worktree.path;
+    await copies.hold(a, ['src/a.js', 'src/new.js']);
+    writeFiles(dir, { 'src/a.js': 'a2\n', 'src/new.js': 'new\n' });
+    git(['add', 'src/a.js', 'src/new.js'], dir);
+    fixture.paused.add('a');
+    assert.equal((await copies.hold(b, ['src/a.js'])).granted, true);
+    assert.equal(git(['status', '--porcelain'], dir), '');
+    let [parked] = copies.records()[0].parked;
+    assert.equal(git(['show', `${parked.branch}:src/a.js`], dir), 'a2');
+  });
+
+  it('leaves files it cannot save byte for byte, and makes no branch for them', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    let dir = a.metadata.worktree.path;
+    await copies.hold(a, ['src/a.js']);
+    fs.appendFileSync(path.join(place.repo, '.git/info/attributes'), '*.js text eol=crlf\n');
+    writeFiles(dir, { 'src/a.js': 'a2\r\n' });
+    fixture.paused.add('a');
+    for (let attempt = 0; attempt < 2; attempt += 1) assert.equal((await copies.hold(b, ['src/a.js'])).kind, 'wait');
+    assert.equal(read(dir, 'src/a.js'), 'a2\r\n');
+    assert.deepEqual(copies.heldFiles(a), ['src/a.js']);
+    assert.equal(git(['branch', '--list', 'agent-portal-parked/*'], dir), '');
+  });
+
+  it('parks nothing when a run of the card starts meanwhile', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    let dir = a.metadata.worktree.path;
+    await copies.hold(a, ['src/a.js']);
+    writeFiles(dir, { 'src/a.js': 'a2\n' });
+    fixture.paused.add('a');
+    let asked = 0;
+    fixture.running.has = id => id === 'a' && ++asked > 1;
+    await assert.rejects(copies.hold(b, ['src/a.js']), /a run of card a has started/);
+    assert.equal(read(dir, 'src/a.js'), 'a2\n', 'the branch is recorded before a file changes');
+    assert.deepEqual(copies.heldFiles(a), ['src/a.js']);
+  });
+
+  it('knows the files of an interrupted parking as those of the card', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    let dir = a.metadata.worktree.path;
+    await copies.hold(a, ['src/a.js', 'src/new.js']);
+    writeFiles(dir, { 'src/a.js': 'a2\n', 'src/new.js': 'new\n' });
+    fixture.paused.add('a');
+    await copies.hold(b, ['src/a.js']);
+    copies.release(b);
+    // The process ended after the record and before the files were set back.
+    writeFiles(dir, { 'src/a.js': 'a2\n', 'src/new.js': 'new\n' });
+    fixture.paused.delete('a');
+    assert.equal((await copies.hold(a, ['src/a.js'])).granted, true);
+    assert.equal(read(dir, 'src/a.js'), 'a2\n');
+    assert.deepEqual(copies.records()[0].parked, []);
+  });
+
+  it('keeps a file apart from a folder of its name and from its name in another letter case', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    fixture.running.add('a');
+    await copies.hold(a, ['gen', 'src/New.js']);
+    assert.equal((await copies.hold(b, ['gen/x.txt'])).kind, 'wait');
+    if (process.platform === 'darwin') assert.equal((await copies.hold(b, ['src/new.js'])).kind, 'wait');
+  });
+
+  it('ends a wait with the file it is for', async () => {
+    let [a, b, c] = [await fixture.card('a'), await fixture.card('b'), await fixture.card('c')];
+    fixture.running.add('a').add('b');
+    await copies.hold(a, ['src/a.js', 'src/new.js']);
+    writeFiles(a.metadata.worktree.path, { 'src/new.js': 'new\n' });
+    await copies.hold(b, ['src/b.js']);
+    assert.equal((await copies.hold(b, ['src/a.js'])).kind, 'wait');
+    fixture.running.delete('a');
+    assert.equal((await copies.hold(c, ['src/a.js'])).granted, true, 'a does not run and did not change it');
+    assert.equal((await copies.hold(a, ['src/b.js'])).kind, 'wait', 'b waits for c now, not for a');
+  });
+
   it('parks the files of a closed card and keeps the copy', async () => {
     let a = await fixture.card('a');
     let dir = a.metadata.worktree.path;
@@ -169,6 +244,52 @@ describe('changes outside the held files', () => {
     await copies.hold(a, ['src/a.js']);
     await copies.hold(b, ['src/a.js']);
     assert.match(await copies.startRun(a, { runId: 'run-1', edits: true, files: ['src/a.js'] }), /src\/a\.js/);
+    assert.deepEqual(copies.records()[0].runs, []);
+  });
+
+  it('belong to nobody where another card holds a file of the folder name, and stop nothing', async () => {
+    fixture.stateGraph.commit([{ op: 'set', path: 'workflowSharedCopies/broken', value: { id: 'broken', path: '/nowhere' } }], 'test');
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    await copies.hold(a, ['src/a.js']);
+    await copies.hold(b, ['gen']);
+    await copies.startRun(a, { runId: 'run-1', edits: true, files: ['src/a.js'] });
+    writeFiles(a.metadata.worktree.path, { 'gen/x.txt': 'x\n' });
+    await copies.settleRuns(() => true);
+    let record = copies.records().find(item => item.id !== 'broken');
+    assert.deepEqual(record.runs, []);
+    assert.deepEqual(record.unassigned.map(entry => entry.path), ['gen/x.txt']);
+    assert.match(fixture.notes.at(-1).detail, /gen\/x\.txt/);
+  });
+
+  it('are reported when they are in a file of a card that did not run', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    await copies.hold(a, ['src/a.js']);
+    await copies.hold(b, ['src/b.js']);
+    await copies.startRun(a, { runId: 'run-1', edits: true, files: ['src/a.js'] });
+    writeFiles(a.metadata.worktree.path, { 'src/b.js': 'by the wrong card\n' });
+    await copies.settleRuns(() => true);
+    assert.match(fixture.notes.at(-1).detail, /src\/b\.js \(held by b\)/);
+    assert.deepEqual(copies.heldFiles(b), ['src/b.js']);
+  });
+
+  it('take the name Git uses when a file is made in another letter case', { skip: process.platform !== 'darwin' }, async () => {
+    let a = await fixture.card('a');
+    await copies.hold(a, ['src/New.js']);
+    await copies.startRun(a, { runId: 'run-1', edits: true, files: ['src/New.js'] });
+    writeFiles(a.metadata.worktree.path, { 'src/new.js': 'new\n' });
+    await copies.settleRuns(() => true);
+    assert.deepEqual(copies.heldFiles(a), ['src/new.js']);
+    assert.equal(await copies.hasWork(a), true);
+  });
+
+  it('do not keep a run from its start or end when one file cannot be read', async () => {
+    let a = await fixture.card('a');
+    let dir = a.metadata.worktree.path;
+    writeFiles(dir, { 'secret.txt': 'x\n' });
+    fs.chmodSync(path.join(dir, 'secret.txt'), 0);
+    await copies.hold(a, ['src/a.js']);
+    assert.equal(await copies.startRun(a, { runId: 'run-1', edits: true, files: ['src/a.js'] }), null);
+    await copies.settleRuns(() => true);
     assert.deepEqual(copies.records()[0].runs, []);
   });
 });
