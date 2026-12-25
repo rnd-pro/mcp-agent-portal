@@ -1,11 +1,11 @@
 // Review and commit of one card in a shared copy. The new commit is the present commit of the branch with only the reviewed
 // paths replaced, so it cannot carry or undo the work of another card. The index of the copy is never used: the commit is
 // staged on an index of its own, also for the hooks of the repository.
-import { plainGit } from '../git-command.js';
+import { plainGit, plainGitOver } from '../git-command.js';
 import { commitStaged, sameFileSet, withScratchIndex } from '../workflow-commit-changes.js';
 import { cardAlias, commitMessageRefusal, missingCommitChecks, reviewCardCommit, reviewedCommitMessage } from '../workflow-commit-gate.js';
 import { watchHeldFiles } from './commit-hooks.js';
-import { changedIn, commitAt, heldAt, refreshIndex, saveState, stageOnly, withCopyLock } from './copy-files.js';
+import { changedOf, commitAt, heldAt, refreshIndex, saveState, stageOnly, withCopyLock } from './copy-files.js';
 
 const LITERAL = { GIT_LITERAL_PATHSPECS: '1' };
 
@@ -26,8 +26,7 @@ const LITERAL = { GIT_LITERAL_PATHSPECS: '1' };
 async function manifestProblem(dir, held, manifest) {
   let foreign = manifest.filter(file => !held.includes(file));
   if (foreign.length) return `the card does not hold ${foreign.join(', ')}`;
-  let changed = new Set(await changedIn(dir));
-  let left = held.filter(file => changed.has(file) && !manifest.includes(file));
+  let left = (await changedOf(dir, held)).filter(file => !manifest.includes(file));
   return left.length ? `the card changed ${left.join(', ')}, which the reviewed list leaves out; undo the change or add the file` : null;
 }
 
@@ -60,9 +59,9 @@ export async function carryRefusal(dir, approval, head) {
   if (approval.baseSha === head) return null;
   let follows = await plainGit(['merge-base', '--is-ancestor', approval.baseSha, head], dir, { keepShallow: true });
   if (!follows.ok) return `the branch no longer contains the reviewed base ${approval.baseSha}`;
-  let touching = await plainGit(['rev-list', '--full-history', '-1', `${approval.baseSha}..${head}`, '--', ...approval.paths], dir, { env: LITERAL, keepShallow: true });
+  let touching = await plainGitOver(['rev-list', '--full-history', '-1', `${approval.baseSha}..${head}`], approval.paths, dir, { env: LITERAL, keepShallow: true });
   if (!touching.ok) return 'the commits after the reviewed base cannot be read';
-  let commit = touching.stdout.trim();
+  let [commit] = touching.stdout.split('\n');
   if (commit) return `commit ${commit} changed a reviewed file after the review`;
   let isSame = sameContent(await heldAt(dir, approval.baseSha, approval.paths), await heldAt(dir, head, approval.paths));
   return isSame ? null : 'a reviewed file has another base than at the review';
@@ -98,8 +97,8 @@ export async function landedCommit(dir, approval, cardId) {
  *   claims: () => import('./commit-hooks.js').HeldPath[], isRunning: (cardId: string) => boolean, now: () => number }} input
  *   `claims`: the paths all cards hold
  * @returns {Promise<{ ok: boolean, committed: boolean, sha?: string, paths?: string[], reason?: string, revalidate?: boolean, carriedFrom?: string,
- *   hookChanges?: import('./commit-hooks.js').HookChange[], unsaved?: string[], saved?: string|null }>}
- *   `hookChanges`: held files the hooks of the repository changed; `unsaved`: changed paths Git could not save before the commit
+ *   changedMeanwhile?: import('./commit-hooks.js').HeldPath[], unsaved?: string[], saved?: string }>}
+ *   `changedMeanwhile`: held files of cards that do not run; `saved`: the commit with the content before; `unsaved`: changed paths Git could not save before the commit
  */
 export async function commitSharedManifest({ worktreePath: dir, branch, approval, cardId, title = null, claims, isRunning, now }) {
   let refuse = (reason, revalidate = false) => ({ ok: false, committed: false, reason, revalidate });
@@ -122,9 +121,9 @@ export async function commitSharedManifest({ worktreePath: dir, branch, approval
     let head = await commitAt(dir);
     let drift = await carryRefusal(dir, approval, head);
     if (drift) return refuse(`${drift}; revalidate before commit`, true);
-    // A hook of the repository may rewrite files on disk, also those of other cards.
-    let { commit: saved, unsaved } = await saveState(dir, now());
-    let undoHooks = await watchHeldFiles(dir, { claims: held, isRunning, source: saved ?? head, unsaved, now });
+    // A hook may rewrite files on disk, also those of other cards.
+    let { commit: saved, unsaved } = await saveState(dir, now(), held.map(claim => claim.path));
+    let changedSince = await watchHeldFiles(dir, held, isRunning);
     let scratch = await withScratchIndex(dir, async env => {
       let staged = await stageOnly(dir, approval.paths, env);
       if (!staged.ok) return refuse(staged.reason, staged.revalidate);
@@ -135,7 +134,7 @@ export async function commitSharedManifest({ worktreePath: dir, branch, approval
     }, { fromHead: true });
     if (!scratch.ok) return refuse(scratch.reason);
     let commit = scratch.value;
-    let outcome = { hookChanges: await undoHooks(), unsaved, saved };
+    let outcome = { changedMeanwhile: await changedSince(), unsaved, saved: saved ?? head };
     if (!commit.ok || !commit.sha) return { ...commit, ...outcome };
     await refreshIndex(dir, approval.paths);
     return {

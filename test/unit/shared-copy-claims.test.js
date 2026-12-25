@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
+import { parkFiles, saveState, unparkFiles } from '../../src/node/shared-copy/copy-files.js';
+import { withoutClaims } from '../../src/node/shared-copy/file-claims.js';
 import { git, read, sharedFixture, temporaryRepo, writeFiles } from '../setup/shared-copy-repo.js';
 
 let place;
@@ -156,6 +158,58 @@ describe('files of a shared copy', () => {
     await assert.rejects(copies.hold(b, ['src/a.js']), /a run of card a has started/);
     assert.equal(read(dir, 'src/a.js'), 'a2\n', 'the branch is recorded before a file changes');
     assert.deepEqual(copies.heldFiles(a), ['src/a.js']);
+  });
+
+  it('brings parked files back beside one whose place is taken, and leaves what stands there', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    let dir = a.metadata.worktree.path;
+    await copies.hold(a, ['src/a.js', 'src/new', 'src/more.js']);
+    writeFiles(dir, { 'src/a.js': 'a2\n', 'src/new': 'new\n', 'src/more.js': 'more\n' });
+    fixture.paused.add('a');
+    await copies.hold(b, ['src/a.js']);
+    copies.release(b);
+    fixture.paused.delete('a');
+    writeFiles(dir, { 'src/new/note.txt': 'of a person\n' });
+    assert.equal((await copies.hold(a, ['src/a.js'])).granted, true);
+    assert.deepEqual([read(dir, 'src/a.js'), read(dir, 'src/more.js')], ['a2\n', 'more\n']);
+    assert.equal(read(dir, 'src/new/note.txt'), 'of a person\n');
+    assert.deepEqual((await copies.brief(a)).merge.map(entry => entry.paths), [['src/new']]);
+  });
+
+  it('waits for a busy index when parked files come back', async () => {
+    let a = await fixture.card('a');
+    let dir = a.metadata.worktree.path;
+    writeFiles(dir, { 'src/a.js': 'a2\n', 'src/new': 'new\n' });
+    let { parked } = await parkFiles({ dir, paths: ['src/a.js', 'src/new'], branch: 'parked', message: 'park', onSaved: () => {} });
+    // Another command also put a folder where a file was.
+    writeFiles(dir, { 'src/new/note.txt': 'of a person\n' });
+    let lock = path.join(git(['rev-parse', '--absolute-git-dir'], dir), 'index.lock');
+    fs.writeFileSync(lock, '');
+    setTimeout(() => fs.rmSync(lock), 300);
+    assert.deepEqual(await unparkFiles({ dir, parked }), ['src/new']);
+    assert.equal(read(dir, 'src/a.js'), 'a2\n');
+    assert.equal(read(dir, 'src/new/note.txt'), 'of a person\n');
+  });
+
+  it('saves and parks more paths than fit in the arguments of one command', async () => {
+    let a = await fixture.card('a');
+    let dir = a.metadata.worktree.path;
+    let folder = 'long-folder-name-'.repeat(12);
+    let files = Array.from({ length: 6000 }, (_, index) => `${folder}/${folder}${index}.txt`);
+    fs.mkdirSync(path.join(dir, folder));
+    for (let file of files) fs.writeFileSync(path.join(dir, file), file);
+    assert.deepEqual((await saveState(dir, 1)).unsaved, []);
+    let answer = await parkFiles({ dir, paths: files, branch: 'parked', message: 'park', onSaved: () => {} });
+    assert.equal(answer.parked?.paths.length, files.length, answer.reason);
+    assert.equal(git(['status', '--porcelain'], dir), '');
+    assert.deepEqual(await unparkFiles({ dir, parked: answer.parked }), []);
+    assert.equal(read(dir, files.at(-1)), files.at(-1));
+  });
+
+  it('names only the holders a shortened wait still needs', () => {
+    let claims = [{ path: 'one', cardId: 'a', at: 1 }, { path: 'two', cardId: 'b', at: 1 }, { path: 'three', cardId: 'a', at: 1 }];
+    let record = { claims, waits: [{ cardId: 'c', paths: ['one', 'two'], holders: ['a', 'b'], at: 2 }] };
+    assert.deepEqual(withoutClaims(record, 'a', ['one']).waits, [{ cardId: 'c', paths: ['two'], holders: ['b'], at: 2 }]);
   });
 
   it('knows the files of an interrupted parking as those of the card', async () => {

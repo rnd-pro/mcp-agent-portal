@@ -54,6 +54,23 @@ export function temporaryRepo(files = {}) {
 }
 
 /**
+ * Git settings of the user instead of those of the person who runs the tests.
+ * @param {string} root a temporary folder
+ * @param {string[][]} settings names and values
+ * @returns {() => void} ends their use
+ */
+export function userGitConfig(root, settings) {
+  let before = process.env.GIT_CONFIG_GLOBAL;
+  let file = path.join(root, 'user.gitconfig');
+  for (let [name, value] of settings) git(['config', '--file', file, '--add', name, value], root);
+  process.env.GIT_CONFIG_GLOBAL = file;
+  return () => {
+    if (before === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = before;
+  };
+}
+
+/**
  * The shared copy of a temporary repository with cards that the test controls.
  * @param {{ root: string, repo: string }} place
  */

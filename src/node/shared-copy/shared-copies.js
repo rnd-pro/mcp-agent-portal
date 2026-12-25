@@ -5,7 +5,7 @@ import { sanitizeToken } from '../card-worktree-location.js';
 import { writeJsonAtomic } from '../ops/file-lock.js';
 import { cardAlias } from '../workflow-commit-gate.js';
 import {
-  cardFolder, changedIn, changedState, filesRevision, heldAt, heldNow, parkFiles, unparkFiles, withCopyLock,
+  cardFolder, changedIn, changedOf, changedState, filesRevision, heldAt, heldNow, parkFiles, unparkFiles, withCopyLock,
 } from './copy-files.js';
 import { claimPaths } from './claim-paths.js';
 import { setCopyLimit } from './copy-limit.js';
@@ -147,9 +147,11 @@ export function createSharedCopies({
     let mine = record.parked.filter(entry => entry.cardId === cardId && !entry.merge);
     let seen = new Set();
     for (let entry of [...mine].reverse()) {
+      let own = new Set(heldBy(recordOf(record.id), cardId));
       let paths = entry.paths.filter(file => !seen.has(file));
       paths.forEach(file => seen.add(file));
-      let { moved } = await unparkFiles({ dir: record.path, parked: { ...entry, paths } });
+      let moved = await unparkFiles({ dir: record.path, parked: { ...entry, paths: paths.filter(file => own.has(file)) } });
+      moved.push(...paths.filter(file => !own.has(file)));
       update(record.id, item => ({
         ...item,
         parked: item.parked.flatMap(other => (other.branch !== entry.branch ? [other] : moved.length ? [{ ...other, paths: moved, merge: true }] : [])),
@@ -158,7 +160,7 @@ export function createSharedCopies({
   }
 
   // A holder that does not run gives up files it did not change, and all of them when it is paused or over.
-  async function freeIdleHolders(id, conflicts, changed) {
+  async function freeIdleHolders(id, conflicts) {
     for (let cardId of new Set(conflicts.map(claim => claim.cardId))) {
       if (isRunning(cardId)) continue;
       let holder = cardOf(cardId);
@@ -167,7 +169,9 @@ export function createSharedCopies({
         if (problem) console.error(`[shared-copy] the files of card ${cardId} stay in the copy: ${problem}`);
         continue;
       }
-      let clean = heldBy(recordOf(id), cardId).filter(file => !changed.has(file));
+      let held = heldBy(recordOf(id), cardId);
+      let changed = await changedOf(recordOf(id).path, held);
+      let clean = held.filter(file => !changed.includes(file));
       if (clean.length && !isRunning(cardId)) update(id, record => withoutClaims(record, cardId, clean));
     }
   }
@@ -182,12 +186,13 @@ export function createSharedCopies({
   async function hold(card, files, { adopt = false } = {}) {
     let { id, path: dir } = /** @type {StoredCopy} */ (recordOfCard(card));
     let parked = recordOf(id).parked.filter(entry => entry.cardId === card.id).flatMap(entry => entry.paths);
-    let { paths, problem } = await claimPaths(dir, [...files, ...parked]);
+    let { paths, problem } = await claimPaths(dir, files);
     if (problem) return { granted: false, kind: 'refused', reason: `These files cannot be held: ${problem}.` };
+    // A parked file whose place is taken stays on its branch and does not keep the card from its start.
+    paths = [...new Set([...paths, ...(await claimPaths(dir, parked)).paths])];
     return withCopyLock(dir, async () => {
+      await freeIdleHolders(id, claimConflicts(recordOf(id), card.id, paths));
       let changed = new Set(await changedIn(dir));
-      await freeIdleHolders(id, claimConflicts(recordOf(id), card.id, paths), changed);
-      changed = new Set(await changedIn(dir));
       // An interrupted parking can leave files in place that are already saved. They are this card's.
       for (let entry of recordOf(id).parked.filter(item => item.cardId === card.id)) {
         let [saved, present] = [await heldAt(dir, entry.commit, entry.paths), await heldNow(dir, entry.paths)];
@@ -334,14 +339,16 @@ export function createSharedCopies({
       // Its audited files are final: the run that commits is the one of the orchestrator.
       isRunning: cardId => cardId !== card.id && isRunning(cardId),
     });
-    let { hookChanges = [], unsaved = [], saved } = result;
+    let { changedMeanwhile = [], unsaved = [], saved } = result;
     if (unsaved.length) console.error(`[shared-copy] before the commit of card ${card.id} these paths could not be saved: ${unsaved.join(', ')}`);
-    for (let cardId of new Set(hookChanges.length ? [card.id, ...hookChanges.map(change => change.cardId)] : [])) {
-      let files = hookChanges.filter(change => [change.cardId, card.id].includes(cardId))
-        .map(change => `${change.path} (held by ${change.cardId}, ${change.restored ? 'restored' : 'NOT restored'})`);
-      notify(cardId, 'discovered', `While card ${card.id} was committed, these held files changed, most likely by a commit hook: ${files.join(', ')}. `
-        + `Their content before is in commit ${saved ?? record.branch}. A file that is not restored belongs to a card that runs, or could not be written `
-        + 'back exactly: compare it with that commit.', `commit-hook:${saved ?? result.sha}:${cardId}`);
+    for (let cardId of new Set(changedMeanwhile.map(claim => claim.cardId))) {
+      let files = changedMeanwhile.filter(claim => claim.cardId === cardId).map(claim => `${claim.path}${unsaved.includes(claim.path) ? ' (not saved before)' : ''}`);
+      try {
+        notify(cardId, 'discovered', `These files changed while card ${card.id} was committed: ${files.join(', ')}. Commit ${saved} holds their earlier content. `
+          + 'Nothing was written back: compare them.', `changed-in-commit:${saved}:${cardId}`);
+      } catch (error) {
+        console.error(`[shared-copy] card ${cardId} was not told that ${files.join(', ')} changed during a commit: ${error.message}`);
+      }
     }
     return result;
   }

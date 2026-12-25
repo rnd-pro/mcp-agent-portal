@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { plainGit } from './git-command.js';
+import { plainGit, plainGitOver } from './git-command.js';
 
 // The one rule for the content of a card commit, in the parent and in a submodule: each blob holds the bytes on disk that
 // the audit read. Git can store other bytes in many ways (filters, encodings, keywords, hooks), so the result is compared
@@ -147,7 +147,7 @@ async function changedEntries(dir, base, tree) {
 // A listed file that the tree does not change: something hid its change, unless the tree holds the file as it is on disk.
 async function unchangedEntries(dir, tree, files) {
   if (!files.length) return [];
-  let listed = await plainGit(['--literal-pathspecs', 'ls-tree', '-z', tree, '--', ...files], dir, { timeout: 30_000 });
+  let listed = await plainGitOver(['--literal-pathspecs', 'ls-tree', '-z', tree], files, dir, { timeout: 30_000 });
   if (!listed.ok) return null;
   let found = new Map(treeEntries(listed.stdout).map(entry => [entry.file, entry]));
   return files.map(file => found.get(file) ?? { mode: null, sha: null, file });

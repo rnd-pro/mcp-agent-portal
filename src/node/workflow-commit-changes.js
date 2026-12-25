@@ -2,7 +2,7 @@ import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { git, plainGit } from './git-command.js';
+import { git, plainGit, plainGitOver } from './git-command.js';
 import { committedBytesRefusal } from './workflow-commit-bytes.js';
 
 // Git change reading and staging shared by the /commit gate and its submodule step. A review stages the manifest on a
@@ -163,7 +163,7 @@ function onDisk(worktreePath, file) {
 
 async function indexedPaths(worktreePath, paths, env) {
   if (!paths.length) return { ok: true, paths: new Set() };
-  let res = await plainGit(['ls-files', '-z', '--', ...paths], worktreePath, { timeout: 10_000, env });
+  let res = await plainGitOver(['ls-files', '-z'], paths, worktreePath, { timeout: 10_000, env });
   if (!res.ok) return { ok: false, reason: `git ls-files failed: ${(res.stderr || '').trim()}` };
   return { ok: true, paths: new Set(res.stdout.split('\0').filter(Boolean)) };
 }
@@ -181,7 +181,7 @@ export async function stageManifest(worktreePath, paths, env = null) {
   if (!indexed.ok) return { ok: false, reason: indexed.reason };
   let addable = paths.filter(file => indexed.paths.has(file) || onDisk(worktreePath, file));
   if (addable.length) {
-    let add = await plainGit(['add', '--', ...addable], worktreePath, { timeout: 120_000, env });
+    let add = await plainGit(['add', '--pathspec-from-file=-', '--pathspec-file-nul'], worktreePath, { timeout: 120_000, env, input: addable.join('\0') });
     if (!add.ok) return { ok: false, reason: `git add failed: ${(add.stderr || '').trim()}` };
   }
   let tree = await plainGit(['write-tree'], worktreePath, { timeout: 10_000, env });

@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { commonGitDir, sanitizeToken } from '../card-worktree-location.js';
-import { plainGit } from '../git-command.js';
+import { plainGit, plainGitOver } from '../git-command.js';
 import { withFileLock } from '../ops/file-lock.js';
 import { changedPaths, stageManifest, withScratchIndex } from '../workflow-commit-changes.js';
 import { isCommitForbiddenPath } from '../workflow-commit-policy.js';
@@ -65,7 +65,7 @@ export async function commitAt(dir, ref = 'HEAD') {
 export async function heldAt(dir, ref, paths) {
   let held = new Map(paths.map(file => [file, ABSENT]));
   if (!paths.length) return held;
-  let list = await plainGit(['ls-tree', '-z', '--full-tree', ref, '--', ...paths], dir, { env: LITERAL });
+  let list = await plainGitOver(['ls-tree', '-z', '--full-tree', ref], paths, dir, { env: LITERAL });
   if (!list.ok) throw new Error(`the files of ${ref} cannot be read: ${list.stderr.trim()}`);
   for (let line of list.stdout.split('\0').filter(Boolean)) {
     let [entry, file] = [line.slice(0, line.indexOf('\t')), line.slice(line.indexOf('\t') + 1)];
@@ -88,8 +88,7 @@ async function contentAt(location, algorithm) {
 async function onDisk(dir, file, algorithm) {
   return contentAt(path.join(dir, file), algorithm).catch(error => {
     if (['ENOENT', 'ENOTDIR'].includes(error.code)) return ABSENT;
-    if (['EACCES', 'EPERM'].includes(error.code)) return UNREADABLE;
-    throw error;
+    return UNREADABLE;
   });
 }
 
@@ -133,6 +132,20 @@ export async function changedIn(dir) {
 }
 
 /**
+ * The given paths that differ from the commit. Among them are new files that an ignore rule made since hides from Git.
+ * @param {string} dir
+ * @param {string[]} paths
+ * @returns {Promise<string[]>}
+ */
+export async function changedOf(dir, paths) {
+  if (!paths.length) return [];
+  let hidden = await plainGitOver(['ls-files', '-z', '--others', '--ignored', '--exclude-standard'], paths, dir, { env: LITERAL });
+  if (!hidden.ok) throw new Error(`the ignored files of ${dir} cannot be listed: ${hidden.stderr.trim()}`);
+  let changed = new Set([...await changedIn(dir), ...hidden.stdout.split('\0')]);
+  return paths.filter(file => changed.has(file));
+}
+
+/**
  * @param {string} dir
  * @returns {Promise<Record<string, string>>} the changed paths with what they hold
  */
@@ -151,10 +164,7 @@ export async function changedState(dir) {
  */
 export async function filesRevision(dir, paths, { commit = null, onlyChanged = true } = {}) {
   let files = [...paths].sort();
-  if (!commit && onlyChanged) {
-    let changed = new Set(await changedIn(dir));
-    files = files.filter(file => changed.has(file));
-  }
+  if (!commit && onlyChanged) files = await changedOf(dir, files);
   let before = await heldAt(dir, commit ? `${commit}^` : 'HEAD', files);
   let after = commit ? await heldAt(dir, commit, files) : await storedNow(dir, files);
   let lines = files.map(file => `${file}\0${before.get(file)}\0${after.get(file)}`);
@@ -188,18 +198,21 @@ async function commitTree(dir, tree, message) {
   return commit.stdout.trim();
 }
 
-// Puts what the checkout holds now into the index, also that a path is gone. Git takes all paths or none, so a refusal is
-// narrowed down to the paths that cause it.
+// Git takes all paths of a call or none, so a refusal is narrowed down to the paths that cause it.
+async function refusedPaths(paths, take) {
+  if (!paths.length || await take(paths)) return [];
+  if (paths.length === 1) return paths;
+  let half = Math.ceil(paths.length / 2);
+  return [...await refusedPaths(paths.slice(0, half), take), ...await refusedPaths(paths.slice(half), take)];
+}
+
+// Puts what the checkout holds now into the index, also that a path is gone.
 async function indexPresent(dir, paths, env) {
-  if (!paths.length) return [];
-  let taken = await plainGit(['update-index', '--add', '--remove', '--replace', '--', ...paths], dir, { timeout: 120_000, env });
-  if (taken.ok) return [];
-  if (paths.length > 1) {
-    let half = Math.ceil(paths.length / 2);
-    return [...await indexPresent(dir, paths.slice(0, half), env), ...await indexPresent(dir, paths.slice(half), env)];
-  }
-  // It can have gone away in this moment.
-  return fs.lstat(path.join(dir, paths[0])).then(() => paths, () => []);
+  let refused = await refusedPaths(paths, async part => (
+    await plainGit(['update-index', '--add', '--remove', '--replace', '-z', '--stdin'], dir, { timeout: 120_000, env, input: part.join('\0') })
+  ).ok);
+  let there = await Promise.all(refused.map(file => fs.lstat(path.join(dir, file)).then(() => true, () => false)));
+  return refused.filter((_, index) => there[index]);
 }
 
 /**
@@ -207,11 +220,12 @@ async function indexPresent(dir, paths, env) {
  * never carries are left out.
  * @param {string} dir
  * @param {number} at
+ * @param {string[]} [held] the held paths: a new one is saved also when an ignore rule hides it
  * @returns {Promise<{ commit: string|null, unsaved: string[] }>} no commit without changes; `unsaved`: paths Git cannot take,
  *   for example a file without the right to read it or a folder that is a repository
  */
-export async function saveState(dir, at) {
-  let changed = (await changedIn(dir)).filter(file => !isCommitForbiddenPath(file));
+export async function saveState(dir, at, held = []) {
+  let changed = [...new Set([...await changedIn(dir), ...held])].filter(file => !isCommitForbiddenPath(file));
   let unsaved = changed.filter(file => file.endsWith('/'));
   let paths = changed.filter(file => !file.endsWith('/'));
   if (!paths.length) return { commit: null, unsaved };
@@ -231,6 +245,16 @@ export async function saveState(dir, at) {
   return { commit, unsaved };
 }
 
+// A command that locks the index. Another Git command of a run can hold it for a moment.
+async function onIndex(dir, args, paths) {
+  for (let attempt = 0; ; attempt += 1) {
+    let done = await plainGit([...args, '--pathspec-from-file=-', '--pathspec-file-nul'], dir, { timeout: 120_000, env: LITERAL, input: paths.join('\0') });
+    if (done.ok || !/index\.lock/.test(done.stderr)) return done;
+    if (attempt >= 20) throw new Error(`the index of ${dir} stays locked: ${done.stderr.trim()}`);
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+
 /**
  * Sets the index entries of the paths back to the present commit. Git status would otherwise show a landed commit as a
  * staged reversal.
@@ -239,13 +263,8 @@ export async function saveState(dir, at) {
  * @returns {Promise<void>}
  */
 export async function refreshIndex(dir, paths) {
-  for (let attempt = 0; ; attempt += 1) {
-    let reset = await plainGit(['reset', '--quiet', 'HEAD', '--', ...paths], dir, { timeout: 30_000, env: LITERAL });
-    if (reset.ok) return;
-    // Another Git command of a run can hold the index for a moment.
-    if (attempt >= 20 || !/index\.lock/.test(reset.stderr)) throw new Error(`the index of ${dir} cannot be refreshed: ${reset.stderr.trim()}`);
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
+  let reset = await onIndex(dir, ['reset', '--quiet', 'HEAD'], paths);
+  if (!reset.ok) throw new Error(`the index of ${dir} cannot be refreshed: ${reset.stderr.trim()}`);
 }
 
 /**
@@ -256,8 +275,7 @@ export async function refreshIndex(dir, paths) {
  * @returns {Promise<{ ok: true, parked: { branch: string, commit: string, paths: string[] }|null } | { ok: false, reason: string }>}
  */
 export async function parkFiles({ dir, paths, branch, message, onSaved }) {
-  let changed = new Set(await changedIn(dir));
-  let files = paths.filter(file => changed.has(file));
+  let files = await changedOf(dir, paths);
   if (!files.length) return { ok: true, parked: null };
   let scratch = await withScratchIndex(dir, env => stageOnly(dir, files, env), { fromHead: true });
   let staged = scratch.ok ? scratch.value : { ok: false, reason: scratch.reason };
@@ -272,45 +290,49 @@ export async function parkFiles({ dir, paths, branch, message, onSaved }) {
   onSaved(parked);
   // A staged edit would stay in the index. It goes first: until the files are written the edit is still on disk.
   await refreshIndex(dir, files);
-  await writeFiles(dir, 'HEAD', base);
+  let left = await writeFiles(dir, 'HEAD', base);
+  if (left.length) console.error(`[shared-copy] ${left.join(', ')} in ${dir} could not be set back; the content is saved on ${branch}`);
   return { ok: true, parked };
 }
 
-/**
- * Files are written by Git, so modes and links are restored as well.
- * @param {string} dir
- * @param {string} source a commit
- * @param {Map<string, string>} held what the commit holds at the paths to write
- */
-export async function writeFiles(dir, source, held) {
-  let present = [...held].filter(([, value]) => value !== ABSENT).map(([file]) => file);
-  if (present.length) {
-    let restored = await plainGit(['restore', `--source=${source}`, '--worktree', '--', ...present], dir, { timeout: 120_000, env: LITERAL });
-    if (!restored.ok) throw new Error(`the files cannot be written: ${restored.stderr.trim()}`);
+// Git removes what stands in the way of a file it writes: a folder with all it holds, or a file where a folder has to be.
+async function isPlaceFree(dir, file) {
+  let parts = file.split('/');
+  for (let count = 1; count <= parts.length; count += 1) {
+    let stat = await fs.lstat(path.join(dir, ...parts.slice(0, count))).catch(() => null);
+    if (!stat) return true;
+    if (stat.isDirectory() !== count < parts.length) return false;
   }
-  for (let [file, value] of held) if (value === ABSENT) await fs.rm(path.join(dir, file), { force: true });
+  return true;
+}
+
+// Files are written by Git, so modes and links are restored as well. A path that cannot be written does not stop the others.
+async function writeFiles(dir, source, held) {
+  let left = [];
+  let present = [];
+  for (let [file, value] of held) {
+    if (!await isPlaceFree(dir, file)) left.push(file);
+    else if (value !== ABSENT) present.push(file);
+    else await fs.rm(path.join(dir, file), { force: true }).catch(() => left.push(file));
+  }
+  let restore = async part => (await onIndex(dir, ['restore', `--source=${source}`, '--worktree'], part)).ok;
+  return [...left, ...await refusedPaths(present, restore)];
 }
 
 /**
- * Writes the parked files of a card back. A file that has another base now is left alone: its parked content has to be
- * merged by the card. Call it under the lock, when the card holds the paths and they have no change.
+ * Writes the parked files of a card back. A file that has another base now, or that cannot be written as it was, is left to
+ * the card: it has to merge the parked content. Call it under the lock, when the card holds the paths and they have no change.
  * @param {{ dir: string, parked: { commit: string, paths: string[] } }} input
- * @returns {Promise<{ restored: string[], moved: string[] }>}
+ * @returns {Promise<string[]>} the files that did not come back
  */
 export async function unparkFiles({ dir, parked }) {
   let [base, now, saved] = [
     await heldAt(dir, `${parked.commit}^`, parked.paths), await heldAt(dir, 'HEAD', parked.paths), await heldAt(dir, parked.commit, parked.paths),
   ];
   let changed = new Set(await changedIn(dir));
-  let restored = parked.paths.filter(file => base.get(file) === now.get(file) && !changed.has(file));
-  await writeFiles(dir, parked.commit, new Map(restored.map(file => [file, saved.get(file)])));
-  let written = await heldNow(dir, restored);
-  let wrong = restored.filter(file => written.get(file) !== saved.get(file));
-  if (wrong.length) throw new Error(`${wrong.join(', ')} did not come back as saved in ${parked.commit}`);
+  let free = parked.paths.filter(file => base.get(file) === now.get(file) && !changed.has(file));
+  await writeFiles(dir, parked.commit, new Map(free.map(file => [file, saved.get(file)])));
   // A path the restart of an interrupted return already wrote holds the saved content.
   let present = await heldNow(dir, parked.paths);
-  return {
-    restored,
-    moved: parked.paths.filter(file => present.get(file) !== saved.get(file)),
-  };
+  return parked.paths.filter(file => present.get(file) !== saved.get(file));
 }

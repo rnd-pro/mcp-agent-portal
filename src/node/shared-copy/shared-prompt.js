@@ -24,7 +24,7 @@ export function sharedCopyHint(brief) {
       ...listed(brief.foreign.map(({ path, cardId }) => `- ${path} (${cardId ?? 'held by no card'})`)),
     ] : []),
     ...brief.merge.flatMap(({ branch, paths }) => [
-      `Earlier edits of this card were saved on branch \`${branch}\`, and these files changed since. Read them with \`git show ${branch}:<file>\` and merge them by editing: ${paths.join(', ')}`,
+      `Earlier edits of this card were saved on branch \`${branch}\`, and these files could not come back, mostly because they changed since. Read them with \`git show ${branch}:<file>\` and merge them by editing: ${paths.join(', ')}`,
     ]),
   ].join('\n');
 }

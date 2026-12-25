@@ -1,69 +1,65 @@
-// The commit hooks of a repository see the whole shared copy. Those that reset files are refused; what any other hook does
-// to the held files is undone after the commit.
+// The commit hooks of a repository see the whole shared copy, where cards have edits no commit holds yet.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { git } from '../git-command.js';
-import { ABSENT, heldNow, saveState, writeFiles } from './copy-files.js';
+import { heldNow } from './copy-files.js';
 
-const HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'reference-transaction'];
-// Each hides or resets changes of the whole checkout during a commit: an edit of another card in that moment is lost.
-const RESETTING_TOOLS = {
-  'lint-staged': /lint-staged/,
-  'the pre-commit framework': /pre-commit\.com|pre_commit/,
-  lefthook: /lefthook/i,
-};
-const GIT_OBJECT = /^\d{6} [0-9a-f]+$/;
+const COMMIT_HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-merge-commit'];
+const OWN_SCOPES = ['local', 'worktree'];
 
 /**
- * The tool that a commit hook of the repository calls and that resets files, or null. Only the text of the installed hooks
- * and of the husky files is read: a tool behind another script is not found.
- * @param {string} repoRoot
+ * A commit hook the repository itself brings, as a file or as a `hook.<name>.event` of its configuration, or null. Hooks of
+ * the user or the machine are not meant.
+ * @param {string} dir a checkout of the repository
  * @returns {Promise<string|null>}
  */
-export async function resettingHook(repoRoot) {
-  // plainGit runs without hooks and would name another folder.
-  let hooks = await git(['rev-parse', '--path-format=absolute', '--git-path', 'hooks'], repoRoot);
-  let folders = [...hooks.ok ? [hooks.stdout.trim()] : [], path.join(repoRoot, '.husky')];
-  let texts = await Promise.all(folders.flatMap(folder => HOOKS.map(name => fs.readFile(path.join(folder, name), 'utf8').catch(() => ''))));
-  let found = Object.entries(RESETTING_TOOLS).find(([, pattern]) => texts.some(text => pattern.test(text)));
-  return found?.[0] ?? null;
+export async function repositoryHook(dir) {
+  // Not plainGit: it switches hooks off and would name another folder.
+  let [settings, place] = await Promise.all([
+    git(['config', '--show-scope', '-z', '--get-regexp', '^(core\\.hookspath|hook\\..*\\.event)$'], dir),
+    git(['rev-parse', '--path-format=absolute', '--git-path', 'hooks'], dir),
+  ]);
+  // Without any such setting git config ends with 1.
+  if (!settings.ok && settings.code !== 1 || !place.ok) throw new Error(`the commit hooks of ${dir} cannot be read: ${(settings.stderr || place.stderr).trim()}`);
+  let fields = settings.stdout.split('\0');
+  // Without a setting the hooks are in the Git folder of the repository.
+  let folderScope = 'local';
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    let [scope, setting] = [fields[index], fields[index + 1]];
+    let [name, event] = [setting.slice(0, setting.indexOf('\n')), setting.slice(setting.indexOf('\n') + 1)];
+    if (name === 'core.hookspath') folderScope = scope;
+    else if (OWN_SCOPES.includes(scope) && COMMIT_HOOKS.includes(event)) return `${name}=${event}`;
+  }
+  if (!OWN_SCOPES.includes(folderScope)) return null;
+  for (let name of COMMIT_HOOKS) {
+    let file = path.join(place.stdout.trim(), name);
+    let isHook = await fs.stat(file).then(stat => stat.isFile(), () => false) && await fs.access(file, fs.constants.X_OK).then(() => true, () => false);
+    if (isHook) return name;
+  }
+  return null;
 }
 
 /**
  * @typedef {{ path: string, cardId: string }} HeldPath
- * @typedef {HeldPath & { restored: boolean }} HookChange
  *
+ * Remembers the held files of the cards that do not run.
  * @param {string} dir
- * @param {{ claims: HeldPath[], isRunning: (cardId: string) => boolean, source: string, unsaved: string[], now: () => number }} input
- *   `source`: the commit that holds the files as they are now, except the `unsaved` ones
- * @returns {Promise<() => Promise<HookChange[]>>} compares the held files with now and gives them back what they had. A file
- *   of a card that runs is only named: its worker may have made the change
+ * @param {HeldPath[]} claims
+ * @param {(cardId: string) => boolean} isRunning
+ * @returns {Promise<() => Promise<HeldPath[]>>} the files that changed since. It never throws: the commit has landed by then
  */
-export async function watchHeldFiles(dir, { claims, isRunning, source, unsaved, now }) {
-  let owners = new Map(claims.map(claim => [claim.path, claim.cardId]));
-  let files = [...owners.keys()];
-  let before = await heldNow(dir, files);
-  let wasRunning = new Set([...owners.values()].filter(isRunning));
+export async function watchHeldFiles(dir, claims, isRunning) {
+  let watched = claims.filter(claim => !isRunning(claim.cardId));
+  let before = await heldNow(dir, watched.map(claim => claim.path));
   return async () => {
-    let after = await heldNow(dir, files);
-    let changed = files.filter(file => after.get(file) !== before.get(file));
-    if (!changed.length) return [];
-    let restorable = changed.filter(file => {
-      let cardId = owners.get(file);
-      return !wasRunning.has(cardId) && !isRunning(cardId) && !unsaved.includes(file)
-        && (before.get(file) === ABSENT || GIT_OBJECT.test(before.get(file)));
-    });
-    if (restorable.length) {
-      // What the hook wrote is kept as well: it could be the edit of a person.
-      await saveState(dir, now());
-      await writeFiles(dir, source, new Map(restorable.map(file => [file, before.get(file)])));
+    let changed = [];
+    try {
+      let after = await heldNow(dir, [...before.keys()]);
+      for (let claim of watched) if (after.get(claim.path) !== before.get(claim.path) && !isRunning(claim.cardId)) changed.push(claim);
+    } catch (error) {
+      console.error(`[shared-copy] the held files in ${dir} could not all be compared after a commit: ${error.message}`);
     }
-    let present = await heldNow(dir, restorable);
-    return changed.map(file => ({
-      path: file,
-      cardId: owners.get(file),
-      restored: present.get(file) === before.get(file),
-    }));
+    return changed;
   };
 }

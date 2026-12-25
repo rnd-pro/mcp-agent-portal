@@ -10,7 +10,7 @@ import { writeJsonAtomic } from '../ops/file-lock.js';
 import { excludeInWorktree, excludeLocalArtifacts } from '../workflow-worktree-excludes.js';
 import { excludeWorktreeRoot, linkNodeModules, resolveBaseRef } from '../workflow-worktree.js';
 import { prepareWorktreePath } from '../workspace-lifecycle/worktree.js';
-import { resettingHook } from './commit-hooks.js';
+import { repositoryHook } from './commit-hooks.js';
 import { CARD_FOLDERS, changedIn, saveState, withCopyLock } from './copy-files.js';
 import { copiesOf, setCopyLimit, SHARED_BRANCH, withinCopyLimit } from './copy-limit.js';
 
@@ -70,11 +70,13 @@ async function unsupportedReason(repoRoot) {
   let modules = await plainGit(['ls-files', '--stage', '-z'], repoRoot, { timeout: 30_000 });
   if (!modules.ok) return `its files cannot be listed: ${modules.stderr.trim()}`;
   if (modules.stdout.split('\0').some(line => line.startsWith('160000 '))) return 'it has submodules, whose files cannot be held one by one yet';
-  let manifest = await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8').then(JSON.parse).catch(() => null);
-  // After a failed check it resets the whole checkout and applies a stash: an edit of another card in that moment is lost.
-  let named = manifest && (manifest['lint-staged'] || manifest.dependencies?.['lint-staged'] || manifest.devDependencies?.['lint-staged']);
-  let tool = named ? 'lint-staged' : await resettingHook(repoRoot);
-  return tool ? `its commit hook uses ${tool}, which resets the files of the whole checkout` : null;
+  return hookReason(repoRoot);
+}
+
+// A hook of the repository can stash, reset or rewrite the uncommitted files of other cards.
+async function hookReason(dir) {
+  let hook = await repositoryHook(dir);
+  return hook && `it has a commit hook of its own (${hook}), which could change the files of all cards`;
 }
 
 // Nothing of a card is in the copy: it may follow the base. Otherwise its commit stays.
@@ -97,8 +99,9 @@ export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot
   let named = await copyIdOf(repoRoot);
   if (!named) return { ok: false, reason: `${repoRoot} is no Git repository` };
   let startMark = path.join(named.repository, START_MARK);
-  let unsupported = await unsupportedReason(repoRoot);
-  if (unsupported) return { ok: false, reason: `${repoRoot} cannot have a shared copy: ${unsupported}. Set the project back to own copies` };
+  let unsupported = reason => ({ ok: false, reason: `${repoRoot} cannot have a shared copy: ${reason}. Set the project back to own copies` });
+  let reason = await unsupportedReason(repoRoot);
+  if (reason) return unsupported(reason);
   await setCopyLimit(repoRoot, true);
   let { value, refusal } = /** @type {any} */ (await withinCopyLimit(repoRoot, () => findOrAdd(), { isShared: true }));
   return refusal ? { ok: false, reason: refusal } : value;
@@ -121,6 +124,9 @@ export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot
       copyPath = await add(main, baseRef);
     }
     copyPath = await fs.realpath(copyPath);
+    // The branch of the copy can bring other hook files than the main checkout.
+    let hook = await hookReason(copyPath);
+    if (hook) return unsupported(hook);
     await linkNodeModules(main, copyPath);
     await excludeLocalArtifacts(copyPath);
     await excludeInWorktree(copyPath, `/${CARD_FOLDERS}/`);
@@ -153,6 +159,7 @@ export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot
   async function addAt(main, target, baseRef) {
     let hasBranch = (await plainGit(['rev-parse', '--verify', '--quiet', `refs/heads/${SHARED_BRANCH}`], main)).ok;
     let added = await git(['worktree', 'add', ...(hasBranch ? [target, SHARED_BRANCH] : ['-b', SHARED_BRANCH, target, baseRef])], main);
+    if (!added.ok) await fs.rm(startMark, { force: true });
     if (!added.ok) throw new Error(`git worktree add failed: ${(added.stderr || added.stdout).trim()}`);
     await giveOwner(main, target, baseRef);
   }

@@ -43,14 +43,10 @@ async function placeProblem(dir, file) {
 }
 
 async function ignoredPaths(dir, files) {
-  let ignored = [];
-  for (let file of files) {
-    // Git answers by its exit code, and says nothing when the file is not ignored. A tracked file is never ignored.
-    let check = await plainGit(['check-ignore', '--quiet', '--', `./${file}`], dir);
-    if (check.ok) ignored.push(file);
-    else if (check.stderr.trim()) throw new Error(`the ignore rules for ${file} cannot be read: ${check.stderr.trim()}`);
-  }
-  return ignored;
+  // It ends with 1 when no file is ignored. A tracked file is never ignored.
+  let check = await plainGit(['check-ignore', '-z', '--stdin'], dir, { input: files.map(file => `./${file}`).join('\0') });
+  if (!check.ok && check.code !== 1) throw new Error(`the ignore rules of ${dir} cannot be read: ${check.stderr.trim()}`);
+  return check.stdout.split('\0').filter(Boolean).map(file => file.slice(2));
 }
 
 /**
