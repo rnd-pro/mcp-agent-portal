@@ -1119,6 +1119,124 @@ fs.appendFileSync(${JSON.stringify(seen)}, process.cwd() + '\\n');
     assert.equal(published().length, 1);
   });
 
+  // The first push of the card is refused, then other work takes its slug.
+  async function loseSlug() {
+    start({
+      gitWith: async (args, ...rest) => (args[0] === 'push' ? { ok: false, stdout: '', stderr: 'refused' } : git(args, ...rest)),
+    });
+    assert.equal((await ask()).error, 'push_failed');
+    assert.equal(previewOf().state, 'not_confirmed');
+    site.pushOther({ 'apps/card-album/index.html': 'other work' });
+    start();
+  }
+
+  let otherAlbum = {
+    ...album,
+    slug: 'other-slug',
+  };
+
+  it('frees a card whose slug went to other work before anything of the card reached the site', async () => {
+    await loseSlug();
+    assert.equal((await ask(otherAlbum)).error, 'slug_changed');
+    assert.equal((await ask()).error, 'slug_taken');
+    assert.equal(previewOf().state, 'failed');
+    let answer = await ask(otherAlbum);
+    assert.equal(answer.ok, true, answer.reason);
+    assert.equal(previewOf().slug, 'other-slug');
+    assert.equal(site.show('apps/card-album/index.html').toString(), 'other work');
+  });
+
+  it('frees a card whose first request chose a taken slug and stopped with the host', async () => {
+    let lostLink = 'https://previews.example.com/p/lost-token/older/';
+    let requests = [
+      [{ ...album, slug: 'older' }, orchestrator, null],
+      [{ remove: true, permission }, {}, null],
+      // The site branch was rewritten and no longer holds the commit that this link came from.
+      [{ ...album, slug: 'older' }, orchestrator, lostLink],
+    ];
+    for (let [preview, context, link] of requests) {
+      let card = service.getCard('card');
+      stateGraph.merge('workflowCards/card', {
+        ...card,
+        metadata: {
+          ...card.metadata,
+          publication: {
+            preview: {
+              state: 'publishing',
+              slug: 'older',
+              link,
+              reason: null,
+              verification: null,
+            },
+          },
+        },
+      }, 'test');
+      assert.equal((await ask(preview, context)).error, 'slug_taken');
+      assert.equal(previewOf().state, 'failed');
+    }
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+    assert.deepEqual(shownPreview(service.getCard('card')), shownAs(answer.preview.link));
+  });
+
+  it('keeps the slug while the site branch cannot be fetched or its history cannot be read', async () => {
+    await loseSlug();
+    let noHistory = async (args, ...rest) => (args.includes('--grep=^Preview: card-album$')
+      ? { ok: false, stdout: '', stderr: 'unreadable' } : git(args, ...rest));
+    for (let gitWith of [noFetch, noHistory]) {
+      start({ gitWith });
+      assert.equal((await ask()).error, 'site_unavailable');
+      assert.equal(previewOf().state, 'not_confirmed');
+      assert.equal((await ask(otherAlbum)).error, 'slug_changed');
+    }
+  });
+
+  it('keeps an unconfirmed preview that reached the site, although other work replaced it later', async () => {
+    site.setLive(stillOpen);
+    assert.equal((await ask()).error, 'verification_pending');
+    let { link, verification } = previewOf();
+    site.pushOther({ 'apps/card-album/index.html': 'other work' });
+    for (let preview of [album, { remove: true, permission }]) {
+      let answer = await ask(preview);
+      assert.equal(answer.error, 'slug_taken');
+      assert.match(answer.reason, /ask the owner/);
+      assert.doesNotMatch(answer.reason, /choose another slug/);
+      assert.equal(previewOf().state, 'not_confirmed');
+      assert.equal(previewOf().link, link);
+      assert.deepEqual(previewOf().verification, verification);
+      assert.equal((await ask(otherAlbum)).error, 'slug_changed');
+    }
+  });
+
+  it('stores no share token that the site command, a changed file or the evidence names', async () => {
+    let token = 'aB3dEf6hIj9k';
+    let script = site.show('scripts/preview.mjs').toString();
+    let leaks = {
+      site_command_failed: `console.error('cannot write dist/p/${token}/card-album/one.webp'); process.exit(1);`,
+      foreign_change: `fs.mkdirSync('dist/p/${token}', { recursive: true }); fs.writeFileSync('dist/p/${token}/one.webp', '');`,
+      verification_failed: '',
+    };
+    site.setLive({
+      exitCode: 3,
+      checks: {
+        assets: 'failed',
+      },
+      problems: [
+        {
+          check: 'assets',
+          reason: `/p/${token}/card-album/one.webp: HTTP 404`,
+        },
+      ],
+    });
+    for (let [code, end] of Object.entries(leaks)) {
+      site.pushOther({ 'scripts/preview.mjs': `${script}\n${end}\n` });
+      let answer = await ask();
+      assert.equal(answer.error, code);
+      assert.match(answer.reason, /one\.webp/);
+      assert.equal(JSON.stringify([answer, previewOf()]).includes(token), false, code);
+    }
+  });
+
   it('drops only the records of its own lost checkouts', async () => {
     let gone = execFileSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8' }).trim();
     let temp = fs.realpathSync(os.tmpdir());

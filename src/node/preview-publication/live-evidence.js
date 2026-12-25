@@ -1,4 +1,5 @@
 import { compactRedacted } from '../chat-events/redaction.js';
+import { withoutLinks } from './preview-refusal.js';
 
 // The answer of the site's `verify` command, in the form the card keeps.
 
@@ -64,20 +65,11 @@ export function liveEvidence({ code, stdout }, { kind, slug, contentHash }, comm
     checks: Object.fromEntries(checks),
     problemCount: count(result.problemCount),
     problems: problems.slice(0, SHOWN_PROBLEMS).map(problem => ({
-      check: compactRedacted(problem?.check, REASON_LIMIT),
+      check: compactRedacted(withoutLinks(problem?.check), REASON_LIMIT),
       reason: compactRedacted(withoutLinks(problem?.reason), REASON_LIMIT),
     })),
     attempts: count(result.attempts),
     seconds: count(result.seconds),
     checkedAt: new Date(result.checkedAt).toISOString(),
   };
-}
-
-/**
- * A link to an unlisted preview opens it, so no reason repeats one.
- * @param {unknown} text
- * @returns {string}
- */
-export function withoutLinks(text) {
-  return String(text ?? '').replace(/https?:\/\/\S+/g, '[link]');
 }

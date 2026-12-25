@@ -393,7 +393,11 @@ changed, not what it generated or what it wrote into a shared file.
   `metadata.publication.preview.verification` and in the answer. Only `verified`
   makes the preview `published` or `removed`.
 - A request that fails before its push leaves a removed preview `removed` and an
-  unconfirmed one `not_confirmed`, with its slug and link.
+  unconfirmed one `not_confirmed`, with its slug and link. When the fetched site
+  branch shows other work under the slug and never held a commit of this card for it,
+  the state becomes `failed` and another slug is possible. A preview that did land
+  and was replaced by other work stays `not_confirmed`: its link was public, and only
+  a person can settle it on the site.
 - When the host stops, it ends the running site command. The temporary checkout stays;
   the next one made removes it once its host process is gone and it is an hour old.
 - `verification_pending`, `verification_failed` and `not_confirmed` (the check could

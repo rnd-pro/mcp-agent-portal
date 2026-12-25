@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { makeScratchFolder } from '../../src/node/scratch-folder.js';
+import { makeScratchFolder, removeScratchFolder } from '../../src/node/scratch-folder.js';
 
 describe('temporary folders with an owner', () => {
   let prefix = 'scratch-example-';
@@ -44,6 +44,27 @@ describe('temporary folders with an owner', () => {
     assert.equal(fs.existsSync(left), false);
     assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
     assert.equal(fs.existsSync(target), true);
+  });
+
+  it('logs a folder it cannot remove without the paths inside it', async () => {
+    let token = 'aB3dEf6hIj9k';
+    let made = await makeScratchFolder(prefix);
+    let locked = path.join(made, 'site/dist/p', token, 'locked');
+    fs.mkdirSync(locked, { recursive: true });
+    fs.writeFileSync(path.join(locked, 'file'), '');
+    fs.chmodSync(locked, 0o555);
+    let warn = mock.method(console, 'warn', () => {});
+    try {
+      await removeScratchFolder(made);
+      let logged = warn.mock.calls.map(call => call.arguments.join(' '));
+      assert.equal(logged.length, 1);
+      assert.ok(logged[0].includes(path.basename(made)));
+      assert.match(logged[0], /: E[A-Z]+$/);
+      assert.equal(logged[0].includes(token), false);
+    } finally {
+      mock.restoreAll();
+      fs.chmodSync(locked, 0o755);
+    }
   });
 
   it('keeps a folder whose name holds no possible process id', async () => {

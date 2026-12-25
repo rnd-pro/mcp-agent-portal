@@ -54,6 +54,7 @@ export async function makeScratchFolder(prefix) {
  */
 export async function removeScratchFolder(dir) {
   await fs.rm(dir, { recursive: true, force: true }).catch(error => {
-    console.warn(`[scratch-folder] cannot remove ${dir}: ${error.message}`);
+    // The message names a path inside, which can hold the token of a private link.
+    console.warn(`[scratch-folder] cannot remove ${path.basename(dir)}: ${error.code}`);
   });
 }

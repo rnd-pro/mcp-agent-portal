@@ -103,10 +103,16 @@ export function createCardPreview(deps, {
   }
 
   // What the card records of a request that failed. An unconfirmed preview keeps its slug until a request settles it.
-  function afterFailure(previous, mayBeOnSite) {
+  function afterFailure(previous, mayBeOnSite, error) {
     if (mayBeOnSite) return { state: 'not_confirmed' };
     if (previous.state === 'removed') return previous;
     if (!previous.state || SETTLED.has(previous.state)) return { state: 'failed' };
+    if (error.isNotOnSite) {
+      return {
+        state: 'failed',
+        link: null,
+      };
+    }
     return {
       state: 'not_confirmed',
       verification: previous.verification ?? null,
@@ -170,7 +176,7 @@ export function createCardPreview(deps, {
         ...(verification ? { verification } : {}),
       };
       record(card, {
-        ...afterFailure(previous, mayBeOnSite),
+        ...afterFailure(previous, mayBeOnSite, error),
         reason: answer.reason,
       });
       return answer;

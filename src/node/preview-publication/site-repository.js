@@ -6,9 +6,9 @@ import { git as runGit } from '../git-command.js';
 import { runProcessWithWatchdog } from '../ops/process.js';
 import { hasEndedOwner, makeScratchFolder, removeScratchFolder } from '../scratch-folder.js';
 import { commitMessageRefusal } from '../workflow-commit-gate.js';
-import { liveEvidence, withoutLinks } from './live-evidence.js';
+import { liveEvidence } from './live-evidence.js';
 import { copiedContentHash, ignoredFiles } from './preview-content.js';
-import { PreviewRefusal } from './preview-refusal.js';
+import { PreviewRefusal, withoutLinks } from './preview-refusal.js';
 
 // The host's path to a site repository: a temporary checkout of the freshly fetched branch, one change made and checked
 // by the site's own command, one commit and one push without force. What a preview looks like on the site is known only
@@ -112,6 +112,13 @@ export function createSiteRepository({ git = runGit } = {}) {
     } : null;
   }
 
+  // Whether the site branch ever got a commit of this card for the slug.
+  async function hasLanded(checkout, base, { slug, card }) {
+    let format = '--format=%(trailers:key=Card,valueonly,separator=%x2C)';
+    let log = await gitOrFail(['log', format, `--grep=^Preview: ${slug}$`, base], checkout, 'site_unavailable', 'the site history cannot be read');
+    return log.split('\n').includes(card);
+  }
+
   // Git still lists a checkout whose folder is gone. `git worktree prune` would also drop other people's records, whose
   // folders may only be out of reach, with their index and unreferenced commits.
   async function dropLostCheckouts(checkout) {
@@ -208,7 +215,12 @@ export function createSiteRepository({ git = runGit } = {}) {
     let base = await fetchBranch(settings);
     let lastChange = await lastCommit(checkout, base, ['--', ...own]);
     if (lastChange && lastChange.card !== card) {
-      throw new PreviewRefusal('slug_taken', 'this slug belongs to other work on the site, or someone else changed the preview; choose another slug or ask the owner');
+      if (await hasLanded(checkout, base, request)) {
+        throw new PreviewRefusal('slug_taken', 'other work on the site changed this preview after its publication; ask the owner');
+      }
+      throw new PreviewRefusal('slug_taken', 'this slug belongs to other work on the site; choose another slug', {
+        isNotOnSite: true,
+      });
     }
     let landed = await lastCommit(checkout, base, [`--grep=^Preview: ${slug}$`]);
     if (request.kind === 'remove' && !landed) {
