@@ -87,7 +87,7 @@ function sourceFilter(name, fullPath, entry) {
   if (name.startsWith('.') && name !== '.gitkeep') return false;
   if (entry.isDirectory()) return true;
   // Copy only JS, CSS, JSON, and font files
-  return /\.(js|mjs|css|json|ttf|woff2?)$/.test(name);
+  return /\.(js|mjs|css|json|ttf|woff2?|webp)$/.test(name);
 }
 
 // ── Step 1: Copy submodule packages to dist ─────────────────────
