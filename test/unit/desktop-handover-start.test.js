@@ -6,6 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { cancelAbandonedHandover } from '../../src/node/runtime-continuity/desktop-handover.js';
+import { handoverFile, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
+
 // The real start of a desktop handover, up to its drain. It runs only inside an app, so a small bundle holds copies of
 // Node.js and the modules; the check of the signed candidate is the one part replaced.
 
@@ -20,6 +23,7 @@ const CANDIDATE = Object.freeze({
 /** The backend in the bundle: a start that `confirm` refuses, then one whose drain misses its deadline. */
 function backendSource(stateDir) {
   return `import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { handoverFile, readHandover, writeDurable } from './src/node/runtime-continuity/desktop-recovery.js';
 import { planDesktopHandover, startDesktopHandover } from './src/node/runtime-continuity/desktop-handover.js';
 import { readIdentity } from './src/node/runtime-continuity/desktop-process.js';
@@ -35,6 +39,8 @@ writeDurable(handoverFile(stateDir), { id: 'last', stateDir, phase: 'committed' 
 let results = [];
 for (let refused of [true, false]) {
   let events = [];
+  let copies = () => fs.readdirSync('.').filter(name => name.startsWith('.incoming-')).length;
+  let copiesInDrain = null;
   let seen = name => events.push([name, readHandover(stateDir).id === 'last' ? 'last' : readHandover(stateDir).phase]);
   await planDesktopHandover({ stateDir, digest: candidate.digest });
   let error = await startDesktopHandover({
@@ -51,6 +57,7 @@ for (let refused of [true, false]) {
       active: null,
       async drain({ generation }) {
         seen('drain of ' + generation);
+        copiesInDrain = copies();
         return { outcome: 'deadline', startedAt: Date.now() };
       },
       async release() {},
@@ -60,7 +67,7 @@ for (let refused of [true, false]) {
     getPort: () => 49321,
     reportLast: () => seen('reportLast'),
   }).then(() => null, failure => failure.message);
-  results.push({ error, events, left: readHandover(stateDir).id === 'last' ? 'last' : readHandover(stateDir).phase });
+  results.push({ error, events, copies: [copiesInDrain, copies()], left: readHandover(stateDir).id === 'last' ? 'last' : readHandover(stateDir).phase });
 }
 process.stdout.write('RESULT ' + JSON.stringify(results));
 process.exit(0);
@@ -119,6 +126,7 @@ export let verifyDesktopCandidate = async () => (${JSON.stringify({ ...CANDIDATE
     assert.deepEqual(refused, {
       error: 'The proof no longer holds.',
       events: [['reportLast', 'last'], ['confirm', 'last']],
+      copies: [null, 0],
       left: 'last',
     });
   });
@@ -132,5 +140,23 @@ export let verifyDesktopCandidate = async () => (${JSON.stringify({ ...CANDIDATE
     ]);
     assert.match(begun.error, /did not drain/);
     assert.equal(begun.left, 'cancelled');
+  });
+
+  it('leaves no copy of the new app beside the installed one when it replaced nothing', () => {
+    assert.deepEqual(begun.copies, [1, 0]);
+  });
+
+  it('removes the copy of an abandoned handover, never while the helper may use it', async () => {
+    let stateDir = path.join(dir, 'state');
+    let incomingBundle = path.join(dir, '.incoming-abandoned.app');
+    let left = {};
+    for (let phase of ['replacing', 'stop_desktop']) {
+      fs.mkdirSync(incomingBundle, { recursive: true });
+      let record = /** @type {any} */ ({ id: 'abandoned', stateDir, phase, incomingBundle });
+      writeDurable(handoverFile(stateDir), record);
+      await cancelAbandonedHandover({ record, release: async () => {}, retryMs: 5 });
+      left[phase] = fs.existsSync(incomingBundle);
+    }
+    assert.deepEqual(left, { replacing: true, stop_desktop: false });
   });
 });

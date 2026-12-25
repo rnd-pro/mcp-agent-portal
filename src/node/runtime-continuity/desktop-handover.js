@@ -62,6 +62,17 @@ function recordCancelled(record, reason) {
     updatedAt: Date.now(),
     intakePauseMs: record.intakePausedAt ? Date.now() - record.intakePausedAt : 0,
   });
+  removeIncoming(record.incomingBundle);
+}
+
+/** Remove the copy of the new app beside the installed one. Nothing uses it after a handover that replaced nothing. */
+function removeIncoming(bundle) {
+  if (!bundle || !path.basename(bundle).startsWith('.incoming-')) return;
+  try {
+    fsSync.rmSync(bundle, { recursive: true, force: true });
+  } catch (error) {
+    console.warn('[desktop-handover] the copy of the new app stays:', error.message);
+  }
 }
 
 let lastNamed = null;
@@ -238,6 +249,7 @@ export async function startDesktopHandover(input, runtime) {
   let previousBundle = sibling('previous');
   let failedBundle = sibling('failed');
   let record;
+  let copied = false;
   let held = false;
   let draining = false;
   let transferring = false;
@@ -256,6 +268,7 @@ export async function startDesktopHandover(input, runtime) {
     if ([incomingBundle, previousBundle, failedBundle].some(file => fsSync.existsSync(file))) {
       throw new Error('Desktop recovery bundles already exist.');
     }
+    copied = true;
     await exec('/usr/bin/ditto', [candidate.appPath, incomingBundle]);
     let bundleDigest = treeDigest(incomingBundle);
     await verifyDesktopCandidate({ stateDir, digest });
@@ -351,6 +364,7 @@ export async function startDesktopHandover(input, runtime) {
       throw new Error('Desktop stop durability is uncertain; the drain is held until the helper ends.', { cause: error });
     }
     if (held || draining) await releaseHold();
+    if (copied) removeIncoming(incomingBundle);
     let current = record && readHandover(stateDir);
     if (current?.id === commandId && current.phase === 'draining') {
       // In the background: nobody acts on this phase, and the caller gets the error now.
