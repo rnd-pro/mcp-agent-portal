@@ -4,7 +4,7 @@
 import { isDeepStrictEqual } from 'node:util';
 
 import { CANCELLED_STAGE, CLAIMED_STAGE, DONE_STAGE, PAUSED_STAGE, RELEASED_STAGE } from './owner-stage.js';
-import { endStageOf, withReviewLine } from './review-stage.js';
+import { endStageOf, lateInputHintRemoval, withReviewLine } from './review-stage.js';
 import { resultEvidence } from './archived-tasks.js';
 import { rowGuard } from './tracker-claim.js';
 import { rowReceipt } from './tracker-continuity.js';
@@ -373,6 +373,7 @@ export function createRowWriter(context) {
   function claimStartPatch(task, shown) {
     let started = String(task.fields[fields.startedAt] ?? '').trim();
     return {
+      ...lateInputHintRemoval(task.fields, fields.notification),
       ...patches.claimed,
       ...(started ? {} : timePatch(fields.startedAt)),
       ...snapshotPatch(shown),

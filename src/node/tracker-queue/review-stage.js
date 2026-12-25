@@ -3,6 +3,8 @@
 import { DEFAULT_STATUS_EVENTS } from './input-revision.js';
 import { DONE_STAGE, REVIEW_WAIT_STAGE } from './owner-stage.js';
 
+const HINT_LINE = /^New input was seen after this work finished\. If it asks for more work, set the status to "[^"\n]*"; otherwise nothing is needed\.$/;
+
 /**
  * @param {string|undefined} endStatus the status the queue writes at the end of the work
  * @param {{ done?: string[] }} [statusEvents] configured done statuses of the installation
@@ -31,4 +33,34 @@ export function withReviewLine(review, note) {
  */
 export function endStageOf(awaits) {
   return awaits ? REVIEW_WAIT_STAGE : DONE_STAGE;
+}
+
+/**
+ * The line of a finished row whose input changed after the finish (late-input.js).
+ * @param {string} startStatus the status that continues the task
+ * @returns {string}
+ */
+export function lateInputHint(startStatus) {
+  return `New input was seen after this work finished. If it asks for more work, set the status to "${startStatus}"; otherwise nothing is needed.`;
+}
+
+/**
+ * @param {string} text a notification
+ * @returns {string} the same text without the hint line
+ */
+export function withoutLateInputHint(text) {
+  return text.split('\n').filter(line => !HINT_LINE.test(line)).join('\n');
+}
+
+/**
+ * @param {Record<string, string>} rowFields
+ * @param {string} field the notification field
+ * @returns {Record<string, string>} the patch that takes the hint line off the row, empty without one
+ */
+export function lateInputHintRemoval(rowFields, field) {
+  let text = String(rowFields[field] ?? '');
+  let own = withoutLateInputHint(text);
+  return own === text ? {} : {
+    [field]: own,
+  };
 }

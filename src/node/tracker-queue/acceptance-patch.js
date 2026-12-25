@@ -1,6 +1,7 @@
 // The row texts of an owner's acceptance: the stage and the notification the queue shows for the outcome. A row whose
 // texts are not the queue's own review texts is the owner's and keeps them.
 import { CANCELLED_STAGE, DONE_STAGE, REVIEW_WAIT_STAGE } from './owner-stage.js';
+import { withoutLateInputHint } from './review-stage.js';
 import { fillTemplate } from './tracker-rows.js';
 
 const CANCEL_TEXT = 'Cancelled by the owner.';
@@ -47,7 +48,7 @@ function stageOf(fields, outcome, texts) {
 
 function messageOf({ fields, notifications, owner, entry, outcome, texts }) {
   if (!fields.notification) return {};
-  let text = String(texts[fields.notification] ?? '');
+  let text = withoutLateInputHint(String(texts[fields.notification] ?? ''));
   let review = notifications.review;
   if (!text.startsWith(review)) return {};
   let head = outcome === 'done'

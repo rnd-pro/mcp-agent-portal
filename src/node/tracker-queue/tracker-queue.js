@@ -10,12 +10,13 @@ import { createClaimWriter, ownerFields } from './tracker-claim.js';
 import { createArchiveRules } from './archive-rules.js';
 import { createArchivedTasks } from './archived-tasks.js';
 import { createAcceptanceDisplay } from './tracker-acceptance.js';
+import { createLateInputHint } from './late-input.js';
 import { createArtifactColumn } from './artifact-column.js';
 import { createCheckedWrites } from './tracker-checked-writes.js';
 import { createTrackerHistory } from './tracker-history.js';
 import { createRowCheck } from './row-collisions.js';
 import { createRowWriter } from './tracker-row-writes.js';
-import { createContinuation } from './continuation.js';
+import { createContinuation, startStatusOf } from './continuation.js';
 import { createNewClaims } from './new-claims.js';
 import { inputSnapshot } from './input-revision.js';
 import { createRowArchive } from './row-archive.js';
@@ -293,6 +294,12 @@ export function createTrackerQueue(options) {
     fields, statusEvents, notifications, owner, journal, writeRow, snapshotPatch, assignedHere, now,
   });
 
+  let lateInput = createLateInputHint({
+    fields, inputFields, statusEvents, asksToRun, source, journal, writeRow, assignedHere,
+    priorityField: options.cardFields?.priority,
+    startStatus: startStatusOf(options.eligibleStatuses),
+  });
+
   let archivedTasks = createArchivedTasks({
     dispatcher, fields, statusEvents, journal, complete, applyOwnerStatus, alert,
     patches: {
@@ -398,6 +405,7 @@ export function createTrackerQueue(options) {
         }
         // The owner may accept a result and move its row to the history before this poll sees the status.
         let listed = [...tasks, ...(archive?.tasks ?? [])];
+        let shown = [];
         for (let task of listed) {
           let unique = listed.filter(item => item.taskId === task.taskId).length === 1;
           if (!unique) continue;
@@ -406,10 +414,13 @@ export function createTrackerQueue(options) {
           } catch (error) {
             if (error.code !== 'event_failed') throw error;
           }
-          if (tasks.includes(task)) await acceptanceDisplay.show(task);
+          if (!tasks.includes(task)) continue;
+          await acceptanceDisplay.show(task);
+          shown.push(task);
         }
         let capacity = await reconcileActive(listing, result);
         await claimNew(listing, result, capacity);
+        await lateInput.show(shown);
         await artifactColumn?.sync(listing);
         await rowArchive.run(listing);
         return result;

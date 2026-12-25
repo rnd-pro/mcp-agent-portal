@@ -6,6 +6,7 @@ import { rowContent, rowDifference } from './google-sheets-archive.js';
 import { outcomeOf } from './acceptance-patch.js';
 import { REVIEW_WAIT_STAGE } from './owner-stage.js';
 import { isMirrorTaskId } from './mirror-rows.js';
+import { lateInputHintRemoval } from './review-stage.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 /** @typedef {import('./google-sheets-archive.js').SheetTab} SheetTab */
@@ -82,11 +83,17 @@ export function createArchiveRules(context) {
     return 'the owner\'s acceptance is not shown on the row yet';
   }
 
+  // The hint about new input leaves the row before the row moves (late-input.js).
+  function hintHolds(task, entry) {
+    if (!entry || !assignedHere(task) || !Object.keys(lateInputHintRemoval(task.fields, fields.notification)).length) return null;
+    return 'the hint about new input is still on the row';
+  }
+
   function workHolds(task) {
     let entry = journal.get(task.taskId);
     if (HOLDING_STATES.has(entry?.state)) return 'this queue still works on it';
     if (entry?.delivery || journal.openWrite(task.taskId)) return 'a write to the row is not confirmed';
-    let pending = acceptanceHolds(task, entry);
+    let pending = acceptanceHolds(task, entry) ?? hintHolds(task, entry);
     if (pending) return pending;
     let { card = null, problem = null } = dispatcher.locate?.(task, entry?.sessionId) ?? {};
     if (problem) return problem;
