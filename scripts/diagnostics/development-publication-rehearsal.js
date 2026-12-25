@@ -2,10 +2,12 @@
 // Rehearsal of the Development publication (isolated, synthetic, no network, no model call, no real key): the real update
 // right, record, GitHub client and signer process in a backend process of its own, against a local stand-in for `gh`. The
 // backend is killed around every call that changes something and in every phase, then started again; each case must end
-// with one prerelease and one installation. Only the managed handover is replaced. A minute takes 0.3 seconds.
+// with one prerelease and one installation. The managed handover is replaced; one case uses its real start inside a
+// synthetic app and is killed while it copies the new app. A minute takes 0.3 seconds.
 //
 // Usage: node scripts/diagnostics/development-publication-rehearsal.js
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,7 +15,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SELF = fileURLToPath(import.meta.url);
+const REPO = path.resolve(path.dirname(SELF), '..', '..');
 const COMMIT = '1'.repeat(40);
+const INSTALLED = 'a'.repeat(40);
 const VERSION = '99.0.0-alpha.2';
 const TIME_FACTOR = 200;
 const CASE_LIMIT_MS = 60_000;
@@ -29,9 +33,10 @@ async function backend(dir) {
   let { updateRight } = await import('../../src/node/main-rights/update-right.js');
   let { commandHash } = await import('../../packages/agent-pool-mcp/src/operations/checkout-commit.js');
   let { stageDesktopCandidate } = await import('../../src/node/runtime-continuity/desktop-candidate.js');
-  let { handoverFile, writeDurable } = await import('../../src/node/runtime-continuity/desktop-recovery.js');
+  let { saveRecord } = await import('../../src/node/main-rights/right-record.js');
+  let { handoverFile, readHandover, writeDurable } = await import('../../src/node/runtime-continuity/desktop-recovery.js');
   let { createDevelopmentGithub } = await import('../../src/node/runtime-continuity/development-github.js');
-  let { readPublication } = await import('../../src/node/runtime-continuity/development-publication.js');
+  let { publicationFile, readPublication } = await import('../../src/node/runtime-continuity/development-publication.js');
   let { createPublicationOf } = await import('../../src/node/runtime-continuity/development-publication-runtime.js');
   let file = name => path.join(dir, name);
   let has = name => fs.existsSync(file(name));
@@ -52,11 +57,12 @@ async function backend(dir) {
     fs.writeFileSync(file('github/held'), '');
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, CASE_LIMIT_MS);
   };
+  let client = createDevelopmentGithub({ command: file('github/gh') });
   let runtime = {
     operationHistory: () => (has('untested') ? [] : [{
       leaseId: 'op-1', commit: COMMIT, commandHash: commandHash(['npm', 'test']), exitReason: 'success', exitCode: 0, endedAt: 1,
     }]),
-    commitOnMain: async () => !has('not-on-main'),
+    commitOnMain: commit => client.commitOnMain(commit),
     publication: () => publication,
     updates: {
       check: async () => null,
@@ -81,16 +87,23 @@ async function backend(dir) {
     },
   };
   let publication = createPublicationOf({ stateDir, stateGraph: sg, projectRoot: file('projects'), owns: () => true, reportLast() {} }, {
-    github: createDevelopmentGithub({ command: file('github/gh') }),
+    github: client,
     keyFile: file('keys/ed25519.pem'),
     runtime,
     managed: () => true,
     now: () => Date.now() * TIME_FACTOR,
   });
+  if (has('real-start')) Object.assign(runtime.updates, await realStart({ dir, stateDir, sg }));
   let request = async () => {
     let deps = { sg, runtime, caller: { taskId: 'task-main' }, assertMain() {} };
     let { change } = await updateRight.preview(deps, { cardId: 'release' });
-    await updateRight.apply(deps, { change }, { announce: () => `request-${Date.now()}` });
+    await updateRight.apply(deps, { change }, {
+      announce() {
+        let id = randomUUID();
+        saveRecord(sg, { id, right: 'update', action: 'apply', change, pending: true });
+        return id;
+      },
+    });
   };
   let finish = (result) => {
     fs.writeFileSync(file('result'), result);
@@ -108,16 +121,90 @@ async function backend(dir) {
       fs.rmSync(file(`end-in-${record.phase}`));
       process.kill(process.pid, 'SIGKILL');
     }
+    if (record.phase === 'signing' && has('change-commit')) {
+      fs.rmSync(file('change-commit'));
+      writeDurable(publicationFile(stateDir), { ...record, commit: 'e'.repeat(40) });
+    }
+    if (record.phase === 'signing' && has('limit-lookup')) {
+      fs.rmSync(file('limit-lookup'));
+      fs.writeFileSync(file('github/github.json'), JSON.stringify({ ...github(), limited: 3 }));
+    }
     if (record.phase === 'signing' && has('widen-key')) fs.chmodSync(file('keys/ed25519.pem'), 0o644);
     await publication.tick();
     await new Promise(resolve => setTimeout(resolve, 10));
   }
+  // The real start gives up after its drain stand-in and records that in the background.
+  while (has('real-start') && readHandover(stateDir).phase !== 'cancelled') await new Promise(resolve => setTimeout(resolve, 10));
   finish(record.phase === 'failed' ? `failed: ${/\((\w+), version/.exec(record.reason)?.[1]}` : 'installed');
+}
+
+/** The real plan and start of the handover, up to a drain that misses its deadline. */
+async function realStart({ dir, stateDir, sg }) {
+  let { planDesktopHandover, startDesktopHandover } = await import('../../src/node/runtime-continuity/desktop-handover.js');
+  let { writeDurable } = await import('../../src/node/runtime-continuity/desktop-recovery.js');
+  let { readIdentity } = await import('../../src/node/runtime-continuity/desktop-process.js');
+  let apps = path.dirname(process.env.PORTAL_DESKTOP_BUNDLE);
+  writeDurable(path.join(stateDir, 'runtime-continuity', 'generation.json'), {
+    generation: 4, commit: INSTALLED, stateSchema: 1, process: readIdentity(process.pid),
+  });
+  let flag = path.join(dir, 'end-in-copy');
+  if (fs.existsSync(flag)) {
+    setInterval(() => {
+      if (!fs.readdirSync(apps).some(name => name.startsWith('.incoming-'))) return;
+      fs.rmSync(flag);
+      process.kill(process.pid, 'SIGKILL');
+    }, 1);
+  }
+  return {
+    async plan({ digest }) {
+      let { version, commit } = await planDesktopHandover({ stateDir, digest });
+      return { previewId: 'preview', candidate: { version, commit, digest }, plan: { snapshotId: null } };
+    },
+    start: ({ digest, commit, version, commandId }, { authorization, confirm, onBegun }) => startDesktopHandover({
+      stateDir, digest, commit, version, commandId, authorization, confirm, onBegun,
+    }, {
+      drain: /** @type {any} */ ({
+        active: null,
+        async drain() {
+          fs.appendFileSync(path.join(dir, 'installations'), `${commandId}\n`);
+          return { outcome: 'deadline', startedAt: Date.now() };
+        },
+        async release() {},
+      }),
+      stateGraph: sg,
+      projectRoot: path.join(dir, 'projects'),
+      getPort: () => 49321,
+    }),
+  };
+}
+
+/** An installed app with copies of Node.js and the modules, because the real start runs only inside one. */
+function installApp(dir) {
+  let bundle = path.join(dir, 'apps', 'Agent Portal.app');
+  let runtime = path.join(bundle, 'Contents', 'Resources', 'runtime');
+  let portal = path.join(runtime, 'agent-portal');
+  let node = path.join(runtime, 'node', 'bin', 'node');
+  for (let folder of [path.dirname(node), path.join(portal, 'packages', 'agent-pool-mcp')]) fs.mkdirSync(folder, { recursive: true });
+  let clone = (from, to) => execFileSync('/bin/cp', ['-Rc', from, to]);
+  clone(process.execPath, node);
+  for (let name of ['src', 'scripts', 'package.json', 'packages/agent-pool-mcp/src', 'packages/agent-pool-mcp/package.json']) {
+    clone(path.join(REPO, name), path.join(portal, name));
+  }
+  fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(dir, 'node_modules'));
+  fs.writeFileSync(path.join(portal, 'index.js'), '');
+  fs.writeFileSync(path.join(portal, 'release.json'), JSON.stringify({ commit: INSTALLED, stateSchema: 1 }));
+  return {
+    bundle,
+    node,
+    script: path.join(portal, path.relative(REPO, SELF)),
+    env: { PORTAL_DESKTOP_MANAGED: '1', PORTAL_DESKTOP_BUNDLE: bundle, PORTAL_DESKTOP_PID: String(process.pid) },
+  };
 }
 
 async function rehearse() {
   await import('../../test/setup/isolated-home.js');
   let { createFakeGithub, provisionPublicKey, secretForms } = await import('./development-publication-fake.js');
+  let { treeDigest } = await import('../../src/node/runtime-continuity/desktop-recovery.js');
   let { createSigningKey } = await import('../../src/node/runtime-continuity/signing-key.js');
   let root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'publication-rehearsal-'));
   let failed = 0;
@@ -125,11 +212,11 @@ async function rehearse() {
 
   /**
    * @param {string} name
-   * @param {{expected: string, github?: object, manifest?: object, files?: string[], key?: (file: string) => void, again?: string,
+   * @param {{expected: string, github?: object, manifest?: object, files?: string[], key?: (file: string) => void, again?: string, between?: object,
    *   writes?: number, releases?: number, installations?: number, second?: string}} plan
    */
   async function run(name, {
-    expected, github: change = {}, manifest, files = [], key, again, writes = 4, releases = 1, installations = 1, second,
+    expected, github: change = {}, manifest, files = [], key, again, between, writes = 4, releases = 1, installations = 1, second,
   }) {
     let dir = path.join(root, String(++number));
     let keyFile = path.join(dir, 'keys', 'ed25519.pem');
@@ -141,6 +228,8 @@ async function rehearse() {
     github.set(change);
     for (let file of files) fs.writeFileSync(path.join(dir, file), '');
     key?.(keyFile);
+    let app = files.includes('real-start') ? installApp(dir) : null;
+    let installedBefore = app && treeDigest(app.bundle);
     let output = '';
     let kills = 0;
     let result = null;
@@ -149,9 +238,9 @@ async function rehearse() {
       fs.rmSync(path.join(dir, 'result'), { force: true });
       let deadline = Date.now() + CASE_LIMIT_MS;
       while (!result && Date.now() < deadline) {
-        let child = spawn(process.execPath, [SELF, '--backend', dir], {
+        let child = spawn(app?.node ?? process.execPath, [app?.script ?? SELF, '--backend', dir], {
           stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env, PORTAL_STATE_DIR: path.join(dir, 'state') },
+          env: { ...process.env, PORTAL_STATE_DIR: path.join(dir, 'state'), AGENT_POOL_LEDGER_DIR: path.join(dir, 'state', 'ledger'), ...app?.env },
         });
         for (let stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => { output += chunk; });
         let closed = once(child, 'close');
@@ -173,6 +262,7 @@ async function rehearse() {
     };
     let results = [await start()];
     if (again) {
+      if (between) github.set(between);
       fs.writeFileSync(path.join(dir, 'request'), '');
       results.push(await start());
     }
@@ -193,10 +283,15 @@ async function rehearse() {
       releases,
       installations,
     };
+    let problems = Object.keys(wanted).filter(field => seen[field] !== wanted[field]).map(field => `${field}: ${seen[field]}, expected ${wanted[field]}`);
+    if (app) {
+      if (treeDigest(app.bundle) !== installedBefore) problems.push('the installed app changed');
+      if (fs.readdirSync(path.dirname(app.bundle)).length !== 1) problems.push('a copy is left beside the installed app');
+      fs.rmSync(path.dirname(app.bundle), { recursive: true });
+    }
     let text = output + fs.readdirSync(dir, { recursive: true, withFileTypes: true })
       .filter(entry => entry.isFile() && !entry.parentPath.startsWith(path.dirname(keyFile)))
       .map(entry => fs.readFileSync(path.join(entry.parentPath, entry.name), 'latin1')).join('\n');
-    let problems = Object.keys(wanted).filter(field => seen[field] !== wanted[field]).map(field => `${field}: ${seen[field]}, expected ${wanted[field]}`);
     if (secrets.some(secret => text.includes(secret))) problems.push('a part of the key was found');
     if ((files.some(file => /^(end-in|install)-/.test(file)) || change.hold) && !kills) problems.push('the backend was not killed');
     if (second && fs.readFileSync(path.join(dir, 'second'), 'utf8') !== second) problems.push('the second request was not refused');
@@ -233,7 +328,14 @@ async function rehearse() {
   });
   for (let when of ['before', 'after']) await run(`killed ${when} the handover record`, { ...installed, files: [`install-${when}`] });
 
-  await run('not on main', { ...nothing, expected: 'refused: not_on_main', files: ['not-on-main'] });
+  await run('killed while the real start copies the app', { ...installed, files: ['real-start', 'end-in-copy'] });
+
+  await run('record changed to another commit', { ...unsigned, expected: 'failed: request_changed', files: ['change-commit'] });
+  await run('lookup of the main branch fails for a while', { ...installed, files: ['limit-lookup'] });
+  await run('second request after a failed build', {
+    expected: 'failed: build_failed', again: 'installed', writes: 5, github: { build: 'failure' }, between: { build: 'success' },
+  });
+  await run('not on main', { ...nothing, expected: 'refused: not_on_main', github: { onMain: false } });
   await run('not tested', { ...nothing, expected: 'refused: tests_missing', files: ['untested'] });
   await run('key missing', { ...nothing, expected: 'refused: no_update', key: file => fs.rmSync(file) });
   await run('key file with wide modes', { ...nothing, expected: 'refused: no_update', key: file => fs.chmodSync(file, 0o640) });
