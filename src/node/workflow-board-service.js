@@ -2662,7 +2662,8 @@ export function createWorkflowBoardService(opts = {}) {
     let runs = stateGraph.get('workflowRuns');
     if (runGroups?.runs !== runs || runGroups.version !== stateGraph.version) {
       let byCard = new Map();
-      for (let run of storedRuns().sort(compareRuns)) {
+      // A damaged record without an id or a card must not break the runs of the others.
+      for (let run of storedRuns().filter(({ id, cardId }) => id && cardId).sort(compareRuns)) {
         if (!byCard.has(run.cardId)) byCard.set(run.cardId, []);
         byCard.get(run.cardId).push(run);
       }

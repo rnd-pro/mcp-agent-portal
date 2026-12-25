@@ -209,6 +209,25 @@ describe('a reconcile tick over a large board', () => {
     assert.deepEqual(statuses(), ['parent-run:completed']);
   });
 
+  it('reads the runs of a card beside a run record without an id', () => {
+    let runs = Object.values(sg.get('workflowRuns'));
+    let [{ cardId }] = runs;
+    let expected = service.getRunsForCard(cardId).map(run => run.id);
+    sg.commit([
+      {
+        op: 'set',
+        path: 'workflowRuns',
+        value: Object.fromEntries([
+          ...runs.slice(0, 5).map(run => [run.id, run]),
+          ['damaged', { startedAt: runs[0].startedAt }],
+          ['damaged-too', { startedAt: runs[0].startedAt }],
+          ...runs.slice(5).map(run => [run.id, run]),
+        ]),
+      },
+    ], 'test:damaged');
+    assert.deepEqual(service.getRunsForCard(cardId).map(run => run.id), expected);
+  });
+
   it('leaves a service that only projects the board readable', () => {
     // The state of a MAIN card is derived from its runs.
     let card = addCard('main', { projectId: null });
