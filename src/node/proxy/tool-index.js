@@ -1,5 +1,5 @@
 // @ctx tool-index.ctx
-import { isPublicMcpToolServer } from './mcp-tool-visibility.js';
+import { isPublicMcpToolServer, listedTools } from './mcp-tool-visibility.js';
 
 export const CHILD_TOOLS_LIST_TIMEOUT_MS = 5_000;
 
@@ -37,10 +37,8 @@ export class ToolIndex {
           {},
           CHILD_TOOLS_LIST_TIMEOUT_MS,
         );
-        if (response?.tools) {
-          for (let tool of response.tools) {
-            this.tools.set(tool.name, { tool, server: serverName });
-          }
+        for (let tool of listedTools(response) ?? []) {
+          this.tools.set(tool.name, { tool, server: serverName });
         }
       } catch (err) {
         this.failures.push({

@@ -1,6 +1,6 @@
 // The tools the connected servers list. A start reads what is known now; servers are asked when they connect, when they
 // report a change and when their listing is old.
-import { isPublicMcpToolServer } from './mcp-tool-visibility.js';
+import { isPublicMcpToolServer, listedTools } from './mcp-tool-visibility.js';
 
 const FRESH_MS = 10_000;
 // Counted once per connection, from the first request: a server that stays silent holds nobody up again.
@@ -65,7 +65,7 @@ export class ToolCatalog {
 
   async #request(name) {
     try {
-      return (await this.#proxy.requestFromChild(name, 'tools/list', {}))?.tools ?? null;
+      return listedTools(await this.#proxy.requestFromChild(name, 'tools/list', {}));
     } catch {
       return null;
     }
