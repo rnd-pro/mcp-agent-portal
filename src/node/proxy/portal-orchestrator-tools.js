@@ -1050,6 +1050,8 @@ function reconcileTaskScopedFinalMessage(sg, chatId, taskId, finalAgentMessage =
   if (runtimeTask && isRunningTaskStatus(runtimeTask.status)) return false;
   let task = sg.get(`tasks/${taskId}`);
   if (task && isRunningTaskStatus(task.status)) return false;
+  // A failed or cancelled task can have an answer too; reading it does not make the task a success.
+  if (task?.status === 'error' || task?.status === 'cancelled') return false;
   let status = /^## (?:\[ERR\]|⚠️)?\s*Agent Failed/i.test(finalAgentMessage.text) ? 'error' : 'done';
   let now = Date.now();
   sg.merge(`tasks/${taskId}`, {
