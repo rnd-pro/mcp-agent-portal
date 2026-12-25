@@ -119,6 +119,8 @@ describe('publication of an audited commit', () => {
         await suite.toPhase('signing');
         await suite.ticks(2);
         assert.equal(suite.record().phase, 'signing');
+        let received = path.join(suite.stateDir, 'runtime-continuity', 'development-publication', 'unsigned.zip');
+        assert.ok(fs.statSync(received).size <= change.artifactSize, 'the download stops at the announced size');
         suite.world.now += PHASE_LIMITS_MS.signing;
       }
       await suite.toPhase('failed');
