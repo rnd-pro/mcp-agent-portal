@@ -93,7 +93,11 @@ After `failed`, nothing was installed. Correct the named cause and ask again:
 - `publish_failed` or `release_differs`: inspect the run and a tag, draft or release it left. A version with a tag or
   draft is used up: raise it in a new commit.
 - `branch_rules` or `not_fast_forward`: `release/development` did not move. Correct its rules or its history by hand.
-- `github_denied`: the `gh` sign-in lacks a permission.
+- `github_denied` or `github_refused`: GitHub refused a step, and the reason repeats its message. Often the `gh` sign-in
+  lacks a permission. A failed build can also be too old to run again: GitHub allows that up to 30 days after the
+  first run and at most 50 times
+  ([Re-running workflows and jobs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)).
+  Past these limits only a new commit with a higher version helps.
 
 When the record cannot be read, only its own result is missing: other results still arrive, and a new request is
 refused with `publication_unreadable`. Check on GitHub that no publication runs, then move the file away.
