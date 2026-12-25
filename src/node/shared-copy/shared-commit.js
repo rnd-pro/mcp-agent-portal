@@ -124,7 +124,7 @@ export async function commitSharedManifest({ worktreePath: dir, branch, approval
     if (drift) return refuse(`${drift}; revalidate before commit`, true);
     // A hook of the repository may rewrite files on disk, also those of other cards.
     let { commit: saved, unsaved } = await saveState(dir, now());
-    let undoHooks = await watchHeldFiles(dir, { claims: held, isRunning, source: saved ?? head, now });
+    let undoHooks = await watchHeldFiles(dir, { claims: held, isRunning, source: saved ?? head, unsaved, now });
     let scratch = await withScratchIndex(dir, async env => {
       let staged = await stageOnly(dir, approval.paths, env);
       if (!staged.ok) return refuse(staged.reason, staged.revalidate);

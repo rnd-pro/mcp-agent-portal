@@ -35,12 +35,12 @@ export async function resettingHook(repoRoot) {
  * @typedef {HeldPath & { restored: boolean }} HookChange
  *
  * @param {string} dir
- * @param {{ claims: HeldPath[], isRunning: (cardId: string) => boolean, source: string, now: () => number }} input
- *   `source`: the commit that holds the files as they are now
+ * @param {{ claims: HeldPath[], isRunning: (cardId: string) => boolean, source: string, unsaved: string[], now: () => number }} input
+ *   `source`: the commit that holds the files as they are now, except the `unsaved` ones
  * @returns {Promise<() => Promise<HookChange[]>>} compares the held files with now and gives them back what they had. A file
  *   of a card that runs is only named: its worker may have made the change
  */
-export async function watchHeldFiles(dir, { claims, isRunning, source, now }) {
+export async function watchHeldFiles(dir, { claims, isRunning, source, unsaved, now }) {
   let owners = new Map(claims.map(claim => [claim.path, claim.cardId]));
   let files = [...owners.keys()];
   let before = await heldNow(dir, files);
@@ -51,7 +51,8 @@ export async function watchHeldFiles(dir, { claims, isRunning, source, now }) {
     if (!changed.length) return [];
     let restorable = changed.filter(file => {
       let cardId = owners.get(file);
-      return !wasRunning.has(cardId) && !isRunning(cardId) && (before.get(file) === ABSENT || GIT_OBJECT.test(before.get(file)));
+      return !wasRunning.has(cardId) && !isRunning(cardId) && !unsaved.includes(file)
+        && (before.get(file) === ABSENT || GIT_OBJECT.test(before.get(file)));
     });
     if (restorable.length) {
       // What the hook wrote is kept as well: it could be the edit of a person.
