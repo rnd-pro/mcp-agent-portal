@@ -1,22 +1,16 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { startWorkspaceReconciler } from '../../src/node/workspace-lifecycle/runtime.js';
+import { packingRefusal } from '../../src/node/workspace-lifecycle/conversation-host.js';
+import { createConversationArchiver, startWorkspaceReconciler } from '../../src/node/workspace-lifecycle/runtime.js';
+import { archiveFinishedConversations } from '../../src/node/workspace-lifecycle/conversations.js';
 import { createWorkspaceLifecycle } from '../../src/node/workspace-lifecycle/service.js';
-import { normalizeLifecycleSettings } from '../../src/node/workspace-lifecycle/settings.js';
-import { closeBoards, openBoard } from './fixtures/card-ordering-board.js';
-
-let conversations;
-let loadError;
-try {
-  conversations = await import('../../src/node/workspace-lifecycle/conversations.js');
-} catch (error) {
-  loadError = error;
-}
+import { lifecycleSettingsUpdate, normalizeLifecycleSettings } from '../../src/node/workspace-lifecycle/settings.js';
 
 const HOUR_MS = 3_600_000;
 const id = number => `2c3d4e5f-0000-4000-8000-${String(number).padStart(12, '0')}`;
@@ -30,17 +24,12 @@ describe('packing the conversations of finished cards', () => {
   let folders;
   let state;
   let stateGraph;
-  let finished;
 
   beforeEach(() => {
-    assert.ok(conversations, `the module is missing: ${loadError?.message}`);
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-conversations-'));
     folders = {
       projects: path.join(root, 'config', 'projects'),
       archive: path.join(root, 'archive'),
-    };
-    finished = {
-      card: Date.now() - 30 * HOUR_MS,
     };
     save(SESSION);
     state = {
@@ -62,13 +51,20 @@ describe('packing the conversations of finished cards', () => {
           sessionId: SESSION,
         },
       },
-      workflowBoards: {},
-      workflowCards: {
-        card: {
-          id: 'card',
-          projectId: 'shop',
+      workflowBoards: {
+        board: {
+          columns: [{
+            id: 'ready',
+          }, {
+            id: 'done',
+            automation: {
+              action: 'close',
+            },
+          }],
         },
       },
+      workflowCards: {},
+      settings: {},
       workflowRuns: {
         first: {
           id: 'first',
@@ -84,13 +80,14 @@ describe('packing the conversations of finished cards', () => {
         },
       },
     };
+    addCard('card', 30);
     stateGraph = Object.assign(new EventEmitter(), {
       get: key => (key ? key.split('/').reduce((node, part) => node?.[part], state) : state),
+      getSettings: () => state.settings,
     });
   });
 
-  afterEach(async () => {
-    await closeBoards();
+  afterEach(() => {
     if (root) fs.rmSync(root, {
       recursive: true,
       force: true,
@@ -109,11 +106,26 @@ describe('packing the conversations of finished cards', () => {
     fs.utimesSync(fileOf(sessionId), time, time);
   }
 
-  function pack(finishedAt = cardId => finished[cardId] ?? null) {
-    return conversations.archiveFinishedConversations({
+  // A card that was finished some hours ago, or an open one.
+  function addCard(cardId, finishedHoursAgo = null, fields = {}) {
+    state.workflowCards[cardId] = {
+      id: cardId,
+      boardId: 'board',
+      projectId: 'shop',
+      columnId: finishedHoursAgo === null ? 'ready' : 'done',
+      metadata: {
+        enteredColumnAt: Date.now() - (finishedHoursAgo ?? 30) * HOUR_MS,
+      },
+      ...fields,
+    };
+  }
+
+  function pack(options = {}) {
+    return archiveFinishedConversations({
       stateGraph,
-      finishedAt,
       folders,
+      refusal: async () => null,
+      ...options,
     });
   }
 
@@ -121,6 +133,7 @@ describe('packing the conversations of finished cards', () => {
     assert.deepEqual(await pack(), {
       packed: [],
       failed: [],
+      stopped: null,
     });
     assert.equal(fs.existsSync(fileOf(SESSION)), true);
   }
@@ -129,6 +142,7 @@ describe('packing the conversations of finished cards', () => {
     assert.deepEqual(await pack(), {
       packed: [SESSION],
       failed: [],
+      stopped: null,
     });
     assert.deepEqual(fs.readdirSync(path.dirname(fileOf(SESSION))), []);
     assert.deepEqual(fs.readdirSync(folders.archive).sort(), [`${SESSION}.json`, `${SESSION}.tar.zst`]);
@@ -136,23 +150,49 @@ describe('packing the conversations of finished cards', () => {
 
   let reasons = {
     'the card is open': () => {
-      finished.card = null;
+      addCard('card');
     },
     'the card was finished less than a day ago': () => {
-      finished.card = Date.now() - 23 * HOUR_MS;
+      addCard('card', 23);
     },
     'the conversation was written less than a day ago': () => save(SESSION, 23 * HOUR_MS),
     'another card that is open names it': () => {
-      state.workflowCards.other = {
-        id: 'other',
+      addCard('other', null, {
         body: `Go on from session ${SESSION}.`,
-      };
+      });
     },
     'a run on it is active': () => {
       state.workflowRuns.second.status = 'recovering';
     },
+    'a run on it waits': () => {
+      state.workflowRuns.second.status = 'waiting';
+    },
     'a task on it is active': () => {
       state.tasks[LATER_TASK].status = 'running';
+    },
+    'a task on it is queued': () => {
+      state.tasks[LATER_TASK].status = 'queued';
+    },
+    'a task on it runs in an open chat': () => {
+      state.chats.open = {
+        archivedAt: null,
+      };
+      state.tasks[LATER_TASK].chatId = 'open';
+    },
+    'only a value beside the collections names it': () => {
+      Object.assign(state, {
+        lastSession: SESSION,
+      });
+    },
+    'an event about it waits for an orchestrator': () => {
+      state.orchestratorInboxes = {
+        main: {
+          events: [{
+            id: `result:${SESSION}`,
+          }],
+          seen: [`result:${SESSION}`],
+        },
+      };
     },
     'its chat is open': () => {
       state.chats[CHAT].archivedAt = null;
@@ -173,6 +213,8 @@ describe('packing the conversations of finished cards', () => {
     'a record of an unknown kind names it': () => {
       state.schedules = {
         nightly: {
+          enabled: true,
+          cardId: 'card',
           session: SESSION,
         },
       };
@@ -185,17 +227,25 @@ describe('packing the conversations of finished cards', () => {
         },
       };
       state.workflowRuns.first.projectOrchestrator = ORCHESTRATOR;
-      state.workflowCards.next = {
-        id: 'next',
-        projectId: 'shop',
+      addCard('next');
+    },
+    'it belongs to an orchestrator of an unknown project and any card is open': () => {
+      state.projectOrchestrators = {
+        [ORCHESTRATOR]: {
+          projectId: null,
+          previousSessionIds: [SESSION],
+        },
       };
+      state.workflowRuns.first.projectOrchestrator = ORCHESTRATOR;
+      addCard('elsewhere', null, {
+        projectId: 'docs',
+      });
     },
     'it belongs to MAIN and any card is open': () => {
       state.workflowRuns.first.projectOrchestrator = 'main';
-      state.workflowCards.elsewhere = {
-        id: 'elsewhere',
+      addCard('elsewhere', null, {
         projectId: 'docs',
-      };
+      });
     },
   };
   for (let [reason, prepare] of Object.entries(reasons)) {
@@ -207,15 +257,38 @@ describe('packing the conversations of finished cards', () => {
 
   it('packs the earlier session of a project orchestrator once the project has no open work', async () => {
     reasons['it belongs to a project orchestrator whose project has open work']();
-    finished.next = finished.card;
+    addCard('next', 30);
+    assert.deepEqual((await pack()).packed, [SESSION]);
+  });
+
+  it('does not count an event an orchestrator has handled', async () => {
+    state.orchestratorInboxes = {
+      main: {
+        events: [],
+        seen: [`result:${SESSION}`],
+      },
+    };
     assert.deepEqual((await pack()).packed, [SESSION]);
   });
 
   it('keeps the original when its card is opened again while it is packed', async () => {
-    let asked = 0;
-    let result = await pack(() => (++asked > 1 ? null : finished.card));
-    assert.deepEqual(result.packed, []);
-    assert.ok(asked > 1);
+    let archive = path.join(folders.archive, `${SESSION}.tar.zst`);
+    fs.appendFileSync(fileOf(SESSION), crypto.randomBytes(4_000_000).toString('base64'));
+    let time = new Date(Date.now() - 30 * HOUR_MS);
+    fs.utimesSync(fileOf(SESSION), time, time);
+    let settled = false;
+    let packing = pack().finally(() => {
+      settled = true;
+    });
+    while (!settled && !fs.existsSync(`${archive}.part`)) await new Promise(resolve => setImmediate(resolve));
+    addCard('card');
+    stateGraph.emit('commit', {
+      ops: [{
+        path: 'workflowCards/card',
+      }],
+    });
+    assert.deepEqual((await packing).packed, []);
+    assert.equal(fs.existsSync(archive), true);
     assert.equal(fs.existsSync(fileOf(SESSION)), true);
   });
 
@@ -229,22 +302,21 @@ describe('packing the conversations of finished cards', () => {
     assert.equal(fs.existsSync(fileOf(SESSION)), true);
   });
 
-  it('takes the finish time from the board: done is, open and deleted without a record is not', () => {
-    let harness = openBoard();
-    harness.readyCard('b', {
-      projectId: 'shop',
-    });
-    let finishedAt = conversations.cardFinishedAt(harness.sg, harness.service.resultsFolderOf);
-    assert.equal(finishedAt('b'), null);
-    harness.patchCard('b', {
-      columnId: 'done',
-      lifecycle: 'idle',
-    }, {
-      enteredColumnAt: 500,
-    });
-    assert.equal(finishedAt('b'), 500);
-    assert.equal(finishedAt('never-there'), null);
-    assert.equal(conversations.cardFinishedAt(harness.sg, () => undefined)('b'), null);
+  it('packs nothing while the host is short of memory or disk space', async () => {
+    let host = {
+      isUnderPressure: async () => false,
+      freeBytes: async () => 1e12,
+    };
+    assert.equal(await packingRefusal(folders, 1000, host), null);
+    for (let change of [{ isUnderPressure: async () => true }, { freeBytes: async () => 1000 }]) {
+      let refusal = (...args) => packingRefusal(...args, {
+        ...host,
+        ...change,
+      });
+      let result = await pack({ refusal });
+      assert.match(result.stopped, /short of memory|too little free space/);
+      assert.equal(fs.existsSync(folders.archive), false, 'no process was started');
+    }
   });
 
   describe('in the cleanup pass', () => {
@@ -265,20 +337,32 @@ describe('packing the conversations of finished cards', () => {
     });
 
     async function passWith(settings) {
+      state.settings = settings;
+      let done;
+      let ended = new Promise((resolve) => {
+        done = resolve;
+      });
+      let archive = createConversationArchiver(stateGraph, {
+        refusal: async () => null,
+      });
       let stop = startWorkspaceReconciler({
         reconcile: async () => ({}),
-      }, () => normalizeLifecycleSettings(settings), stateGraph, {
-        conversationsFinishedAt: cardId => finished[cardId] ?? null,
+      }, () => normalizeLifecycleSettings(settings.workspaceLifecycle), stateGraph, {
+        archiveConversations: signal => archive(signal).finally(done),
       });
-      for (let left = 40; left && fs.existsSync(fileOf(SESSION)); left--) await new Promise(resolve => setTimeout(resolve, 25));
+      await ended;
       stop();
       return fs.existsSync(fileOf(SESSION)) ? 'kept' : 'packed';
     }
 
-    it('happens where the cleanup is on', async () => {
-      assert.equal(await passWith({
+    let withRoot = () => ({
+      workspaceLifecycle: {
         roots: [path.join(root, 'workspaces')],
-      }), 'packed');
+      },
+    });
+
+    it('happens where the cleanup is on', async () => {
+      assert.equal(await passWith(withRoot()), 'packed');
     });
 
     it('does not happen without a root', async () => {
@@ -287,7 +371,7 @@ describe('packing the conversations of finished cards', () => {
 
     it('can be switched off, and on without a root', async () => {
       assert.equal(await passWith({
-        roots: [path.join(root, 'workspaces')],
+        ...withRoot(),
         conversationArchive: false,
       }), 'kept');
       assert.equal(await passWith({
@@ -296,12 +380,15 @@ describe('packing the conversations of finished cards', () => {
     });
   });
 
-  it('stores the switch only when it is set, and refuses one that is not a switch', () => {
-    assert.equal(Object.hasOwn(normalizeLifecycleSettings({}), 'conversationArchive'), false);
-    assert.equal(normalizeLifecycleSettings({
+  it('stores the switch outside the lifecycle setting, whose keys an earlier version knows', () => {
+    let update = lifecycleSettingsUpdate({
+      roots: ['/projects'],
       conversationArchive: false,
-    }).conversationArchive, false);
-    assert.throws(() => normalizeLifecycleSettings({
+    });
+    assert.equal(update.conversationArchive, false);
+    assert.deepEqual(Object.keys(update.workspaceLifecycle).sort(), ['diskLimitBytes', 'overrides', 'reconcileMinutes', 'retentionDays', 'roots']);
+    assert.equal(Object.hasOwn(lifecycleSettingsUpdate({}), 'conversationArchive'), false);
+    assert.throws(() => lifecycleSettingsUpdate({
       conversationArchive: 'yes',
     }), /must be true, false or null/);
   });

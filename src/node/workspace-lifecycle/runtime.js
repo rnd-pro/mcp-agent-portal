@@ -62,6 +62,30 @@ export function prepareConfiguredRoots(settings) {
   }));
 }
 
+/**
+ * Packs saved conversations where the setting allows it. Why a pass stopped early is reported once, not on every pass.
+ *
+ * @param {any} stateGraph
+ * @param {Pick<import('./conversations.js').ArchiveOptions, 'refusal'>} [options]
+ * @returns {(signal: AbortSignal) => Promise<void>}
+ */
+export function createConversationArchiver(stateGraph, options = {}) {
+  let reported = null;
+  return async (signal) => {
+    if (!archivesConversations(stateGraph.getSettings())) return;
+    let { failed, stopped } = await archiveFinishedConversations({
+      ...options,
+      stateGraph,
+      signal,
+    });
+    for (let { sessionId, error } of failed) {
+      console.error(`[workspace-lifecycle] conversation ${sessionId} is kept as it is: ${error}`);
+    }
+    if (stopped && stopped !== reported && !signal.aborted) console.error(`[workspace-lifecycle] no conversations are packed now: ${stopped}`);
+    reported = stopped;
+  };
+}
+
 function isDoneCardOp(op) {
   return typeof op?.path === 'string' && op.path.startsWith('workflowCards/') && op.value?.columnId === 'done';
 }
@@ -74,14 +98,15 @@ function isDoneCardOp(op) {
  * @param {ReturnType<typeof createWorkspaceLifecycle>} lifecycle
  * @param {() => ReturnType<typeof normalizeLifecycleSettings>} getSettings
  * @param {{ on: Function, off: Function }} stateGraph - emits `commit` with the operations of each change
- * @param {{ completionDebounceMs?: number, conversationsFinishedAt?: (cardId: string) => number|null }} [options]
- *   `conversationsFinishedAt` tells when a card was finished; without it no conversation is packed
+ * @param {{ completionDebounceMs?: number, archiveConversations?: (signal: AbortSignal) => Promise<void> }} [options]
+ *   `archiveConversations` runs after each pass and is told when the Portal stops
  * @returns {() => void} stop
  */
 export function startWorkspaceReconciler(lifecycle, getSettings, stateGraph, {
   completionDebounceMs = COMPLETION_DEBOUNCE_MS,
-  conversationsFinishedAt,
+  archiveConversations,
 } = {}) {
+  let ending = new AbortController();
   let stopped = false;
   let timer = null;
   let completionTimer = null;
@@ -96,14 +121,7 @@ export function startWorkspaceReconciler(lifecycle, getSettings, stateGraph, {
       console.error(`[workspace-lifecycle] reconcile failed: ${error.message}. The next pass retries; inventory shows the current state.`);
     }
     try {
-      if (!conversationsFinishedAt || stopped || !archivesConversations(getSettings())) return;
-      let { failed } = await archiveFinishedConversations({
-        stateGraph,
-        finishedAt: conversationsFinishedAt,
-      });
-      for (let { sessionId, error } of failed) {
-        console.error(`[workspace-lifecycle] conversation ${sessionId} is kept as it is: ${error}`);
-      }
+      if (!stopped) await archiveConversations?.(ending.signal);
     } catch (error) {
       console.error(`[workspace-lifecycle] packing conversations failed: ${error.message}. The next pass retries.`);
     }
@@ -133,6 +151,7 @@ export function startWorkspaceReconciler(lifecycle, getSettings, stateGraph, {
   pass().then(schedule);
   return () => {
     stopped = true;
+    ending.abort();
     clearTimeout(timer);
     clearTimeout(completionTimer);
     stateGraph.off('commit', onCommit);

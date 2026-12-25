@@ -8,8 +8,6 @@ export const DEFAULT_LIFECYCLE_SETTINGS = Object.freeze({
   retentionDays: 7,
   diskLimitBytes: 0,
   reconcileMinutes: 15,
-  // Packing of saved conversations: null follows the cleanup, which is on once a root is configured.
-  conversationArchive: null,
 });
 
 const ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LIFECYCLE_SETTINGS));
@@ -30,15 +28,8 @@ function nonNegativeNumber(value, label) {
   return value;
 }
 
-function switchOrNull(value, label) {
-  if (value !== null && typeof value !== 'boolean') {
-    throw new Error(`${label} must be true, false or null, got "${value}"`);
-  }
-  return value;
-}
-
 /**
- * Validates the Portal setting. Paths, numbers and one switch only: an unknown key is refused so a credential can never
+ * Validates the Portal setting. Paths and numbers only: an unknown key is refused so a credential can never
  * be stored here by accident.
  *
  * @param {unknown} raw
@@ -62,7 +53,6 @@ export function normalizeLifecycleSettings(raw) {
     }
     return { scope: override.scope, id: override.id, root: absoluteRoot(override.root, 'Override root') };
   });
-  let conversationArchive = switchOrNull(merged.conversationArchive, 'Conversation archive');
   assertNoNestedManagedRoots([...roots, ...overrides.map(override => override.root)]);
   return {
     roots: [...new Set(roots)],
@@ -70,17 +60,38 @@ export function normalizeLifecycleSettings(raw) {
     retentionDays: nonNegativeNumber(merged.retentionDays, 'Retention days'),
     diskLimitBytes: nonNegativeNumber(merged.diskLimitBytes, 'Disk limit'),
     reconcileMinutes: Math.max(1, nonNegativeNumber(merged.reconcileMinutes, 'Reconcile minutes')),
-    // Stored only when it is set: an earlier version refuses a key it does not know.
-    ...(conversationArchive === null ? {} : { conversationArchive }),
   };
 }
 
 /**
- * @param {ReturnType<typeof normalizeLifecycleSettings>} settings
- * @returns {boolean} whether saved conversations of finished cards are packed
+ * Whether saved conversations of finished cards are packed. The switch `conversationArchive` is a Portal setting of its
+ * own, beside the lifecycle setting: an earlier version refuses a lifecycle setting with a key it does not know, and
+ * with it the workspace roots. Without the switch, packing is on where the cleanup is, once a root is configured.
+ *
+ * @param {{ conversationArchive?: unknown, workspaceLifecycle?: unknown }} portalSettings
+ * @returns {boolean}
  */
-export function archivesConversations({ conversationArchive, roots, overrides }) {
-  return conversationArchive ?? (roots.length > 0 || overrides.length > 0);
+export function archivesConversations({ conversationArchive, workspaceLifecycle }) {
+  if (typeof conversationArchive === 'boolean') return conversationArchive;
+  let { roots, overrides } = normalizeLifecycleSettings(workspaceLifecycle);
+  return roots.length > 0 || overrides.length > 0;
+}
+
+/**
+ * Splits what a client sends into the Portal settings to store. The switch is left as it is when it is not named, and
+ * `null` clears it.
+ *
+ * @param {Record<string, unknown>} body
+ * @returns {{ workspaceLifecycle: ReturnType<typeof normalizeLifecycleSettings>, conversationArchive?: boolean|null }}
+ */
+export function lifecycleSettingsUpdate({ conversationArchive, ...lifecycle }) {
+  if (conversationArchive !== undefined && conversationArchive !== null && typeof conversationArchive !== 'boolean') {
+    throw new Error(`Conversation archive must be true, false or null, got "${conversationArchive}"`);
+  }
+  return {
+    workspaceLifecycle: normalizeLifecycleSettings(lifecycle),
+    ...(conversationArchive === undefined ? {} : { conversationArchive }),
+  };
 }
 
 /**
