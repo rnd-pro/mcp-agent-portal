@@ -4,6 +4,7 @@
  * Verifies that the WebSockets handle the full chat flow, including error propagation
  * and streaming events from the agent pool.
  */
+import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import WebSocket from 'ws';
 import path from 'node:path';
@@ -13,8 +14,6 @@ import os from 'node:os';
 let server;
 let port;
 let proxyManager;
-let passed = 0;
-let failed = 0;
 let stateDir;
 let projectRoot;
 let originalEnv;
@@ -93,27 +92,15 @@ async function teardown() {
   if (stateDir) fs.rmSync(stateDir, { recursive: true, force: true });
 }
 
-async function test(name, fn) {
-  try {
-    await fn();
-    passed++;
-    console.log(`  ✔ ${name}`);
-  } catch (err) {
-    failed++;
-    console.log(`  ✖ ${name}`);
-    console.log(`    ${err.message}`);
-  }
-}
+describe('agent chat integration flow', () => {
+  before(async () => {
+    await setup();
+    // Give child MCP servers time to spin up
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  });
+  after(teardown);
 
-async function run() {
-  await setup();
-  console.log('▶ Agent Chat Integration Flow');
-  
-  // Give child MCP servers time to spin up
-  console.log('  Waiting 3s for agent-pool child process to start...');
-  await new Promise(r => setTimeout(r, 3000));
-
-  await test('uses isolated state and config paths', async () => {
+  it('uses isolated state and config paths', async () => {
     let sg = stateGraphModule.getStateGraph();
     assert.ok(sg._snapshotPath.startsWith(stateDir), 'snapshot path should be under the test state dir');
     assert.ok(sg._walPath.startsWith(stateDir), 'wal path should be under the test state dir');
@@ -123,7 +110,7 @@ async function run() {
   });
 
   // Test 1: Error propagation
-  await test('synchronous error triggers chat.error instead of hanging', async () => {
+  it('synchronous error triggers chat.error instead of hanging', async () => {
     let ws = await connectChatClient();
     
     // Mock the proxy manager to simulate a synchronous error from the agent-pool
@@ -164,7 +151,7 @@ async function run() {
     ws.close();
   });
 
-  await test('resource group routing does not leak manual provider or execution-setting overrides', async () => {
+  it('resource group routing does not leak manual provider or execution-setting overrides', async () => {
     let ws = await connectChatClient();
     let originalRequest = proxyManager.requestFromChild;
     let capturedArgs = null;
@@ -219,7 +206,7 @@ async function run() {
     ws.close();
   });
 
-  await test('chat.send routes root chats through orchestrator even with stale specialist metadata', async () => {
+  it('chat.send routes root chats through orchestrator even with stale specialist metadata', async () => {
     let ws = await connectChatClient();
     let { getStateGraph } = await import('../../src/node/state-graph.js');
     let sg = getStateGraph();
@@ -275,7 +262,7 @@ async function run() {
     }
   });
 
-  await test('chat.send hydrates persisted Codex settings before delegation', async () => {
+  it('chat.send hydrates persisted Codex settings before delegation', async () => {
     let ws = await connectChatClient();
     let { getStateGraph } = await import('../../src/node/state-graph.js');
     let sg = getStateGraph();
@@ -328,7 +315,7 @@ async function run() {
     }
   });
 
-  await test('chat.send forwards structured files, context mode, and Codex settings to delegate_task', async () => {
+  it('chat.send forwards structured files, context mode, and Codex settings to delegate_task', async () => {
     let ws = await connectChatClient();
     let originalRequest = proxyManager.requestFromChild;
     let capturedArgs = null;
@@ -380,7 +367,7 @@ async function run() {
   });
 
   // Test 2: Success task propagation (streaming)
-  await test('valid delegated task triggers chat.delegated, streams metadata, and completes with chat.done', async () => {
+  it('valid delegated task triggers chat.delegated, streams metadata, and completes with chat.done', async () => {
     let ws = await connectChatClient();
     let originalRequest = proxyManager.requestFromChild;
     let taskId = '11111111-2222-4333-8444-555555555555';
@@ -457,7 +444,7 @@ async function run() {
     }
   });
 
-  await test('project transaction event is delivered before chat.done and persisted', async () => {
+  it('project transaction event is delivered before chat.done and persisted', async () => {
     let ws = await connectChatClient();
     let originalRequest = proxyManager.requestFromChild;
     let taskId = '11111111-2222-4333-8444-555555555555';
@@ -545,18 +532,4 @@ async function run() {
       ws.close();
     }
   });
-
-  await teardown();
-  console.log(`\n${passed + failed} tests: ${passed} pass, ${failed} fail`);
-  process.exit(failed > 0 ? 1 : 0);
-}
-
-run().catch(async (err) => {
-  console.error('Fatal:', err);
-  try {
-    await teardown();
-  } catch (teardownError) {
-    console.error('Teardown failed:', teardownError);
-  }
-  process.exit(1);
 });
