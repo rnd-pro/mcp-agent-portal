@@ -84,8 +84,7 @@ describe('the command line against a running Portal', () => {
   });
 
   it('run --sync waits for the task it started, which runs with the named provider and model', async () => {
-    let { code, stdout } = await cli('run', 'answer in sync', '--provider', 'mock', '--model', 'example-model', '--sync');
-    assert.equal(code, stdout.includes(MOCK_ANSWER) ? 0 : 1, 'a success only when the answer was printed');
+    let stdout = await output('run', 'answer in sync', '--provider', 'mock', '--model', 'example-model', '--sync');
     let started = stdout.match(/\[Task Started: ([0-9a-f-]{36})\]/)?.[1];
     assert.ok(started, stdout);
     assert.ok(stdout.includes(`[Task Completed: ${started}]`), stdout);
@@ -97,16 +96,14 @@ describe('the command line against a running Portal', () => {
     assert.equal(answer.text, MOCK_ANSWER);
   });
 
-  it('run --sync prints the answer of the agent', {
-    todo: 'it prints a refusal as the result: get_task_result is closed to the socket the command line uses',
-  }, async () => {
+  it('run --sync and task print the answer of the agent', async () => {
     let stdout = await output('run', 'print the answer', '--provider', 'mock', '--sync');
-    assert.ok(stdout.includes(MOCK_ANSWER), stdout);
+    let [, taskId, answer] = stdout.match(/\[Task Completed: (\S+)\]\nResult: (.*)/) ?? [];
+    assert.equal(answer, MOCK_ANSWER, stdout);
+    assert.equal(await output('task', taskId), `[Task ${taskId}: done]\n${MOCK_ANSWER}\n`);
   });
 
-  it('tasks lists a started task', {
-    todo: 'it prints a refusal: list_tasks is closed to the socket the command line uses',
-  }, async () => {
+  it('tasks lists a started task', async () => {
     let started = (await output('run', 'list this task', '--provider', 'mock')).match(/\[Task Started: ([0-9a-f-]{36})\]/)?.[1];
     assert.ok(started);
     let stdout = await output('tasks');

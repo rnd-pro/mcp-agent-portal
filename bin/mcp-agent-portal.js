@@ -17,6 +17,7 @@ import {
 import '../src/node/ops/isolation.js';
 import { isProcessAlive } from '../src/node/ops/process.js';
 import { callCliMcpEndpoint, resolveCliMcpEndpoint } from '../src/node/ops/cli-mcp-endpoint.js';
+import { readTask, taskList, taskSucceeded } from '../src/node/ops/cli-tasks.js';
 import { readLocalToolToken, TOOL_TOKEN_HEADER } from '../src/node/server/local-tool-token.js';
 import { gatewayUpdater, gatewayView } from '../src/node/anthropic-gateway-settings.js';
 
@@ -564,13 +565,6 @@ function parseRunArgs(argsArr) {
   return { flags, prompt: promptParts.join(' ') };
 }
 
-function extractTextResult(res) {
-  let text = res?.content
-    ?.find((item) => item.type === 'text' && item.text && !item.text.startsWith('__EVENTS__:') && !item.text.startsWith('__RESULT_JSON__:'))
-    ?.text;
-  return text || '';
-}
-
 async function apiRequest(path, method = 'GET', body = null, options = {}) {
   let port = null;
   if (options.port) {
@@ -644,6 +638,16 @@ async function mcpCall(toolName, argsObj = {}, options = {}) {
   let result = await requestTool(toolName, argsObj, options);
   if (result?.isError) process.exitCode = 1;
   return result;
+}
+
+/** @param {string} taskId */
+function readPortalTask(taskId) {
+  return readTask(taskId, {
+    callTool: mcpCall,
+    readChat: id => apiRequest('/api/chats/get', 'POST', { id }, {
+      port: resolveCliMcpEndpoint(process.env.PORTAL_MCP_URL)?.port,
+    }),
+  });
 }
 
 // Emulates an MCP Client connecting to the Multiplexer
@@ -1058,15 +1062,14 @@ let CLI = {
   },
 
   tasks: {
-    desc: 'List all active tasks',
+    desc: 'List the latest tasks with their status',
     async handler() {
       try {
-        let res = await mcpCall('list_tasks');
-        let content = res.content?.[0]?.text;
-        if (content) {
-          console.log(content);
-        } else {
-          console.log('No active tasks');
+        let { text, error } = taskList(await mcpCall('get_development_map'));
+        if (text) console.log(text);
+        if (error) {
+          console.error('Error:', error);
+          process.exitCode = 1;
         }
       } catch (err) {
         console.error('Error:', err.message);
@@ -1076,7 +1079,7 @@ let CLI = {
   },
 
   task: {
-    desc: 'Get task result (usage: task <id>)',
+    desc: 'Show the status and the answer of a task (usage: task <id>)',
     async handler() {
       let { positional } = parseFlags(args);
       let taskId = positional[0];
@@ -1085,8 +1088,10 @@ let CLI = {
         process.exit(1);
       }
       try {
-        let res = await mcpCall('get_task_result', { task_id: taskId });
-        console.log(JSON.stringify(res, null, 2));
+        let report = await readPortalTask(taskId);
+        if (report.status) console.log(`[Task ${taskId}: ${report.status}]`);
+        if (report.text) console.log(report.text);
+        if (!taskSucceeded(report)) process.exitCode = 1;
       } catch (err) {
         console.error('Error:', err.message);
         process.exit(1);
@@ -1104,7 +1109,7 @@ let CLI = {
         process.exit(1);
       }
       try {
-        let res = await mcpCall('cancel_task', { task_id: taskId });
+        let res = await mcpCall('cancel_chat_task', { taskId });
         console.log(res.content?.[0]?.text || 'Cancelled');
       } catch (err) {
         console.error('Error:', err.message);
@@ -1123,8 +1128,8 @@ let CLI = {
         process.exit(1);
       }
       try {
-        let res = await mcpCall('finish_task', {
-          task_id: taskId,
+        let res = await mcpCall('finish_chat_task', {
+          taskId,
           remove_from_memory: flags.remove === true,
         });
         console.log(res.content?.[0]?.text || 'Finished');
@@ -1228,6 +1233,21 @@ let CLI = {
 
       let currentTask = null;
 
+      async function reportEnd({ method, params }) {
+        let reason = params.error || params.text;
+        if (method === 'chat.error' && (reason || !currentTask)) {
+          console.error(`\n[Task Failed: ${reason || 'unknown error'}]`);
+          process.exit(1);
+        }
+        let report = currentTask ? await readPortalTask(currentTask) : { status: 'done', text: params.text || '' };
+        if (method === 'chat.done' && taskSucceeded(report)) {
+          console.log(`\n[Task Completed: ${currentTask}]\nResult: ${report.text}`);
+          process.exit(0);
+        }
+        console.error(`\n[Task Failed: ${currentTask}, ${report.status ?? 'status unknown'}]\n${report.text}`);
+        process.exit(1);
+      }
+
       ws.on('message', async (data) => {
         try {
           let msg = JSON.parse(data.toString());
@@ -1249,20 +1269,12 @@ let CLI = {
             } else if (p.event === 'error') {
               console.error(`\n> Error: ${p.data.message}`);
             }
-          } else if (msg.method === 'chat.done') {
-            let text = msg.params.text || '';
-            if (!text && currentTask) {
-              let result = await mcpCall('get_task_result', { task_id: currentTask });
-              text = extractTextResult(result);
-            }
-            console.log(`\n[Task Completed: ${currentTask}]\nResult: ${text}`);
-            process.exit();
-          } else if (msg.method === 'chat.error') {
-            console.error(`\n[Task Failed: ${msg.params.error}]`);
-            process.exit(1);
+          } else if (msg.method === 'chat.done' || msg.method === 'chat.error') {
+            await reportEnd(msg);
           }
         } catch (e) {
-          console.error('Failed to parse WS message', e);
+          console.error('Error:', e.message);
+          process.exit(1);
         }
       });
 
@@ -1348,7 +1360,7 @@ Examples:
   npx mcp-agent-portal context resolve --cwd . --task "debug Bybit realtime MCP tools" --agent backend-engineer --file src/exchanges/bybit-ws.js --json
   npx mcp-agent-portal tasks
   npx mcp-agent-portal finish <taskId>
-  npx mcp-agent-portal call list_skills
+  npx mcp-agent-portal call list_chats
 `);
 }
 
