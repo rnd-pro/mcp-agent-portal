@@ -17,12 +17,12 @@ function parentIdsOf(card) {
 }
 
 /**
- * The nearest pause that holds a card: its own, or one on a card above it.
+ * A card and the cards above it, nearest first.
  * @param {object|null|undefined} card
  * @param {(cardId: string) => object|null|undefined} cardOf
- * @returns {{cardId: string, reason: string}|null}
+ * @returns {Generator<object>}
  */
-export function treePause(card, cardOf) {
+export function* cardLine(card, cardOf) {
   let seen = new Set();
   let level = [card];
   while (level.length) {
@@ -30,16 +30,28 @@ export function treePause(card, cardOf) {
     for (let item of level) {
       if (!item || seen.has(item.id)) continue;
       if (item.id) seen.add(item.id);
-      let [reason] = cardPauses(item);
-      if (reason) {
-        return {
-          cardId: item.id,
-          reason,
-        };
-      }
+      yield item;
       parents.push(...parentIdsOf(item).map(cardOf));
     }
     level = parents;
+  }
+}
+
+/**
+ * The nearest pause that holds a card: its own, or one on a card above it.
+ * @param {object|null|undefined} card
+ * @param {(cardId: string) => object|null|undefined} cardOf
+ * @returns {{cardId: string, reason: string}|null}
+ */
+export function treePause(card, cardOf) {
+  for (let item of cardLine(card, cardOf)) {
+    let [reason] = cardPauses(item);
+    if (reason) {
+      return {
+        cardId: item.id,
+        reason,
+      };
+    }
   }
   return null;
 }

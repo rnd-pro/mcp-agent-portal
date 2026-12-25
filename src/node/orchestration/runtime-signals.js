@@ -1,5 +1,6 @@
 // What the runtime tells about a restart or an update: one notice in the journal before it, and one result in MAIN's
 // durable inbox after it. The journal and the inbox can be written separately because both writes use one retained id.
+import { MAIN_RIGHTS_STATE_PATH } from '../main-rights/right-record.js';
 import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { appendJournalEvent, eventRecords, journalEvent, journalEventId } from './orchestration-journal.js';
 import { createOrchestratorInboxes } from './orchestrator-inbox.js';
@@ -60,6 +61,21 @@ function appliedFacts(stateGraph, changeId) {
 }
 
 /**
+ * The card whose turn applied the right. The target card of the right can be another one.
+ * @param {object} stateGraph
+ * @param {string} changeId
+ * @returns {object|null}
+ */
+function askingCard(stateGraph, changeId) {
+  let taskId = stateGraph.get(`${MAIN_RIGHTS_STATE_PATH}/${changeId}`)?.taskId;
+  if (!taskId) return null;
+  let run = Object.values(stateGraph.get('workflowRuns') ?? {}).find(item => item.taskIds?.includes(taskId));
+  return run ? stateGraph.get(`workflowCards/${run.cardId}`) ?? null : null;
+}
+
+/**
+ * Write the result to the journal, on the card that asked, and to MAIN's inbox. A card that waits for something else
+ * gets no turn for it, so its history and its next turn have to show the result.
  * @param {object} stateGraph
  * @param {{channel: string, prefix: string, changeId: string, outcome: string, reason: string, facts?: Record<string, unknown>}} signal
  * @returns {boolean} whether the inbox accepted a new signal
@@ -71,11 +87,12 @@ function signalMain(stateGraph, { channel, prefix, changeId, outcome, reason, fa
     handoverId: changeId,
     outcome,
   };
+  let card = askingCard(stateGraph, changeId);
   let { event } = appendJournalEvent(stateGraph, {
     id,
     eventType: 'notification',
-    boardId: null,
-    cardId: null,
+    boardId: card?.boardId ?? null,
+    cardId: card?.id ?? null,
     reason,
     records: [{
       type: 'notification',

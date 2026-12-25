@@ -94,13 +94,31 @@ export function withOrchestratorTurn(metadata, outcome, at) {
   };
 }
 
+// The run guard admits the close commands, and the board accepts them, only after a passed audit opened the decision.
+function closeInstructions(card, { auditColumnId, isMain }) {
+  if (card.metadata?.commitDecisionPending) {
+    return [
+      '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
+      '- after the authorized commit, immediately call `complete_card` with a reason;',
+      '- `complete_card` also closes a no-commit result;',
+      '- if interrupted after committing, retry `complete_card` on this card. Do not repeat Git operations;',
+    ];
+  }
+  if (isMain) return [];
+  return [
+    '- the close decision is not open in this turn: do not call `commit_review`, `commit_card` or `complete_card`;',
+    auditColumnId
+      ? '- to finish the card, also without changes, request the audit stage. Its PASS opens the close decision in your next turn;' : '',
+  ];
+}
+
 /**
  * Prompt block of an orchestrator turn on a card that rests outside the orchestrate column.
  * @param {object} card
- * @param {{columnId: string, auditColumnId: string|null, stageProtocol?: string, runId?: string}} position
+ * @param {{columnId: string, auditColumnId: string|null, stageProtocol?: string, runId?: string, isMain?: boolean}} position
  * @returns {string}
  */
-export function orchestratorPositionBlock(card, { columnId, auditColumnId, stageProtocol, runId }) {
+export function orchestratorPositionBlock(card, { columnId, auditColumnId, stageProtocol, runId, isMain = false }) {
   let outcome = card.metadata?.orchestratorTurn?.outcome;
   return [
     '',
@@ -115,10 +133,10 @@ export function orchestratorPositionBlock(card, { columnId, auditColumnId, stage
       ? '- send it to the audit, or audit it again: request `NEXT_STAGE: audit`;' : '',
     stageProtocol !== 'tool'
       ? '- On a handoff, put `WORKFLOW_RESULT:` before the final standalone stage directive.' : '',
-    '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
-    '- after the authorized commit, immediately call `complete_card` with a reason;',
-    '- `complete_card` also closes a no-commit result;',
-    '- if interrupted after committing, retry `complete_card` on this card. Do not repeat Git operations;',
+    ...closeInstructions(card, {
+      auditColumnId,
+      isMain,
+    }),
     '- discard it: `WORKFLOW_RESULT: rejected`.',
     outcome ? `Outcome to decide on:\n${outcome}` : '',
   ].filter(Boolean).join('\n');

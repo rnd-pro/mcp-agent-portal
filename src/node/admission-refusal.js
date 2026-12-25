@@ -19,6 +19,7 @@ import { PROVIDER_CLI_NAMES, providerCliName } from '../iso/provider-clis.js';
  * @property {number|null} until epoch ms when a known window ends (cooldown, quota)
  * @property {number|null} retryAfterMs
  * @property {object|null} load host snapshot at the refusal
+ * @property {{metric: string, actual?: number, limit?: number}|null} [limit] what the decision compared
  * @property {string|null} [provider] set on a `cli_missing` refusal
  * @property {'stage'|'board'} [scope] set on a `concurrency` refusal by the board's own explicit limit
  */
@@ -129,6 +130,7 @@ export function classifyAdmissionRefusal(source, now = Date.now()) {
         ? Number(structured.retryAfterMs)
         : null,
       load: structured.load ?? null,
+      limit: structured.limit ?? null,
     };
   }
   return typeof source.error === 'string' ? refusalFromText(source.error, now) : null;

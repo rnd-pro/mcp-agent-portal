@@ -1,3 +1,4 @@
+import { listCapacityWaits } from '../capacity-wait-list.js';
 import { listRuntimeStatuses } from '../ops/runtime.js';
 import { createDevPlaneStatus } from '../dev-plane/status.js';
 import { OperationLedger } from '../../../packages/agent-pool-mcp/src/operations/operation-ledger.js';
@@ -8,6 +9,7 @@ import { ISOLATION_ENV, isIsolationMode } from '../../../packages/agent-pool-mcp
 const HOST_HISTORY_LIMIT = 20;
 // The view reconciles the ledger (crashed holders, ended orphans) at most this often.
 const RECONCILE_EVERY_MS = 5000;
+const DAY_MS = 24 * 60 * 60_000;
 
 /** JSON response helper */
 function json(res, data, status = 200) {
@@ -53,7 +55,7 @@ function getHealthStatus(proxyManager) {
 
 /**
  * One reader shared by the HTTP routes and the subscribed host view.
- * @param {{ proxyManager: any, projectRoot: string, env?: NodeJS.ProcessEnv, config?: object, operations?: OperationLedger }} ctx
+ * @param {{ proxyManager: any, projectRoot: string, env?: NodeJS.ProcessEnv, config?: object, operations?: OperationLedger, stateGraph?: () => object }} ctx
  * @returns {Record<string, Function>}
  */
 export function createRuntimeReader(ctx) {
@@ -104,7 +106,30 @@ export function createRuntimeReader(ctx) {
         modes: availableModes(),
       };
     },
+
+    async capacityWaits({ from, to }) {
+      operations ??= new OperationLedger();
+      return {
+        ok: true,
+        ...await listCapacityWaits({
+          stateGraph: ctx.stateGraph(),
+          operations,
+          from,
+          to,
+        }),
+      };
+    },
   };
+}
+
+/**
+ * @param {string|null} value epoch ms or an ISO time
+ * @param {number} fallback
+ * @returns {number} NaN for a wrong value
+ */
+function timeParam(value, fallback) {
+  if (!value) return fallback;
+  return /^\d+$/.test(value) ? Number(value) : Date.parse(value);
 }
 
 /**
@@ -139,6 +164,31 @@ export function createRuntimeRoutes(ctx) {
         runId: synthetic ? process.env[ISOLATION_ENV.runId] ?? null : null,
         modes: availableModes(),
       });
+    },
+
+    // The waits for capacity of a period (`from`, `to`: epoch ms or ISO; the last 24 hours by default).
+    'GET /api/runtime/capacity-waits': async (req, res) => {
+      let query = new URL(req.url, 'http://localhost').searchParams;
+      let to = timeParam(query.get('to'), Date.now());
+      let from = timeParam(query.get('from'), to - DAY_MS);
+      if (!(from <= to)) {
+        json(res, {
+          ok: false,
+          error: 'from and to must be epoch milliseconds or ISO times, from before to.',
+        }, 400);
+        return;
+      }
+      try {
+        json(res, await reader.capacityWaits({
+          from,
+          to,
+        }));
+      } catch (error) {
+        json(res, {
+          ok: false,
+          error: error.message,
+        }, 500);
+      }
     },
 
     'GET /api/runtime/host': async (_req, res) => {

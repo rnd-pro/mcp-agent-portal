@@ -3,6 +3,7 @@
 // Claude Code, Agent Pool or the Portal about what happened) or configuration (what the Portal or Agent Pool
 // set or requested for a run). Every event is redacted when it is built, carries a stable idempotency key, a
 // per-chat sequence number, an id and a timestamp.
+import { cleanCapacityWait } from '../../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
 import { compactRedacted, EVENT_SUMMARY_LIMIT } from './redaction.js';
 
 /** @typedef {'observed'|'config'} ChatEventClass */
@@ -22,6 +23,8 @@ import { compactRedacted, EVENT_SUMMARY_LIMIT } from './redaction.js';
  * @property {Record<string, string|null|undefined>} [links]
  * @property {string|null} [status]
  * @property {number} [ts]
+ * @property {number} [updatedTs] when the reported change happened, if not now (the end of a wait)
+ * @property {object|null} [capacityWait] a wait's record of reasons and readings
  */
 
 const EVENT_CLASSES = new Set([
@@ -103,6 +106,7 @@ export function chatEventMessage(input) {
   if (!input?.key || !input.kind || !input.type) throw new Error('A chat event needs a key, a kind and a type.');
   if (!EVENT_CLASSES.has(input.class)) throw new Error(`Unknown chat event class: ${input.class}`);
   let links = cleanLinks(input.links);
+  let capacityWait = cleanCapacityWait(input.capacityWait);
   return {
     role: 'event',
     key: String(input.key),
@@ -115,6 +119,7 @@ export function chatEventMessage(input) {
     summary: compactRedacted(input.summary ?? '', EVENT_SUMMARY_LIMIT),
     details: cleanDetails(input.details),
     ...(links ? { links } : {}),
+    ...(capacityWait ? { capacityWait } : {}),
     ...(input.status ? { status: String(input.status) } : {}),
   };
 }
@@ -149,9 +154,10 @@ export function storeChatEvent(chat, input, { upsert = false, now = Date.now() }
       details,
       ...(event.status ? { status: event.status } : {}),
       ...(event.links ? { links: event.links } : {}),
+      ...(event.capacityWait ? { capacityWait: event.capacityWait } : {}),
     };
     if (JSON.stringify(next) === JSON.stringify(current)) return null;
-    next.updatedTs = now;
+    next.updatedTs = Number.isFinite(input.updatedTs) ? input.updatedTs : now;
     messages[index] = next;
     return {
       message: next,
@@ -168,6 +174,7 @@ export function storeChatEvent(chat, input, { upsert = false, now = Date.now() }
     id: `event-${seq}`,
     seq,
     ts: Number.isFinite(input.ts) ? input.ts : now,
+    ...(Number.isFinite(input.updatedTs) ? { updatedTs: input.updatedTs } : {}),
   };
   messages.push(message);
   return {

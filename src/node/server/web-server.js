@@ -348,7 +348,11 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     routes['POST /api/chats/run'] = createChatRunRoute(proxyManager, identityFor);
   }
   let projectRoutes = createProjectRoutes({ proxyManager, identityFor });
-  let runtimeRoutes = createRuntimeRoutes({ proxyManager, projectRoot });
+  let runtimeRoutes = createRuntimeRoutes({
+    proxyManager,
+    projectRoot,
+    stateGraph: getPortalStateGraph,
+  });
   let allRoutes = { ...routes, ...projectRoutes, ...runtimeRoutes };
   if (serverDemoMode.enabled) {
     allRoutes = { ...allRoutes, ...serverDemoMode.routes };

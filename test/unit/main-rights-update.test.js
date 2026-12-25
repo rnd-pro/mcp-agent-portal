@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 
 import { MAIN_CALLER, contextOf, createRightsHarness } from './fixtures/main-rights.js';
 import { commandHash } from '../../packages/agent-pool-mcp/src/operations/checkout-commit.js';
+import { appendHistory, readHistory } from '../../packages/agent-pool-mcp/src/operations/operation-records.js';
 import { admissionHold } from '../../src/node/runtime-continuity/admission-hold.js';
 import { createDesktopUpdateController } from '../../src/node/runtime-continuity/desktop-update-controller.js';
 import { createRuntimeDrain } from '../../src/node/runtime-continuity/drain.js';
@@ -203,6 +207,24 @@ describe('update right', () => {
     assert.equal((await harness.call({ action: 'preview', right: 'update' })).ok, false, 'a card is required');
     assert.equal(harness.rows().at(-1).reason, 'unknown_card');
     assert.equal(world.stagings.length, 0);
+  });
+
+  it('refuses a success that waited after the later failure left the history', async (t) => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'main-rights-history-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    let at = 1_000_000;
+    let refusal = async (entry) => {
+      appendHistory(dir, [{ endedAt: at, capacityWait: null, ...entry }], 200, at);
+      at += 1;
+      world.operations = readHistory(dir);
+      let { ok } = await harness.call({ action: 'preview', ...UPDATE });
+      return ok === false ? harness.rows().at(-1).reason : 'accepted';
+    };
+    let capacityWait = { startedAt: at - 900, endedAt: at - 800, attempts: 1, phases: [] };
+    assert.equal(await refusal({ ...TEST_RUN, startCommit: OFFER.commit, capacityWait }), 'accepted');
+    assert.equal(await refusal({ ...TEST_RUN, leaseId: 'op-2', startCommit: OFFER.commit, exitReason: 'failed', exitCode: 1 }), 'tests_failed');
+    for (let index = 0; index < 199; index += 1) appendHistory(dir, [{ leaseId: `later-${index}`, endedAt: at, exitReason: 'success', exitCode: 0 }], 200, at);
+    assert.equal(await refusal({ leaseId: 'last', exitReason: 'success', exitCode: 0 }), 'tests_missing');
   });
 
   it('takes the audit of the board only with its stored run, and the newest audit decides', async () => {

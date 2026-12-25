@@ -10,7 +10,8 @@ import { findChatForTask, replayTaskNotifications, streamMetaDelta, taskEventSum
 import { applyRunEvent } from '../chat-events/run-events.js';
 import { persistProjectTransactions, updateDelegationLink } from './task-router-persist.js';
 import { redactText } from '../chat-events/redaction.js';
-import { waitEndedEvent } from '../chat-events/run-waits.js';
+import { guardRecord } from '../../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
+import { openRunWait, waitEndedEvent } from '../chat-events/run-waits.js';
 import {
   cancelledEvent,
   closeCancelledMessages,
@@ -89,7 +90,10 @@ export class TaskRouter {
     if (!chat) return null;
 
     let msgs = chat.messages || [];
-    let state = this._streamState.get(taskId) || { phase: 'thinking' };
+    let state = this._streamState.get(taskId) || {
+      phase: 'thinking',
+      wait: openRunWait(msgs, taskId),
+    };
     let change = applyRunEvent(msgs, taskId, data, state, {
       agent: chat.agent ?? null,
       chatId,
@@ -100,7 +104,9 @@ export class TaskRouter {
       sg.replaceChatMessages(chatId, msgs);
     }
     for (let { event, upsert } of change.events) {
-      sg.appendChatEvent(chatId, event, { upsert });
+      let append = () => sg.appendChatEvent(chatId, event, { upsert });
+      if (event.type === 'run_wait') guardRecord('run wait', append);
+      else append();
     }
     return streamMetaDelta(this, chatId, taskId);
   }
@@ -266,11 +272,16 @@ export class TaskRouter {
   _endStreamState(chatId, taskId) {
     let state = this._streamState.get(taskId);
     this._streamState.delete(taskId);
-    if (!state?.wait || !chatId) return;
-    let { event, upsert } = waitEndedEvent(taskId, state, {
-      chatId,
+    if (!chatId) return;
+    guardRecord('run wait', () => {
+      let sg = this._getStateGraph();
+      let wait = state ? state.wait : openRunWait(sg.readChatSnapshot(chatId)?.messages ?? [], taskId);
+      if (!wait) return;
+      let { event, upsert } = waitEndedEvent(taskId, { wait }, {
+        chatId,
+      });
+      sg.appendChatEvent(chatId, event, { upsert });
     });
-    this._getStateGraph().appendChatEvent(chatId, event, { upsert });
   }
 
   replayCachedNotifications(taskId) {

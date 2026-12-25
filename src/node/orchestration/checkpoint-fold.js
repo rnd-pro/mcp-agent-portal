@@ -4,9 +4,10 @@
 // the next turn's context: it grants no permission and is no record that a side effect happened.
 import crypto from 'node:crypto';
 
-import { eventRecords } from './orchestration-journal.js';
+import { eventRecords, journalEventId } from './orchestration-journal.js';
 
-export const CHECKPOINT_SCHEMA = 'orchestration-checkpoint/v2';
+// A new version rebuilds every stored checkpoint from the journal: v3 stopped counting refused transitions.
+export const CHECKPOINT_SCHEMA = 'orchestration-checkpoint/v3';
 export const MAIN_SCOPE = 'main';
 
 const INACTIVE_DECISIONS_KEPT = 20;
@@ -105,8 +106,14 @@ export function eventInScope(event, context) {
   return !onlyMainDecisions;
 }
 
+// The column an event left its card in. A refused or waiting transition names its target too, but moved nothing.
+function reachedColumn(event) {
+  return event.status === 'accepted' ? event.toColumnId : null;
+}
+
 function closeKindOf(event, context) {
-  let kind = event.toColumnId ? context.columnKind(event.boardId, event.toColumnId) : null;
+  let columnId = reachedColumn(event);
+  let kind = columnId ? context.columnKind(event.boardId, columnId) : null;
   return kind === 'done' || kind === 'rejected' ? kind : null;
 }
 
@@ -226,6 +233,20 @@ function foldIntake(checkpoint, event, record, context) {
 // that work in another project finished or was rejected.
 const DEPENDENCY_RELATIONS = new Set(['depends_on', 'related', 'required_by']);
 
+/**
+ * The journal id of the record with which MAIN tells a card that its link ended.
+ * @param {string} key of the dependency
+ * @param {string} status
+ * @returns {string}
+ */
+export function endedLinkId(key, status) {
+  return journalEventId('dependency', `${key}:${status}`);
+}
+
+function isEndedLinkRecord(event, key) {
+  return ['resolved', 'rejected', 'resolved:after-reopen', 'rejected:after-reopen'].some(status => event.id === endedLinkId(key, status));
+}
+
 function foldDependency(checkpoint, event, record, context) {
   if (record.counterpart && context.scope === MAIN_SCOPE) return;
   let key = `${record.from.taskId ?? record.from.cardId}->${record.to.taskId ?? record.to.cardId}`;
@@ -234,6 +255,12 @@ function foldDependency(checkpoint, event, record, context) {
     if (!existing.to.cardId && record.to.cardId) {
       existing.to = record.to;
       existing.crossProject = Boolean(record.crossProject);
+    }
+    // MAIN sees every card close, so its own report of an end is no evidence for it.
+    if (context.scope === MAIN_SCOPE && isEndedLinkRecord(event, key)) return;
+    if (record.reopened) {
+      existing.status = 'open';
+      delete existing.resolvedBy;
     }
     if (record.resolved || record.rejected) endDependency(existing, record.resolved ? 'done' : 'rejected', event);
     return;
@@ -298,7 +325,8 @@ function foldBoardEvent(checkpoint, event, context) {
     if (event.cardId && closed) endDependenciesOn(checkpoint, event.cardId, closed, event);
     return;
   }
-  if (event.toColumnId) chain.column = event.toColumnId;
+  let columnId = reachedColumn(event);
+  if (columnId) chain.column = columnId;
   for (let effect of eventRecords(event, 'delegate_task')) {
     if (effect.status !== 'started' || !effect.runId) continue;
     if ((chain.pausedRunIds ?? []).includes(effect.runId)) continue;
@@ -363,9 +391,9 @@ function foldBoardEvent(checkpoint, event, context) {
       at: event.createdAt,
     });
   }
-  let kind = event.toColumnId ? context.columnKind(event.boardId, event.toColumnId) : null;
+  let kind = columnId ? context.columnKind(event.boardId, columnId) : null;
   if (kind === 'done' || kind === 'rejected') closeChain(checkpoint, chain, kind, event);
-  else if (event.fromColumnId !== event.toColumnId && kind !== 'decision' && event.eventType !== 'escalation') {
+  else if (columnId && event.fromColumnId !== columnId && kind !== 'decision' && event.eventType !== 'escalation') {
     if (chain.status === 'done' || chain.status === 'rejected') chain.status = 'open';
     clearBlockers(checkpoint, event.cardId);
   }

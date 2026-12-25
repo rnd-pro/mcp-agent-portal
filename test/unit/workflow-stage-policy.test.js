@@ -18,6 +18,34 @@ it('counts only new independently verified revisions as progress', () => {
   assert.equal(orchestratorReturnCount(card, 4), 10);
 });
 
+it('offers the close commands only while the close decision of the card is open', () => {
+  let block = (metadata, position = {}) => orchestratorPositionBlock({
+    id: 'card',
+    boardId: 'board',
+    metadata,
+  }, {
+    columnId: 'in-progress',
+    auditColumnId: 'quality-audit',
+    ...position,
+  });
+  let open = block({ commitDecisionPending: { runId: 'audit-run' } });
+  assert.match(open, /immediately call `complete_card` with a reason/);
+  assert.match(open, /`complete_card` also closes a no-commit result/);
+  assert.doesNotMatch(open, /not open/);
+
+  for (let stageProtocol of ['tool', undefined]) {
+    let closed = block({}, {
+      stageProtocol,
+      runId: 'run',
+    });
+    assert.doesNotMatch(closed, /immediately call|also closes a no-commit|when changes need committing/);
+    assert.match(closed, /not open in this turn.*do not call `commit_review`, `commit_card` or `complete_card`/);
+    assert.match(closed, /finish the card, also without changes, request the audit stage/);
+  }
+  assert.doesNotMatch(block({}, { auditColumnId: null }), /request the audit stage/);
+  assert.doesNotMatch(block({}, { isMain: true }), /complete_card|request the audit stage/);
+});
+
 it('keeps tool and legacy prompt protocols separate and preserves structured plans', () => {
   let stage = { protocol: 'tool', cardId: 'card', runId: 'run' };
   let prompt = orchestratorTurnBlock({ projectId: 'project' }, [], stage);
