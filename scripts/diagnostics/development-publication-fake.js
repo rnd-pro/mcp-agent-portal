@@ -29,7 +29,8 @@ function fakeGh(stateFile, fs, crypto) {
     if (state.hold?.when !== when || !name.startsWith(state.hold.name)) return;
     state.hold = null;
     save();
-    fs.writeFileSync(state.held, '');
+    fs.writeFileSync(`${state.held}.tmp`, String(process.pid));
+    fs.renameSync(`${state.held}.tmp`, state.held);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
     process.exit(1);
   };
