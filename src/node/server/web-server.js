@@ -12,7 +12,7 @@ import { createProjectRoutes } from './api-routes-projects.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { getStateGraph as getPortalStateGraph } from '../state-graph.js';
 import { createRuntimeRoutes } from './api-routes-runtime.js';
-import { createPortalWorkspaceLifecycle, startWorkspaceReconciler } from '../workspace-lifecycle/runtime.js';
+import { createConversationArchiver, createPortalWorkspaceLifecycle, startWorkspaceReconciler } from '../workspace-lifecycle/runtime.js';
 import { normalizeLifecycleSettings } from '../workspace-lifecycle/settings.js';
 import { discoverOpenCodeModels } from '../adapters/index.js';
 import { createMcpHttpHandler } from '../proxy/mcp-http-handler.js';
@@ -137,6 +137,7 @@ let MIME_TYPES = {
   '.json': 'application/json',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.webp': 'image/webp',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
 };
@@ -603,6 +604,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
       createPortalWorkspaceLifecycle(),
       () => normalizeLifecycleSettings(getPortalStateGraph().getSettings().workspaceLifecycle),
       getPortalStateGraph(),
+      { archiveConversations: createConversationArchiver(getPortalStateGraph()) },
     );
     // Fire-and-forget: populate OpenCode model cache
     discoverOpenCodeModels().catch(() => {});

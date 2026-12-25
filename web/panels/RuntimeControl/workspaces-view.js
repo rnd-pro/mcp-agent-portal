@@ -81,6 +81,11 @@ export class WorkspacesView extends Symbiote {
         usage.overLimit ? tPortal('workspaces.overLimit') : '',
         { variant: usage.overLimit ? 'warning' : '' },
       ),
+      ...(usage.conversations?.count ? [summaryCardData(
+        tPortal('workspaces.conversations'),
+        `${formatBytes(usage.conversations.bytes)} / ${formatBytes(usage.conversations.packedBytes)}`,
+        tPortal('workspaces.conversationsCount', { count: usage.conversations.count }),
+      )] : []),
     ];
     if (!items.length) {
       this.$.items = [];

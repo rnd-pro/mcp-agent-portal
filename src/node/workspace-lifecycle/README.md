@@ -12,6 +12,7 @@ Managed, disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`workt
 - `protection.js`: the ordered rules that keep an entry (original, shared cache, pinned, lease, process, dependents, unclear owner, status not Done, reproducible review preview, unverified outcome, unpublished work).
 - `deliverables.js`: where the audited [result files of a card](../../../docs/autonomous-board-worktrees.md#output-files-outside-git) are kept, `artifacts/<repository folder>/<card>/`. No cleanup takes anything from a card's folder there.
 - `stored-results.js`: large tool results and full run reports of a card, `artifacts/<repository folder>/<card>+results/{tools,reports}/`. Its own cleanup is the only one that removes anything there: `tools/` 30 days after the card was closed or deleted. An open or held card, or one whose state cannot be read, keeps them; reports stay. `quarantine.js` and `protection.js` refuse every path in `artifacts/`.
+- `conversations.js`: chooses the saved Claude conversations of cards that were finished a day ago ([rules and recovery](#packed-conversations)). `finished-cards.js` reads the finish times of all cards in one walk, `conversation-host.js` holds packing back while memory or disk space is short, and `conversation-packer-process.js` starts the packing process, `conversation-packer.js`.
 - `quarantine.js`: moves a safe previews directory into `trash/` with a content digest; restore and purge re-verify the digest.
 - `service.js`: inventory, dry run, quarantine, restore, purge and the single `reconcile` pass used on task completion, startup and the periodic timer. Every action re-evaluates the entry from the live filesystem, leases and card status first.
 - `runtime.js`: wires the service to the state graph, the Agent Pool lease ledger and git.
@@ -19,3 +20,18 @@ Managed, disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`workt
 HTTP: `GET /api/workspaces`, `GET /api/workspaces/dry-run`, `GET|POST /api/workspaces/settings`, `POST /api/workspaces/{pin,quarantine,restore,reconcile}`. UI: Runtime Control, Workspaces.
 
 Git worktrees made through this module are inventoried and protected but never moved by it, and card copies are not in its record; removing one stays with the existing worktree reaper ([rules](../../../docs/autonomous-board-worktrees.md#reaping-each-drive-pass)). Branches are never deleted.
+
+## Packed conversations
+
+Every record that names a session must belong to a finished card. A run or task that is not over, an open chat, an orchestrator with open work, an unknown owner or a record of an unknown kind keeps the conversation. One process at the lowest priority packs, unpacks for comparison and only then removes the original; its PID is in `packer.lock`. It can be killed at any time.
+
+- Place: `conversation-archive/` of the state folder, `<session>.<stamp>.tar.zst` with the sub-agent files and `<session>.<stamp>.json` with the project folder, sizes and checksums. Both have one name that is never used again. The record comes first; an archive without one, or a record alone, is not complete. An archive goes only when a later one continues every file of it.
+- A conversation that does not begin like the packed one is a fragment: lines a process wrote after the original was gone. A resume goes on with the packed one, moves the fragment to `<session>.kept-<time>/` and says so. A packed fragment (`isFragment` in the record) is never resumed.
+- Agent Pool unpacks a session before it resumes it. By hand, with Node.js 24 and in `<projects folder of the CLI>/<project from the .json>`:
+
+  ```sh
+  node -e "process.stdin.pipe(zlib.createZstdDecompress()).pipe(process.stdout)" < <session>.<stamp>.tar.zst | tar -xf -
+  ```
+- `<session>.kept-<time>/` in a project folder holds what had to make way for the whole conversation. Nothing removes it.
+- Switch: the Portal setting `conversationArchive`, also in `POST /api/workspaces/settings`. `null` or none is on once a root is configured.
+- Rollback: an earlier version ignores the switch and does not know the archive. A session that is packed then starts fresh, so unpack it by hand first if it is needed.

@@ -56,8 +56,11 @@ import './panels/PeerReview/PeerReview.js';
 import { readWorkspaceRoute } from './components/ProjectTabs/ProjectTabs.js';
 import './components/PgWorkspace/PgWorkspace.js';
 import './components/ThemeEditorPanel/ThemeEditorPanel.js';
+import './components/ThemeGalleryPanel/ThemeGalleryPanel.js';
 import './components/NotificationEditorPanel/NotificationEditorPanel.js';
 import { state as dashState, emit as dashEmit } from './dashboard-state.js';
+import { setPictureBase } from './components/ThemeGalleryPanel/ThemeGalleryFacts.js';
+import { requestGalleryEntry } from './common/theme-gallery-request.js';
 import { stateSync } from './state-sync.js';
 import { followMonitor, portalCycle } from './services/portal-client.js';
 import { instanceList } from './common/instance-list.js';
@@ -67,6 +70,7 @@ import { persistLayout, readUiValue, writeStringCache } from './common/ui-state.
 
 window.alert = (msg) => uiAlert(msg);
 const baseUrl = new URL('.', import.meta.url).href;
+setPictureBase(baseUrl);
 
 // Panel types and sections are defined in router-registry.js
 // They can be extended at runtime by marketplace plugins and MCP servers
@@ -221,6 +225,36 @@ function openThemeEditorPanel(event) {
   });
 }
 
+function openThemeGalleryPanel(event) {
+  event.preventDefault?.();
+  let target = event.target instanceof Element ? event.target.closest('[data-theme-gallery-entry]') : null;
+  requestGalleryEntry(target?.dataset.themeGalleryEntry ?? null);
+  let layout = getActiveWorkspaceLayout();
+  if (!layout || typeof layout.openPanel !== 'function') return;
+  let panelId = layout.openPanel('theme-gallery', {
+    reuseExisting: true,
+    uiInvoked: true,
+    source: 'theme-gallery-entry',
+  });
+  requestGalleryFullWidth(layout, panelId);
+}
+
+function requestGalleryFullWidth(layout, panelId) {
+  let started = performance.now();
+  let attempt = () => {
+    let host = layout.querySelector?.('layout-node[node-type="panel"]:has(pg-theme-gallery-panel)')
+      || [...document.querySelectorAll('layout-node[node-type="panel"]')].find((node) => node.querySelector('pg-theme-gallery-panel'));
+    if (host) {
+      if (!host.hasAttribute('fullscreen')) {
+        host.dispatchEvent(new CustomEvent('panel-fullscreen', { bubbles: true, composed: true, detail: { panelId } }));
+      }
+      return;
+    }
+    if (performance.now() - started < 2000) frameOrTimeout(attempt);
+  };
+  frameOrTimeout(attempt);
+}
+
 function openNotificationEditorPanel(event) {
   event.preventDefault?.();
   let layout = getActiveWorkspaceLayout();
@@ -237,6 +271,9 @@ async function u() {
   // first-visit state over them, so nothing here may repaint the root after it.
   document.documentElement.dataset.themeScope = 'default-provider';
   document.addEventListener('cascade-theme-open-full', openThemeEditorPanel);
+  document.addEventListener('click', (event) => {
+    if (event.target instanceof Element && event.target.closest('[data-theme-gallery-open], [data-theme-gallery-entry]')) openThemeGalleryPanel(event);
+  });
   document.addEventListener('notification-open-full', openNotificationEditorPanel);
   let runtimeApi = {
     getProject: (projectId = null) => getPortalProjectRuntime(projectId).getProject(),

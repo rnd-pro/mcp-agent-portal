@@ -574,3 +574,87 @@ layout-node[node-type="panel"]:hover ::-webkit-scrollbar-thumb:hover {
 .shell-save-retry[hidden] {
   display: none;
 }
+
+.theme-gallery-entry {
+  display: grid;
+  gap: var(--sn-step-4);
+  padding: var(--sn-step-4);
+  border-radius: var(--sn-card-radius, var(--sn-radius-md));
+  background: var(--sn-sys-surface-raised);
+  color: var(--sn-sys-on-surface);
+  font-size: var(--sn-text-sm);
+  --tge-weight-regular: 400;
+  --tge-weight-semibold: 600;
+
+  & .theme-gallery-entry-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--sn-step-4);
+    font-weight: var(--tge-weight-semibold);
+  }
+
+  & [data-theme-gallery-look] {
+    font-weight: var(--tge-weight-regular);
+    color: var(--sn-sys-on-surface);
+  }
+
+  & .theme-gallery-entry-looks {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--sn-step-2);
+  }
+
+  & .theme-gallery-entry-look {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sn-step-2);
+    min-inline-size: 0;
+    padding: var(--sn-step-1);
+    border: 2px solid transparent;
+    border-radius: var(--sn-radius-sm);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: var(--sn-text-sm);
+    text-align: start;
+    cursor: pointer;
+
+    & img {
+      inline-size: 100%;
+      aspect-ratio: 16 / 10;
+      object-fit: cover;
+      border-radius: var(--sn-radius-xs);
+    }
+
+    & img[hidden] {
+      display: none;
+    }
+
+    &[aria-current="true"] {
+      border-color: var(--sn-sys-accent);
+      font-weight: var(--tge-weight-semibold);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--sn-sys-accent);
+      outline-offset: 2px;
+    }
+  }
+
+  & [data-theme-gallery-open] {
+    min-block-size: var(--sn-step-10);
+    border: 1px solid var(--sn-sys-outline-subtle);
+    border-radius: var(--sn-radius-md);
+    background: var(--sn-sys-accent);
+    color: var(--sn-sys-on-accent);
+    color: contrast-color(var(--sn-sys-accent));
+    font: inherit;
+    cursor: pointer;
+
+    &:focus-visible {
+      outline: 2px solid var(--sn-sys-accent);
+      outline-offset: 2px;
+    }
+  }
+}

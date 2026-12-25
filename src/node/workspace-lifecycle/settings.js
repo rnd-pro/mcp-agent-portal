@@ -64,6 +64,37 @@ export function normalizeLifecycleSettings(raw) {
 }
 
 /**
+ * Whether saved conversations of finished cards are packed. The switch `conversationArchive` is a Portal setting of its
+ * own, beside the lifecycle setting: an earlier version refuses a lifecycle setting with a key it does not know, and
+ * with it the workspace roots. Without the switch, packing is on where the cleanup is, once a root is configured.
+ *
+ * @param {{ conversationArchive?: unknown, workspaceLifecycle?: unknown }} portalSettings
+ * @returns {boolean}
+ */
+export function archivesConversations({ conversationArchive, workspaceLifecycle }) {
+  if (typeof conversationArchive === 'boolean') return conversationArchive;
+  let { roots, overrides } = normalizeLifecycleSettings(workspaceLifecycle);
+  return roots.length > 0 || overrides.length > 0;
+}
+
+/**
+ * Splits what a client sends into the Portal settings to store. The switch is left as it is when it is not named, and
+ * `null` clears it.
+ *
+ * @param {Record<string, unknown>} body
+ * @returns {{ workspaceLifecycle: ReturnType<typeof normalizeLifecycleSettings>, conversationArchive?: boolean|null }}
+ */
+export function lifecycleSettingsUpdate({ conversationArchive, ...lifecycle }) {
+  if (conversationArchive !== undefined && conversationArchive !== null && typeof conversationArchive !== 'boolean') {
+    throw new Error(`Conversation archive must be true, false or null, got "${conversationArchive}"`);
+  }
+  return {
+    workspaceLifecycle: normalizeLifecycleSettings(lifecycle),
+    ...(conversationArchive === undefined ? {} : { conversationArchive }),
+  };
+}
+
+/**
  * @param {typeof DEFAULT_LIFECYCLE_SETTINGS} settings
  * @returns {number}
  */

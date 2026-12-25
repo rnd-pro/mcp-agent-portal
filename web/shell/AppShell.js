@@ -6,6 +6,7 @@ import shellTemplate from './app-shell.tpl.js';
 import { applyThemeLabels } from '../common/chrome-labels.js';
 import { tPortal } from '../common/localization.js';
 import { stateSync } from '../state-sync.js';
+import { bindThemeGalleryEntry } from './theme-gallery-entry.js';
 
 export class AppShell extends Symbiote {
   init$ = {
@@ -33,7 +34,9 @@ export class AppShell extends Symbiote {
 
   // The build renders the shell in English; the localized control text is set in the browser.
   renderCallback() {
-    applyThemeLabels(this.querySelector('cascade-theme-widget'));
+    let themeWidget = /** @type {HTMLElement} */ (this.querySelector('cascade-theme-widget'));
+    applyThemeLabels(themeWidget);
+    this._stopGalleryEntry = bindThemeGalleryEntry(themeWidget);
     this.markEnvironment();
     this._stopDesktopUpdate = bindDesktopUpdateControl(this.ref.desktopUpdate);
     this._stopControls = bindHostControls(this.ref.hostControls);
@@ -56,6 +59,7 @@ export class AppShell extends Symbiote {
   destroyCallback() {
     this._stopDesktopUpdate?.();
     this._stopControls?.();
+    this._stopGalleryEntry?.();
     this._stopSaves?.();
     this._stopVersionMismatch?.();
   }
