@@ -61,10 +61,12 @@ export function publicationFile(stateDir) {
   return path.join(continuityDir(stateDir), 'development-publication.json');
 }
 
-/** @param {string} stateDir @returns {PublicationRecord|null} */
+/** @param {string} stateDir @returns {PublicationRecord|null} a damaged record throws */
 export function readPublication(stateDir) {
   try {
-    return JSON.parse(fs.readFileSync(publicationFile(stateDir), 'utf8'));
+    let record = JSON.parse(fs.readFileSync(publicationFile(stateDir), 'utf8'));
+    if (typeof record !== 'object' || Array.isArray(record)) throw new Error('The publication record is no object.');
+    return record;
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;

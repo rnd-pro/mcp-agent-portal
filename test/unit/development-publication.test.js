@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { handoverFile, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
-import { createDevelopmentGithub } from '../../src/node/runtime-continuity/development-github.js';
+import { GithubUnavailable, createDevelopmentGithub } from '../../src/node/runtime-continuity/development-github.js';
 import { PHASE_LIMITS_MS, publicationFile } from '../../src/node/runtime-continuity/development-publication.js';
 import { COMMIT, RELEASE_WRITES, UPDATE, VERSION, publicationSuite } from './fixtures/development-publication.js';
 
@@ -243,6 +243,38 @@ describe('publication of an audited commit', () => {
     assert.equal(logged.mock.calls.filter(call => /unreadable/.test(call.arguments[0])).length, 1);
     assert.equal((await suite.harness.call({ action: 'preview', ...UPDATE })).ok, false);
     assert.equal(suite.reason(), 'publication_unreadable');
+  });
+
+  for (let content of ['[]', '5', '"x"', 'true', '{']) {
+    it(`takes a record of ${content} for a damaged one`, async (t) => {
+      let logged = t.mock.method(console, 'error', () => {});
+      fs.mkdirSync(path.dirname(publicationFile(suite.stateDir)), { recursive: true });
+      fs.writeFileSync(publicationFile(suite.stateDir), content);
+      let answer = await suite.harness.call({ action: 'preview', ...UPDATE });
+      assert.deepEqual([answer.ok, suite.reason()], [false, 'publication_unreadable']);
+      suite.results.report();
+      suite.results.report();
+      assert.equal(logged.mock.calls.filter(call => /unreadable/.test(call.arguments[0])).length, 1);
+      await assert.rejects(suite.publication.tick());
+      assert.equal(fs.readFileSync(publicationFile(suite.stateDir), 'utf8'), content, 'it stays as evidence');
+    });
+  }
+
+  it('records the new start of a build before it asks for it', async () => {
+    suite.github.set({ build: 'failure' });
+    await suite.harness.applied(UPDATE);
+    await suite.toPhase('failed');
+    let recorded = [];
+    suite.world.github = {
+      async rerunBuild() {
+        recorded.push(suite.record().rebuild);
+        throw new GithubUnavailable('No answer');
+      },
+    };
+    suite.openPublication();
+    await suite.harness.applied(UPDATE);
+    await suite.toPhase('building');
+    assert.deepEqual(recorded, [{ runId: 100, attempt: 1 }]);
   });
 
   it('waits through a failed or limited lookup of the main branch', async () => {
