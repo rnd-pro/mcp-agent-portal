@@ -9823,7 +9823,8 @@ export function createWorkflowBoardService(opts = {}) {
       .filter(run => test(run) && RUNNING_RUN_STATUSES.has(run.status))
       .map(clone);
     let ending = run => TERMINAL_RUN_STATUSES.has(workflowRunStatusFromRuntime(run, runtimeTasks));
-    await sharedCopies.settleRuns(runId => {
+    // Without a shared copy this pass starts at once, as its callers expect.
+    if (sharedCopies.records().length) await sharedCopies.settleRuns(runId => {
       let run = stateGraph.get(`workflowRuns/${runId}`);
       return !run || (!RUNNING_RUN_STATUSES.has(run.status) || ending(run)) && !hasLiveWorker([run], runtimeTasks);
     });
