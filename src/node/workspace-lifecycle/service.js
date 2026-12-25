@@ -28,6 +28,7 @@ function validateEntry(entry) {
  *   isProcessAlive: (pid: number) => boolean,
  *   verifyDurableOutcome: (entry: object) => Promise<boolean> | boolean,
  *   ownerId: string,
+ *   getConversationTotals?: () => Promise<{ count: number, bytes: number, packedBytes: number }>,
  *   now?: () => number
  * }} deps
  */
@@ -66,7 +67,14 @@ export function createWorkspaceLifecycle(deps) {
     let all = listLive();
     let items = [];
     for (let entry of all) items.push(await describeEntry(entry, all, deps));
-    return { items, usage: summarizeUsage(items, getSettings()) };
+    let conversations = await deps.getConversationTotals?.();
+    return {
+      items,
+      usage: {
+        ...summarizeUsage(items, getSettings()),
+        ...(conversations ? { conversations } : {}),
+      },
+    };
   }
 
   async function quarantine(id) {
