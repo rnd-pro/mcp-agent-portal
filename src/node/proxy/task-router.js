@@ -86,10 +86,10 @@ export class TaskRouter {
    */
   _appendEventToChat(chatId, taskId, data) {
     let sg = this._getStateGraph();
-    let chat = sg.getChat(chatId);
+    let chat = sg.readChatSnapshot(chatId);
     if (!chat) return null;
 
-    let msgs = chat.messages || [];
+    let msgs = [...(chat.messages || [])];
     let state = this._streamState.get(taskId) || {
       phase: 'thinking',
       wait: openRunWait(msgs, taskId),
@@ -303,7 +303,7 @@ export class TaskRouter {
     if (!chatId) return;
 
     let sg = this._getStateGraph();
-    let chat = sg.getChat(chatId);
+    let chat = sg.readChatSnapshot(chatId);
     if (chat) {
       sg.replaceChatMessages(chatId, closeCancelledMessages(chat.messages || [], taskId));
       sg.appendChatEvent(chatId, cancelledEvent(taskId, {
@@ -332,7 +332,7 @@ export class TaskRouter {
   _persistFinalTaskResult(chatId, taskId, text, startedAt, parsedResult, structured = false) {
     let sg = this._getStateGraph();
     if (sg.sessionSettled?.(chatId, taskId)) return;
-    let chat = sg.getChat(chatId);
+    let chat = sg.readChatSnapshot(chatId);
     if (!chat) return;
 
     let msgs = [...(chat.messages || [])];
@@ -349,7 +349,8 @@ export class TaskRouter {
     if (text) {
       let body = structured ? text : extractFinalAgentResponse(text);
       let lastAgentIndex = msgs.findLastIndex(m => m.role === 'agent' && m.taskId === taskId);
-      let lastAgent = lastAgentIndex >= 0 ? msgs[lastAgentIndex] : [...msgs].reverse().find(m => m.role === 'agent');
+      if (lastAgentIndex < 0) lastAgentIndex = msgs.findLastIndex(m => m.role === 'agent');
+      let lastAgent = msgs[lastAgentIndex];
       if (lastAgent?.taskId === taskId && body) {
         msgs[lastAgentIndex] = {
           ...lastAgent,
@@ -360,9 +361,12 @@ export class TaskRouter {
       } else if (!lastAgent || !lastAgent.streaming) {
         msgs.push({ role: 'agent', text: body, taskId, streaming: false, ts: Date.now() });
       } else {
-        lastAgent.text = body || lastAgent.text;
-        lastAgent.taskId = taskId;
-        lastAgent.streaming = false;
+        msgs[lastAgentIndex] = {
+          ...lastAgent,
+          text: body || lastAgent.text,
+          taskId,
+          streaming: false,
+        };
       }
 
     }

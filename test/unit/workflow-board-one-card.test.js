@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { cardPauses, OWNER_PAUSE_REASON } from '../../src/iso/workflow-card-facts.js';
 import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
 import { closeBoards, openBoard } from './fixtures/card-ordering-board.js';
 
@@ -190,6 +191,110 @@ describe('get_board with a card id', () => {
     assert.equal(await evidence('wanted', undefined, undefined), undefined, 'no verified caller');
     assert.equal(await evidence('second', 'code-reviewer', 'task-second'), undefined, 'a card with a project that is not named');
     assert.equal((await evidence('second', 'code-reviewer', 'task-second', { projectId: 'shop' })).cardId, 'second');
+  });
+
+  it('gives every kind of card as the whole board gives it, in the full, compact and runtime view', async () => {
+    let fixed = openBoard({
+      now: () => 50_000,
+    });
+    let ids = ['parent', 'child', 'upstream', 'dependent', 'blocked', 'paused', 'below-paused', 'running', 'done', 'rejected'];
+    for (let id of ids) fixed.readyCard(id);
+    fixed.patchCard('child', {
+      parentCardId: 'parent',
+    }, {
+      rootCardId: 'parent',
+    });
+    fixed.patchCard('dependent', {
+      lifecycle: 'blocked',
+      dependsOn: [{
+        cardId: 'upstream',
+        requiredGate: 'done',
+      }],
+    });
+    fixed.patchCard('blocked', {
+      blockers: ['No access'],
+      recoveryFlags: ['stale'],
+      columnId: 'needs-decision',
+    });
+    fixed.patchCard('paused', {
+      blockers: [OWNER_PAUSE_REASON],
+    }, {
+      pauseReasons: [OWNER_PAUSE_REASON],
+    });
+    fixed.patchCard('below-paused', {
+      parentCardId: 'paused',
+    }, {
+      rootCardId: 'paused',
+    });
+    for (let id of ['done', 'rejected']) {
+      fixed.patchCard(id, {
+        columnId: id,
+      });
+    }
+    fixed.sg.commit(ids.flatMap((id, index) => [
+      {
+        op: 'set',
+        path: `workflowRuns/run-${id}`,
+        value: {
+          id: `run-${id}`,
+          cardId: id,
+          boardId: fixed.board.id,
+          status: id === 'running' ? 'running' : 'completed',
+          taskIds: [],
+          createdAt: index + 1,
+        },
+      },
+      {
+        op: 'set',
+        path: `workflowTransitions/event-${id}`,
+        value: {
+          id: `event-${id}`,
+          cardId: id,
+          boardId: fixed.board.id,
+          status: 'accepted',
+          fromColumnId: 'ready',
+          toColumnId: fixed.card(id).columnId,
+          createdAt: 60_000 + index,
+        },
+      },
+    ]), 'test');
+    let read = async args => JSON.parse(JSON.stringify((await fixed.service.getWorkflowBoard(args)).projection));
+    for (let view of [{ includeEvents: true }, { compact: true }, { includeRuntime: true }, { compact: true, includeRuntime: true }]) {
+      let whole = await read(view);
+      for (let cardId of ids) {
+        let one = await read({
+          ...view,
+          cardId,
+        });
+        let label = `${cardId} ${JSON.stringify(view)}`;
+        // In the compact view the active and blocked cards and the activity are those of the card.
+        let ofTheCard = ['activeCards', 'blockedCards', 'activity'];
+        let { cards, events, columns, scope, ...rest } = one;
+        assert.deepEqual(cards.map(card => card.id), [cardId], label);
+        assert.deepEqual(scope, {
+          ...whole.scope,
+          cardId,
+        }, label);
+        // The compact board leaves closed cards out.
+        let same = whole.cards.find(card => card.id === cardId);
+        assert.ok(same || (view.compact && ['done', 'rejected'].includes(cardId)), label);
+        if (same) assert.deepEqual(cards[0], same, label);
+        assert.deepEqual(columns, whole.columns.map(({ cards: _cards, ...column }) => column), label);
+        assert.deepEqual(events, whole.events.filter(event => event.cardId === cardId), label);
+        for (let [key, value] of Object.entries(rest)) {
+          if (!ofTheCard.includes(key)) assert.deepEqual(value, whole[key], `${label} ${key}`);
+        }
+      }
+    }
+    let full = (await read({})).cards;
+    let card = id => full.find(item => item.id === id);
+    assert.deepEqual(card('parent').childCardIds, ['child']);
+    assert.equal(card('dependent').waiting.reason, 'dependency');
+    assert.equal(cardPauses(card('paused')).length, 1);
+    assert.equal(card('done').terminal && card('rejected').terminal, true);
+    await assert.rejects(read({
+      cardId: 'unknown',
+    }), /Workflow card not found: unknown/);
   });
 
   it('leaves the answer without a card id as it was', async () => {

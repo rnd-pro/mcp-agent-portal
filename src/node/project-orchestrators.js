@@ -111,7 +111,7 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
     });
     let record = get(key);
     let sameProvider = !record?.provider || !provider || record.provider === provider;
-    let chat = record?.chatId && stateGraph.getChat(record.chatId);
+    let chat = record?.chatId && stateGraph.readChatSnapshot(record.chatId);
     if (chat) {
       if (!sameProvider && !chat.pendingTaskId) {
         stateGraph.updateChatSession(chat.id, null);

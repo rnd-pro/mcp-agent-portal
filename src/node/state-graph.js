@@ -1472,7 +1472,8 @@ export class StateGraph extends EventEmitter {
     return chat ? this._cloneChat(chat) : null;
   }
 
-  // Read-only server projections. Never pass the cached object to a writer.
+  // The stored chat itself, for readers that change nothing: neither the chat nor one of its messages. A chat can be
+  // large, so a path that runs per streamed event or per turn reads it here; getChat returns an independent copy.
   readChatSnapshot(chatId) {
     if (this._deletedChats.has(chatId)) return null;
     if (this._journal) return this._journal.open(chatId)?.chat ?? null;
@@ -1712,8 +1713,9 @@ export class StateGraph extends EventEmitter {
     }], 'chat');
   }
 
-  // Replace all messages in a chat.
   /**
+   * Replace all messages in a chat. The chat takes the messages, not the list: one it already stores (a list built
+   * from readChatSnapshot) is kept as it is, any other is copied.
    * @param {string} chatId
    * @param {Record<string, any>[]} messages
    * @param {Record<string, any>|null} [receipt]
@@ -1722,7 +1724,8 @@ export class StateGraph extends EventEmitter {
   replaceChatMessages(chatId, messages, receipt = null) {
     let chat = this._chatUpdate(chatId);
     if (!chat) return;
-    chat.messages = cloneValue(messages);
+    let stored = new Set(chat.messages);
+    chat.messages = messages.map(message => (stored.has(message) ? message : cloneValue(message)));
     chat.updatedAt = Date.now();
     this._queueChatWrite(chatId, chat, receipt);
 
@@ -1786,7 +1789,7 @@ export class StateGraph extends EventEmitter {
   }
 
   _mergeChatFile(chatId, updates = {}) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat) return null;
     Object.assign(chat, updates, { updatedAt: Date.now() });
     this._queueChatWrite(chatId, chat);
@@ -1854,7 +1857,7 @@ export class StateGraph extends EventEmitter {
     let projectId = opts.projectId || opts.project_id || null;
     if (chatId && !projectId) {
       let chatMeta = this.get(`chats/${chatId}`);
-      let chatFile = this.getChat(chatId);
+      let chatFile = this.readChatSnapshot(chatId);
       projectId = chatMeta?.projectId || chatFile?.projectId || null;
     }
     let goal = {
@@ -2095,7 +2098,7 @@ export class StateGraph extends EventEmitter {
     this.commit([{ op: 'merge', path: `chats/${chatId}`, value: filtered }], source);
 
     // Also update file
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (chat) {
       Object.assign(chat, filtered);
       this._queueChatWrite(chatId, chat);
@@ -2104,7 +2107,7 @@ export class StateGraph extends EventEmitter {
 
   // Update session ID for a chat.
   updateChatSession(chatId, sessionId) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat) return;
     chat.sessionId = sessionId;
     chat.updatedAt = Date.now();
@@ -2118,7 +2121,7 @@ export class StateGraph extends EventEmitter {
 
   // Set or clear pending task ID.
   updateChatTask(chatId, taskId, { expectedTaskId = null } = {}) {
-    let chat = this.getChat(chatId);
+    let chat = this._chatUpdate(chatId);
     if (!chat) return;
     if (!taskId && expectedTaskId && chat.pendingTaskId && chat.pendingTaskId !== expectedTaskId) {
       return;

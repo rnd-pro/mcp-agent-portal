@@ -17,7 +17,7 @@ export function updateDelegationLink(router, chat, status) {
     agent: chat.agent ?? null,
     parentChatId: chat.parentChatId,
   }, status);
-  let linked = sg.getChat(chat.parentChatId)?.messages?.some(message => message?.role === 'event' && message.key === event.key);
+  let linked = sg.readChatSnapshot(chat.parentChatId)?.messages?.some(message => message?.role === 'event' && message.key === event.key);
   if (linked) sg.appendChatEvent(chat.parentChatId, event, { upsert: true });
 }
 

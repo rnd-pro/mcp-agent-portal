@@ -175,7 +175,7 @@ function projectIdForPath(sg, projectPath) {
  * @returns {{error: string, refusal: {field: string, allowed: string}}|null}
  */
 export function guardChatRequest({ sg, caller, params = {}, projectRoot = null }) {
-  let chat = params.chatId ? sg.getChat(params.chatId) : null;
+  let chat = params.chatId ? sg.readChatSnapshot(params.chatId) : null;
   let projectId = chat ? (chat.projectId ?? null) : projectIdForPath(sg, params.cwd || projectRoot);
   return guardChatLimits({
     sg,

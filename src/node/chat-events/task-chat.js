@@ -12,7 +12,7 @@
 export function chatOfTask(proxyManager, stateGraph, taskId) {
   if (!taskId) return null;
   let mapped = proxyManager?.chatWsServer?.taskChatMap?.get?.(taskId) ?? null;
-  if (mapped && stateGraph.getChat(mapped)) return mapped;
+  if (mapped && stateGraph.readChatSnapshot(mapped)) return mapped;
   return stateGraph.listChats().find(chat => chat.pendingTaskId === taskId)?.id ?? null;
 }
 
