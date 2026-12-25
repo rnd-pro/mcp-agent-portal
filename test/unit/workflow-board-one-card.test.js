@@ -297,6 +297,31 @@ describe('get_board with a card id', () => {
     }), /Workflow card not found: unknown/);
   });
 
+  it('copies the runs and derives the facts of that card only', async () => {
+    let reads = {
+      wanted: 0,
+      second: 0,
+      third: 0,
+    };
+    // Both the copy of a run and the usage facts of its card read this field.
+    for (let id of Object.keys(reads)) {
+      Object.defineProperty(harness.sg.get(`workflowRuns/run-${id}`), 'usage', {
+        enumerable: true,
+        get() {
+          reads[id]++;
+          return null;
+        },
+      });
+    }
+    for (let args of [{}, { compact: true }, { includeRuntime: true }]) {
+      await call({ cardId: 'wanted', ...args });
+      assert.ok(reads.wanted > 0, JSON.stringify(args));
+      assert.deepEqual([reads.second, reads.third], [0, 0], JSON.stringify(args));
+    }
+    await call({});
+    assert.ok(reads.second > 0 && reads.third > 0, 'the whole board derives every card');
+  });
+
   it('leaves the answer without a card id as it was', async () => {
     let { projection } = (await call({ projectId: 'shop' })).payload.result;
     assert.deepEqual(projection.cards.map(card => card.id).sort(), ['second', 'third', 'wanted']);
