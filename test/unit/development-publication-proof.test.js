@@ -171,6 +171,29 @@ describe('proof of a publication', () => {
     assert.equal(suite.world.starts.length, 0);
   });
 
+  it('looks the commit up on main through the GitHub CLI when nothing is replaced', async () => {
+    // The history of this isolated host is empty, so a commit that is on main is refused for its tests.
+    for (let [answer, expected] of [[{ onMain: false }, /not_on_main/], [{ onMain: true }, /tests_missing/]]) {
+      suite.world.ownRuntime = false;
+      suite.github.set({ onMain: true });
+      suite.openPublication();
+      assert.equal((await suite.harness.applied(UPDATE)).ok, true);
+      suite.world.ownRuntime = true;
+      suite.github.set(answer);
+      suite.openPublication();
+      let before = suite.github.calls().length;
+      await suite.ticks();
+      assert.match(suite.record().reason, expected);
+      assert.deepEqual(suite.github.calls().slice(before).map(call => call.name), [`GET compare/${COMMIT}...main`]);
+    }
+  });
+
+  it('takes no comparison of another commit for the lookup of main', async () => {
+    suite.github.set({ comparedBase: 'e'.repeat(40) });
+    assert.equal((await suite.harness.call({ action: 'preview', ...UPDATE })).ok, false);
+    assert.equal(suite.reason(), 'not_on_main');
+  });
+
   it('checks the key pair and the stored proof again between the download and the signature', async () => {
     let real = createDevelopmentGithub({ command: suite.github.command });
     let other = createSigningKey(path.join(suite.root, 'other', 'ed25519.pem'));

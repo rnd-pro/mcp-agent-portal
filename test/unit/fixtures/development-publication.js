@@ -86,7 +86,7 @@ export function publicationSuite() {
       github: client,
       keyFile,
       signing: world.signing,
-      runtime,
+      runtime: world.ownRuntime ? undefined : runtime,
       managed: () => world.managed,
       now: () => world.now,
       pollMs: 1000,

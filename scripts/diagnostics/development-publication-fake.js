@@ -92,7 +92,7 @@ function fakeGh(stateFile, fs, crypto) {
   if (state.denied && name.startsWith(state.denied)) return refuse(403, 'Resource not accessible');
   if (name === 'GET contents/package.json') return answer(JSON.stringify({ version: state.packageVersion ?? state.version }));
   let compared = /^GET compare\/([a-f0-9]{40})\.\.\.main$/.exec(name);
-  if (compared) return answer({ status: state.onMain ? 'ahead' : 'diverged', base_commit: { sha: compared[1] } });
+  if (compared) return answer({ status: state.onMain ? 'ahead' : 'diverged', base_commit: { sha: state.comparedBase ?? compared[1] } });
   if (name === 'GET releases') return answer(state.releases.map(release => release.tag_name).join('\n'));
   if (name === 'GET git/matching-refs/tags/development-') return answer(state.tags.map(tag => `refs/tags/${tag}`).join('\n'));
   if (name === 'GET immutable-releases') return answer({ enabled: state.immutable });
