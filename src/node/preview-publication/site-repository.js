@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { compactRedacted } from '../chat-events/redaction.js';
 import { git as runGit } from '../git-command.js';
+import { withinCopyLimit } from '../shared-copy/copy-limit.js';
 import { runProcessWithWatchdog } from '../ops/process.js';
 import { hasEndedOwner, makeScratchFolder, removeScratchFolder } from '../scratch-folder.js';
 import { commitMessageRefusal } from '../workflow-commit-gate.js';
@@ -163,7 +164,9 @@ export function createSiteRepository({ git = runGit } = {}) {
     let dir = path.join(holder, CHECKOUT_FOLDER);
     try {
       await dropLostCheckouts(checkout);
-      await gitOrFail(['worktree', 'add', '--detach', dir, commit], checkout, 'site_unavailable', 'no clean checkout of the site could be made');
+      let { refusal } = await withinCopyLimit(checkout, () => gitOrFail(['worktree', 'add', '--detach', dir, commit], checkout,
+        'site_unavailable', 'no clean checkout of the site could be made'));
+      if (refusal !== null) throw new PreviewRefusal('site_unavailable', refusal);
       return await work(dir);
     } finally {
       await git(['worktree', 'remove', '--force', dir], checkout);
