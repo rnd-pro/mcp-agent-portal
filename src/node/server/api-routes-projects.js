@@ -26,35 +26,7 @@ import { projectTabsFor } from '../project-tabs.js';
 import { workspaceKeyWarnings } from '../team-memory/project-rule.js';
 import { workspaceKey } from '../team-memory/project-workspace.js';
 import { projectTabSummary } from '../project-tab-summary.js';
-
-/**
- * Parse JSON body from request.
- * @param {import('node:http').IncomingMessage} req
- * @param {number} [maxBytes]
- * @returns {Promise<any>}
- */
-function parseBody(req, maxBytes = 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', c => {
-      body += c.toString();
-      if (body.length > maxBytes) {
-        req.destroy(new Error('Payload Too Large'));
-        reject(new Error('Payload Too Large'));
-      }
-    });
-    req.on('end', () => {
-      try { resolve(JSON.parse(body)); }
-      catch (err) { reject(err); }
-    });
-  });
-}
-
-/** JSON response helper */
-function json(res, data, status = 200) {
-  res.writeHead(status, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify(data));
-}
+import { json, parseBody } from './routes/http.js';
 
 function parseOptionalInteger(value, name, { min = 0 } = {}) {
   if (value === undefined || value === null) return { value: undefined };

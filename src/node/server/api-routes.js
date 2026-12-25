@@ -26,6 +26,7 @@ import { createRuntimeContinuityRoutes } from './routes/runtime-continuity-route
 import { createWorkspaceLifecycleRoutes } from './routes/workspace-lifecycle-routes.js';
 import { createLogsRoutes } from './routes/logs-routes.js';
 import { createObserveRoutes } from './routes/observe-routes.js';
+import { runHandler } from './routes/http.js';
 
 /**
  * Build the Portal root route map. Accepts context once at init time.
@@ -71,7 +72,7 @@ export function dispatch(routes, req, res) {
   let key = `${req.method} ${url.pathname}`;
   let handler = routes[key];
   if (handler) {
-    handler(req, res);
+    runHandler(handler, req, res);
     return true;
   }
   return false;
