@@ -7074,15 +7074,16 @@ export function createWorkflowBoardService(opts = {}) {
 
   // Runs and transitions are read through a live view; only the records kept for the projection are copied. Index
   // them once per projection, before filtering by chat and goal, so a root's realization still includes siblings
-  // outside the displayed conversation.
-  function indexProjection(boardId, cards) {
+  // outside the displayed conversation. A read of one card (`onlyCardId`) copies the records of that card only.
+  function indexProjection(boardId, cards, onlyCardId = null) {
+    let keep = record => (onlyCardId && record.cardId !== onlyCardId ? record : clone(record));
     let byCard = new Map(cards.map(card => [card.id, { runs: [], events: [], entry: null }]));
     for (let run of Object.values(collectionView(stateGraph, 'workflowRuns'))) {
-      if (byCard.has(run.cardId)) byCard.get(run.cardId).runs.push(clone(run));
+      if (byCard.has(run.cardId)) byCard.get(run.cardId).runs.push(keep(run));
     }
     let events = Object.values(collectionView(stateGraph, 'workflowTransitions'))
       .filter(event => event.boardId === boardId)
-      .map(clone);
+      .map(keep);
     for (let event of events) byCard.get(event.cardId)?.events.push(event);
     let queueEntries = listQueueEntries(boardId);
     for (let entry of queueEntries) {
@@ -7103,7 +7104,7 @@ export function createWorkflowBoardService(opts = {}) {
       .filter(card => includeInternal || !isInternalOperationCard(card))
       .map(clone)
       .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id));
-    let { byCard, events, queueEntries } = indexProjection(board.id, storedCards);
+    let { byCard, events, queueEntries } = indexProjection(board.id, storedCards, filter.onlyCardId);
     let persistedBoardCards = storedCards.map(card => ({
       ...card,
       checks: getChecks(card.id),
@@ -7173,7 +7174,13 @@ export function createWorkflowBoardService(opts = {}) {
     let cards = persistedBoardCards
       .filter(card => !goalId || card.entityRefs?.goalId === goalId)
       .filter(card => !chatId || card.entityRefs?.chatId === chatId)
-      .map(card => projectCardV2(card, waitingContext, byCard.get(card.id).entry));
+      // A read of one card derives the facts of that card; the counts of the board need only these fields of the others.
+      .map(card => (filter.onlyCardId && card.id !== filter.onlyCardId
+        ? {
+          ...card,
+          lifecycle: normalizeWorkflowLifecycle(card.lifecycle),
+        }
+        : projectCardV2(card, waitingContext, byCard.get(card.id).entry)));
     let columns = board.columns.map((column) => ({
       ...column,
       cards: cards.filter(card => card.columnId === column.id),
@@ -12675,7 +12682,7 @@ export function createWorkflowBoardService(opts = {}) {
   // An unpinned route resolves through the same policy, so it keeps the model the executor ran with,
   // unless that run fell back to another provider.
   function executorContinuity(previous, { agent, cwd, model }) {
-    let previousChat = stateGraph.getChat(previous.sessionChatId ?? previous.chatId) ?? null;
+    let previousChat = stateGraph.readWorkingChat(previous.sessionChatId ?? previous.chatId) ?? null;
     let previousModel = previous.routing?.model ?? previousChat?.model ?? null;
     return reworkContinuity({
       previous: {
@@ -12871,7 +12878,7 @@ export function createWorkflowBoardService(opts = {}) {
       }], WORKFLOW_SOURCE);
       chatId = projectSession.chatId;
     } else if (chatId) {
-      let existingChat = stateGraph.getChat(chatId);
+      let existingChat = stateGraph.readWorkingChat(chatId);
       if (existingChat?.agent && desiredAgent && existingChat.agent !== desiredAgent) {
         parentChatId = existingChat.id;
         chatId = null;
@@ -13179,7 +13186,7 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph.merge(`workflowRuns/${run.id}`, { stageProtocol }, WORKFLOW_SOURCE);
     }
     // A card that waited for capacity re-sends the same prompt: the chat keeps it once.
-    let lastMessage = lastConversationMessage(stateGraph.getChat(chatId)?.messages);
+    let lastMessage = lastConversationMessage(stateGraph.readWorkingChat(chatId)?.messages);
     if (!(lastMessage?.role === 'user' && lastMessage.text === prompt)) {
       stateGraph.appendChatMessage(chatId, { role: 'user', text: prompt });
     }

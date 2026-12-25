@@ -95,7 +95,7 @@ export function taskEventSummary(data) {
 export function streamMetaDelta(router, chatId, taskId) {
   let state = router._streamState.get(taskId) || { phase: 'thinking' };
   let messageCount = router._getStateGraph().get(`chats/${chatId}`)?.messageCount
-    ?? router._getStateGraph().getChat(chatId)?.messages?.length
+    ?? router._getStateGraph().readWorkingChat(chatId)?.messages?.length
     ?? 0;
   return {
     chatId,

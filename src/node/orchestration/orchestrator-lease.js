@@ -3,10 +3,10 @@
 // running runs sees only this backend; the lease also keeps a second backend on the same projects from
 // resuming the same Claude session at once. Independent workers and other projects never touch it.
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 
-import { readLockInfo, tryFileLock } from '../ops/file-lock.js';
+import { readLockHolders } from '../../../packages/agent-pool-mcp/src/isolation/lock-file.js';
+import { tryFileLock } from '../ops/file-lock.js';
 
 const LEASE_SUFFIX = '.lease';
 // Longer than the hardest run limit (Agent Pool's hardTimeoutMax): a live holder past it is stuck.
@@ -30,25 +30,38 @@ const DEFAULT_TTL_MS = 2 * 60 * 60_000;
  * @param {number} [options.ttlMs]
  */
 export function createOrchestratorLeases({ dir, isRunActive, instanceId = crypto.randomBytes(6).toString('hex'), ttlMs = DEFAULT_TTL_MS }) {
+  /** @type {Map<string, {runId: string, release: () => void}>} the leases this instance took, by project key */
+  let taken = new Map();
+
   function leasePath(key) {
     return path.join(dir, `${key}${LEASE_SUFFIX}`);
+  }
+
+  /**
+   * This instance's own lease comes first: another process may be trying to take it at this moment.
+   * @param {string} key
+   * @returns {LeaseHolder | null}
+   */
+  function holder(key) {
+    let holders = /** @type {LeaseHolder[]} */ (readLockHolders(leasePath(key)));
+    return holders.find(item => item.instance === instanceId) ?? holders[0] ?? null;
   }
 
   // A lease of this process whose turn no longer runs here is a leftover: a restarted service in the
   // same process, or a settled turn whose release did not happen yet. Another process's lease is
   // stale only when its pid is gone (file-lock) or the TTL passed.
-  function isStale(holder) {
-    return holder.pid === process.pid && !isRunActive(holder.runId);
+  function isStale(info) {
+    return info.pid === process.pid && !isRunActive(info.runId);
   }
 
   /**
    * Take the project's turn lease for a run. Re-entrant for the run holding it.
    * @param {string} key
    * @param {string} runId
-   * @returns {{ok: true} | {ok: false, holder: LeaseHolder}}
+   * @returns {{ok: true} | {ok: false, holder: LeaseHolder | null}}
    */
   function claim(key, runId) {
-    let current = readLockInfo(leasePath(key));
+    let current = holder(key);
     if (current?.instance === instanceId && current.runId === runId && current.pid === process.pid) {
       return {
         ok: true,
@@ -64,13 +77,18 @@ export function createOrchestratorLeases({ dir, isRunActive, instanceId = crypto
       isStale,
     });
     if (release) {
+      taken.get(key)?.release();
+      taken.set(key, {
+        runId,
+        release,
+      });
       return {
         ok: true,
       };
     }
     return {
       ok: false,
-      holder: /** @type {LeaseHolder} */ (readLockInfo(leasePath(key))),
+      holder: holder(key),
     };
   }
 
@@ -81,14 +99,12 @@ export function createOrchestratorLeases({ dir, isRunActive, instanceId = crypto
    * @returns {boolean} whether a lease was released
    */
   function release(key, runId) {
-    let current = readLockInfo(leasePath(key));
-    if (current?.instance !== instanceId || current.runId !== runId) return false;
-    try {
-      fs.unlinkSync(leasePath(key));
-      return true;
-    } catch {
-      return false;
-    }
+    let lease = taken.get(key);
+    if (lease?.runId !== runId) return false;
+    let current = holder(key);
+    lease.release();
+    taken.delete(key);
+    return current?.instance === instanceId && current.runId === runId;
   }
 
   /**
@@ -96,27 +112,7 @@ export function createOrchestratorLeases({ dir, isRunActive, instanceId = crypto
    * @returns {string[]} released project keys
    */
   function releaseSettled() {
-    let names;
-    try {
-      names = fs.readdirSync(dir).filter(name => name.endsWith(LEASE_SUFFIX));
-    } catch {
-      return [];
-    }
-    let released = [];
-    for (let name of names) {
-      let key = name.slice(0, -LEASE_SUFFIX.length);
-      let current = readLockInfo(leasePath(key));
-      if (current?.instance === instanceId && !isRunActive(current.runId) && release(key, current.runId)) released.push(key);
-    }
-    return released;
-  }
-
-  /**
-   * @param {string} key
-   * @returns {LeaseHolder | null}
-   */
-  function holder(key) {
-    return /** @type {LeaseHolder | null} */ (readLockInfo(leasePath(key)));
+    return [...taken].filter(([key, { runId }]) => !isRunActive(runId) && release(key, runId)).map(([key]) => key);
   }
 
   return {
