@@ -398,11 +398,18 @@ changed, not what it generated or what it wrote into a shared file.
   this card for it, the state becomes `failed` and another slug is possible.
 - A preview that landed and was replaced by other work stays `not_confirmed`, because
   its link was public. The same holds when a shallow site checkout or a squashed
-  message leaves this open. Reverting the other work or deleting the folder is not
+  message leaves this open. Complete a shallow checkout first with
+  `git fetch --unshallow`. Reverting the other work or deleting the folder is not
   enough. A person restores the preview folder on the site branch, in a commit that
-  changes the folder and ends with the trailer `Card: <card id>`, as the refusal
-  names it. Then the same request checks the preview again, and it can be removed or
-  replaced as usual.
+  changes the folder and ends with the trailers `Card: <card id>`, `Preview: <slug>`
+  and `Preview-Content: <hash>`. The refusal gives the exact values. Then the same
+  request checks the preview again, and it can be removed or replaced as usual. If the
+  card does not know the hash, the first two trailers are enough to remove the
+  preview, but not to repeat the check.
+- Limit: a squashed message that quotes these lines, for example behind `>`, is not
+  recognised; the card then counts as not published there.
+- Without a check a preview becomes `removed` only when the fetched site branch has no
+  files of its slug.
 - When the host stops, it ends the running site command. The temporary checkout stays;
   the next one made removes it once its host process is gone and it is an hour old.
 - `verification_pending`, `verification_failed` and `not_confirmed` (the check could

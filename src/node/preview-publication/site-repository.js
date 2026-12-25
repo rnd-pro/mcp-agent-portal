@@ -26,7 +26,7 @@ const PUSH_VARIABLE = /^(?!GIT_)[A-Z_][A-Z0-9_]*$/i;
 
 /**
  * @typedef {{ enabled: boolean, checkout: string, branch: string, command: string[], paths: string[], pushEnvironment?: Record<string, string> }} PreviewSettings
- * @typedef {{ kind: 'publish'|'remove', slug: string, title?: string, source?: string, contentHash?: string, sourceRevision?: string, card: string, rule: import('../team-memory/project-rule.js').ProjectRule, link: string|null, person: boolean }} SiteRequest
+ * @typedef {{ kind: 'publish'|'remove', slug: string, title?: string, source?: string, contentHash?: string, sourceRevision?: string, card: string, rule: import('../team-memory/project-rule.js').ProjectRule, link: string|null, pushedContent?: string|null, person: boolean }} SiteRequest
  * @typedef {{ commit: string|null, link: string|null, repeated: boolean }} SiteResult
  */
 
@@ -101,6 +101,10 @@ export function createSiteRepository({ git = runGit } = {}) {
     return (await gitOrFail(['rev-parse', '--verify', `${ref}^{commit}`], checkout, 'site_unavailable', 'the site branch cannot be read')).trim();
   }
 
+  async function hasFiles(checkout, base, paths) {
+    return Boolean(await gitOrFail(['ls-tree', '-r', '--name-only', base, '--', ...paths], checkout, 'site_unavailable', 'the site branch cannot be read'));
+  }
+
   async function lastCommit(checkout, base, filter) {
     let format = ['%H', ...['Card', 'Preview-Content'].map(key => `%(trailers:key=${key},valueonly,separator=%x2C)`)].join('%x00');
     let log = await gitOrFail(['--literal-pathspecs', 'log', '-1', `--format=${format}`, base, ...filter], checkout, 'site_unavailable', 'the site history cannot be read');
@@ -112,17 +116,30 @@ export function createSiteRepository({ git = runGit } = {}) {
     } : null;
   }
 
-  // Whether the site branch got, or may have got, a commit of this card for the slug. A shallow checkout hides commits, and
-  // a squashed message keeps the lines of a commit where Git reads no trailer.
+  // A shallow checkout hides commits.
+  async function isShallow(checkout) {
+    return (await git(['rev-parse', '--is-shallow-repository'], checkout)).stdout.trim() !== 'false';
+  }
+
+  // Whether the readable history has, or may have, a commit of this card for the slug. A squashed message keeps the lines
+  // of a commit where Git reads no trailer.
   async function mayHaveLanded(checkout, base, { slug, card }) {
-    let shallow = await git(['rev-parse', '--is-shallow-repository'], checkout);
-    if (shallow.stdout.trim() !== 'false') return true;
     let format = '--format=%(trailers:key=Card,valueonly,separator=%x2C)%x00%B%x00';
     let log = await gitOrFail(['log', format, `--grep=^[[:space:]]*Preview: ${slug}[[:space:]]*$`, base], checkout, 'site_unavailable', 'the site history cannot be read');
     let fields = log.split('\0').slice(0, -1);
     return fields.some((field, index) => (index % 2
       ? field.split('\n').some(line => line.trim() === `Card: ${card}`)
       : !field.trim()));
+  }
+
+  // How a person settles a preview of this card that other work replaced.
+  function wayOut({ slug, card }, content, shallow) {
+    let complete = shallow ? 'the site checkout on this host is shallow and may hide the commits of this card: first complete it with git fetch --unshallow and ask again; if this answer stays, ' : '';
+    let step = 'ask the owner to restore the preview folder on the site branch in a commit with the trailers';
+    let trailers = `"Card: ${card}"${content ? ',' : ' and'} "Preview: ${slug}"`;
+    let result = content ? ` and "Preview-Content: ${content}", then ask again`
+      : '; the preview can then be removed, but its check cannot be repeated, because this card does not know which content reached the site';
+    return `the site shows other work under this slug, and this card may have published there before; ${complete}${step} ${trailers}${result}`;
   }
 
   // Git still lists a checkout whose folder is gone. `git worktree prune` would also drop other people's records, whose
@@ -220,16 +237,18 @@ export function createSiteRepository({ git = runGit } = {}) {
     let own = settings.paths.filter(item => item.includes('{slug}')).map(place);
     let base = await fetchBranch(settings);
     let lastChange = await lastCommit(checkout, base, ['--', ...own]);
+    let landed = await lastCommit(checkout, base, [`--grep=^Preview: ${slug}$`]);
     if (lastChange && lastChange.card !== card) {
-      if (await mayHaveLanded(checkout, base, request)) {
-        throw new PreviewRefusal('slug_taken', `the site shows other work under this slug, and this card may have published there before; ask the owner to restore the preview folder on the site branch in a commit with the trailer "Card: ${card}", then ask again`);
+      let shallow = await isShallow(checkout);
+      if (shallow || await mayHaveLanded(checkout, base, request)) {
+        let known = landed?.card === card && landed.content !== REMOVED ? landed.content : null;
+        throw new PreviewRefusal('slug_taken', wayOut(request, known || request.pushedContent, shallow));
       }
       throw new PreviewRefusal('slug_taken', 'this slug belongs to other work on the site; choose another slug', {
         isNotOnSite: true,
       });
     }
-    let landed = await lastCommit(checkout, base, [`--grep=^Preview: ${slug}$`]);
-    if (request.kind === 'remove' && !landed) {
+    if (request.kind === 'remove' && !landed && !await hasFiles(checkout, base, own)) {
       return {
         commit: null,
         link: null,

@@ -1261,6 +1261,133 @@ fs.appendFileSync(${JSON.stringify(seen)}, process.cwd() + '\\n');
     }
   });
 
+  // Other work replaces the preview, and the site checkout no longer shows Git the commit of the card.
+  let hiding = {
+    shallow: () => {
+      site.pushOther({ 'apps/card-album/index.html': 'other work' });
+      gitIn(site.checkout, ['fetch', '-q', '--depth=1', 'origin', 'main']);
+    },
+    squashed: () => {
+      let commit = gitIn(site.bare, ['rev-parse', 'main']);
+      let message = gitIn(site.bare, ['log', '-1', '--format=%B', commit]).replace(/^/gm, '    ');
+      let rewritten = gitIn(site.checkout, ['commit-tree', `${commit}^{tree}`, '-p', `${commit}^`, '-m', `Squashed commit\n\n${message}`]);
+      gitIn(site.checkout, ['push', '-q', '--force', 'origin', `${rewritten}:refs/heads/main`]);
+      site.pushOther({ 'apps/card-album/index.html': 'other work' });
+    },
+  };
+  let trailersOf = reason => [...reason.matchAll(/"((?:Card|Preview|Preview-Content): [^"]+)"/g)].map(([, trailer]) => trailer);
+
+  async function removesForReal() {
+    let removed = await ask({ remove: true, permission });
+    assert.equal(removed.ok, true, removed.reason);
+    assert.equal(previewOf().state, 'removed');
+    assert.equal(previewOf().verification.action, 'remove');
+    assert.equal(site.read('shares.json').shares.at(-1).revoked, true);
+    assert.equal((await ask(otherAlbum)).ok, true);
+  }
+
+  for (let [form, hide] of Object.entries(hiding)) {
+    it(`checks and removes a restored preview whose commit is hidden: ${form}`, async () => {
+      site.setLive(stillOpen);
+      assert.equal((await ask()).error, 'verification_pending');
+      let original = site.show('apps/card-album/index.html');
+      hide();
+      let { error, reason } = await ask();
+      assert.equal(error, 'slug_taken');
+      assert.equal(reason.includes('git fetch --unshallow'), form === 'shallow');
+      assert.ok(reason.indexOf('git fetch --unshallow') < reason.indexOf('restore the preview folder'));
+      let link = previewOf().link;
+      assert.equal(reason.includes(link.split('/').at(-3)), false);
+      let trailers = trailersOf(reason);
+      assert.deepEqual(trailers.map(trailer => trailer.split(':')[0]), ['Card', 'Preview', 'Preview-Content']);
+
+      site.setLive({});
+      site.pushOther({ 'apps/card-album/index.html': original }, trailers.join('\n'));
+      let restored = gitIn(site.bare, ['rev-parse', 'main']);
+      let answer = await ask();
+      assert.equal(answer.ok, true, answer.reason);
+      assert.equal(answer.repeated, true);
+      assert.equal(answer.preview.link, link);
+      assert.equal(gitIn(site.bare, ['rev-parse', 'main']), restored);
+      await removesForReal();
+    });
+
+    it(`does not call a preview removed that a commit with only the card restored: ${form}`, async () => {
+      site.setLive(stillOpen);
+      assert.equal((await ask()).error, 'verification_pending');
+      let original = site.show('apps/card-album/index.html');
+      hide();
+      assert.equal((await ask()).error, 'slug_taken');
+      site.setLive({});
+      site.pushOther({ 'apps/card-album/index.html': original }, `Card: ${cardAlias('card')}`);
+      await removesForReal();
+    });
+  }
+
+  it('says what works when the content that reached the site is not known', async () => {
+    assert.equal((await ask()).ok, true);
+    put({ 'preview/one.webp': 'image one, again\0' });
+    await passAudit();
+    start({ gitWith: lostPush });
+    assert.equal((await ask()).ok, false);
+    start();
+    let original = site.show('apps/card-album/index.html');
+    let landed = site.history().match(/^Preview-Content: .+$/m)[0];
+    site.pushOther({ 'apps/card-album/index.html': 'other work' });
+    assert.equal(trailersOf((await ask()).reason).at(-1), landed, 'the readable history knows the content');
+    gitIn(site.checkout, ['fetch', '-q', '--depth=1', 'origin', 'main']);
+    let { reason } = await ask();
+    let trailers = trailersOf(reason);
+    assert.deepEqual(trailers, [`Card: ${cardAlias('card')}`, 'Preview: card-album']);
+    assert.match(reason, /can then be removed, but .*check cannot be repeated/);
+
+    site.pushOther({ 'apps/card-album/index.html': original }, trailers.join('\n'));
+    assert.equal((await ask()).ok, false);
+    assert.equal(previewOf().state, 'not_confirmed');
+    await removesForReal();
+  });
+
+  it('names only the content of this card and slug in the way out', async () => {
+    let content = `Preview-Content: ${(await ask()).preview.contentHash}`;
+    site.setLive(stillOpen);
+    assert.equal((await ask({ remove: true, permission })).error, 'verification_pending');
+    site.pushOther({ 'apps/card-album/index.html': 'other work' });
+    assert.equal(trailersOf((await ask({ remove: true, permission })).reason).at(-1), content, 'not the removal');
+
+    site.setLive({});
+    let { slug, ...record } = previewOf();
+    let card = service.getCard('card');
+    stateGraph.merge('workflowCards/card', {
+      ...card,
+      metadata: {
+        ...card.metadata,
+        publication: {
+          preview: {
+            ...record,
+            slug,
+            state: 'removed',
+          },
+        },
+      },
+    }, 'test');
+    site.pushOther({ 'apps/other-slug/index.html': 'other work' }, 'Card: other-card\nPreview: other-slug\nPreview-Content: theirs');
+    gitIn(site.checkout, ['fetch', '-q', '--depth=1', 'origin', 'main']);
+    let { error, reason } = await ask(otherAlbum);
+    assert.equal(error, 'slug_taken');
+    assert.deepEqual(trailersOf(reason), [`Card: ${cardAlias('card')}`, 'Preview: other-slug']);
+  });
+
+  it('calls a preview removed without a check only when the site has no folder of it', async () => {
+    start({
+      gitWith: async (args, ...rest) => (args[0] === 'push' ? { ok: false, stdout: '', stderr: 'refused' } : git(args, ...rest)),
+    });
+    assert.equal((await ask()).error, 'push_failed');
+    let answer = await ask({ remove: true, permission });
+    assert.equal(answer.ok, true, answer.reason);
+    assert.equal(previewOf().state, 'removed');
+    assert.equal(site.liveCalls().length, 0);
+  });
+
   it('frees a card whose slug another card published', async () => {
     await loseSlug();
     site.pushOther({ 'apps/card-album/index.html': 'published' }, 'Card: other-card\nPreview: card-album');

@@ -139,12 +139,19 @@ export function createCardPreview(deps, {
       let { commit, link, repeated } = await inTurn(() => site.deliver(configured, request, async () => {
         await assertStillAllowed(card.id, configured, request);
         mayBeOnSite = true;
+        // Unknown until the push is answered.
+        if (!removal) {
+          record(card, {
+            pushedContent: null,
+          });
+        }
       }));
       mayBeOnSite = true;
       record(card, {
         state: removal ? 'removing' : 'pushed',
         commit,
         link,
+        ...(removal ? {} : { pushedContent: request.contentHash }),
       });
       // Without a commit the site never had this preview, so there is nothing to verify.
       if (commit) verification = await verified(card, configured, request, commit);
@@ -194,12 +201,14 @@ export function createCardPreview(deps, {
     }
     if (!job) {
       let previous = recorded(card) ?? {};
+      let pushedContent = previous.slug === request.slug ? previous.pushedContent ?? null : null;
       record(card, {
         state: request.kind === 'remove' ? 'removing' : 'publishing',
         slug: request.slug,
         rule: request.rule,
         reason: null,
         verification: null,
+        pushedContent,
         // Stays until a later publication is confirmed, however the removal ends. A record of an earlier version gets
         // it here, because the reason that shows its removal is cleared.
         ...(request.kind === 'remove' || removalRequested(previous)
@@ -208,7 +217,10 @@ export function createCardPreview(deps, {
       let started = {
         key,
         finished: false,
-        done: perform(card, configured, request, previous).finally(cleanup).catch(error => refused(card, error)).finally(() => {
+        done: perform(card, configured, {
+          ...request,
+          pushedContent,
+        }, previous).finally(cleanup).catch(error => refused(card, error)).finally(() => {
           started.finished = true;
         }),
       };
