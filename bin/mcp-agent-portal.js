@@ -639,8 +639,15 @@ async function apiRequest(path, method = 'GET', body = null, options = {}) {
 
 const META_TOOLS = new Set(PORTAL_META_TOOLS.map(tool => tool.name));
 
-// Emulates an MCP Client connecting to the Multiplexer
+// A refused or failed tool call is printed like any other result, but the command must not end as a success.
 async function mcpCall(toolName, argsObj = {}, options = {}) {
+  let result = await requestTool(toolName, argsObj, options);
+  if (result?.isError) process.exitCode = 1;
+  return result;
+}
+
+// Emulates an MCP Client connecting to the Multiplexer
+async function requestTool(toolName, argsObj, options) {
   // An explicit project remains bound to its registry entry. Agent children use the
   // owning backend's endpoint and task identity when no project was specified.
   let taskSecret = process.env.AGENT_PORTAL_TASK_SECRET;
@@ -1249,7 +1256,7 @@ let CLI = {
               text = extractTextResult(result);
             }
             console.log(`\n[Task Completed: ${currentTask}]\nResult: ${text}`);
-            process.exit(0);
+            process.exit();
           } else if (msg.method === 'chat.error') {
             console.error(`\n[Task Failed: ${msg.params.error}]`);
             process.exit(1);

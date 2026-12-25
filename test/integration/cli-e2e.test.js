@@ -84,7 +84,8 @@ describe('the command line against a running Portal', () => {
   });
 
   it('run --sync waits for the task it started, which runs with the named provider and model', async () => {
-    let stdout = await output('run', 'answer in sync', '--provider', 'mock', '--model', 'example-model', '--sync');
+    let { code, stdout } = await cli('run', 'answer in sync', '--provider', 'mock', '--model', 'example-model', '--sync');
+    assert.equal(code, stdout.includes(MOCK_ANSWER) ? 0 : 1, 'a success only when the answer was printed');
     let started = stdout.match(/\[Task Started: ([0-9a-f-]{36})\]/)?.[1];
     assert.ok(started, stdout);
     assert.ok(stdout.includes(`[Task Completed: ${started}]`), stdout);
@@ -104,12 +105,18 @@ describe('the command line against a running Portal', () => {
   });
 
   it('tasks lists a started task', {
-    todo: 'it prints a refusal and exits with 0: list_tasks is closed to the socket the command line uses',
+    todo: 'it prints a refusal: list_tasks is closed to the socket the command line uses',
   }, async () => {
     let started = (await output('run', 'list this task', '--provider', 'mock')).match(/\[Task Started: ([0-9a-f-]{36})\]/)?.[1];
     assert.ok(started);
     let stdout = await output('tasks');
     assert.ok(stdout.includes(started), stdout);
+  });
+
+  it('call prints the refusal of an internal tool and exits with 1', async () => {
+    let { code, stdout } = await cli('call', 'list_tasks');
+    assert.equal(code, 1);
+    assert.match(stdout, /`list_tasks` is internal to Agent Portal/);
   });
 
   it('run refuses a provider that is not enabled with exit code 1', async () => {
