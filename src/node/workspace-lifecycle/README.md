@@ -25,12 +25,13 @@ Git worktrees made through this module are inventoried and protected but never m
 
 Every record that names a session must belong to a finished card. A run or task that is not over, an open chat, an orchestrator with open work, an unknown owner or a record of an unknown kind keeps the conversation. One process at the lowest priority packs, unpacks for comparison and only then removes the original; its PID is in `packer.lock`. It can be killed at any time.
 
-- Place: `conversation-archive/` of the state folder, `<session>.tar.zst` with the sub-agent files and `<session>.json` with the project folder, sizes and checksums. Archives are never deleted. One that the next does not continue stays as `<session>.<time packed>.tar.zst`.
+- Place: `conversation-archive/` of the state folder, `<session>.<stamp>.tar.zst` with the sub-agent files and `<session>.<stamp>.json` with the project folder, sizes and checksums. Both have one name that is never used again. The record comes first; an archive without one, or a record alone, is not complete. An archive goes only when a later one continues every file of it.
+- A conversation that does not begin like the packed one is a fragment: lines a process wrote after the original was gone. A resume goes on with the packed one, moves the fragment to `<session>.kept-<time>/` and says so. A packed fragment (`isFragment` in the record) is never resumed.
 - Agent Pool unpacks a session before it resumes it. By hand, with Node.js 24 and in `<projects folder of the CLI>/<project from the .json>`:
 
   ```sh
-  node -e "process.stdin.pipe(zlib.createZstdDecompress()).pipe(process.stdout)" < <session>.tar.zst | tar -xf -
+  node -e "process.stdin.pipe(zlib.createZstdDecompress()).pipe(process.stdout)" < <session>.<stamp>.tar.zst | tar -xf -
   ```
-- `<session>.kept-<time>/` in a project folder holds files that were replaced while they were out of their place.
+- `<session>.kept-<time>/` in a project folder holds what had to make way for the whole conversation. Nothing removes it.
 - Switch: the Portal setting `conversationArchive`, also in `POST /api/workspaces/settings`. `null` or none is on once a root is configured.
 - Rollback: an earlier version ignores the switch and does not know the archive. A session that is packed then starts fresh, so unpack it by hand first if it is needed.

@@ -280,7 +280,7 @@ export async function archiveFinishedConversations({
       result.stopped = await refusal(folders, 0);
       if (result.stopped) return result;
       packer = startPacker(folders, signal);
-      await packer.clear();
+      result.failed.push(...await packer.clear());
     }
     for (let conversation of rested) {
       if (signal?.aborted || now() - start >= PASS_MS) break;

@@ -98,6 +98,10 @@ describe('packing the conversations of finished cards', () => {
     return path.join(folders.projects, '-tmp-shop', `${sessionId}.jsonl`);
   }
 
+  function archived() {
+    return fs.existsSync(folders.archive) ? fs.readdirSync(folders.archive).sort() : [];
+  }
+
   function save(sessionId, ageMs = 30 * HOUR_MS) {
     fs.mkdirSync(path.join(path.dirname(fileOf(sessionId)), sessionId, 'subagents'), { recursive: true });
     fs.writeFileSync(path.join(path.dirname(fileOf(sessionId)), sessionId, 'subagents', 'agent-1.jsonl'), '{}\n');
@@ -145,7 +149,7 @@ describe('packing the conversations of finished cards', () => {
       stopped: null,
     });
     assert.deepEqual(fs.readdirSync(path.dirname(fileOf(SESSION))), []);
-    assert.deepEqual(fs.readdirSync(folders.archive).sort(), [`${SESSION}.json`, `${SESSION}.tar.zst`]);
+    assert.deepEqual(archived().map(name => name.replace(/\.\d+\./, '.')), [`${SESSION}.json`, `${SESSION}.tar.zst`]);
   });
 
   let reasons = {
@@ -272,7 +276,6 @@ describe('packing the conversations of finished cards', () => {
   });
 
   it('keeps the original when its card is opened again while it is packed', async () => {
-    let archive = path.join(folders.archive, `${SESSION}.tar.zst`);
     fs.appendFileSync(fileOf(SESSION), crypto.randomBytes(4_000_000).toString('base64'));
     let time = new Date(Date.now() - 30 * HOUR_MS);
     fs.utimesSync(fileOf(SESSION), time, time);
@@ -280,7 +283,7 @@ describe('packing the conversations of finished cards', () => {
     let packing = pack().finally(() => {
       settled = true;
     });
-    while (!settled && !fs.existsSync(`${archive}.part`)) await new Promise(resolve => setImmediate(resolve));
+    while (!settled && !archived().some(name => name.endsWith('.part'))) await new Promise(resolve => setImmediate(resolve));
     addCard('card');
     stateGraph.emit('commit', {
       ops: [{
@@ -288,7 +291,7 @@ describe('packing the conversations of finished cards', () => {
       }],
     });
     assert.deepEqual((await packing).packed, []);
-    assert.equal(fs.existsSync(archive), true);
+    assert.equal(archived().some(name => name.endsWith('.tar.zst')), true);
     assert.equal(fs.existsSync(fileOf(SESSION)), true);
   });
 
@@ -300,6 +303,18 @@ describe('packing the conversations of finished cards', () => {
     assert.deepEqual(result.packed, [id(7)]);
     assert.deepEqual(result.failed.map(item => item.sessionId), [SESSION]);
     assert.equal(fs.existsSync(fileOf(SESSION)), true);
+  });
+
+  it('reports files that had to make way for a conversation a killed packer had taken out of its place', async () => {
+    let aside = path.join(path.dirname(fileOf(SESSION)), `.${SESSION}.aside`);
+    fs.mkdirSync(aside);
+    fs.mkdirSync(folders.archive);
+    fs.renameSync(fileOf(SESSION), path.join(aside, `${SESSION}.jsonl`));
+    fs.writeFileSync(fileOf(SESSION), '{"late":1}\n');
+    let { failed } = await pack();
+    assert.equal(failed[0]?.sessionId, SESSION);
+    assert.match(failed[0].error, /\.kept-/);
+    assert.equal(fs.readFileSync(fileOf(SESSION), 'utf8'), '{"turn":1}\n');
   });
 
   it('packs nothing while the host is short of memory or disk space', async () => {

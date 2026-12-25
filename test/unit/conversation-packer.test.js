@@ -99,7 +99,7 @@ describe('the process that packs conversations', () => {
 
   for (let [moment, isReached] of [
     ['while it packs', () => fs.existsSync(path.join(folders.archive, `${SESSION}.tar.zst.part`))],
-    ['while it asks', () => fs.existsSync(path.join(folders.archive, `${SESSION}.json`))],
+    ['while it asks', () => fs.existsSync(folders.archive) && fs.readdirSync(folders.archive).some(name => name.endsWith('.zst'))],
   ]) {
     it(`loses nothing when it is killed ${moment}`, async () => {
       let packer = start();

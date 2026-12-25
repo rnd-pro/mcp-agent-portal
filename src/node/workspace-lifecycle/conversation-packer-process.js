@@ -94,6 +94,7 @@ export function startPacker(folders, signal) {
       if (child.connected) child.disconnect();
       await exited;
     },
+    /** @returns {Promise<{sessionId: string, error: string}[]>} the sessions of which files had to make way */
     clear: () => run({ type: 'clear' }),
     /**
      * @param {import('../../../packages/agent-pool-mcp/src/runner/conversation-archive.js').Conversation} conversation
