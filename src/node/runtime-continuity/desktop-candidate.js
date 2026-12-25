@@ -22,6 +22,9 @@ import { extractDesktopArchive, verifyDesktopTree } from './desktop-candidate-ar
 
 const APP = 'Agent Portal.app';
 const MANIFEST_LIMIT = 32 * 1024 * 1024;
+const INCOMING = '.incoming-';
+/** No staging takes this long. */
+const STAGING_LIMIT_MS = 6 * 60 * 60_000;
 
 /**
  * @typedef {object} DesktopCandidate
@@ -92,6 +95,17 @@ function authenticate(bytes, signature, key) {
   if (decoded.length !== 64 || decoded.toString('base64') !== encoded ||
     !crypto.verify(null, bytes, key, decoded)) throw new Error('Invalid desktop signature.');
   return validateCandidateManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
+}
+
+/**
+ * Check a signature made on this host with the key the app trusts.
+ * @param {string} stateDir
+ * @param {string} directory with candidate.json and candidate.sig
+ * @returns {import('./desktop-candidate-manifest.js').CandidateManifest}
+ */
+export function verifyCandidateSignature(stateDir, directory) {
+  let read = name => fs.readFileSync(path.join(directory, name));
+  return authenticate(read('candidate.json'), read('candidate.sig'), trustedKey(stateDir));
 }
 
 /**
@@ -358,6 +372,16 @@ export async function discoverDevelopment(stateDir, expected) {
   return candidate;
 }
 
+/** Remove what a process left that ended while it staged. @param {string} root */
+function removeAbandoned(root) {
+  for (let name of fs.readdirSync(root)) {
+    let folder = path.join(root, name);
+    if (name.startsWith(INCOMING) && Date.now() - fs.statSync(folder).mtimeMs > STAGING_LIMIT_MS) {
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  }
+}
+
 /**
  * @param {string} stateDir
  * @param {CandidateSource} location
@@ -370,7 +394,8 @@ async function stageAuthenticated(stateDir, location, bytes, signature, manifest
   let root = path.join(updatesDir(stateDir), 'staged');
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   protectedDirectory(root);
-  let temp = fs.mkdtempSync(path.join(root, '.incoming-'));
+  removeAbandoned(root);
+  let temp = fs.mkdtempSync(path.join(root, INCOMING));
   try {
     let count = 0;
     let limit = new Transform({

@@ -53,6 +53,7 @@ export function createRightsHarness(runtime = {}) {
   resetPendingPreviews();
   let stubs = {
     boardService: async () => board.service,
+    publication: () => null,
     ...runtime,
   };
 
