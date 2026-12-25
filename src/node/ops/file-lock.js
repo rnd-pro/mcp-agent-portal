@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { breakStaleLockFile, createLockFile } from '../../../packages/agent-pool-mcp/src/isolation/lock-file.js';
+import { takeLockFile } from '../../../packages/agent-pool-mcp/src/isolation/lock-file.js';
 
 const HOST = os.hostname();
 // A lock names its holder from the start; one without readable content was left by an unfinished writer.
@@ -20,45 +20,13 @@ function pidIsAlive(pid) {
 }
 
 /**
- * The holder record of a lockfile: pid, host, acquiredAt and the caller's own fields.
- * @param {string} lockPath
- * @returns {Record<string, any> | null} null when there is no readable lock
- */
-export function readLockInfo(lockPath) {
-  try {
-    return JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function breakStaleLock(lockPath, staleMs, isStale) {
-  breakStaleLockFile(lockPath, (info, ageMs) => {
-    if (info === undefined) return ageMs > UNREADABLE_LOCK_MS;
-    if (!Number.isInteger(info?.pid)) return true;
-    if (info.host === HOST && !pidIsAlive(info.pid)) return true;
-    if (isStale?.(info)) return true;
-    return Date.now() - (info.acquiredAt || 0) > staleMs;
-  });
-}
-
-function takeLockFile(lockPath, info) {
-  return createLockFile(lockPath, {
-    ...info,
-    pid: process.pid,
-    host: HOST,
-    acquiredAt: Date.now(),
-  });
-}
-
-/**
  * Take an exclusive lockfile without waiting. A lock left by a dead process on this host, one older than
  * `staleMs`, one without a readable holder for 10 seconds, or one the caller's `isStale` rejects, is broken
  * first. Local filesystems only.
  * @param {string} lockPath
  * @param {object} [options]
  * @param {number} [options.staleMs]
- * @param {Record<string, any>} [options.info] extra fields recorded with the holder (see readLockInfo)
+ * @param {Record<string, any>} [options.info] extra fields recorded with the holder
  * @param {(info: Record<string, any>) => boolean} [options.isStale] whether a live holder's lock is stale anyway
  * @returns {(() => void) | null} release function, or null when another live process holds the lock
  */
@@ -67,17 +35,18 @@ export function tryFileLock(lockPath, options = {}) {
   fs.mkdirSync(path.dirname(lockPath), {
     recursive: true,
   });
-  if (!takeLockFile(lockPath, options.info)) {
-    breakStaleLock(lockPath, staleMs, options.isStale);
-    if (!takeLockFile(lockPath, options.info)) return null;
-  }
-  return () => {
-    try {
-      fs.unlinkSync(lockPath);
-    } catch {
-      // Already released or broken as stale.
-    }
-  };
+  return takeLockFile(lockPath, {
+    ...options.info,
+    pid: process.pid,
+    host: HOST,
+    acquiredAt: Date.now(),
+  }, (info, ageMs) => {
+    if (info === undefined) return ageMs > UNREADABLE_LOCK_MS;
+    if (!Number.isInteger(info?.pid)) return true;
+    if (info.host === HOST && !pidIsAlive(info.pid)) return true;
+    if (options.isStale?.(info)) return true;
+    return Date.now() - (info.acquiredAt || 0) > staleMs;
+  });
 }
 
 /**

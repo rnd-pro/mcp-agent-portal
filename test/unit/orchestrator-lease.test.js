@@ -119,4 +119,20 @@ describe('project orchestrator turn lease across processes', () => {
     assert.deepEqual(restarted.releaseSettled(), ['site']);
     assert.equal(fs.existsSync(path.join(dir, 'site.lease')), false);
   });
+
+  it('still holds a lease whose file a late breaker moved aside, and can release it', () => {
+    let dir = path.join(harness.dir, 'leases');
+    let leases = () => createOrchestratorLeases({ dir, isRunActive: () => true });
+    let first = leases();
+    let second = leases();
+    assert.equal(first.claim('site', 'run-1').ok, true);
+    fs.renameSync(path.join(dir, 'site.lease'), path.join(dir, 'site.lease.broken.late'));
+    assert.equal(first.holder('site').runId, 'run-1');
+    assert.equal(first.claim('site', 'run-1').ok, true);
+    assert.equal(second.claim('site', 'run-2').holder.runId, 'run-1');
+    assert.equal(second.release('site', 'run-1'), false);
+    assert.equal(first.release('site', 'run-1'), true);
+    assert.deepEqual(fs.readdirSync(dir), []);
+    assert.equal(second.claim('site', 'run-2').ok, true);
+  });
 });
