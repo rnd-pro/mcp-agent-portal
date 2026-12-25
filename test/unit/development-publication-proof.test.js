@@ -253,9 +253,13 @@ describe('proof of a publication', () => {
     await suite.harness.applied(UPDATE);
     suite.harness.sg.flush();
     let files = fs.readdirSync(suite.harness.dir, { recursive: true, withFileTypes: true })
-      .filter(entry => entry.isFile() && !entry.parentPath.startsWith(path.dirname(suite.keyFile)));
+      .filter(entry => entry.isFile())
+      .map(entry => fs.realpathSync(path.join(entry.parentPath, entry.name)));
+    let keyFolder = path.dirname(fs.realpathSync(suite.keyFile));
+    let searched = files.filter(file => path.dirname(file) !== keyFolder);
+    assert.deepEqual(files.filter(file => !searched.includes(file)), [fs.realpathSync(suite.keyFile)], 'only the key itself is left out');
     let text = [...logged, JSON.stringify(suite.harness.sg.get('workflowTransitions')),
-      ...files.map(entry => fs.readFileSync(path.join(entry.parentPath, entry.name), 'latin1'))].join('\n');
+      ...searched.map(file => fs.readFileSync(file, 'latin1'))].join('\n');
     assert.ok(text.includes(suite.record().candidate.signature), 'the search sees the records');
     assert.ok(logged.some(line => line.includes(suite.record().publicKey) && line.includes(suite.record().candidate.digest)));
     for (let secret of secretForms(suite.keyFile)) assert.equal(text.includes(secret), false);
