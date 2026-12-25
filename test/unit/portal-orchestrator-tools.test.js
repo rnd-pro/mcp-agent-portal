@@ -589,6 +589,26 @@ describe('portal orchestrator MCP tools', () => {
     assert.equal(messages.filter(message => message.role === 'agent').length, 1);
   });
 
+  it('keeps the end of a failed or cancelled task when its result is read, and repairs a lost one', async () => {
+    proxyManager.requestFromChild = async (serverName, method, params) => ({
+      isError: params.name === 'get_task_result',
+      content: [{ type: 'text', text: params.name === 'list_tasks' ? '{"tasks":[]}' : 'Task not found' }],
+    });
+    for (let [status, expected] of [['error', 'error'], ['cancelled', 'cancelled'], ['lost', 'done']]) {
+      let taskId = `task-${status}`;
+      let chat = sg.createChat({ name: 'Ended task chat' }, 'test');
+      sg.appendChatMessage(chat.id, { role: 'agent', text: 'A partial answer.', taskId, streaming: false });
+      sg.set(`tasks/${taskId}`, { status, chatId: chat.id, events: [] }, 'test');
+
+      let result = await handlePortalOrchestratorTool(proxyManager, 'get_chat_task_result', { taskId }, 'test', { stateGraph: sg });
+
+      let payload = JSON.parse(result.content[0].text);
+      assert.equal(payload.finalAgentMessage.text, 'A partial answer.');
+      assert.equal(payload.developmentMap.requestedTask.status, expected);
+      assert.equal(sg.get(`tasks/${taskId}`).status, expected);
+    }
+  });
+
   it('replaces short task placeholders with completed runtime results', async () => {
     let chat = sg.createChat({ name: 'Placeholder result chat' }, 'test');
     sg.updateChatTask(chat.id, 'task-placeholder');
