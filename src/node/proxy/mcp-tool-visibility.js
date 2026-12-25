@@ -57,6 +57,17 @@ export function isInternalMcpToolName(name = '') {
   return INTERNAL_MCP_TOOL_NAMES.has(String(name || ''));
 }
 
+/**
+ * The usable tools in a server's `tools/list` answer: one entry without a name must not break the list of every server.
+ * @param {any} answer
+ * @returns {any[]|null} null when the answer holds no list
+ */
+export function listedTools(answer) {
+  if (!Array.isArray(answer?.tools)) return null;
+  return answer.tools.filter(tool => typeof tool?.name === 'string'
+    && (tool.description == null || typeof tool.description === 'string'));
+}
+
 export function filterPublicMcpTools(tools = []) {
   return tools.filter(tool => !isInternalMcpToolName(tool?.name));
 }

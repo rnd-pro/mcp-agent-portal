@@ -23,6 +23,7 @@ import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-m
 import { ChatWsServer } from './chat-ws-server.js';
 import { isTerminalTaskNotificationType, TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
+import { parsedMessage, reportSocketProblems } from './socket-problems.js';
 import { describeServerRuntime, resolveServerLaunch } from './bundled-servers.js';
 import { resolveRequestedPort, withoutRequestedPort } from '../server/network-access.js';
 import { portalConfigPath, portalStatePath } from '../ops/portal-paths.js';
@@ -53,13 +54,15 @@ const MAX_CRASHES = 10;
 function serverNotRunning(serverName, settings) {
   let why = !settings
     ? 'it is not installed in this Portal'
-    : settings.spawnError ? `it could not start: ${settings.spawnError}`
-      : settings.startedOnce ? 'it stopped and did not start again' : 'this Portal has not started it';
+    : settings.isRemote ? 'its client disconnected'
+      : settings.spawnError ? `it could not start: ${settings.spawnError}`
+        : settings.startedOnce ? 'it stopped and did not start again' : 'this Portal has not started it';
   return Object.assign(new Error(`Server not running: "${serverName}" (${why}).`), {
     code: 'server_not_running',
     server: serverName,
   });
 }
+
 const DISABLED_MCP_SERVERS = new Set(['context-x']);
 const MCP_CLIENT_SUMMARY_LIMIT = 12;
 
@@ -707,6 +710,7 @@ export class MCPProxyManager {
     for (let [key, req] of this.pendingRequests) {
       if (key.startsWith(`${serverName}:`)) {
         this.pendingRequests.delete(key);
+        req.watchdog?.stop();
         req.reject(error);
       }
     }
@@ -985,6 +989,7 @@ export class MCPProxyManager {
     wss.handleUpgrade(req, socket, head, (ws) => {
       this.#stateClients.add(ws);
       ws._pendingMessages = 0;
+      let report = reportSocketProblems(ws, '[StateWS] client');
 
       let sg = getStateGraph();
       let url = new URL(req.url, 'http://localhost');
@@ -1007,8 +1012,12 @@ export class MCPProxyManager {
 
       // Handle incoming mutations from client
       ws.on('message', (raw) => {
+        let msg = parsedMessage(raw);
+        if (!msg) {
+          report('ignored a message that is not a JSON object');
+          return;
+        }
         try {
-          let msg = JSON.parse(raw.toString());
           if (msg.method === 'commit' && Array.isArray(msg.params?.ops)) {
             let ops = msg.params.ops;
             if (!browserWritable(ops)) return;
@@ -1139,6 +1148,7 @@ export class MCPProxyManager {
     let wss = new WebSocketServer({ noServer: true });
     wss.handleUpgrade(req, socket, head, (ws) => {
       this.monitors.add(ws);
+      reportSocketProblems(ws, '[mcp-proxy] monitor');
       let s = this.servers.get(serverName);
       ws.send(JSON.stringify({
         jsonrpc: '2.0',
@@ -1181,28 +1191,26 @@ export class MCPProxyManager {
           kill: () => ws.close()
         }
       };
-      
+      let report = reportSocketProblems(ws, `[mcp-proxy] ${remoteId}`);
+
       this.servers.set(remoteId, virtualServer);
 
       ws.on('message', (data) => {
+        let msg = parsedMessage(data);
+        if (!msg) {
+          report('ignored a message that is not a JSON object');
+          return;
+        }
         try {
-          let msg = JSON.parse(data.toString());
-          if (msg.id && this.pendingRequests.has(`${remoteId}:${msg.id}`)) {
-            let reqPending = this.pendingRequests.get(`${remoteId}:${msg.id}`);
-            this.pendingRequests.delete(`${remoteId}:${msg.id}`);
-            reqPending.resolve(msg.result || msg);
-            return;
-          }
-          for (let cb of this.multiplexerCallbacks) {
-            cb(remoteId, msg);
-          }
-        } catch (e) {
-          console.error(`[${serverName}] Multiplexer callback error:`, e.message);
+          this.#routeServerMessage(remoteId, msg);
+        } catch (error) {
+          report(`could not handle a message (${error?.name})`);
         }
       });
 
       ws.on('close', () => {
         this.servers.delete(remoteId);
+        this.#rejectPending(remoteId, serverNotRunning(remoteId, virtualServer));
       });
       this.onServerConnected?.(remoteId);
     });

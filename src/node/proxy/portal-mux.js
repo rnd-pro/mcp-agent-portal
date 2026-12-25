@@ -8,6 +8,7 @@ import { WebSocketServer } from 'ws';
 import { isRecord, validKey } from '../../iso/portal-view.js';
 import { processEvent } from '../process-feed.js';
 import { createViewPublisher } from './portal-views.js';
+import { reportSocketProblems } from './socket-problems.js';
 
 const MAX_PENDING = 96;
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -219,6 +220,7 @@ export function createPortalMux({ graph, proxy, identityFor, sources }) {
     recheck.unref();
     ws.on('close', () => cleanup());
     ws.on('error', () => cleanup());
+    reportSocketProblems(ws, '[portal-mux] client');
     send({ type: 'ready', connectionId, serverEpoch });
     ws.on('message', raw => {
       if (!allowed()) return;

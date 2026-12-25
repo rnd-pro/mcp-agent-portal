@@ -9,15 +9,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { readGeneration } from '../../src/node/runtime-continuity/generation.js';
+import { backendEnv, CLI_PATH as BIN, freePort, ROOT, sleep, waitFor } from './support/backend-process.js';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const BIN = path.join(ROOT, 'bin', 'mcp-agent-portal.js');
 const SECRET = 'agent-start-secret-value-7741';
 const REFUSAL = /may not start or replace the Portal backend/;
 
@@ -32,33 +29,7 @@ let fakePort;
 let fakeServer;
 let ensureScript;
 
-function cleanEnv(extra = {}) {
-  let env = {};
-  for (let [key, value] of Object.entries(process.env)) {
-    if (key.startsWith('PORTAL_') || key === 'AGENT_PORTAL_PORT' || key === 'AGENT_PORTAL_TASK_SECRET') continue;
-    env[key] = value;
-  }
-  return {
-    ...env,
-    HOME: home,
-    PORTAL_STATE_DIR: stateDir,
-    PORTAL_CONFIG_PATH: path.join(stateDir, 'agent-portal.json'),
-    PORTAL_LOCAL_GATEWAY_DIR: gatewayDir,
-    PORTAL_LOCAL_GATEWAY: 'off',
-    ...extra,
-  };
-}
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    let probe = net.createServer();
-    probe.once('error', reject);
-    probe.listen(0, '127.0.0.1', () => {
-      let port = probe.address().port;
-      probe.close(() => resolve(port));
-    });
-  });
-}
+let cleanEnv = extra => backendEnv({ home, stateDir, gatewayDir }, extra);
 
 function run(args, env, { cwd = ROOT } = {}) {
   return new Promise((resolve, reject) => {
@@ -97,19 +68,6 @@ function processAlive(pid) {
   } catch {
     return false;
   }
-}
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function waitFor(check, timeoutMs, label) {
-  let start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    if (await check()) return;
-    await sleep(250);
-  }
-  throw new Error(`timed out waiting for ${label}`);
 }
 
 function dummyChild() {

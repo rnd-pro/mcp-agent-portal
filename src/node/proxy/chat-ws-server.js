@@ -3,6 +3,7 @@ import path from 'node:path';
 import { getStateGraph } from '../state-graph.js';
 import { applyTaskSessionToChat } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
+import { parsedMessage, reportSocketProblems } from './socket-problems.js';
 import { normalizeResourceGroup, prepareDelegateTaskCall, resolveChatCreationAgent } from './chat-delegate-routing.js';
 import { localOwnerPage } from '../server/caller-audit.js';
 import { verifiedRequestContext } from '../server/agent-identity-resolver.js';
@@ -38,9 +39,15 @@ export class ChatWsServer {
     let wss = new WebSocketServer({ noServer: true });
     let context = verifiedRequestContext(req, { ownPage: localOwnerPage });
     wss.handleUpgrade(req, socket, head, (ws) => {
+      let report = reportSocketProblems(ws, '[ChatWS] client');
       ws.on('message', async (data) => {
+        let msg = parsedMessage(data);
+        if (!msg) {
+          report('ignored a message that is not a JSON object');
+          ws.send(JSON.stringify({ method: 'chat.error', params: { error: 'The message is not a JSON object.' } }));
+          return;
+        }
         try {
-          let msg = JSON.parse(data.toString());
           if (msg.method === 'chat.send') {
             await this._handleChatSend(ws, msg.params || {}, context);
           } else if (msg.method === 'chat.restart') {
