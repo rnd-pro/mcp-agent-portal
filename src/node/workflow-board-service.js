@@ -1093,6 +1093,9 @@ export function createWorkflowBoardService(opts = {}) {
   if (!stateGraph) {
     throw new Error('Workflow board service requires a StateGraph instance.');
   }
+  // See storedRunGroups. Declared here because a projection-only service returns early below.
+  let runGroups = null;
+
   function closedAs(card) {
     let board = boardOf(card);
     if (!board || !classifyWorkflowGraph(board).isTerminal(card.columnId)) return null;
@@ -2567,11 +2570,27 @@ export function createWorkflowBoardService(opts = {}) {
     return Object.values(stateGraph.get('workflowRuns') ?? {});
   }
 
-  // The live runs of one card in start order, without a copy: filter() returns a new array, so sorting it never reorders storage.
+  // The stored runs by card in start order, grouped once per state version: a pass asks for the runs of every card.
+  function storedRunGroups() {
+    let runs = stateGraph.get('workflowRuns');
+    if (runGroups?.runs !== runs || runGroups.version !== stateGraph.version) {
+      let byCard = new Map();
+      for (let run of storedRuns().sort(compareRuns)) {
+        if (!byCard.has(run.cardId)) byCard.set(run.cardId, []);
+        byCard.get(run.cardId).push(run);
+      }
+      runGroups = {
+        runs,
+        version: stateGraph.version,
+        byCard,
+      };
+    }
+    return runGroups.byCard;
+  }
+
+  // The runs of one card in start order, without a copy; the list itself belongs to the caller.
   function storedRunsOf(cardId) {
-    return storedRuns()
-      .filter(run => run.cardId === cardId)
-      .sort(compareRuns);
+    return [...storedRunGroups().get(cardId) ?? []];
   }
 
   function verifiedRunForTask(taskId) {
