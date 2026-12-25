@@ -1,0 +1,258 @@
+// A streamed event and the start of a turn read a long chat without copying it, and change none of its stored messages.
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { getStateGraph, StateGraph } from '../../src/node/state-graph.js';
+import { ChatWsServer } from '../../src/node/proxy/chat-ws-server.js';
+import { TaskRouter } from '../../src/node/proxy/task-router.js';
+import { createBoardHarness } from './fixtures/orchestration-board.js';
+
+const TASK_ID = '5c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f';
+const HISTORY = [
+  {
+    role: 'user',
+    text: 'Earlier question',
+  },
+  {
+    role: 'agent',
+    text: 'Earlier answer',
+    taskId: 'earlier-task',
+    streaming: false,
+  },
+];
+
+function deepFreeze(value) {
+  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
+  Object.values(value).forEach(deepFreeze);
+  return Object.freeze(value);
+}
+
+/**
+ * Freeze the stored messages of a chat and count how often the oldest one is serialized, which every copy of the chat
+ * does. Writing the chat file serializes it too and is not counted.
+ */
+function watchChat(t, sg, chatId) {
+  let [first, ...others] = sg.readChatSnapshot(chatId).messages;
+  let watched = {
+    copies: 0,
+    first,
+  };
+  let writing = false;
+  Object.defineProperty(first, 'toJSON', {
+    value() {
+      if (!writing) watched.copies++;
+      return { ...first };
+    },
+  });
+  [first, ...others].forEach(deepFreeze);
+  for (let write of ['_chatFileText', '_flushChatFilesSync']) {
+    let original = sg[write];
+    t.mock.method(sg, write, function (...args) {
+      writing = true;
+      try {
+        return original.apply(this, args);
+      } finally {
+        writing = false;
+      }
+    });
+  }
+  return watched;
+}
+
+function assertShared(sg, chatId, watched) {
+  assert.equal(watched.copies, 0, 'the chat was not copied');
+  assert.equal(sg.readChatSnapshot(chatId).messages[0], watched.first, 'the stored message is still the same one');
+}
+
+describe('a streamed event', () => {
+  let dir;
+  let sg;
+  let router;
+  let chatId;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-shared-reads-'));
+    sg = new StateGraph({
+      snapshotPath: path.join(dir, 'state.json'),
+      walPath: path.join(dir, 'state.wal'),
+      chatsDir: path.join(dir, 'chats'),
+    });
+    router = new TaskRouter({
+      stateGraph: sg,
+      broadcastMonitor() {},
+      chatWsServer: {
+        taskChatMap: new Map(),
+        chatSubscriptions: new Map(),
+      },
+    });
+    chatId = sg.createChat({
+      name: 'Long chat',
+    }, 'test').id;
+    sg.replaceChatMessages(chatId, HISTORY);
+    sg.updateChatTask(chatId, TASK_ID);
+  });
+
+  afterEach(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(dir, {
+      recursive: true,
+      force: true,
+    });
+  });
+
+  let messages = () => sg.readChatSnapshot(chatId).messages;
+
+  function stream(data) {
+    router.route({
+      params: {
+        taskId: TASK_ID,
+        type: 'event',
+        data,
+      },
+    });
+    messages().forEach(message => message === messages()[0] || deepFreeze(message));
+  }
+
+  it('of every kind leaves the stored messages shared', async (t) => {
+    let watched = watchChat(t, sg, chatId);
+    stream({ type: 'message', role: 'system', content: 'Starting' });
+    stream({ type: 'message', role: 'assistant', content: 'Part' });
+    stream({ type: 'message', role: 'assistant', content: 'Part one' });
+    stream({ type: 'message', role: 'assistant', content: 'Report', parent_tool_use_id: 'agent-1' });
+    stream({ type: 'tool_use', id: 'tool-1', name: 'Read', parameters: { file_path: 'a.js' } });
+    stream({ type: 'tool_result', tool_use_id: 'tool-1', output: 'content', status: 'success' });
+    stream({ type: 'provider_fallback', from: 'one', to: 'two' });
+    stream({ type: 'error', message: 'Temporary failure' });
+    await sg.flushChatWrites();
+    assertShared(sg, chatId, watched);
+    assert.equal(messages().find(message => message.role === 'agent' && message.taskId === TASK_ID).text, 'Part one');
+    let tool = messages().find(message => message.toolUseId === 'tool-1');
+    assert.equal(tool.streaming, false);
+    assert.equal(tool.result, 'content');
+    let stored = JSON.parse(fs.readFileSync(path.join(dir, 'chats', `${chatId}.json`), 'utf8'));
+    assert.deepEqual(stored.messages, JSON.parse(JSON.stringify(messages())));
+  });
+
+  it('keeps no reference to the values of the event', () => {
+    let parameters = {
+      file_path: 'a.js',
+    };
+    router._appendEventToChat(chatId, TASK_ID, { type: 'tool_use', id: 'tool-1', name: 'Read', parameters });
+    parameters.file_path = 'changed.js';
+    assert.equal(messages().find(message => message.toolUseId === 'tool-1').input.file_path, 'a.js');
+  });
+
+  it('followed by the final result closes the run without a copy', (t) => {
+    let watched = watchChat(t, sg, chatId);
+    stream({ type: 'message', role: 'assistant', content: 'Part' });
+    stream({ type: 'tool_use', id: 'tool-1', name: 'Read', parameters: {} });
+    router.persistFinalTaskResult(chatId, TASK_ID, 'Final answer', Date.now(), {
+      response: 'Final answer',
+      toolCalls: [{ id: 'tool-1', name: 'Read', args: {} }],
+      toolResults: [{ id: 'tool-1', output: 'content', status: 'success' }],
+    });
+    assertShared(sg, chatId, watched);
+    assert.equal(messages().find(message => message.role === 'agent' && message.taskId === TASK_ID).text, 'Final answer');
+    assert.equal(messages().some(message => message.streaming), false);
+    assert.equal(sg.get(`chats/${chatId}`).pendingTaskId, null);
+  });
+
+  it('followed by a cancel closes the run without a copy', (t) => {
+    let watched = watchChat(t, sg, chatId);
+    stream({ type: 'tool_use', id: 'tool-1', name: 'Read', parameters: {} });
+    router._finalizeCancelledTask(chatId, TASK_ID, null);
+    assertShared(sg, chatId, watched);
+    assert.equal(messages().find(message => message.toolUseId === 'tool-1').resultUnavailableReason, 'cancelled');
+  });
+
+  it('left open by another task gives its message to the final result, as a new message', (t) => {
+    sg.appendChatMessage(chatId, {
+      role: 'agent',
+      text: 'Open answer',
+      streaming: true,
+    });
+    let watched = watchChat(t, sg, chatId);
+    let open = messages().at(-1);
+    router.persistFinalTaskResult(chatId, TASK_ID, 'Final answer', Date.now(), {
+      response: 'Final answer',
+    });
+    assertShared(sg, chatId, watched);
+    assert.equal(open.text, 'Open answer', 'the stored message was replaced, not edited');
+    let answers = messages().filter(message => message.role === 'agent').map(({ text, taskId, streaming }) => [text, taskId, streaming]);
+    assert.deepEqual(answers, [
+      ['Earlier answer', 'earlier-task', false],
+      ['Final answer', TASK_ID, false],
+    ]);
+  });
+});
+
+describe('the start of a turn', () => {
+  let harness;
+
+  afterEach(async () => {
+    if (harness) {
+      await harness.close();
+      harness.remove();
+    }
+    harness = null;
+  });
+
+  for (let coordinator of ['main', 'project']) {
+    it(`of the ${coordinator} orchestrator does not copy its chat`, async (t) => {
+      harness = createBoardHarness();
+      harness.service.updateWorkflowColumn({
+        columnId: 'ready',
+        patch: {
+          automation: {
+            coordinator,
+          },
+        },
+      });
+      harness.readyCard('first');
+      await harness.service.orchestrateWorkItem({ cardId: 'first', force: true });
+      let chatId = harness.runOf('first').sessionChatId;
+      await harness.finish('first', 'Nothing to start yet.\nWORKFLOW_RESULT: completed');
+      harness.readyCard('second');
+      let watched = watchChat(t, harness.sg, chatId);
+      let calls = harness.pool.calls.length;
+      await harness.service.orchestrateWorkItem({ cardId: 'second', force: true });
+      assert.equal(harness.pool.calls.length, calls + 1, 'the turn started');
+      let run = harness.runOf('second');
+      assert.equal(run.sessionChatId, chatId, 'in the same chat');
+      assert.equal(run.projectOrchestrator === 'main', coordinator === 'main');
+      assertShared(harness.sg, chatId, watched);
+    });
+  }
+
+  it('from the chat view does not copy the chat', async (t) => {
+    let sg = getStateGraph();
+    let proxy = {
+      projectRoot: os.tmpdir(),
+      stateGraph: sg,
+      requestFromChild: async () => ({
+        content: [{ type: 'text', text: `Task ${TASK_ID} started.` }],
+      }),
+    };
+    proxy.taskRouter = new TaskRouter(proxy);
+    let { id } = sg.createChat({
+      name: 'Long chat',
+    }, 'test');
+    sg.replaceChatMessages(id, HISTORY);
+    let watched = watchChat(t, sg, id);
+    await new ChatWsServer(proxy)._handleChatSend({
+      readyState: 1,
+      send() {},
+    }, {
+      chatId: id,
+      prompt: 'Next question',
+      cwd: os.tmpdir(),
+    });
+    assert.equal(sg.readChatSnapshot(id).pendingTaskId, TASK_ID, 'the turn started');
+    assertShared(sg, id, watched);
+    sg.deleteChat(id, 'test');
+  });
+});

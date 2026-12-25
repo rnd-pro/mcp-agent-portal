@@ -48,7 +48,7 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
    */
   function ensureMain() {
     let record = main();
-    if (record?.chatId && stateGraph.getChat(record.chatId)) return record;
+    if (record?.chatId && stateGraph.readChatSnapshot(record.chatId)) return record;
     let chat = stateGraph.createChat({
       name: 'Workspace Coordinator: all projects',
       adapter: 'pool',

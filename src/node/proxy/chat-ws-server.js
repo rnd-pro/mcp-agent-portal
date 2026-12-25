@@ -139,12 +139,12 @@ export class ChatWsServer {
     resource_group = normalizeResourceGroup(resource_group);
 
     let sg = getStateGraph();
-    if (!ws && !sg.getChat(chatId)) throw new Error('Chat unavailable');
+    if (!ws && !sg.readChatSnapshot(chatId)) throw new Error('Chat unavailable');
     if (!preGuarded) {
       let refused = guardChatRequest({ sg, caller: context?.caller, params: { ...params, chatId }, projectRoot: this.mcpProxy.projectRoot });
       if (refused) return refusedChatSend(ws, refused);
     }
-    if (!chatId || !sg.getChat(chatId)) {
+    if (!chatId || !sg.readChatSnapshot(chatId)) {
       let cwd = params.cwd || this.mcpProxy.projectRoot;
       let proj = sg.addProject({ path: cwd, name: path.basename(cwd) });
       agentSlug = resolveChatCreationAgent({ adapter: 'pool', agent: agentSlug });
@@ -168,7 +168,7 @@ export class ChatWsServer {
     recordOwnerMessage(sg, chatId, params.ownerText, context?.caller);
     let resolvedCwd = ws ? params.cwd : null;
     if (!resolvedCwd) {
-      let chat = sg.getChat(chatId);
+      let chat = sg.readChatSnapshot(chatId);
       if (chat?.projectId) {
         let proj = sg.get(`projects/${chat.projectId}`);
         if (proj?.path) resolvedCwd = proj.path;
@@ -178,7 +178,7 @@ export class ChatWsServer {
 
 
     if (!provider || !model || !sessionId || reasoningEffort == null || serviceTier == null) {
-      let chatData = sg.getChat(chatId);
+      let chatData = sg.readChatSnapshot(chatId);
       if (chatData) {
         if (!provider && chatData.provider) provider = chatData.provider;
         if (!model && chatData.model) model = chatData.model;
@@ -193,7 +193,7 @@ export class ChatWsServer {
       }
     }
 
-    let chatData = sg.getChat(chatId);
+    let chatData = sg.readChatSnapshot(chatId);
     if (chatData?.parentChatId) {
       agentSlug = agentSlug && agentSlug !== 'none' ? agentSlug : chatData.agent;
     } else {
