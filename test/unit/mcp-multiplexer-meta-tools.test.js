@@ -750,6 +750,7 @@ test('delegate readonly tool responses broadcast nested child task events', () =
   };
   let multiplexer = new MCPMultiplexer(proxyManager, ws);
   multiplexer.requestMap.set(7, {
+    serverName: 'agent-pool',
     originalId: 70,
     toolName: 'delegate_task_readonly',
     toolArgs: { chat_id: 'chat-1' },

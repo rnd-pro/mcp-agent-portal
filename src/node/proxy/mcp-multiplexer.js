@@ -1145,8 +1145,9 @@ export class MCPMultiplexer {
   }
 
   handleChildMessage(serverName, msg) {
-    if (msg.id !== undefined && this.requestMap.has(msg.id)) {
-      let req = this.requestMap.get(msg.id);
+    let req = msg.id === undefined ? undefined : this.requestMap.get(msg.id);
+    // Every server counts its own ids: only the server that was asked may answer.
+    if (req?.serverName === serverName) {
       this.requestMap.delete(msg.id);
       
       if (isDelegateTool(req.toolName) && msg.result && msg.result.content) {
