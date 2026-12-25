@@ -112,8 +112,17 @@ is `own`, the worktree per card described above.
   The Portal checks this before every `git worktree add`, also for copies people
   request in the workspace settings and for the site of a design preview. An old
   project above the limit still gets its shared copy.
-- A repository with submodules or with `lint-staged` cannot be switched yet. Its
-  cards do not start, and the reason names this.
+- The limit belongs to the repository. If two projects have the same one, give
+  both the same setting: while one shares, no card of the other gets a new copy.
+  The answer of `POST /api/projects/update` warns about such projects.
+- A repository with submodules cannot be switched yet. Neither can one whose
+  commit hooks use `lint-staged`, the pre-commit framework or lefthook, because
+  they reset files of the whole checkout. Its cards do not start, and the reason
+  names this. Only the text of the installed hooks and of `.husky/` is read, so a
+  tool behind another script is not recognized.
+- Finish or pause the cards in the shared copy before you go back to a Portal
+  version without it: that version does not know the held files. Pausing alone
+  parks nothing until another card needs the file, so check the copy for changes.
 
 Files instead of copies keep the cards apart:
 
@@ -128,21 +137,32 @@ Files instead of copies keep the cards apart:
   request is refused, and the orchestrator decides which goes first.
 - A holder that does not run gives up the files it did not change. The files of
   a paused or closed card are parked when needed: saved on a branch
-  `agent-portal-parked/...` and set back in the copy. They return when the card
-  starts again. A file that changed since is left for the card to merge.
-- A change no card holds is reported on the card and never committed or removed.
-  `claim_files` with `adopt: true` gives it to a card.
+  `agent-portal-parked/...` and set back in the copy. When the card starts again,
+  the files return that nobody committed or changed meanwhile. The others stay on
+  the branch, and the run is told to merge them by hand.
+- Files Git does not keep byte for byte, for example with `eol=crlf`, are not
+  parked. They stay in the copy, and a card that needs them waits.
+- The Portal compares the copy at the start and at the end of a run. A change no
+  card holds is then reported on the card and never committed or removed.
+  `claim_files` with `adopt: true` gives it to a card. A change made while no run
+  worked, or one undone before the end of the run, is not reported.
 
 The commit (`commit_review`, then `commit_card`) takes the present commit of the
 shared branch and replaces only the reviewed files. The repository hooks run on
-an index of their own. An approval stays valid when other cards committed in the
+an index of their own, but they see the files of all cards. The changes of all
+cards are saved before under `refs/agent-portal/shared-copy/`; paths Git cannot
+read are named in the log. If a held file changed during the commit, the Portal
+gives it back what it had and tells both cards. It does not do so for a card that
+runs, because its worker may have made the change: that file is named with the
+commit that holds its earlier content. An approval stays valid when other cards committed in the
 meantime, unless one of them touched a reviewed file. The audit and its revision
 cover the files of the card only.
 
-Execute runs get a guard: Git commands that change the files, the index or the
-branches of others, package installs, and edits outside the held files are
-refused. A provider without such a hook gets no run there. A write by a script is
-not seen before the run ends.
+Execute runs get a guard: only Git commands known to read pass, and package
+installs and edits outside the held files are refused. A provider without such a
+hook gets no run there. The guard reads the text of a command to prevent
+mistakes. It is no sandbox: a script can write any file and call Git, and its
+writes are not seen before the run ends.
 
 The files a card produces for itself go to `tmp/cards/<card>/` in the copy.
 Cleanup never removes the shared copy.
