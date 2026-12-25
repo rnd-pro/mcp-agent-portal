@@ -8,6 +8,7 @@ import { endStageOf, lateInputHintRemoval, withReviewLine } from './review-stage
 import { resultEvidence } from './archived-tasks.js';
 import { rowGuard } from './tracker-claim.js';
 import { rowReceipt } from './tracker-continuity.js';
+import { joinQuestions } from './tracker-reports.js';
 import { commitIdPatch, fillTemplate, formatClaim, mappedPatch, progressCell, timeCell } from './tracker-rows.js';
 
 const REPEAT = {
@@ -337,7 +338,7 @@ export function createRowWriter(context) {
     }
     journal.put(updated);
     if (decision && stateChanged && (unannounced.length || !report.questions)) {
-      let asked = unannounced.map(question => question.text).join('; ') || report.reason;
+      let asked = joinQuestions(unannounced.map(question => question.text)) || report.reason;
       alert('task_needs_decision', `Task ${entry.taskId} needs a decision: ${asked ?? 'see the board'}.`, entry.taskId);
     }
     return updated;

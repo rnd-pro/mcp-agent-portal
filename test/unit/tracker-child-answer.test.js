@@ -1223,6 +1223,161 @@ describe('an owner answer for a card below the card of the row', () => {
     });
   }
 
+  describe('to a question with options', () => {
+    async function childrenOffer(...ids) {
+      await childrenAsk(...ids);
+      for (let id of ids) setOptions(id, ['A: Old template.', 'B: New template.']);
+      await harness.poll();
+    }
+
+    function setOptions(id, labels) {
+      let { metadata } = card(id);
+      let { escalation } = metadata;
+      setCard(id, {
+        metadata: {
+          ...metadata,
+          escalation: {
+            ...escalation,
+            lastEscalation: {
+              ...escalation.lastEscalation,
+              options: labels.map(label => ({
+                id: label,
+                label,
+              })),
+            },
+          },
+        },
+      });
+    }
+
+    function countWrites() {
+      let count = 0;
+      let { updateRow } = harness.source;
+      harness.source.updateRow = (...args) => {
+        count += 1;
+        return updateRow(...args);
+      };
+      return () => count;
+    }
+
+    it('lists the options an orchestrator gives in its turn', async () => {
+      await childrenAsk('kid');
+      await answer({
+        notes: 'Ask again.',
+      });
+      await tick();
+      await harness.finish('kid', 'ESCALATION_DETAIL: Which paper?\nESCALATION_OPTIONS: Thin | Thick\nWORKFLOW_RESULT: needs_human');
+      for (let turn = 0; turn < 3; turn++) {
+        if (harness.runOf(ROOT).status === 'running') await harness.finish(ROOT, 'WAIT_FOR: kid | the owner\nWORKFLOW_RESULT: completed');
+        await tick();
+      }
+      await harness.poll();
+      assert.match(harness.row('T-1').notification, /^Needs decision: Child kid: Which paper\?\nThin\nThick(\n|$)/);
+    });
+
+    it('lists the options of the card of the row itself', async () => {
+      await childrenAsk('kid');
+      await answer({
+        notes: 'Go on.',
+      });
+      setCard('kid', {
+        columnId: 'done',
+      });
+      for (let turn = 0; turn < 3 && harness.runOf(ROOT).status !== 'running'; turn++) await tick();
+      await harness.finish(ROOT, 'ESCALATION_DETAIL: Which plan?\nESCALATION_OPTIONS: Short | Long\nWORKFLOW_RESULT: needs_human');
+      await tick();
+      await harness.poll();
+      assert.match(harness.row('T-1').notification, /^Needs decision: Which plan\?\nShort\nLong(\n|$)/);
+    });
+
+    it('adds the options to a question that stands on the row already in one write and without a new alert', async () => {
+      await childrenAsk('kid', 'other');
+      let writes = countWrites();
+      setOptions('kid', ['A: Old template.', 'B: New template.']);
+      let alerted = harness.alerts.length;
+      await harness.poll();
+      assert.equal(writes(), 1);
+      assert.equal(harness.row('T-1').notification, 'Needs decision: Child kid: Which template for kid?\nA: Old template.\nB: New template.\n\n'
+        + 'Child other: Which template for other?\nTo answer one of these cards, add a line that starts with its title and a colon, for example "Child kid: <answer>".');
+      await harness.poll();
+      await harness.poll();
+      assert.equal(writes(), 1);
+      assert.equal(harness.alerts.length, alerted);
+    });
+
+    // A card can be created with any metadata.
+    for (let [name, options, lines] of [
+      ['texts', ['Oak', 'Pine'], ['Oak', 'Pine']],
+      ['blank labels', [{ id: 'a', label: ' ' }, '', { id: 'b' }], []],
+      ['null entries and other labels', [null, { label: 7 }, 5, { id: 'c', label: 'Pine' }], ['7', 'Pine']],
+      ['no list', 'Oak', []],
+      ['an object', { label: 'Oak' }, []],
+    ]) {
+      it(`shows the question of a card created with ${name} as its options`, { timeout: 20_000 }, async () => {
+        harness = createTrackerHarness({
+          rows: [
+            {
+              id: 'T-1',
+              title: 'Feature',
+              description: 'Build it.',
+            },
+          ],
+        });
+        useMainCoordinator(harness, 'shop');
+        await harness.poll();
+        await harness.service.createWorkItem({
+          boardId: harness.board.id,
+          id: 'kid',
+          title: 'Child kid',
+          projectId: 'shop',
+          columnId: 'ready',
+          parentCardId: ROOT,
+          metadata: {
+            escalation: {
+              kind: 'needs_human',
+              lastEscalation: {
+                kind: 'needs_human',
+                detail: 'Which one',
+                options,
+              },
+            },
+          },
+        }, AGENT);
+        await harness.finish(ROOT, 'WAIT_FOR: kid | the owner\nWORKFLOW_RESULT: completed');
+        await harness.poll();
+        assert.equal(harness.row('T-1').notification, ['Needs decision: Child kid: Which one', ...lines].join('\n'));
+      });
+    }
+
+    it('names every asking card in the stage, without the options', async () => {
+      harnessOptions = {
+        stageField: 'stage',
+      };
+      await childrenOffer('kid', 'other');
+      assert.equal(harness.row('T-1').stage, 'Waiting: Child kid: Which template for kid?; Child other: Which template for other?');
+    });
+
+    for (let text of ['B', 'B: New template.']) {
+      it(`gives "${text}" to the only card that asks`, async () => {
+        await childrenOffer('kid');
+        await answer({
+          notes: text,
+        });
+        assert.equal(repliesTo('kid').length, 1);
+        assert.match(answerOf('kid'), new RegExp(`New since the question was shown:\\n- ${text}$`));
+      });
+
+      it(`gives "${text}" to the card it is written for, and to no other`, async () => {
+        await childrenOffer('kid', 'other');
+        await answer({
+          notes: `Child other: ${text}`,
+        });
+        assert.equal(repliesTo('other').length, 1);
+        stillAsks('kid');
+      });
+    }
+  });
+
   it('shows no hint for a single question', async () => {
     await childrenAsk('kid');
     assert.doesNotMatch(harness.row('T-1').notification, /To answer one/);
@@ -1264,6 +1419,9 @@ describe('an owner answer for a card below the card of the row', () => {
     }
 
     it('shows the question of the other child with the notice, and gives it the text of the row', async () => {
+      harnessOptions = {
+        stageField: 'stage',
+      };
       await childrenAsk('kid', 'other');
       await missCli('other');
       await harness.poll();
@@ -1272,6 +1430,24 @@ describe('an owner answer for a card below the card of the row', () => {
       assert.match(notification, /Child kid: Which template for kid\?/);
       assert.match(notification, notice);
       assert.doesNotMatch(notification, /To answer one/);
+      assert.match(harness.row('T-1').stage, /^Waiting: Child kid: Which template for kid\?; .*Claude Code CLI was not found/);
+      let { metadata } = card('kid');
+      setCard('kid', {
+        metadata: {
+          ...metadata,
+          escalation: {
+            ...metadata.escalation,
+            lastEscalation: {
+              ...metadata.escalation.lastEscalation,
+              options: ['Old', 'New'],
+            },
+          },
+        },
+      });
+      let { stage } = harness.row('T-1');
+      await harness.poll();
+      assert.match(harness.row('T-1').notification, /kid\?\nOld\nNew\n\n/);
+      assert.equal(harness.row('T-1').stage, stage);
       await answer({
         notes: 'Use the 2026 template.',
       });
