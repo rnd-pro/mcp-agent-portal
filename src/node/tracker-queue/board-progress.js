@@ -1,10 +1,10 @@
-import { waitsForPerson } from '../../iso/workflow-board.js';
+import { normalizeWorkflowEscalationState, waitsForPerson } from '../../iso/workflow-board.js';
 import { cardPauses } from '../orchestration/card-pause.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 import {
   answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
 } from './board-report.js';
-import { answerHint, childRunState, questionsWithNotice, waitingRollupReport, withChildQuestions } from './tracker-reports.js';
+import { answerHint, childRunState, questionsWithNotice, questionWithOptions, waitingRollupReport, withChildQuestions } from './tracker-reports.js';
 import { formatTrackerDate } from './tracker-rows.js';
 
 function columnTitle(column) {
@@ -51,6 +51,11 @@ function limitReason(waiting) {
   return `${label}, ${waiting.cause === 'quota' ? 'resets' : 'next try'} ${timeOf(waiting.dueAt)}`;
 }
 
+// Card metadata is free: only the normalized options are safe to show.
+function optionLabels(escalation) {
+  return (normalizeWorkflowEscalationState(escalation).lastEscalation?.options ?? []).map(option => option.label);
+}
+
 /**
  * What a card itself does or waits for, without the cards below it.
  * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
@@ -79,6 +84,7 @@ export function cardStatus(service, card, column) {
       state: 'waiting',
       kind: 'decision',
       reason,
+      options: question ? [] : optionLabels(escalation),
       questions: [
         {
           key: `${card.id}:${runs.at(-1)?.id ?? ''}:${reason}`,
@@ -133,6 +139,7 @@ function childStatus(service, { card, column }, ancestors) {
     priority: stagePriority(active, queued, passive, state),
     column,
     question: report.reason,
+    options: report.options,
     questionKey: report.questions?.[0].key,
     guard: report.kind === 'guard' ? report : undefined,
     startWait: START_WAITS.has(report.kind) ? ` (${report.reason})` : '',
@@ -144,7 +151,12 @@ function childStatus(service, { card, column }, ancestors) {
 
 function stageOf(report, column, child) {
   if (ORCHESTRATOR_WAITS.has(report.kind)) return `${columnTitle(column)}: waiting for the orchestrator`;
-  if (report.state === 'waiting') return `Waiting: ${report.reason}`;
+  if (report.state === 'waiting') {
+    let texts = report.questions?.map(question => question.text) ?? [];
+    if (!texts.some(text => text.includes('\n'))) return `Waiting: ${report.reason}`;
+    // The options stay off the stage, which is one line for all questions.
+    return `Waiting: ${[...texts.map(text => text.split('\n')[0]), ...(report.notice ? [report.notice] : [])].join('; ')}`;
+  }
   if (!child) return columnTitle(column);
   let suffix = child.paused ? ' (paused)' : child.startWait;
   return `${columnTitle(child.column)}: ${child.title}${suffix}`;
@@ -198,7 +210,7 @@ function parentReport({ active, report }, children, closed) {
     return report;
   }
   let held = closed && children.find(child => child.held);
-  return held ? { ...rollup, reason: held.question } : rollup;
+  return held ? { ...rollup, reason: questionWithOptions(held.question, held.options) } : rollup;
 }
 
 /**
