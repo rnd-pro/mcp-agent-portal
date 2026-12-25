@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { cancelAbandonedHandover } from '../../src/node/runtime-continuity/desktop-handover.js';
+import { cancelAbandonedHandover, removeAbandonedCopies } from '../../src/node/runtime-continuity/desktop-handover.js';
 import { handoverFile, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
 
 // The real start of a desktop handover, up to its drain. It runs only inside an app, so a small bundle holds copies of
@@ -43,10 +43,16 @@ for (let refused of [true, false]) {
   let copiesInDrain = null;
   let seen = name => events.push([name, readHandover(stateDir).id === 'last' ? 'last' : readHandover(stateDir).phase]);
   await planDesktopHandover({ stateDir, digest: candidate.digest });
+  let commandId = crypto.randomUUID();
+  // An earlier backend ended while it copied the app for the same command.
+  if (!refused) {
+    fs.mkdirSync('.incoming-' + commandId + '.app/left', { recursive: true });
+    fs.mkdirSync(stateDir + '/runtime-continuity/desktop-handovers/' + commandId, { recursive: true });
+  }
   let error = await startDesktopHandover({
     stateDir,
     ...candidate,
-    commandId: crypto.randomUUID(),
+    commandId,
     confirm() {
       seen('confirm');
       if (refused) throw new Error('The proof no longer holds.');
@@ -158,5 +164,39 @@ export let verifyDesktopCandidate = async () => (${JSON.stringify({ ...CANDIDATE
       left[phase] = fs.existsSync(incomingBundle);
     }
     assert.deepEqual(left, { replacing: true, stop_desktop: false });
+  });
+
+  it('removes nothing that is no copy of a new app', async () => {
+    let stateDir = path.join(dir, 'state');
+    let installed = path.join(dir, 'Installed.app');
+    fs.mkdirSync(installed);
+    let record = /** @type {any} */ ({ id: 'abandoned', stateDir, phase: 'stop_desktop', incomingBundle: installed });
+    writeDurable(handoverFile(stateDir), record);
+    assert.equal(await cancelAbandonedHandover({ record, release: async () => {}, retryMs: 5 }), true);
+    assert.equal(fs.existsSync(installed), true);
+  });
+
+  it('removes only unrecorded copies of its own state, and none while a handover is open', (t) => {
+    let folder = path.join(dir, 'apps');
+    let stateDir = path.join(dir, 'other-state');
+    let id = digit => `${digit.repeat(8)}-0000-4000-8000-000000000000`;
+    let names = ['Portal.app', `.incoming-${id('1')}.app`, `.incoming-${id('2')}.app`, `.incoming-${id('3')}.app`, `.previous-${id('3')}.app`, `.previous-${id('1')}x.app`];
+    for (let name of names) fs.mkdirSync(path.join(folder, name), { recursive: true });
+    // The second one belongs to another installation in the same folder.
+    for (let known of ['1', '3']) fs.mkdirSync(path.join(stateDir, 'runtime-continuity', 'desktop-handovers', id(known)), { recursive: true });
+    let left = () => fs.readdirSync(folder).sort();
+    let before = process.env.PORTAL_DESKTOP_MANAGED;
+    t.after(() => {
+      if (before === undefined) delete process.env.PORTAL_DESKTOP_MANAGED;
+      else process.env.PORTAL_DESKTOP_MANAGED = before;
+    });
+    process.env.PORTAL_DESKTOP_MANAGED = '1';
+    let options = { stateDir, bundle: path.join(folder, 'Portal.app') };
+    writeDurable(handoverFile(stateDir), { id: id('1'), phase: 'draining' });
+    assert.equal(removeAbandonedCopies(options), false);
+    assert.deepEqual(left(), names.toSorted());
+    writeDurable(handoverFile(stateDir), { id: id('9'), phase: 'committed' });
+    assert.equal(removeAbandonedCopies(options), true);
+    assert.deepEqual(left(), names.filter(name => name !== `.incoming-${id('1')}.app`).sort());
   });
 });

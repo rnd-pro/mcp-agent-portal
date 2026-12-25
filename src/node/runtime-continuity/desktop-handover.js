@@ -75,6 +75,45 @@ function removeIncoming(bundle) {
   }
 }
 
+/**
+ * Remove the copies of a new app that a backend left when it ended before it recorded a handover. Only ids this state gave
+ * out count, because another installation can keep its app in the same folder. A copy that belongs to a switch stays.
+ * @param {string} stateDir
+ * @param {string} bundle the installed app
+ */
+function removeUnrecordedCopies(stateDir, bundle) {
+  let folder = path.dirname(bundle);
+  for (let name of fsSync.readdirSync(folder)) {
+    let id = /^\.incoming-([a-f0-9-]{36})\.app$/.exec(name)?.[1];
+    if (!id || !fsSync.existsSync(path.join(continuityDir(stateDir), 'desktop-handovers', id))) continue;
+    if (['previous', 'failed'].some(kind => fsSync.existsSync(path.join(folder, `.${kind}-${id}.app`)))) continue;
+    removeIncoming(path.join(folder, name));
+  }
+}
+
+function commandLock(stateDir) {
+  return tryFileLock(path.join(continuityDir(stateDir), 'desktop-command.lock'), { staleMs: 24 * 60 * 60_000 });
+}
+
+/**
+ * The same for a backend that has started, while no handover is open or begins.
+ * @param {{stateDir: string, bundle?: string}} options
+ * @returns {boolean} whether it could look
+ */
+export function removeAbandonedCopies({ stateDir, bundle = process.env.PORTAL_DESKTOP_BUNDLE }) {
+  if (!bundle || process.env.PORTAL_DESKTOP_MANAGED !== '1') return true;
+  let unlock = commandLock(stateDir);
+  if (!unlock) return false;
+  try {
+    let record = readHandover(stateDir);
+    if (record && !TERMINAL.has(record.phase)) return false;
+    removeUnrecordedCopies(stateDir, bundle);
+    return true;
+  } finally {
+    unlock();
+  }
+}
+
 let lastNamed = null;
 /** The backend checks again every few seconds: name a state once. */
 function nameOnce(message) {
@@ -240,8 +279,7 @@ export async function startDesktopHandover(input, runtime) {
     || plan.bundle !== owner.bundle) {
     throw new Error('The desktop preview is stale.');
   }
-  let lockFile = path.join(continuityDir(stateDir), 'desktop-command.lock');
-  let unlock = tryFileLock(lockFile, { staleMs: 24 * 60 * 60_000 });
+  let unlock = commandLock(stateDir);
   if (!unlock) throw new Error('Another desktop command is in progress.');
   let workDir = path.join(continuityDir(stateDir), 'desktop-handovers', commandId);
   let sibling = name => path.join(path.dirname(owner.bundle), `.${name}-${commandId}.app`);
@@ -264,6 +302,7 @@ export async function startDesktopHandover(input, runtime) {
   try {
     previous = readHandover(stateDir);
     if (previous && !TERMINAL.has(previous.phase)) throw new Error('A desktop handover is already in progress.');
+    removeUnrecordedCopies(stateDir, owner.bundle);
     await fs.mkdir(workDir, { recursive: true, mode: 0o700 });
     if ([incomingBundle, previousBundle, failedBundle].some(file => fsSync.existsSync(file))) {
       throw new Error('Desktop recovery bundles already exist.');

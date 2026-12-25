@@ -8,7 +8,7 @@ import { currentBuildIdentity } from './build-identity.js';
 import { admissionHold } from './admission-hold.js';
 import { candidateOf, createRuntimeActivation } from './activation.js';
 import { listActivations } from './activation-record.js';
-import { cancelInterruptedDrain } from './desktop-handover.js';
+import { cancelInterruptedDrain, removeAbandonedCopies } from './desktop-handover.js';
 import { readHandover } from './desktop-recovery.js';
 import { createDesktopUpdateMonitor } from './desktop-update-monitor.js';
 import { createRuntimeDrain } from './drain.js';
@@ -215,6 +215,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
 
   let healthWithoutCommit = () => health({ needsCommit: false });
   let settling = false;
+  let copiesRemoved = false;
   async function settleRestart() {
     if (settling) return;
     settling = true;
@@ -226,6 +227,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       if (readHandover(stateDir)?.phase === 'draining' && !admissionHold() && (await healthWithoutCommit()).ok) {
         cancelInterruptedDrain({ stateDir, own: claimed });
       }
+      if (!copiesRemoved) copiesRemoved = removeAbandonedCopies({ stateDir });
       if (!admissionHold()) results.report();
       await results.reportSupervisorFailure(healthWithoutCommit);
     } catch (error) {
@@ -237,6 +239,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
 
   let identityReadAt = claimed?.claimedAt ?? 0;
   let handoverError = null;
+  let publicationError = null;
   let recoveryError = null;
   // Recheck unresolved tasks in load order so a result can be adopted even without a process identity.
   let recheck = setInterval(() => {
@@ -259,7 +262,10 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       if (!claimed.commit) return;
       // Not while the runtime drains: the next backend goes on with the record.
       if (!admissionHold()) {
-        publication.tick().catch(error => console.error('[development-publication] record unavailable:', error.message));
+        publication.tick().catch((error) => {
+          if (publicationError !== error.message) console.error('[development-publication] not continued:', error.message);
+          publicationError = error.message;
+        });
       }
       let tasks = Object.entries(stateGraph.get('tasks') ?? {}).filter(([, task]) =>
         task?.status === 'running'
