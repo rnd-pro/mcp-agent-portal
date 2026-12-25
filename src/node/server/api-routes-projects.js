@@ -26,6 +26,7 @@ import { projectTabsFor } from '../project-tabs.js';
 import { workspaceKeyWarnings } from '../team-memory/project-rule.js';
 import { workspaceKey } from '../team-memory/project-workspace.js';
 import { projectTabSummary } from '../project-tab-summary.js';
+import { copySettingWarnings } from '../shared-copy/provision-copy.js';
 import { json, parseBody } from './routes/http.js';
 
 function parseOptionalInteger(value, name, { min = 0 } = {}) {
@@ -165,6 +166,9 @@ export function createProjectRoutes(deps = {}) {
       try {
         let { id, ...updates } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
+        if ('workingCopy' in updates && !['own', 'shared'].includes(updates.workingCopy)) {
+          return json(res, { error: 'workingCopy is own (a copy per card) or shared (one copy for all cards)' }, 400);
+        }
         if ('teamMemoryKey' in updates) {
           // The key selects the project context whose standing permissions apply. A plain local request is refused; the
           // headers of the Portal page are not proof against a process that forges them.
@@ -176,6 +180,7 @@ export function createProjectRoutes(deps = {}) {
         let warnings = updates.teamMemoryKey
           ? await workspaceKeyWarnings(sg.get('projects'), id, deps.teamMemory)
           : [];
+        if ('workingCopy' in updates) warnings.push(...await copySettingWarnings(sg.get('projects'), id));
         if ('archived' in updates || 'archivedAt' in updates) {
           let archived = Boolean(updates.archived ?? updates.archivedAt);
           let lifecycle = createChatLifecycle({ stateGraph: sg });

@@ -26,6 +26,7 @@ import { frameOrTimeout } from '../../common/frame.js';
 import { createSettingsLoadState, saveFromControl } from './settings-load.js';
 import { ServerLifecycle, setStatus } from './server-lifecycle.js';
 import { SettingsNav } from './settings-nav.js';
+import { bindThemeLookName } from './settings-theme-look.js';
 
 const MODEL_PROVIDERS = ['opencode', 'antigravity', 'claude', 'codex'];
 
@@ -435,6 +436,7 @@ export class SettingsPanel extends Symbiote {
     this.ref.resetDataBtn.onclick = () => this.resetData();
     this.ref.lanAccessInput.onchange = () => this.saveNetworkAccessSettings();
     this.ref.localeModeInput.onchange = () => this.saveLocalizationSettings();
+    this._stopThemeLook = bindThemeLookName(this.ref.themeGalleryLook);
     this._settingsLoad = createSettingsLoadState({
       controls: () => this._settingsControls(),
       cards: () => [
@@ -795,6 +797,7 @@ export class SettingsPanel extends Symbiote {
 
   destroyCallback() {
     this._teardown.abort();
+    this._stopThemeLook?.();
     this._settingsLoad?.dispose();
   }
 

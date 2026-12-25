@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { git, plainGit } from './git-command.js';
+import { git, plainGit, plainGitOver } from './git-command.js';
 import { committedBytesRefusal } from './workflow-commit-bytes.js';
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 import {
@@ -28,7 +28,7 @@ function hasCheckout(dir) {
  */
 export async function gitlinksOf(worktreePath, paths, env = null) {
   if (!paths.length) return { ok: true, paths: [] };
-  let res = await plainGit(['ls-files', '--stage', '-z', '--', ...paths], worktreePath, { timeout: 10_000, env });
+  let res = await plainGitOver(['ls-files', '--stage', '-z'], paths, worktreePath, { timeout: 10_000, env });
   if (!res.ok) return { ok: false, reason: `git ls-files failed: ${(res.stderr || '').trim()}` };
   let links = res.stdout.split('\0').filter(line => line.startsWith(`${GITLINK_MODE} `))
     .map(line => line.slice(line.indexOf('\t') + 1));
@@ -80,7 +80,7 @@ export async function splitSubmoduleManifest(worktreePath, manifest) {
 // gate sees every other unrecorded repository.
 async function untrackedRepositories(worktreePath, manifest, linkSet) {
   if (!manifest.length) return { ok: true, dirs: [] };
-  let res = await plainGit(['ls-files', '--others', '--directory', '--exclude-standard', '-z', '--', ...manifest], worktreePath, { timeout: 10_000 });
+  let res = await plainGitOver(['ls-files', '--others', '--directory', '--exclude-standard', '-z'], manifest, worktreePath, { timeout: 10_000 });
   if (!res.ok) return { ok: false, reason: `git ls-files failed: ${(res.stderr || '').trim()}` };
   let dirs = res.stdout.split('\0').filter(entry => entry.endsWith('/')).map(entry => entry.slice(0, -1))
     .filter(dir => !linkSet.has(dir) && hasCheckout(path.join(worktreePath, dir)));

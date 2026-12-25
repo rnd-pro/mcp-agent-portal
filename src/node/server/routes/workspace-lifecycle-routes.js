@@ -2,7 +2,7 @@ import path from 'node:path';
 
 import { createPortalWorkspaceLifecycle } from '../../workspace-lifecycle/runtime.js';
 import { allManagedRoots } from '../../workspace-lifecycle/exclusion.js';
-import { normalizeLifecycleSettings } from '../../workspace-lifecycle/settings.js';
+import { lifecycleSettingsUpdate, normalizeLifecycleSettings } from '../../workspace-lifecycle/settings.js';
 import { getStateGraph } from '../../state-graph.js';
 import { localPageWriteRefusal } from '../network-auth.js';
 import { json, parseBody } from './http.js';
@@ -49,15 +49,19 @@ export function createWorkspaceLifecycleRoutes(ctx = {}) {
     },
     'GET /api/workspaces/settings': async (_req, res) => {
       try {
-        json(res, normalizeLifecycleSettings(getGraph().getSettings().workspaceLifecycle));
+        let { workspaceLifecycle, conversationArchive = null } = getGraph().getSettings();
+        json(res, {
+          ...normalizeLifecycleSettings(workspaceLifecycle),
+          conversationArchive,
+        });
       } catch (err) {
         json(res, { error: err.message }, 500);
       }
     },
     'POST /api/workspaces/settings': action(async (body) => {
-      let settings = normalizeLifecycleSettings(body);
-      getGraph().setSettings({ workspaceLifecycle: settings }, 'http');
-      return { ok: true, settings };
+      let update = lifecycleSettingsUpdate(body);
+      getGraph().setSettings(update, 'http');
+      return { ok: true, settings: update.workspaceLifecycle };
     }),
     'POST /api/workspaces/pin': action(async ({ id, pinned }) => {
       getLifecycle().pin(id, pinned);

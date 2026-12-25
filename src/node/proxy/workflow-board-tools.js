@@ -66,6 +66,17 @@ const ACTIONS = {
     required: ['cardId'],
     mutates: true,
   },
+  claim_files: {
+    method: 'claimFiles',
+    description: 'Hold more files for a card whose project works in one shared copy. A run calls it for its own card before it changes another file; the orchestrator calls it for any card, also before its first run. All of the files or none: a file another card holds is refused with that card, and it is free after the commit of that card. Files are exact paths relative to the repository, new files too; no folders and no patterns. Orchestrator only: adopt=true also gives the card changed files that no card holds, replace=true sets the listed files as the whole list for its next start.',
+    required: ['cardId', 'files'],
+    mutates: true,
+  },
+  copies: {
+    method: 'getCopiesReport',
+    description: 'The checkouts of the repositories that work with one shared copy: who holds which files, what waits, and whether the shared commit can be checked and integrated in the main checkout now. Read-only.',
+    required: [],
+  },
   commit_review: {
     method: 'reviewCardCommitForCard',
     description: 'Run the /commit review of a card worktree. commitReview.paths is the reviewed manifest; it lists every changed file of a submodule as `<submodule>/<file>`, and a submodule path alone only when just its pin moves or it is removed. commitReview.message {subject, body} is written from the diff. Stores the approval the publish tail commits; needs an approved independent audit of the current revision.',
@@ -258,6 +269,11 @@ const ACTION_EXAMPLES = {
     optionId: 'accept',
     body: 'Accept the scoped result and continue.',
     resolve: true,
+  },
+  claim_files: {
+    action: 'claim_files',
+    cardId: 'card-id',
+    files: ['src/example.js', 'test/example.test.js'],
   },
   transition: {
     action: 'transition',
@@ -463,6 +479,8 @@ function createRemoteWorkflowBoardService(backend) {
     getWorkflowBoard: args => get('/api/workflow-board', args),
     createWorkItem: args => post('/api/workflow-board/cards', args),
     updateWorkItem: args => post('/api/workflow-board/cards/update', args),
+    claimFiles: args => post('/api/workflow-board/cards/claim-files', args),
+    getCopiesReport: args => get('/api/workflow-board/copies', args),
     reviewCardCommitForCard: args => post('/api/workflow-board/cards/commit-review', args),
     commitCardForCard: args => post('/api/workflow-board/cards/commit', args),
     reconcileDeliveredCard: args => post('/api/workflow-board/cards/reconcile-delivered', args),
@@ -576,8 +594,10 @@ export const WORKFLOW_BOARD_TOOLS = [
         files: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Structured file ownership scope for create_item, childItems, and orchestration.',
+          description: 'Structured file ownership scope for create_item, childItems, orchestration and claim_files.',
         },
+        adopt: { type: 'boolean', description: 'claim_files only: also take changed files that no card holds.' },
+        replace: { type: 'boolean', description: 'claim_files only: the files become the whole list of the card for its next start.' },
         metadata: { type: 'object', description: 'Optional work-item metadata for create_item.' },
         subscription: { type: 'object', description: 'Optional orchestrator return subscription (e.g. a join over members) for create_item or orchestrate. Persisted on the card so the join materializes on first orchestration, including by auto-pickup. Pass subscription.wave (>=1) to tag the join for a specific re-decomposition wave: each re-decompose mints a FRESH join keyed on the parent\'s current wave, so a later wave\'s completion still wakes the owner exactly once; absent leaves the single-wave path unchanged.' },
         patch: { type: 'object', description: 'Fields to patch for update_item. metadata.modelChoice.execute selects an allowed resource group route with {provider, model, reasoningEffort, reason}. metadata.roleChoice records the orchestrator role choice of the stages: {execute: {agent, reason}, audit: {agent, reason}}, each stage merged on its own; execute takes any specialist role, audit only an agent connected to the audit stage. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
@@ -932,6 +952,9 @@ function serviceArgsForAction(action, args = {}) {
       patch: args.patch,
       checks: args.checks,
     });
+  }
+  if (action === 'claim_files') {
+    return cleanUndefined({ ...common, files: args.files, adopt: args.adopt, replace: args.replace });
   }
   if (action === 'commit_review') {
     return cleanUndefined({ ...common, commitReview: args.commitReview });

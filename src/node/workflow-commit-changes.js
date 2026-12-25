@@ -2,7 +2,7 @@ import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { git, plainGit } from './git-command.js';
+import { git, plainGit, plainGitOver } from './git-command.js';
 import { committedBytesRefusal } from './workflow-commit-bytes.js';
 
 // Git change reading and staging shared by the /commit gate and its submodule step. A review stages the manifest on a
@@ -104,16 +104,26 @@ async function copyIndex(source, target) {
  * @template T
  * @param {string} checkoutPath
  * @param {(env: Record<string, string>) => Promise<T>} run
+ * @param {{ fromHead?: boolean }} [options] `fromHead` fills the scratch index from the commit instead, so that nothing staged
+ *   in the checkout counts
  * @returns {Promise<{ ok: boolean, value?: T, reason?: string }>}
  */
-export async function withScratchIndex(checkoutPath, run) {
+export async function withScratchIndex(checkoutPath, run, { fromHead = false } = {}) {
   let located = await indexFileOf(checkoutPath);
   if (!located.ok) return located;
   return withTempDir(async dir => {
     let scratch = path.join(dir, 'index');
+    let env = { GIT_INDEX_FILE: scratch };
+    if (fromHead) {
+      let read = await plainGit(['read-tree', 'HEAD'], checkoutPath, { timeout: 30_000, env });
+      if (!read.ok) return { ok: false, reason: `the commit of the checkout cannot be read: ${read.stderr.trim()}` };
+      // The hooks of a commit compare files with this index by their times first.
+      await plainGit(['update-index', '-q', '--refresh'], checkoutPath, { timeout: 60_000, env });
+      return { ok: true, value: await run(env) };
+    }
     let copied = await copyIndex(located.file, scratch);
     if (!copied.ok) return { ok: false, reason: copied.reason };
-    return { ok: true, value: await run({ GIT_INDEX_FILE: scratch }) };
+    return { ok: true, value: await run(env) };
   });
 }
 
@@ -153,7 +163,7 @@ function onDisk(worktreePath, file) {
 
 async function indexedPaths(worktreePath, paths, env) {
   if (!paths.length) return { ok: true, paths: new Set() };
-  let res = await plainGit(['ls-files', '-z', '--', ...paths], worktreePath, { timeout: 10_000, env });
+  let res = await plainGitOver(['ls-files', '-z'], paths, worktreePath, { timeout: 10_000, env });
   if (!res.ok) return { ok: false, reason: `git ls-files failed: ${(res.stderr || '').trim()}` };
   return { ok: true, paths: new Set(res.stdout.split('\0').filter(Boolean)) };
 }
@@ -171,7 +181,7 @@ export async function stageManifest(worktreePath, paths, env = null) {
   if (!indexed.ok) return { ok: false, reason: indexed.reason };
   let addable = paths.filter(file => indexed.paths.has(file) || onDisk(worktreePath, file));
   if (addable.length) {
-    let add = await plainGit(['add', '--', ...addable], worktreePath, { timeout: 120_000, env });
+    let add = await plainGit(['add', '--pathspec-from-file=-', '--pathspec-file-nul'], worktreePath, { timeout: 120_000, env, input: addable.join('\0') });
     if (!add.ok) return { ok: false, reason: `git add failed: ${(add.stderr || '').trim()}` };
   }
   let tree = await plainGit(['write-tree'], worktreePath, { timeout: 10_000, env });
@@ -212,14 +222,15 @@ async function takeBack(dir, { before, after, branch, tree, message }) {
  * Commits the staged tree with the hooks of the repository and compares the finished commit with it. The staged tree holds
  * the audited bytes, so a commit with that tree does too; any other commit is taken back.
  * @param {string} dir
- * @param {{ message: string, tree: string, branch: string, exactMessage?: boolean }} input `branch` starts the names of the branches that keep refused commits
+ * @param {{ message: string, tree: string, branch: string, exactMessage?: boolean, env?: Record<string, string>|null }} input
+ *   `branch` starts the names of the branches that keep refused commits; `env` selects the index that holds the tree
  * @returns {Promise<{ ok: boolean, committed: boolean, sha?: string, revalidate?: boolean, reason?: string }>} `committed`
  *   tells whether the checkout is on a new commit
  */
-export async function commitStaged(dir, { message, tree, branch, exactMessage = false }) {
+export async function commitStaged(dir, { message, tree, branch, exactMessage = false, env = null }) {
   let before = await headState(dir);
   if (!before.ok) return { ok: false, committed: false, reason: 'cannot read the HEAD of the checkout' };
-  let commit = await git(['commit', '-m', message], dir);
+  let commit = await git(['commit', '-m', message], dir, { env });
   let after = await headState(dir);
   if (!commit.ok && after.sha === before.sha) {
     return { ok: false, committed: false, reason: `git commit failed: ${(commit.stderr || commit.stdout || '').trim()}` };

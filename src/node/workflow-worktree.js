@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { SHARED_BRANCH, withinCopyLimit } from './shared-copy/copy-limit.js';
 import { git, plainGit } from './git-command.js';
 import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
 import { gitlinksOf } from './workflow-commit-submodules.js';
@@ -167,7 +168,7 @@ export async function listWorktrees(repoRoot) {
 // is gitignored, so it never appears in the card's changeset. Best-effort: a missing base node_modules
 // or a platform without symlink support is not fatal (a card that needs deps will surface a test failure
 // through the normal gate, not a silent pass).
-async function linkNodeModules(repoRoot, worktreePath) {
+export async function linkNodeModules(repoRoot, worktreePath) {
   let source = path.join(repoRoot, 'node_modules');
   let target = path.join(worktreePath, 'node_modules');
   try {
@@ -314,7 +315,7 @@ async function initSubmodules(repoRoot, worktreePath, branch) {
 
 // The card worktree root stays out of the base repo's `git status` even when the repo does not ignore it:
 // a root inside the repo is listed in the repo's local exclude file (shared by all its worktrees).
-async function excludeWorktreeRoot(repoRoot, worktreeRoot) {
+export async function excludeWorktreeRoot(repoRoot, worktreeRoot) {
   let relative = path.relative(await realpathOrResolve(repoRoot), await realpathOrResolve(worktreeRoot));
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return;
   await excludeInWorktree(repoRoot, `/${relative.split(path.sep).join('/')}/`);
@@ -427,9 +428,10 @@ export async function provisionWorktree({
   // Only now, when nothing else can refuse the new worktree.
   let kept = existing && await removeStaleRecord(repoRoot, existing.path);
   if (kept) return { ok: false, error: kept };
-  let add = hasBranch
-    ? await git(['worktree', 'add', worktreePath, branch], repoRoot)
-    : await git(['worktree', 'add', '-b', branch, worktreePath, baseRef], repoRoot);
+  let limited = await withinCopyLimit(repoRoot, () => git(['worktree', 'add', ...(hasBranch
+    ? [worktreePath, branch] : ['-b', branch, worktreePath, baseRef])], repoRoot));
+  if (limited.refusal !== null) return { ok: false, error: limited.refusal };
+  let add = limited.value;
   if (!add.ok) {
     return { ok: false, error: `git worktree add failed: ${(add.stderr || add.stdout || '').trim()}` };
   }
@@ -646,6 +648,7 @@ async function heldWorkOf({ repoRoot, worktreePath, branch, bases, owner, adminD
   if (!branch || !ref.ok || ref.stdout.trim() !== `refs/heads/${branch}`) {
     return { code: 'branch', detail: 'the checked-out branch differs from the card record' };
   }
+  if (branch === SHARED_BRANCH) return { code: 'shared', detail: 'several cards work in this copy; the board never removes it' };
   if ((await statusLines(worktreePath)).length) {
     return { code: 'uncommitted', detail: 'the checkout or a submodule has changes or untracked files' };
   }

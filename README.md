@@ -70,6 +70,7 @@ IDE Window 3 (~/project-c) ──stdio──┘      │ (detached process)    �
 - **Host controls** — select a configured resource group and independently adjust admission from 0 to 100%. Zero holds new work. Quiet (1–10%) allows at most one agent and one independent operation within capacity. Running work drains when the limit drops. Activate a group only after assigning a model to every role, including custom columns. Clearing the last profile leaves the role unbound. The next run in that role requires a new binding.
 - **Monitoring** — arrange and resize widgets, choose the dashboard as the landing view, and follow linked activity in the live orchestration graph. Subscription usage and reset times reflect reported provider windows. Missing measurements remain unknown. Use Tab to reach a divider, arrow keys to resize and Home or End to reach the limits. The graph checks the selected operation again when you open Runtime.
 - **Internal Agent Runtime** — Agent Portal runs heterogeneous CLI adapters (Antigravity, Claude, Codex, OpenCode) behind portal-owned chat orchestration
+- **Theme gallery** — browse the usable looks, switch with Go back, and optionally read extra looks from a local folder; see [docs/theme-gallery.md](docs/theme-gallery.md)
 - **Plugin System** — external integrations (Telegram, Slack, GitHub) with alert dispatch
 - **Distributed Mode** — master/client topology via WebSocket for multi-machine tool sharing
 - **Auto-Restart** — crashed child processes respawn with exponential backoff
