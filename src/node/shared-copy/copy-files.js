@@ -132,17 +132,29 @@ export async function changedIn(dir) {
 }
 
 /**
- * The given paths that differ from the commit. Among them are new files that an ignore rule made since hides from Git.
+ * The given paths that differ from the commit.
  * @param {string} dir
  * @param {string[]} paths
  * @returns {Promise<string[]>}
  */
 export async function changedOf(dir, paths) {
   if (!paths.length) return [];
+  let changed = new Set(await changedIn(dir));
+  return paths.filter(file => changed.has(file));
+}
+
+/**
+ * The given paths that are untracked files an ignore rule hides from Git.
+ * @param {string} dir
+ * @param {string[]} paths
+ * @returns {Promise<string[]>}
+ */
+export async function ignoredOf(dir, paths) {
+  if (!paths.length) return [];
   let hidden = await plainGitOver(['ls-files', '-z', '--others', '--ignored', '--exclude-standard'], paths, dir, { env: LITERAL });
   if (!hidden.ok) throw new Error(`the ignored files of ${dir} cannot be listed: ${hidden.stderr.trim()}`);
-  let changed = new Set([...await changedIn(dir), ...hidden.stdout.split('\0')]);
-  return paths.filter(file => changed.has(file));
+  let ignored = new Set(hidden.stdout.split('\0'));
+  return paths.filter(file => ignored.has(file));
 }
 
 /**
@@ -267,32 +279,45 @@ export async function refreshIndex(dir, paths) {
   if (!reset.ok) throw new Error(`the index of ${dir} cannot be refreshed: ${reset.stderr.trim()}`);
 }
 
+// A tree with the exact bytes of the files, or why there is none.
+async function stageExact(dir, files) {
+  let scratch = await withScratchIndex(dir, env => stageOnly(dir, files, env), { fromHead: true });
+  let staged = scratch.ok ? scratch.value : { ok: /** @type {const} */ (false), reason: scratch.reason };
+  if (!staged.ok) return staged;
+  let [saved, now] = [await heldAt(dir, staged.tree, files), await heldNow(dir, files)];
+  let moved = files.filter(file => saved.get(file) !== now.get(file));
+  return moved.length ? { ok: false, reason: `Git does not keep the exact bytes of ${moved.join(', ')}, or they changed while they were saved` } : staged;
+}
+
 /**
  * Saves the changed files of a card as a commit on a branch of their own and sets them back in the copy. Call it under the
- * lock, when no run of the card is alive. When the bytes cannot be saved exactly, nothing is changed.
- * @param {{ dir: string, paths: string[], branch: string, message: string, onSaved: (parked: { branch: string, commit: string, paths: string[] }) => void }} input
+ * lock, when no run of the card is alive. A file whose bytes cannot be saved exactly stays as it is.
+ * @param {{ dir: string, paths: string[], branch: string, message: string,
+ *   onSaved: (parked: { branch: string, commit: string, paths: string[] }, left: string[]) => void }} input
  *   `onSaved` records the branch before a file changes, so an interruption loses nothing
- * @returns {Promise<{ ok: true, parked: { branch: string, commit: string, paths: string[] }|null } | { ok: false, reason: string }>}
+ * @returns {Promise<{ ok: true, parked: { branch: string, commit: string, paths: string[] }|null, left: string[], reason: string|null }
+ *   | { ok: false, reason: string }>} `left`: the changed files that were not saved, with the reason
  */
 export async function parkFiles({ dir, paths, branch, message, onSaved }) {
   let files = await changedOf(dir, paths);
-  if (!files.length) return { ok: true, parked: null };
-  let scratch = await withScratchIndex(dir, env => stageOnly(dir, files, env), { fromHead: true });
-  let staged = scratch.ok ? scratch.value : { ok: false, reason: scratch.reason };
+  let staged;
+  let left = await refusedPaths(files, async part => (staged = await stageExact(dir, part)).ok);
+  let reason = left.length ? (await stageExact(dir, left)).reason ?? null : null;
+  if (left.length) files = files.filter(file => !left.includes(file));
+  if (!files.length) return { ok: true, parked: null, left, reason };
+  if (left.length) staged = await stageExact(dir, files);
   if (!staged.ok) return { ok: false, reason: staged.reason };
   let commit = await commitTree(dir, staged.tree, message);
-  let [saved, now, base] = [await heldAt(dir, commit, files), await heldNow(dir, files), await heldAt(dir, 'HEAD', files)];
-  let moved = files.filter(file => saved.get(file) !== now.get(file));
-  if (moved.length) return { ok: false, reason: `Git does not keep the exact bytes of ${moved.join(', ')}, or they changed while they were saved` };
+  let base = await heldAt(dir, 'HEAD', files);
   let created = await plainGit(['update-ref', `refs/heads/${branch}`, commit, ''], dir);
   if (!created.ok) return { ok: false, reason: `the branch ${branch} cannot be made: ${created.stderr.trim()}` };
   let parked = { branch, commit, paths: files };
-  onSaved(parked);
+  onSaved(parked, left);
   // A staged edit would stay in the index. It goes first: until the files are written the edit is still on disk.
   await refreshIndex(dir, files);
-  let left = await writeFiles(dir, 'HEAD', base);
-  if (left.length) console.error(`[shared-copy] ${left.join(', ')} in ${dir} could not be set back; the content is saved on ${branch}`);
-  return { ok: true, parked };
+  let kept = await writeFiles(dir, 'HEAD', base);
+  if (kept.length) console.error(`[shared-copy] ${kept.join(', ')} in ${dir} could not be set back; the content is saved on ${branch}`);
+  return { ok: true, parked, left, reason };
 }
 
 // Git removes what stands in the way of a file it writes: a folder with all it holds, or a file where a folder has to be.

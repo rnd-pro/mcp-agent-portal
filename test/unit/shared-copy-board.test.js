@@ -188,7 +188,9 @@ describe('board with one shared copy', () => {
     await finish('one');
     let landed = await commit('one', ['src/a.js']);
     assert.deepEqual(landed.paths, ['src/a.js']);
+    git(['read-tree', 'HEAD^'], copyOf('one').path);
     assert.equal((await service.commitCardForCard({ cardId: 'one' }, PERSON)).ok, false, 'the recorded commit waits for the decision');
+    assert.equal(git(['status', '--porcelain'], copyOf('one').path), 'M src/b.js', 'the call refreshes an index the commit left behind');
     let done = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
     assert.equal(done.ok, true, JSON.stringify(done));
     assert.equal(read(copyOf('two').path, 'src/b.js'), 'half done\n');
@@ -218,6 +220,18 @@ describe('board with one shared copy', () => {
     writeFiles(copyOf('two').path, { 'src/b.js': 'edited beside the audit\n' });
     await finish('one', 'Fine.\nWORKFLOW_RESULT: approved');
     assert.equal(runOf('one').readOnlyCheck.changed, false);
+  });
+
+  it('starts a card again after one of its files became ignored', async () => {
+    createCard('one', ['src/a.js', 'notes.txt', path.join(place.repo, 'log.txt')]);
+    await start('one');
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n', 'notes.txt': 'mine\n', 'log.txt': 'line\n', '.gitignore': 'dist/\n*.txt\n' });
+    await finish('one');
+    assert.deepEqual(cardOf('one').files, ['src/a.js']);
+    assert.ok(cardOf('one').metadata.returns.some(item => /notes\.txt \(saved in commit/.test(item.detail)));
+    let again = await start('one', { force: true });
+    assert.equal(again.ok, true, JSON.stringify(again));
+    assert.equal(runOf('one').status, 'running');
   });
 
   it('gives cards of a project with own copies a copy each, as before', async () => {

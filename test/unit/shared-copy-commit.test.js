@@ -285,16 +285,135 @@ describe('commit of one card in a shared copy', () => {
     assert.deepEqual(fixture.notes, []);
   });
 
-  it('saves a held file that an ignore rule hides now, and does not leave it out silently', async () => {
-    await copies.hold(b, ['notes.txt']);
+  // The next edit run of a card and its end, with what it does.
+  async function editRun(card, files, edit) {
+    fixture.running.add(card.id);
+    assert.equal((await copies.hold(card, files)).granted, true);
+    assert.equal(await copies.startRun(card, { runId: `run-${card.id}`, edits: true, files }), null);
+    edit();
+    await copies.settleRuns(() => true);
+    fixture.running.delete(card.id);
+  }
+
+  it('gives up a new file that Git ignores since, tells the card once, and keeps no other card waiting', async () => {
+    let c = await fixture.card('c');
+    await editRun(c, ['src/c.js'], () => writeFiles(dir, { 'src/c.js': 'c2\n', 'coverage.json': 'one\n' }));
+    assert.deepEqual(copies.heldFiles(c), ['src/c.js', 'coverage.json']);
+    fixture.notes.length = 0;
+    await editRun(c, ['src/c.js'], () => writeFiles(dir, { '.gitignore': 'dist/\ncoverage.json\n' }));
+    assert.deepEqual(copies.heldFiles(c).sort(), ['.gitignore', 'src/c.js']);
+    assert.equal(read(dir, 'coverage.json'), 'one\n');
+    let told = fixture.notes.filter(note => /ignores/.test(note.detail));
+    assert.deepEqual(told.map(note => note.cardId), ['c']);
+    let [, saved] = told[0].detail.match(/coverage\.json \(saved in commit ([0-9a-f]{40})\)/);
+    assert.equal(git(['show', `${saved}:coverage.json`], dir), 'one');
+
+    let key = await revision(c);
+    await editRun(c, ['src/c.js'], () => writeFiles(dir, { 'coverage.json': 'two\n' }));
+    assert.equal(await revision(c), key, 'the file made again is no change of the card');
+    assert.deepEqual(copies.heldFiles(c).sort(), ['.gitignore', 'src/c.js']);
+    assert.equal(fixture.notes.filter(note => /ignores/.test(note.detail)).length, 1);
+    assert.equal((await review(c, ['src/c.js', '.gitignore'])).committable, true);
+
+    fixture.paused.add('c');
+    assert.equal((await copies.hold(b, ['src/c.js'])).granted, true);
+    assert.deepEqual(copies.heldFiles(c), []);
+    assert.equal(read(dir, 'coverage.json'), 'two\n');
+  });
+
+  it('commits without a held file that Git ignores since, and names one it cannot save', async () => {
+    await copies.hold(a, ['notes.txt']);
     writeFiles(dir, { 'notes.txt': 'mine\n' });
     fs.appendFileSync(path.join(place.repo, '.git/info/exclude'), 'notes.txt\n');
-    await review(a, ['src/a.js', 'src/new.js']);
+    fs.chmodSync(path.join(dir, 'notes.txt'), 0);
+    assert.equal((await review(a, ['src/a.js', 'src/new.js'])).committable, true);
+    assert.equal((await copies.commit(a, a.metadata.commitApproval)).ok, true);
+    assert.deepEqual(copies.heldFiles(a), ['src/a.js', 'src/new.js']);
+    assert.match(fixture.notes[0].detail, /notes\.txt \(not saved\)/);
+    assert.ok(fs.existsSync(path.join(dir, 'notes.txt')));
+  });
+
+  it('keeps a tracked file with an ignore rule, and the files of a run that works', async () => {
+    fs.appendFileSync(path.join(place.repo, '.git/info/exclude'), 'src/b.js\nsrc/new.js\n');
+    await copies.startRun(a, { runId: 'run-a', edits: true, files: ['src/a.js'] });
+    fixture.running.add('a');
+    assert.match((await review(b, [])).reason, /src\/b\.js/);
+    assert.deepEqual([copies.heldFiles(a), copies.heldFiles(b)], [['src/a.js', 'src/new.js'], ['src/b.js']]);
+    fixture.running.delete('a');
+    assert.equal((await review(b, ['src/b.js'])).committable, true);
+    assert.deepEqual(copies.heldFiles(a), ['src/a.js']);
+  });
+
+  // What a hook installed now has to leave alone: the files, the index and the branch.
+  function present() {
+    let files = ['src/a.js', 'src/new.js', 'src/b.js', 'src/c.js'].map(file => read(dir, file));
+    return [files, git(['ls-files', '--stage'], dir), git(['rev-parse', 'HEAD'], dir), git(['status', '--porcelain'], dir)];
+  }
+
+  async function refusesHook(name) {
+    let before = present();
     let commit = await copies.commit(a, a.metadata.commitApproval);
-    assert.equal(git(['show', `${commit.saved}:notes.txt`], dir), 'mine');
-    assert.match((await review(b, ['src/b.js'])).reason, /notes\.txt/);
+    assert.deepEqual(present(), before);
+    assert.equal(commit.ok, false);
+    assert.ok(commit.reason.includes(name), commit.reason);
+    assert.match(commit.reason, /A person has to remove it, or set the project back to own copies/);
+    assert.ok(commit.reason.includes(commit.saved));
+    assert.equal(git(['show', `${commit.saved}:src/a.js`], dir), 'a2');
+    assert.deepEqual(copies.heldFiles(a), ['src/a.js', 'src/new.js']);
+  }
+
+  it('refuses the commit when the repository got a hook of its own after the cards started', async () => {
     let c = await fixture.card('c');
-    await copies.hold(c, ['src/b.js']);
-    assert.ok(copies.heldFiles(b).includes('notes.txt'), 'an idle card does not give it up');
+    await copies.hold(c, ['src/c.js']);
+    writeFiles(dir, { 'src/c.js': 'c2\n' });
+    await review(a, ['src/a.js', 'src/new.js']);
+    let hook = path.join(place.repo, '.git/hooks/pre-commit');
+    fs.mkdirSync(path.dirname(hook), { recursive: true });
+    fs.writeFileSync(hook, '#!/bin/sh\nunset GIT_INDEX_FILE\ngit checkout HEAD -- .\n', { mode: 0o755 });
+    await refusesHook('(pre-commit)');
+    fs.rmSync(hook);
+    for (let event of ['pre-commit', 'post-commit']) {
+      git(['config', 'hook.team.command', 'env -u GIT_INDEX_FILE git checkout HEAD -- .'], place.repo);
+      git(['config', 'hook.team.event', event], place.repo);
+      await refusesHook(`(hook.team.event=${event})`);
+      git(['config', '--remove-section', 'hook.team'], place.repo);
+    }
+    // A folder that only the copy has.
+    git(['config', 'core.hooksPath', '.husky'], place.repo);
+    fs.appendFileSync(path.join(place.repo, '.git/info/exclude'), '.husky/\n');
+    fs.mkdirSync(path.join(dir, '.husky'));
+    fs.writeFileSync(path.join(dir, '.husky/commit-msg'), '#!/bin/sh\n', { mode: 0o755 });
+    await refusesHook('(commit-msg)');
+    fs.rmSync(path.join(dir, '.husky/commit-msg'));
+    assert.equal((await copies.commit(a, a.metadata.commitApproval)).ok, true);
+  });
+
+  it('reports a landed commit when the index stays locked, and refreshes it when the commit is found again', async () => {
+    await review(a, ['src/a.js', 'src/new.js']);
+    let lock = path.join(git(['rev-parse', '--absolute-git-dir'], dir), 'index.lock');
+    fs.writeFileSync(lock, '');
+    let commit = await copies.commit(a, a.metadata.commitApproval);
+    assert.equal(commit.ok, true, commit.reason);
+    assert.equal(git(['rev-parse', 'HEAD'], dir), commit.sha);
+    assert.equal((await copies.commit(a, a.metadata.commitApproval)).sha, commit.sha, 'also while the lock is there');
+    fs.rmSync(lock);
+    assert.match(git(['status', '--porcelain'], dir), /src\/a\.js/);
+    assert.equal(await copies.landed(a, a.metadata.commitApproval), commit.sha);
+    assert.equal(git(['status', '--porcelain'], dir), 'M src/b.js');
+  });
+
+  it('keeps a landed commit when a card cannot be told about its changed file', async () => {
+    installHook('pre-commit', 'for file in src/*.js; do echo "// formatted" >> "$file"; done');
+    let c = await fixture.card('c');
+    await copies.hold(c, ['src/c.js']);
+    await review(a, ['src/a.js', 'src/new.js']);
+    let told = [];
+    fixture.notes.push = note => {
+      told.push(note.cardId);
+      throw new Error('the board is closed');
+    };
+    let commit = await copies.commit(a, a.metadata.commitApproval);
+    assert.equal(commit.ok, true, commit.reason);
+    assert.deepEqual(told.sort(), ['a', 'b', 'c'], 'each card is tried');
   });
 });

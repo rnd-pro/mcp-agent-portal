@@ -501,6 +501,8 @@ export function createCardDelivery(deps) {
     let approval = card.metadata?.commitApproval ?? null;
     let approvalId = commitApprovalId(approval);
     let recorded = approvalId ? publicationCommits(card).find(entry => entry.approvalId === approvalId) : null;
+    // The index refresh after the commit may have failed: finding the commit runs it again.
+    if (recorded && wt.shared) await sharedCopies.landed(card, approval);
     if (recorded && card.metadata?.commitDecisionPending) {
       return {
         ok: false,

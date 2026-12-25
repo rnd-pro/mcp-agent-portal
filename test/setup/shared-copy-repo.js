@@ -97,6 +97,7 @@ export function sharedFixture({ root, repo }) {
     isFinished: card => finished.has(card.id),
     pauseOver: card => (paused.has(card.id) ? { cardId: card.id } : null),
     notify: (cardId, kind, detail, eventId) => notes.push({ cardId, kind, detail, eventId }),
+    forgetFiles: () => {},
   });
   return {
     stateGraph,

@@ -4,7 +4,7 @@
 import { plainGit, plainGitOver } from '../git-command.js';
 import { commitStaged, sameFileSet, withScratchIndex } from '../workflow-commit-changes.js';
 import { cardAlias, commitMessageRefusal, missingCommitChecks, reviewCardCommit, reviewedCommitMessage } from '../workflow-commit-gate.js';
-import { watchHeldFiles } from './commit-hooks.js';
+import { repositoryHook, watchHeldFiles } from './commit-hooks.js';
 import { changedOf, commitAt, heldAt, refreshIndex, saveState, stageOnly, withCopyLock } from './copy-files.js';
 
 const LITERAL = { GIT_LITERAL_PATHSPECS: '1' };
@@ -91,16 +91,45 @@ export async function landedCommit(dir, approval, cardId) {
   return null;
 }
 
+function logRefresh(error) {
+  console.error(`[shared-copy] the commit landed, but ${error.message}`);
+}
+
+/**
+ * As landedCommit. The index refresh after the commit may have failed, so it runs again. Not under the lock: it takes it.
+ * @param {string} dir
+ * @param {SharedApproval} approval
+ * @param {string} cardId
+ * @returns {Promise<string|null>}
+ */
+export async function recoverLanded(dir, approval, cardId) {
+  let landed = await landedCommit(dir, approval, cardId);
+  if (landed) await withCopyLock(dir, () => refreshIndex(dir, approval.paths)).catch(logRefresh);
+  return landed;
+}
+
+// A hook can be installed after the cards started. It would run now, with the edits of all cards in reach.
+async function hookRefusal(repoRoot, dir, saved) {
+  try {
+    let hook = await repositoryHook(repoRoot) ?? await repositoryHook(dir);
+    return hook && `the repository has a commit hook of its own now (${hook}), which could change the files of all cards. A person has to remove `
+      + 'it, or set the project back to own copies, which helps new cards only: this card stays in the shared copy. '
+      + `Until then its edits stay held, and commit ${saved} holds them`;
+  } catch (error) {
+    return error.message;
+  }
+}
+
 /**
  * Commits exactly the approved files of a card, or refuses with the reason. A commit that already landed is returned as it is.
- * @param {{ worktreePath: string, branch: string, approval: any, cardId: string, title?: string|null,
+ * @param {{ worktreePath: string, repoRoot: string, branch: string, approval: any, cardId: string, title?: string|null,
  *   claims: () => import('./commit-hooks.js').HeldPath[], isRunning: (cardId: string) => boolean, now: () => number }} input
- *   `claims`: the paths all cards hold
+ *   `repoRoot`: the main checkout; `claims`: the paths all cards hold
  * @returns {Promise<{ ok: boolean, committed: boolean, sha?: string, paths?: string[], reason?: string, revalidate?: boolean, carriedFrom?: string,
  *   changedMeanwhile?: import('./commit-hooks.js').HeldPath[], unsaved?: string[], saved?: string }>}
  *   `changedMeanwhile`: held files of cards that do not run; `saved`: the commit with the content before; `unsaved`: changed paths Git could not save before the commit
  */
-export async function commitSharedManifest({ worktreePath: dir, branch, approval, cardId, title = null, claims, isRunning, now }) {
+export async function commitSharedManifest({ worktreePath: dir, repoRoot, branch, approval, cardId, title = null, claims, isRunning, now }) {
   let refuse = (reason, revalidate = false) => ({ ok: false, committed: false, reason, revalidate });
   if (!approval) return refuse('no commit approval recorded; review the change first', true);
   let missing = missingCommitChecks(approval);
@@ -112,7 +141,7 @@ export async function commitSharedManifest({ worktreePath: dir, branch, approval
     if (current.stdout.trim() !== branch) return refuse(`the shared copy is on ${current.stdout.trim() || 'no branch'} instead of ${branch}`);
     let landed = await landedCommit(dir, approval, cardId);
     if (landed) {
-      await refreshIndex(dir, approval.paths);
+      await refreshIndex(dir, approval.paths).catch(logRefresh);
       return { ok: true, committed: true, sha: landed, paths: approval.paths };
     }
     let held = claims();
@@ -130,13 +159,15 @@ export async function commitSharedManifest({ worktreePath: dir, branch, approval
       if (!sameContent(await heldAt(dir, approval.stagedTree, approval.paths), await heldAt(dir, staged.tree, approval.paths))) {
         return refuse('the content changed after the approval; revalidate before commit', true);
       }
+      let hook = await hookRefusal(repoRoot, dir, saved ?? head);
+      if (hook) return refuse(hook);
       return commitStaged(dir, { message: reviewedCommitMessage(approval, cardId), tree: staged.tree, branch, env });
     }, { fromHead: true });
     if (!scratch.ok) return refuse(scratch.reason);
     let commit = scratch.value;
     let outcome = { changedMeanwhile: await changedSince(), unsaved, saved: saved ?? head };
     if (!commit.ok || !commit.sha) return { ...commit, ...outcome };
-    await refreshIndex(dir, approval.paths);
+    await refreshIndex(dir, approval.paths).catch(logRefresh);
     return {
       ...outcome,
       ok: true,

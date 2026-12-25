@@ -1174,6 +1174,11 @@ export function createWorkflowBoardService(opts = {}) {
     isFinished: card => Boolean(closedAs(card)),
     pauseOver,
     notify: addBoardReturn,
+    forgetFiles: (cardId, paths) => {
+      let card = stateGraph.get(`workflowCards/${cardId}`);
+      let isGone = file => paths.includes(path.relative(cardWorktree(card)?.path ?? '', filePathForCardWorktree(file, card)));
+      if (card?.files?.some(isGone)) stateGraph.merge(`workflowCards/${cardId}`, { files: card.files.filter(file => !isGone(file)) }, WORKFLOW_SOURCE);
+    },
   });
   let runClaims = createRunClaims({
     copies: sharedCopies,

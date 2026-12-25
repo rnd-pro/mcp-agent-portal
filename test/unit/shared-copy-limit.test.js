@@ -138,6 +138,15 @@ describe('limit on the copies of a repository', () => {
     await fixture.card('a');
   });
 
+  it('refuses a commit hook that only the branch of the copy brings', async () => {
+    let dir = (await fixture.card('a')).metadata.worktree.path;
+    git(['config', 'core.hooksPath', '.husky'], place.repo);
+    await fixture.card('b');
+    writeFiles(dir, { '.husky/pre-commit': '#!/bin/sh\n' });
+    fs.chmodSync(path.join(dir, '.husky/pre-commit'), 0o755);
+    await assert.rejects(fixture.card('c'), /commit hook of its own \(pre-commit\)/);
+  });
+
   it('refuses a commit hook in the configuration of the repository, also in an included file', async () => {
     let included = path.join(place.root, 'team.gitconfig');
     git(['config', '--file', included, 'hook.team.command', 'true'], place.repo);

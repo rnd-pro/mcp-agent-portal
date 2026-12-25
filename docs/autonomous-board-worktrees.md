@@ -120,8 +120,10 @@ is `own`, the worktree per card described above.
   an executable `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`
   or `pre-merge-commit` in its Git folder or in the folder its own
   `core.hooksPath` names, or a `hook.<name>.event` for one of them in its own
-  configuration. Its cards do not start, and the reason names the hook. Hooks of
-  the user or the machine are allowed.
+  configuration. Its cards do not start, and the reason names the hook. The
+  Portal checks again before each commit: a hook installed since makes it refuse,
+  and the edits stay held until a person removes the hook. Hooks of the user or
+  the machine are allowed.
 - Finish or pause the cards in the shared copy before you go back to a Portal
   version without it: that version does not know the held files. Pausing alone
   parks nothing until another card needs the file, so check the copy for changes.
@@ -145,7 +147,10 @@ Files instead of copies keep the cards apart:
 - A rename that only changes letter case is not possible in a shared copy on
   macOS: Git does not see it there.
 - Files Git does not keep byte for byte, for example with `eol=crlf`, are not
-  parked. They stay in the copy, and a card that needs them waits.
+  parked. They stay in the copy, and a card that needs them waits. The other
+  files of the card are parked.
+- A new file that Git ignores now is no longer held. Its content is saved once,
+  the file stays on disk, and the card is told the file and the saved commit.
 - The Portal compares the copy at the start and at the end of a run. A change no
   card holds is then reported on the card and never committed or removed.
   `claim_files` with `adopt: true` gives it to a card. A change made while no run

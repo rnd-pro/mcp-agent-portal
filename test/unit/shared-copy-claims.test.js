@@ -147,6 +147,22 @@ describe('files of a shared copy', () => {
     assert.equal(git(['branch', '--list', 'agent-portal-parked/*'], dir), '');
   });
 
+  it('parks the other files when Git does not keep one, and frees them', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    let dir = a.metadata.worktree.path;
+    await copies.hold(a, ['src/a.js', 'src/b.js', 'src/c.js', 'src/new.js']);
+    fs.appendFileSync(path.join(place.repo, '.git/info/attributes'), 'src/b.js text eol=crlf\n');
+    writeFiles(dir, { 'src/a.js': 'a2\n', 'src/b.js': 'b2\r\n', 'src/new.js': 'new\n' });
+    fixture.paused.add('a');
+    assert.equal((await copies.hold(b, ['src/a.js', 'src/c.js'])).granted, true);
+    assert.deepEqual(copies.heldFiles(a), ['src/b.js']);
+    assert.deepEqual([read(dir, 'src/a.js'), read(dir, 'src/b.js')], ['a1\n', 'b2\r\n']);
+    let [{ branch, paths }] = copies.records()[0].parked;
+    assert.deepEqual(paths, ['src/a.js', 'src/new.js']);
+    assert.equal(git(['show', `${branch}:src/a.js`], dir), 'a2');
+    assert.equal((await copies.hold(b, ['src/b.js'])).kind, 'wait');
+  });
+
   it('parks nothing when a run of the card starts meanwhile', async () => {
     let [a, b] = [await fixture.card('a'), await fixture.card('b')];
     let dir = a.metadata.worktree.path;

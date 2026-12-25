@@ -12,8 +12,9 @@ import { setCopyLimit } from './copy-limit.js';
 import {
   changesOfRun, claimConflicts, heldBy, waitCycle, withClaims, withGitNames, withoutClaims, withRun, withWait,
 } from './file-claims.js';
+import { createIgnoredRelease } from './ignored-files.js';
 import { copyIdOf, provisionSharedCopy } from './provision-copy.js';
-import { commitSharedManifest, landedCommit, reviewSharedCommit } from './shared-commit.js';
+import { commitSharedManifest, landedCommit, recoverLanded, reviewSharedCommit } from './shared-commit.js';
 
 const COPIES = 'workflowSharedCopies';
 
@@ -45,9 +46,10 @@ const COPIES = 'workflowSharedCopies';
  * @param {(card: any) => object|null} deps.pauseOver
  * @param {(cardId: string, kind: string, detail: string, eventId: string) => void} deps.notify adds a return to the card,
  *   which wakes the project orchestrator
+ * @param {(cardId: string, paths: string[]) => void} deps.forgetFiles takes paths out of the files a card names for its next start
  */
 export function createSharedCopies({
-  stateGraph, now, source, owner, worktreeRootFor, projectsRootFor, cardOf, isRunning, isFinished, pauseOver, notify,
+  stateGraph, now, source, owner, worktreeRootFor, projectsRootFor, cardOf, isRunning, isFinished, pauseOver, notify, forgetFiles,
 }) {
   /** @returns {StoredCopy|null} */
   let recordOf = id => stateGraph.get(`${COPIES}/${id}`) ?? null;
@@ -132,15 +134,31 @@ export function createSharedCopies({
       paths: heldBy(record, cardId),
       branch: `agent-portal-parked/${sanitizeToken(cardAlias(cardId))}-${now()}`,
       message: `chore: park the files of a card\n\nCard: ${cardAlias(cardId)}\n`,
-      onSaved: parked => {
+      onSaved: (parked, left) => {
         if (isRunning(cardId)) throw new Error(`a run of card ${cardId} has started`);
-        update(record.id, item => ({ ...withoutClaims(item, cardId), parked: [...item.parked, { cardId, at: now(), ...parked }] }));
+        update(record.id, item => ({ ...withoutAllBut(item, cardId, left), parked: [...item.parked, { cardId, at: now(), ...parked }] }));
       },
     });
     if (!result.ok) return result.reason;
-    if (!result.parked && !isRunning(cardId)) update(record.id, item => withoutClaims(item, cardId));
-    return null;
+    if (!result.parked && !isRunning(cardId)) update(record.id, item => withoutAllBut(item, cardId, result.left));
+    return result.left.length ? `${result.left.join(', ')} cannot be parked: ${result.reason}` : null;
   }
+
+  function withoutAllBut(record, cardId, left) {
+    return withoutClaims(record, cardId, left.length ? heldBy(record, cardId).filter(file => !left.includes(file)) : null);
+  }
+
+  function tell(cardId, text, eventId) {
+    try {
+      notify(cardId, 'discovered', text, eventId);
+    } catch (error) {
+      console.error(`[shared-copy] card ${cardId} was not told: ${text} ${error.message}`);
+    }
+  }
+
+  let releaseIgnored = createIgnoredRelease({
+    recordOf, update, now, isRunning, tell, forgetFiles,
+  });
 
   // The parked files of a card that holds their paths again, the newest state of each.
   async function unpark(record, cardId) {
@@ -186,7 +204,8 @@ export function createSharedCopies({
   async function hold(card, files, { adopt = false } = {}) {
     let { id, path: dir } = /** @type {StoredCopy} */ (recordOfCard(card));
     let parked = recordOf(id).parked.filter(entry => entry.cardId === card.id).flatMap(entry => entry.paths);
-    let { paths, problem } = await claimPaths(dir, files);
+    let released = (await releaseIgnored(id)).filter(claim => claim.cardId === card.id).map(claim => claim.path);
+    let { paths, problem } = await claimPaths(dir, files.filter(file => !released.includes(file)));
     if (problem) return { granted: false, kind: 'refused', reason: `These files cannot be held: ${problem}.` };
     // A parked file whose place is taken stays on its branch and does not keep the card from its start.
     paths = [...new Set([...paths, ...(await claimPaths(dir, parked)).paths])];
@@ -264,6 +283,7 @@ export function createSharedCopies({
         let over = runs.filter(run => isOver(run.runId));
         let changed = over.length ? await changedState(dir) : {};
         for (let run of over) settle(id, run.runId, changed);
+        if (over.length) await releaseIgnored(id);
       } catch (error) {
         console.error(`[shared-copy] the changes of ended runs in ${dir} cannot be judged yet: ${error.message}`);
       }
@@ -322,9 +342,10 @@ export function createSharedCopies({
    * @param {any} card
    * @param {object} input the review of workflow-commit-gate.js
    */
-  function review(card, input) {
-    let record = /** @type {StoredCopy} */ (recordOfCard(card));
-    return reviewSharedCommit({ ...input, held: heldBy(record, card.id) });
+  async function review(card, input) {
+    let { id } = /** @type {StoredCopy} */ (recordOfCard(card));
+    await releaseIgnored(id);
+    return reviewSharedCommit({ ...input, held: heldBy(recordOf(id), card.id) });
   }
 
   /**
@@ -333,8 +354,9 @@ export function createSharedCopies({
    */
   async function commit(card, approval) {
     let record = /** @type {StoredCopy} */ (recordOfCard(card));
+    await releaseIgnored(record.id);
     let result = await commitSharedManifest({
-      worktreePath: record.path, branch: record.branch, approval, cardId: card.id, title: card.title,
+      worktreePath: record.path, repoRoot: record.repoRoot, branch: record.branch, approval, cardId: card.id, title: card.title,
       claims: () => recordOf(record.id).claims, now,
       // Its audited files are final: the run that commits is the one of the orchestrator.
       isRunning: cardId => cardId !== card.id && isRunning(cardId),
@@ -343,12 +365,8 @@ export function createSharedCopies({
     if (unsaved.length) console.error(`[shared-copy] before the commit of card ${card.id} these paths could not be saved: ${unsaved.join(', ')}`);
     for (let cardId of new Set(changedMeanwhile.map(claim => claim.cardId))) {
       let files = changedMeanwhile.filter(claim => claim.cardId === cardId).map(claim => `${claim.path}${unsaved.includes(claim.path) ? ' (not saved before)' : ''}`);
-      try {
-        notify(cardId, 'discovered', `These files changed while card ${card.id} was committed: ${files.join(', ')}. Commit ${saved} holds their earlier content. `
-          + 'Nothing was written back: compare them.', `changed-in-commit:${saved}:${cardId}`);
-      } catch (error) {
-        console.error(`[shared-copy] card ${cardId} was not told that ${files.join(', ')} changed during a commit: ${error.message}`);
-      }
+      tell(cardId, `These files changed while card ${card.id} was committed: ${files.join(', ')}. Commit ${saved} holds their earlier content. `
+        + 'Nothing was written back: compare them.', `changed-in-commit:${saved}:${cardId}`);
     }
     return result;
   }
@@ -380,6 +398,7 @@ export function createSharedCopies({
       });
       if (!over.length && !unassigned.length) continue;
       try {
+        if (over.length) await releaseIgnored(id);
         await withCopyLock(dir, async () => {
           for (let cardId of over) {
             let problem = await park(recordOf(id), cardId);
@@ -441,7 +460,7 @@ export function createSharedCopies({
     commit,
     landed: (card, approval) => {
       let record = recordOfCard(card);
-      return record ? landedCommit(record.path, approval, card.id) : null;
+      return record ? recoverLanded(record.path, approval, card.id) : null;
     },
     release,
     reconcile,
