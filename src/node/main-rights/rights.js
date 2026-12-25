@@ -31,10 +31,10 @@ export const MAIN_RIGHTS = Object.freeze({
     undoNote: 'A restart has no undo: the process is replaced, and nothing can be restored afterwards.',
   }),
   [MAIN_RIGHT.UPDATE]: Object.freeze({
-    label: 'Update the Portal app to the offered signed Development candidate',
+    label: 'Update the Portal app to the signed Development candidate of an audited commit, and publish that prerelease first when it is missing',
     fields: Object.freeze(['cardId']),
     undo: UNDO.NONE,
-    undoNote: 'A failed start rolls back by itself; there is no undo after a successful update.',
+    undoNote: 'A failed start rolls back by itself; there is no undo after a successful update. A published prerelease stays public.',
   }),
   [MAIN_RIGHT.SETTINGS]: Object.freeze({
     label: 'Change one workspace lifecycle setting',

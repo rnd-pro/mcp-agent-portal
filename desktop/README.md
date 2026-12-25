@@ -127,11 +127,17 @@ The supervisor is tested in symbiote-ui (`cargo test` in `crates/symbiote-deskto
 
 ### Development prereleases on GitHub
 
-Protect the default branch and `release/development`, restrict changes to the
-workflows and release settings, and require reviewers for the
-`development-review` and `development-publication` environments. Enable immutable
-releases and restrict the publication environment to the default branch.
-Disable self-approval and restrict who can change environment variables.
+MAIN's `update` right can publish an audited and tested commit of the default branch by itself and
+then install it: see [Automatic publication](RECOVERY.md#automatic-publication). The steps below are
+the same ones by hand. Neither way can make a normal release.
+
+Protect the default branch and `release/development` against deletion and forced pushes, and
+restrict changes to the workflows and release settings. The default branch takes changes by pull
+request only. `release/development` must take a fast-forward push to an audited commit of the default
+branch, so it needs a rule of its own without the pull request requirement. Enable immutable
+releases, restrict `development-review` to `release/development` and `development-publication` to the
+default branch, and restrict who can change environment variables. A required reviewer in either
+environment makes every run wait for a person, also an automatic one.
 
 Before enabling publication, make the publisher the **only writer** for
 Development tags, drafts, assets and releases. Restrict tag creation and updates
@@ -156,20 +162,20 @@ post-publication check fails. Desktop discovery rejects mutable releases.
 1. Review the full commit, including the root package version. Set
    `REVIEWED_DEVELOPMENT_SHA` in `development-review` to that SHA. A push to
    `release/development` triggers [the unsigned build](../.github/workflows/development-build.yml).
-   Approve the matching run to build for Apple silicon.
+   It builds for Apple silicon.
 2. Download `unsigned-<sha>-<attempt>` from the successful run. Compare the
    manifest and ZIP hashes with the build log, review both files and
-   [sign offline](#offline-signing). Keep the private key off GitHub.
+   [sign them](#signing). Keep the private key off GitHub.
 3. Independently verify the source commit and build run. Set
    `APPROVED_DEVELOPMENT_SHA` in `development-publication` to the full approved
    SHA. Keep this variable scoped to that environment.
 4. Run [Publish Development prerelease](../.github/workflows/development-publish.yml)
    on the default branch with the build run ID, reviewed SHA and single base64
-   line from `candidate.sig`. Approve only the matching dispatch. The publisher
+   line from `candidate.sig`. The publisher
    uses Node 24.11.1 and compares the build workflow blob at the approved commit
    with the default branch revision selected for publication. It verifies the
    run and artifact digest, limits the outer archive to 2 GiB plus 36 MiB,
-   and checks the offline signature on the manifest (up to 32 MiB) before
+   and checks the signature on the manifest (up to 32 MiB) before
    extracting the signed payload (up to 2 GiB). It verifies the tag and draft
    assets immediately before publishing and checks the immutable prerelease
    afterward. Use a fresh `development-<version>` tag for each release.
@@ -210,14 +216,14 @@ Candidate staging excludes internal reports and keeps license notices. The build
 remaps Rust build paths, rejects detected builder paths, links and macOS metadata,
 compares the bundled runtime with staging and verifies the ZIP against the app.
 
-### Offline signing
+### Signing
 
-On the offline signing host, review the manifest and payload before signing with
-the protected Ed25519 key. Keep that key outside the candidate and client.
+The Ed25519 key stays in one protected file on the Mac that signs: see
+[Signing key](RECOVERY.md#signing-key). Review the manifest and payload before signing by hand.
 
 ```sh
 node desktop/scripts/sign-desktop-candidate.mjs \
-  --directory /absolute/path/new-candidate --key /absolute/offline/key.pem
+  --directory /absolute/path/new-candidate --key /absolute/path/ed25519.pem
 ```
 
 The signer writes candidate.sig and SHA256SUMS. The detached signature covers

@@ -1,5 +1,3 @@
-import path from 'node:path';
-
 import { callProposalAction } from '../improvement-proposals/proposal-tool.js';
 import { resolveWorkflowBoardService } from '../proxy/workflow-board-tools.js';
 import { desktopUpdates } from '../runtime-continuity/desktop-update-controller.js';
@@ -7,8 +5,9 @@ import { currentBuildIdentity } from '../runtime-continuity/build-identity.js';
 import { commitOnMain } from '../runtime-continuity/development-releases.js';
 import { changeOutcome } from '../runtime-continuity/change-results.js';
 import { portalStateDir } from '../ops/portal-paths.js';
-import { readHistory } from '../../../packages/agent-pool-mcp/src/operations/operation-records.js';
+import { runtimeContinuity } from '../runtime-continuity/runtime-continuity.js';
 import { portalRestart } from '../server/portal-restart.js';
+import { operationHistory } from './operation-history.js';
 
 /**
  * @typedef {object} RightsRuntime
@@ -19,6 +18,8 @@ import { portalRestart } from '../server/portal-restart.js';
  * @property {(id: string) => {ended: boolean, ok: boolean}|null} changeOutcome of a restart or an update
  * @property {() => object[]} operationHistory finished operations of this host, oldest first
  * @property {(commit: string) => Promise<boolean>} commitOnMain
+ * @property {() => import('../runtime-continuity/development-publication.js').DevelopmentPublication|null} publication
+ *   null outside the backend
  * @property {() => Promise<any>} boardService
  * @property {(proposal: object, context: any) => Promise<any>} recordProposal
  */
@@ -49,7 +50,8 @@ export function rightsRuntime(proxyManager, sg, options = {}) {
     }),
     updates: desktopUpdates,
     changeOutcome: id => changeOutcome(portalStateDir(), id),
-    operationHistory: () => readHistory(process.env.AGENT_POOL_LEDGER_DIR || path.join(portalStateDir(), 'agent-pool-ledger')),
+    operationHistory,
+    publication: () => runtimeContinuity()?.publication ?? null,
     commitOnMain,
     boardService,
     recordProposal: async (proposal, context) => callProposalAction('record_proposal', { proposal }, {

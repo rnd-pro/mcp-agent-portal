@@ -25,7 +25,7 @@ export const MAIN_RIGHTS_TOOL = {
       right: { type: 'string', description: 'preview: the right, e.g. settings. Send only the fields of that right; list names them.' },
       key: { type: 'string', description: 'settings: the setting key, e.g. reconcileMinutes.' },
       value: { type: 'number', description: 'settings: the new value.' },
-      cardId: { type: 'string', description: 'roles_skills: the card. update: the done release card whose audit and tests cover the offered commit. restart: the card that asks for it, if any.' },
+      cardId: { type: 'string', description: 'roles_skills: the card. update: the done release card whose audit and tests cover the commit to install. restart: the card that asks for it, if any.' },
       columnId: { type: 'string', description: 'roles_skills with items, and workflow: the stage column.' },
       items: { type: 'array', items: { type: 'string' }, description: 'roles_skills: the skills of the stage, each "name: reason"; an empty list clears them.' },
       agent: { type: 'string', description: 'roles_skills without columnId and items: the new executor role.' },

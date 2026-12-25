@@ -9,11 +9,11 @@ on:
         required: true
         type: string
       commit:
-        description: Owner-reviewed full source SHA
+        description: Audited full source SHA
         required: true
         type: string
       signature:
-        description: Offline candidate.sig base64 line
+        description: Base64 line of candidate.sig
         required: true
         type: string
 

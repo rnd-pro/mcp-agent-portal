@@ -36,6 +36,8 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  *   or an unrecognised card)
  * @property {boolean} [askedForCard] released because the card of an already started task was not recognised
  * @property {boolean} [statusLeft] the row of a finished task has left the status it had at the finish
+ * @property {string} [lateInput] fingerprint of the input a finished row got after its task finished, while the row was
+ *   last told about it (late-input.js)
  * @property {string} [answeredKey] the orchestrator's answer last written to the row
  * @property {string} [answerText] that answer while the row still shows it, below any question or waiting note
  * @property {Record<string, string>} [answerBeside] the cards whose open question the row showed beside the answer, each

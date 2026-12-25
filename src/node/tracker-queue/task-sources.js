@@ -42,6 +42,8 @@ import { withFileLock, writeJsonAtomic } from '../ops/file-lock.js';
  *   the source fills it with the next number across its tabs unless the patch gives one; a sheet without that column gets none
  * @property {{ by: string|null, headerRow: number } & Partial<ReturnType<typeof import('./google-sheets-archive.js').createSheetArchive>>} [archive]
  *   moves one row to the history tab and back; `by` names the installation whose queue does so on its own
+ * @property {(rowKey: string, field: string) => Promise<boolean>} [holdsText] whether a cell is empty or holds plain text of its
+ *   own, not a formula or a number that a write of its shown text would replace
  * @property {boolean} [nativeValues] `updateRow` takes typed progress and time values and stores them natively;
  *   any other source gets text
  * @property {boolean} [fixedFields] every row lists every field the source can store (a sheet's header);

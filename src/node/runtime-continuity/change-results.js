@@ -7,6 +7,7 @@ import {
   signalDesktopHandover, signalManagedRestart, signalSupervisorFailure,
 } from '../orchestration/runtime-signals.js';
 import { readHandover } from './desktop-recovery.js';
+import { readPublication } from './development-publication.js';
 import { continuityDir } from './generation.js';
 import { readManagedRestart } from './managed-restart.js';
 
@@ -19,16 +20,23 @@ const SUCCESS = Object.freeze({
 });
 
 /**
- * What became of a change MAIN started: its history entry, its restart or handover record share one id.
+ * What became of a change MAIN started: its history entry and its restart, publication and handover records share one id.
  * @param {string} stateDir
  * @param {string} id
  * @returns {{ended: boolean, ok: boolean}|null} null when no record of it exists
  */
 export function changeOutcome(stateDir, id) {
   let record = [readManagedRestart(stateDir), readHandover(stateDir)].find(item => item?.id === id);
-  return record ? {
-    ended: Object.hasOwn(SUCCESS, record.phase),
-    ok: SUCCESS[record.phase] === true,
+  if (record) {
+    return {
+      ended: Object.hasOwn(SUCCESS, record.phase),
+      ok: SUCCESS[record.phase] === true,
+    };
+  }
+  let publication = readPublication(stateDir);
+  return publication?.id === id ? {
+    ended: ['failed', 'handed_over'].includes(publication.phase),
+    ok: false,
   } : null;
 }
 
@@ -58,6 +66,20 @@ function handoverApplies(record, claimed) {
  * @param {() => void} options.wake starts MAIN's turn when it can run
  */
 export function createChangeResults({ stateDir, stateGraph, claimed, wake }) {
+  let unreadable = null;
+  /** A damaged record keeps its own result back, not the ones of other changes. */
+  function lastPublication() {
+    try {
+      let publication = readPublication(stateDir);
+      unreadable = null;
+      return publication;
+    } catch (error) {
+      if (unreadable !== error.message) console.error('[development-publication] record unreadable, see desktop/RECOVERY.md:', error.message);
+      unreadable = error.message;
+      return null;
+    }
+  }
+
   return {
     /** Repeated calls send nothing twice: a signal keeps its id. */
     report() {
@@ -67,6 +89,12 @@ export function createChangeResults({ stateDir, stateGraph, claimed, wake }) {
         // An owner sees a cancelled update as the answer of the page.
         let wanted = handover.phase !== 'cancelled' || handover.authorization;
         if (wanted && signalDesktopHandover(stateGraph, handover)) wake();
+      }
+      // An update that ended before its handover, so no record of a handover tells it.
+      let publication = lastPublication();
+      if (publication?.phase === 'failed') {
+        settleRight(stateGraph, publication.id, false);
+        if (signalDesktopHandover(stateGraph, { ...publication, phase: 'cancelled' })) wake();
       }
       let restart = readManagedRestart(stateDir);
       if (restart?.authorization && Object.hasOwn(SUCCESS, restart.phase)) {

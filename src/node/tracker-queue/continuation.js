@@ -25,6 +25,14 @@ const DEFAULT_START_STATUSES = new Set(['new']);
 const FINISHED_STATES = new Set(['done', 'failed', 'cancelled']);
 
 /**
+ * @param {string[]} [eligibleStatuses]
+ * @returns {string} the start status to name to the owner
+ */
+export function startStatusOf(eligibleStatuses = []) {
+  return eligibleStatuses.find(status => DEFAULT_START_STATUSES.has(status.toLowerCase())) ?? eligibleStatuses[0] ?? 'New';
+}
+
+/**
  * @param {JournalEntry|undefined} entry
  * @returns {boolean}
  */

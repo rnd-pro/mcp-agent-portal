@@ -7,6 +7,25 @@ import { RETRY_CODES } from './tracker-checked-writes.js';
 const FATAL_CODES = new Set(['generation_fenced', 'google_auth_required', 'quota_exceeded']);
 
 /**
+ * A text for the owner on a finished row. A failed write is left to the next poll.
+ * @template T
+ * @param {string} what
+ * @param {() => Promise<T>} show
+ * @returns {Promise<T|'retry'>}
+ */
+export async function shownOrRetried(what, show) {
+  try {
+    return await show();
+  } catch (error) {
+    if (FATAL_CODES.has(error.code)) throw error;
+    if (!RETRY_CODES.has(error.code)) {
+      console.error(`[tracker-queue] ${what} is not shown on its row yet, the next poll retries: ${error.message}`);
+    }
+    return 'retry';
+  }
+}
+
+/**
  * @param {object} context
  * @param {{ stage: string, notification: string, claim: string, lastUpdate: string }} context.fields
  * @param {{ done: string[], cancel: string[] }} context.statusEvents
@@ -20,16 +39,6 @@ const FATAL_CODES = new Set(['generation_fenced', 'google_auth_required', 'quota
  * @returns {{ show: (task: object) => Promise<'done'|'retry'|null> }}
  */
 export function createAcceptanceDisplay({ fields, statusEvents, notifications, owner, journal, writeRow, snapshotPatch, assignedHere, now }) {
-  async function show(task) {
-    try {
-      return await showOnRow(task);
-    } catch (error) {
-      if (FATAL_CODES.has(error.code)) throw error;
-      console.error(`[tracker-queue] accepted task ${task.taskId} is not shown on its row yet, the next poll retries: ${error.message}`);
-      return 'retry';
-    }
-  }
-
   async function showOnRow(task) {
     let entry = journal.get(task.taskId);
     if (!entry || !['done', 'cancelled'].includes(entry.state) || entry.shown?.stage !== REVIEW_WAIT_STAGE) return null;
@@ -45,15 +54,10 @@ export function createAcceptanceDisplay({ fields, statusEvents, notifications, o
       texts: task.fields,
     });
     if (Object.keys(patch).length) {
-      try {
-        await writeRow(task, {
-          ...patch,
-          ...snapshotPatch({}),
-        });
-      } catch (error) {
-        if (RETRY_CODES.has(error.code)) return 'retry';
-        throw error;
-      }
+      await writeRow(task, {
+        ...patch,
+        ...snapshotPatch({}),
+      });
     }
     journal.put({
       ...entry,
@@ -67,6 +71,6 @@ export function createAcceptanceDisplay({ fields, statusEvents, notifications, o
   }
 
   return {
-    show,
+    show: task => shownOrRetried(`accepted task ${task.taskId}`, () => showOnRow(task)),
   };
 }

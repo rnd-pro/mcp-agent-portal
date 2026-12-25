@@ -150,6 +150,15 @@ export async function developmentReleases(currentVersion, { etag = null } = {}) 
 }
 
 /**
+ * @param {string} commit
+ * @param {{status?: string, base_commit?: {sha?: string}}} comparison GitHub's answer for `<commit>...main`
+ * @returns {boolean}
+ */
+export function containedInMain(commit, { status, base_commit: base }) {
+  return base?.sha === commit && ['ahead', 'identical'].includes(status);
+}
+
+/**
  * Whether the published main branch contains a commit, asked from the trusted repository and not from a local checkout.
  * @param {string} commit
  * @returns {Promise<boolean>} false for a commit GitHub does not know
@@ -168,6 +177,5 @@ export async function commitOnMain(commit) {
     return false;
   }
   if (response.status !== 200) await responseStream(response);
-  let { status, base_commit: base } = await response.json();
-  return base?.sha === commit && ['ahead', 'identical'].includes(status);
+  return containedInMain(commit, await response.json());
 }

@@ -83,6 +83,12 @@ export async function startPortalFixture({ twoProjects = false, beforeAnswer } =
   }
   fs.mkdirSync(path.join(home, '.agent-portal'), { recursive: true });
   let repos = fs.mkdtempSync(path.join(home, 'repos-'));
+  let { updateConfig } = await import('../../../src/node/config-store.js');
+  // The warning about the free space of this host would move the board. A threshold a test has set stays.
+  updateConfig((config) => {
+    config.agentPortal ??= {};
+    config.agentPortal.hostResources = { lowDiskWarningMb: 0, ...config.agentPortal.hostResources };
+  });
   let { startWebServer } = await import('../../../src/node/server/web-server.js');
   let { getWorkflowBoardService } = await import('../../../src/node/workflow-board-service.js');
   let { humanPrincipal } = await import('../../../src/node/server/principal.js');
