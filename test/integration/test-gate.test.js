@@ -98,6 +98,22 @@ describe('a test gate', { concurrency: 4 }, () => {
     });
   }
 
+  it('does not reuse a fresh pass that overlapped a failure', async (t) => {
+    let fixture = createGateFixture(t);
+    fixture.raise('fail');
+    fixture.raise('slow');
+    let failing = fixture.start(['full']);
+    await until(() => fixture.slowPids().length === 1);
+    fixture.lower('fail');
+    let passing = fixture.start(['full', '--fresh']);
+    await until(() => fixture.slowPids().length === 2);
+    fixture.lower('slow');
+    let results = await Promise.all([failing.done, passing.done]);
+    assert.deepEqual(results.map(({ code }) => code), [1, 0]);
+    assert.doesNotMatch((await fixture.gate(['full'])).output, /reused/);
+    assert.equal(fixture.count('unit'), 3);
+  });
+
   it('does not let an older pass win when the clock or the record of a newer failure is wrong', async (t) => {
     let fixture = createGateFixture(t);
     await fixture.gate(['full']);
@@ -204,8 +220,8 @@ describe('a test gate', { concurrency: 4 }, () => {
   it('ends a run after its time limit with 124 and does not reuse it', async (t) => {
     let fixture = createGateFixture(t);
     fixture.raise('slow');
-    let { code } = await fixture.gate(['full', '--timeout', '2']);
-    assert.equal(code, 124);
+    let { code, output } = await fixture.gate(['full', '--timeout', '2']);
+    assert.equal(code, 124, output);
     assert.equal(fixture.onlyRun().outcome, 'timeout');
     assert.equal(isAlive(fixture.slowPids()[0]), false);
     fixture.lower('slow');
