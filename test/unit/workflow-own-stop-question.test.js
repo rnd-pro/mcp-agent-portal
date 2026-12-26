@@ -304,6 +304,34 @@ describe('owner question for the unproven stop of MAIN\'s own run', () => {
     assert.equal(questionsOf('own-no-process'), 1, 'no second question over the passes that follow');
   });
 
+  it('starts one run after the reply on the ticks of the board, and none after that run has ended', async () => {
+    harness = createBoardHarness();
+    answerTaskEnd();
+    let run = await runningMain('own-ticks');
+    let ticks = async (count, ms = PASS_MS) => {
+      for (let tick = 0; tick < count; tick += 1) {
+        harness.clock.value += ms;
+        await harness.service.reconcileTick.tickOnce();
+      }
+    };
+    await ticks(1, 10 * HOUR_MS);
+    await ticks(3);
+    assert.equal(cardOf('own-ticks').metadata.escalation?.detail, NO_PROCESS_TEXT(run.id));
+    harness.service.replyToCard({ cardId: 'own-ticks', body: 'No process of this run is running any more.' });
+    await ticks(3);
+    console.log('AFTER', JSON.stringify(runsOf('own-ticks').map(r => [r.id, r.status, r.columnId])), cardOf('own-ticks').columnId, cardOf('own-ticks').recoveryFlags, harness.pool.calls.length);
+    let started = () => runsOf('own-ticks').filter(item => item.id !== run.id && item.status !== 'recovery_detected').map(item => item.id);
+    let resumed = harness.runOf('own-ticks');
+    assert.equal(resumed.status, 'running');
+    assert.deepEqual(started(), [resumed.id], 'the board starts one run by itself');
+    await harness.finish('own-ticks', 'The task is done.\nWORKFLOW_RESULT: completed');
+    let delegated = harness.pool.calls.length;
+    await ticks(30);
+    console.log('END', JSON.stringify(runsOf('own-ticks').map(r => [r.id, r.status])), cardOf('own-ticks').columnId, harness.pool.calls.length, delegated);
+    assert.deepEqual(started(), [resumed.id], 'no run after its end');
+    assert.equal(harness.pool.calls.length, delegated);
+  });
+
   it('asks once for a held card without a MAIN card, and goes on after the reply', async () => {
     harness = createBoardHarness();
     answerTaskEnd();
