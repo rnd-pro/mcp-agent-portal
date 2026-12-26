@@ -219,15 +219,20 @@ export async function projectSplit() {
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'base'], { cwd });
   await h.poll();
   await h.tick();
-  let run = h.runOf(MAIN);
   assert.equal(h.card().projectId, 'shop');
   let ids = ['provision', 'routing', 'acceptance'];
+  return { h, result: await splitIntoSteps(h, MAIN, ids), ids };
+}
+
+// The running orchestrator of a card splits it into parts that wait for one another.
+export async function splitIntoSteps(h, cardId, ids) {
+  let run = h.runOf(cardId);
   let response = await handleWorkflowBoardTool(
     { ...h.pool.proxy, workflowBoardService: h.service },
     'workflow_board',
     {
       action: 'decompose',
-      cardId: MAIN,
+      cardId,
       childItems: ids.map((id, index) => ({
         id,
         title: 'Step ' + id,
@@ -242,7 +247,7 @@ export async function projectSplit() {
   );
   let result = JSON.parse(response.content[0].text).result;
   assert.ok(result?.ok, response.content[0].text.slice(0, 400));
-  return { h, result, ids };
+  return result;
 }
 
 // The task is claimed, split into child cards, and MAIN waits for them.
