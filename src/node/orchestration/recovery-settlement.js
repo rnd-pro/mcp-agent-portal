@@ -28,8 +28,9 @@ const REPLACED = 'recovery_replaced';
  * @param {(card: object) => number} deps.returnCapOf
  * @param {(run: object, tasks: Map<string, object>) => {text: string}|null} deps.finalAnswerOf
  * @param {(card: object, reason: string, marker: object, at: number) => object} deps.blockMetadata
+ * @param {(taskId: string) => {until: number}|null|undefined} deps.limitOf the provider limit Agent Pool reported for a task
  */
-export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapOf, finalAnswerOf, blockMetadata }) {
+export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapOf, finalAnswerOf, blockMetadata, limitOf }) {
   /**
    * The replies and child results that a turn has to read before the card goes on or rests. The notice of an earlier stop
    * is no news, and an agent cannot start a failed MAIN again.
@@ -73,6 +74,13 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
     let recovery = card.metadata?.runRecovery;
     if (!recovery) return null;
     if (isMoved(card, recovery)) return withDecidingTurn(card, 'The task or its column changed since the run failed.', at);
+    // The report of the limit came after the run was judged as failed. It ended for no reason of its own.
+    let limit = recovery.phase === 'diagnose' ? limitOf(recovery.taskId) : null;
+    if (limit) {
+      let metadata = withDecidingTurn(card, 'A provider limit ended the run.', at);
+      metadata.orchestratorTurn.providerLimit = { provider: recovery.provider, until: limit.until };
+      return metadata;
+    }
     return hasNews(card) && yieldsToNews(recovery)
       ? withDecidingTurn(card, 'The card has news since the run failed.', at) : null;
   }

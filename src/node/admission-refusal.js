@@ -139,6 +139,23 @@ export function classifyAdmissionRefusal(source, now = Date.now()) {
 }
 
 /**
+ * The wait of a card whose failed run turned out to be ended by a provider limit.
+ * @param {object} card
+ * @param {number} now
+ * @returns {AdmissionRefusal|null}
+ */
+export function providerLimitRefusal(card, now) {
+  let { provider, until } = card.metadata?.orchestratorTurn?.providerLimit ?? {};
+  return until > now ? {
+    reason: 'cooldown',
+    message: `Provider "${provider}" cooldown active until ${new Date(until).toISOString()}`,
+    until,
+    retryAfterMs: until - now,
+    load: null,
+  } : null;
+}
+
+/**
  * The refusal with the time of the next try: a missing CLI ends with no event, so the wait doubles up to a limit.
  * @param {AdmissionRefusal} refusal
  * @param {{missingCli?: {attempts: number}}|null|undefined} previous the card's recorded wait

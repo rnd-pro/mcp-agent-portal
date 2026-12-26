@@ -124,7 +124,7 @@ import { getStateGraph } from './state-graph.js';
 import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal } from './workflow-card-ordering.js';
 import { cleanCapacityWait, continueCapacityWait, phaseCount } from '../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
-import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from './admission-refusal.js';
+import { classifyAdmissionRefusal, isHostWideRefusal, providerLimitRefusal, withMissingCliRetry } from './admission-refusal.js';
 import { isRecordId, withoutPrototypeKeys } from '../iso/safe-keys.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
 import {
@@ -996,8 +996,8 @@ function cardWithMetadata(card, patch, at, principal) {
 // admission scheduler re-queues these. A permanent pre-delegate error (ineligible column, missing
 // owner/acceptance, mode disallows) is NOT tagged, so admitQueueEntry routes it to the hard-failure
 // branch instead of re-queuing it forever with zero runs (AU02).
-function transientAdmissionError(message) {
-  let error = new Error(message);
+function transientAdmissionError(message, refusal = null) {
+  let error = Object.assign(new Error(message), { refusal });
   error.admissionTransient = true;
   return error;
 }
@@ -1192,6 +1192,7 @@ export function createWorkflowBoardService(opts = {}) {
     returnCapOf: card => returnCapFor(ensureBoard(card.boardId)),
     finalAnswerOf: workerFinalAnswer,
     blockMetadata: blockOrchestratorMetadata,
+    limitOf: taskId => stateGraph.get(`tasks/${taskId}`)?.providerLimit,
   });
   let projectOrchestrators = createProjectOrchestrators({ stateGraph, now, source: WORKFLOW_SOURCE });
   let initialBoard;
@@ -6774,6 +6775,7 @@ export function createWorkflowBoardService(opts = {}) {
         ok: false,
         error: error.message,
         slotRejected: Boolean(error?.admissionTransient) || isCapacityRejectionError(error.message),
+        refusal: error?.refusal ?? null,
         sideEffects: [],
       };
     }
@@ -15466,6 +15468,8 @@ export function createWorkflowBoardService(opts = {}) {
       throw transientAdmissionError('The pending recovery must use its single board admission.');
     }
     if (card.metadata?.orchestratorBlock) throw transientAdmissionError(card.metadata.orchestratorBlock.detail);
+    let limit = providerLimitRefusal(card, now());
+    if (limit) throw transientAdmissionError(limit.message, limit);
     if (operationHolds(card)) {
       throw transientAdmissionError(card.metadata.orchestratorWait.reason);
     }

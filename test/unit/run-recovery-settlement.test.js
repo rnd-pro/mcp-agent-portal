@@ -228,6 +228,32 @@ describe('a card that changes while its recovery is open', () => {
   });
 });
 
+it('waits for a provider limit that is reported after the run was judged, without a turn', async () => {
+  let h = await recoveringProject();
+  await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+  await h.tick();
+  let worker = h.runOf(MAIN);
+  await failedAttempt(h, 'Stream closed', false, false);
+  assert.equal(h.card().metadata.runRecovery.phase, 'diagnose');
+  let until = h.clock.value + 3 * 3_600_000;
+  h.sg.set(`tasks/${worker.taskIds[0]}`, { id: worker.taskIds[0], status: 'error', providerLimit: { until } });
+  let turns = h.turns().length;
+  for (let hour = 0; hour < 2; hour++) {
+    await h.tick();
+    h.clock.value += 3_600_000;
+  }
+  await h.tick();
+  await h.poll();
+  assert.equal(h.turns().length, turns);
+  assert.match(h.row('T-1').notification, /limit/i);
+  assert.equal(h.card().metadata.orchestratorBlock, undefined);
+  h.clock.value = until + 60_000;
+  await h.tick();
+  assert.equal(h.turns().length, turns + 1);
+  assert.deepEqual([h.runOf(MAIN).diagnostic, h.runOf(MAIN).recoveryFor], [false, null]);
+  assert.match(h.pool.calls.at(-1).prompt, /A provider limit ended the run/);
+});
+
 describe('a missing conversation of MAIN', () => {
   let questions = h => h.alerts.filter(alert => alert.reason === 'task_needs_decision').length;
 
