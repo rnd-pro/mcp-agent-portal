@@ -11,8 +11,8 @@ import { taskHistory } from '../orchestration/task-history.js';
 import { isOrchestratorAgent } from '../project-orchestrators.js';
 import { packingRefusal } from './conversation-host.js';
 import { finishRemovals, removeArchives } from './conversation-removals.js';
-import { findMentions, followState, namesInText } from './conversations.js';
-import { lineOf, readFinishTimes } from './finished-cards.js';
+import { findMentions, followState, namesInText, orchestratorChatsOf } from './conversations.js';
+import { readFinishTimes, readTrees } from './finished-cards.js';
 import { PACKING } from './settings.js';
 import { createPacer } from './sliced.js';
 
@@ -28,6 +28,7 @@ const UNKNOWN = {
   role: 'the role of a run on it is not known',
   row: 'the end of its tracker row is not known here',
   chat: 'a chat of it cannot be read',
+  tree: 'the tree of its cards is damaged',
 };
 
 /**
@@ -65,10 +66,22 @@ function recordProblem(archives, before) {
   return null;
 }
 
-// Every run on the session has to be known, and none an orchestrator's.
-function roleProblem(stateGraph, byTask, id, places) {
+// The chats of the records that name the session.
+function chatsOf(stateGraph, places) {
+  return new Set(places.map(([collection, key]) => {
+    let record = stateGraph.get(collection)?.[key];
+    if (collection === 'chats') return key;
+    return ['workflowRuns', 'tasks'].includes(collection) ? record?.sessionChatId ?? record?.chatId ?? record?.chat_id : null;
+  }).filter(Boolean));
+}
+
+// Every run on the session has to be known, and none an orchestrator's. A run in the same chat counts too: the task record
+// that said which session it used may be gone.
+function roleProblem(stateGraph, { byTask }, id, places, chatIds, inChats) {
   let ofOrchestrator = 'it is an orchestrator\'s';
-  let runs = [];
+  let orchestratorChats = orchestratorChatsOf(stateGraph);
+  if ([...chatIds].some(chatId => orchestratorChats.has(chatId))) return ofOrchestrator;
+  let runs = [...inChats];
   for (let [collection, key] of places) {
     let record = stateGraph.get(collection)?.[key];
     if (ORCHESTRATOR_RECORDS.has(collection)) return ofOrchestrator;
@@ -82,20 +95,16 @@ function roleProblem(stateGraph, byTask, id, places) {
 
 // What a person wrote after the end of the work makes it a personal chat, which stays. The task record that says so too is
 // soon deleted. A chat from before `personAt` only has its messages; those of the host are older than the end.
-function personProblem(stateGraph, places, cards, endOf) {
+function personProblem(stateGraph, chatIds, cards, tree, endOf) {
   let ofPerson = 'a person wrote in its chat or on its card';
-  let isLater = (at, end) => !(at <= end);
+  // A reply can stamp the end of a card anew, with its own time.
+  let isLater = (at, end) => !(at < end);
   let isFromPerson = ({ kind, authorRole }) => authorRole === 'human' || kind === 'reply' && authorRole !== 'agent';
-  for (let id of cards) {
+  for (let id of tree) {
     let comments = stateGraph.get('workflowCards')?.[id]?.metadata?.comments ?? [];
     if (comments.some(comment => isFromPerson(comment) && isLater(comment.at, endOf(id)))) return ofPerson;
   }
   let end = Math.min(...cards.map(endOf));
-  let chatIds = new Set(places.map(([collection, key]) => {
-    if (collection === 'chats') return key;
-    let run = collection === 'workflowRuns' ? stateGraph.get(collection)?.[key] : null;
-    return run?.sessionChatId ?? run?.chatId;
-  }).filter(Boolean));
   for (let chatId of chatIds) {
     if (chatAccess(stateGraph, chatId)?.personAt) return ofPerson;
     let chat = stateGraph.readWorkingChat(chatId);
@@ -164,13 +173,14 @@ export async function removeOldConversations({
     view = {
       version,
       finishedAt: await readFinishTimes(stateGraph, now),
-      byTask: taskHistory(stateGraph).byTask,
+      history: taskHistory(stateGraph),
+      treeOf: readTrees(stateGraph.get('workflowCards') ?? {}),
     };
   };
 
-  function cardProblem(cardIds, before) {
+  function cardProblem(tree, before) {
     let cards = stateGraph.get('workflowCards') ?? {};
-    for (let id of new Set(cardIds.flatMap(cardId => [...lineOf(cardId, cards)]))) {
+    for (let id of tree) {
       let card = cards[id];
       if (!card) return 'a card of the work was deleted';
       if (card.blockers?.length || card.metadata?.orchestratorBlock) return 'a card of the work is blocked';
@@ -194,11 +204,16 @@ export async function removeOldConversations({
     if (!places.length) return UNKNOWN.use;
     let cards = follower.cardsOf(id, places);
     if (!cards) return 'something can go on with it';
-    problem = roleProblem(stateGraph, view.byTask, id, places);
+    let chatIds = chatsOf(stateGraph, places);
+    let inChats = [...chatIds].flatMap(chatId => view.history.byChat.get(chatId) ?? []);
+    problem = roleProblem(stateGraph, view.history, id, places, chatIds, inChats);
     if (problem) return problem;
     if (places.some(place => namesInText(stateGraph, place, id))) return 'a text names it';
-    let worked = [...cards, ...session.flatMap(({ manifest }) => manifest.packedFor.cards.map(card => card.id))];
-    return cardProblem(worked, before) ?? personProblem(stateGraph, places, worked, view.finishedAt);
+    let worked = [...cards, ...inChats.map(run => run.cardId), ...session.flatMap(({ manifest }) => manifest.packedFor.cards.map(card => card.id))];
+    let trees = worked.map(view.treeOf);
+    if (trees.some(({ hasRoot }) => !hasRoot)) return UNKNOWN.tree;
+    let tree = new Set(trees.flatMap(({ ids }) => [...ids]));
+    return cardProblem(tree, before) ?? personProblem(stateGraph, chatIds, worked, tree, view.finishedAt);
   }
 
   async function removeUnderLock(session, known) {

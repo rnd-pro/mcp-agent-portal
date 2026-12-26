@@ -127,6 +127,15 @@ describe('removing packed conversations of finished work', () => {
     };
   }
 
+  // Its task record is gone, so nothing says which session it used.
+  function runInChat(cardId, stage) {
+    state.workflowRuns.first.sessionChatId = CHAT;
+    state.workflowRuns.second = {
+      ...runFor(cardId, LATER_TASK, stage),
+      sessionChatId: CHAT,
+    };
+  }
+
   const original = () => path.join(folders.projects, '-tmp-shop', `${SESSION}.jsonl`);
   const archived = () => fs.readdirSync(folders.archive).sort();
   const packedNames = () => archived().filter(name => /\.\d+\.(?:tar\.zst|json)$/.test(name));
@@ -207,6 +216,52 @@ describe('removing packed conversations of finished work', () => {
     ];
     chats[CHAT].messages.push({ role: 'agent', ts: at(29) });
     await assertRemoved();
+  });
+
+  it('keeps it after a real reply of a person on the closed root', async () => {
+    let at = Date.now() - 30 * HOUR_MS;
+    // Closed without the stamp of the board: the reply then sets the time of the end.
+    let harness = createBoardHarness({
+      now: () => at,
+    });
+    try {
+      let { sg, service } = harness;
+      harness.readyCard('root');
+      harness.readyCard('card', {
+        parentCardId: 'root',
+      });
+      let chat = sg.createChat({
+        name: 'Card',
+        agent: 'backend-engineer',
+        workItemKey: 'card',
+        parentChatId: 'chat-main',
+      }, 'test');
+      sg.updateChatSession(chat.id, SESSION);
+      sg.commit([
+        { op: 'merge', path: `chats/${chat.id}`, value: { archivedAt: at } },
+        { op: 'set', path: 'workflowRuns/first', value: { ...state.workflowRuns.first, sessionChatId: chat.id } },
+        ...['root', 'card'].map(id => ({
+          op: 'merge',
+          path: `workflowCards/${id}`,
+          value: {
+            columnId: 'done',
+            metadata: { ...service.getCard(id).metadata, enteredColumnAt: at },
+          },
+        })),
+      ], 'test');
+      stateGraph = sg;
+      let before = await remove({ isDryRun: true });
+      assert.deepEqual([before.removed, before.kept, before.failed], [1, {}, []]);
+      at += HOUR_MS;
+      assert.equal(service.replyToCard({
+        cardId: 'root',
+        body: 'Please show me how this was done.',
+      }).ok, true);
+      await assertKept(/person wrote/);
+    } finally {
+      await harness.close();
+      harness.remove();
+    }
   });
 
   it('removes all archives of a session together', async () => {
@@ -359,6 +414,57 @@ describe('removing packed conversations of finished work', () => {
         body: 'Thanks. One more question.',
         at: Date.now() - 29 * HOUR_MS,
       }];
+    }],
+    'a person replied on the closed card above': [/person wrote/, () => {
+      state.workflowCards.root.metadata.comments = [{
+        kind: 'reply',
+        authorRole: 'human',
+        body: 'Please show me how this was done.',
+        at: Date.now() - 29 * HOUR_MS,
+      }];
+    }],
+    'another card below the same root is open': [/open, held/, () => {
+      addCard('beside', {
+        parentCardId: 'root',
+        columnId: 'ready',
+      });
+    }],
+    'a card of the same root at another depth is open': [/open, held/, () => {
+      addCard('beside', {
+        parentCardId: 'root',
+      });
+      addCard('below', {
+        parentCardId: 'beside',
+        columnId: 'ready',
+      });
+    }],
+    'a card beside it names a card above that is gone': [/deleted/, () => {
+      addCard('beside', {
+        parentCardId: 'lost',
+        metadata: {
+          rootCardId: 'root',
+        },
+      });
+    }],
+    'its cards are above each other': [/tree .* damaged/, () => {
+      state.workflowCards.root.parentCardId = 'card';
+    }],
+    'an orchestrator also ran in its chat': [/orchestrator/, () => runInChat('card', 'orchestrate')],
+    'a run of an unknown role was in its chat': [/role .* not known/, () => runInChat('card', 'consult')],
+    'its chat also worked for a card that is open': [/open, held/, () => {
+      addCard('other', {
+        columnId: 'ready',
+      });
+      runInChat('other', 'audit');
+    }],
+    'its chat was an earlier one of an orchestrator': [/orchestrator/, () => {
+      state.workflowRuns.first.sessionChatId = CHAT;
+      state.projectOrchestrators = {
+        shop: {
+          chatId: 'chat-9',
+          previousChatIds: [CHAT],
+        },
+      };
     }],
     'its original is there': [/project folder/, () => save('first')],
     'a folder with what made way for it is there': [/project folder/, () => {

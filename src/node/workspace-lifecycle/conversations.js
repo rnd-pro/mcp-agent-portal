@@ -85,6 +85,15 @@ export async function findMentions(stateGraph, sessions) {
 }
 
 /**
+ * @param {any} stateGraph
+ * @returns {Set<string>} the chats MAIN and the project orchestrators have or had
+ */
+export function orchestratorChatsOf(stateGraph) {
+  return new Set([stateGraph.get('orchestrationMain'), ...Object.values(stateGraph.get('projectOrchestrators') ?? {})]
+    .flatMap(record => [record?.chatId, ...(record?.previousChatIds ?? [])]).filter(Boolean));
+}
+
+/**
  * The cards behind one record of the state, by its collection. Each throws `Kept` when something can go on with the session or
  * uses it. A start resumes only the session its chat names (`savedSessionOf`), and the chats of an open card are open.
  *
@@ -93,9 +102,7 @@ export async function findMentions(stateGraph, sessions) {
  */
 function createOwners(stateGraph) {
   let history = taskHistory(stateGraph);
-  let main = stateGraph.get('orchestrationMain');
-  let orchestratorChats = new Set([main, ...Object.values(stateGraph.get('projectOrchestrators') ?? {})]
-    .flatMap(record => [record?.chatId, ...(record?.previousChatIds ?? [])]));
+  let orchestratorChats = orchestratorChatsOf(stateGraph);
 
   function ofCard(cardId) {
     if (!cardId) throw new Kept('its card is unknown');
