@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { pinRecoveryRoute, recoveryDecision, recoveryRequest } from '../../src/node/orchestration/run-recovery.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { normalizeWorkflowRunInput } from '../../src/iso/workflow-board.js';
@@ -14,6 +15,37 @@ import { workAnswerBlock } from '../../src/node/workflow-stage-roles.js';
 
 const BOARD_ID = 'agent-workflow-default';
 const ROUTED_MODEL = 'claude-haiku-5-5';
+
+it('pins the resumed route after group rotation and rejects a withdrawn profile', () => {
+  let target = { provider: 'claude', model: ROUTED_MODEL };
+  let other = { provider: 'codex', model: 'another' };
+  let binding = { ...target, route: target };
+  let args = { resource_group_routes: [{ ...other, route: other }, binding] };
+  assert.equal(pinRecoveryRoute(args, target), true);
+  assert.deepEqual(args.resource_group_routes, [binding]);
+  assert.equal(pinRecoveryRoute(args, other), false);
+  assert.equal(pinRecoveryRoute({ route: { ...target, refused: true } }, target), false);
+});
+
+it('routes an executing skill owner to the project and refuses mismatched or ambiguous replay', () => {
+  let run = {
+    id: 'source', roleRouting: { stage: 'orchestrate', agent: 'specialist' }, routedStage: 'execute',
+    routing: { provider: 'claude' }, requestedSessionId: 'source-session', readOnly: true, approvalMode: 'plan',
+  };
+  let failure = { provider: 'codex', sessionId: 'another-session', evidence: 'missing_reported' };
+  let request = recoveryRequest(run, { resumeFailure: failure }, { columnId: 'ready' }, 'scope');
+  assert.equal(request.owner, 'project');
+  assert.equal(request.sessionId, 'source-session');
+  assert.equal(request.readOnly, true);
+  assert.equal(request.approvalMode, 'plan');
+  let diagnostic = { status: 'completed', projectOrchestrator: 'site', taskIds: ['one'], recoveryFor: run.id };
+  let answer = 'RECOVERY_DECISION: ' + JSON.stringify({
+    runId: run.id, action: 'new_session', cause: 'missing', evidence: 'checked', completed: 'build', brief: 'verify',
+  });
+  assert.equal(recoveryDecision(request, diagnostic, answer), null);
+  let ambiguous = recoveryRequest({ ...run, deliveryUnknown: true }, {}, {}, 'scope');
+  assert.equal(recoveryDecision(ambiguous, diagnostic, answer), null);
+});
 
 function makeTaskRouter(stateGraph) {
   return new TaskRouter({
@@ -44,7 +76,7 @@ function makeLedgerProxy(delegations = [], { failDelegate = null, runtimeTasks =
       let taskId = `${String(taskSeq).padStart(8, '0')}-0000-4000-8000-000000000000`;
       let text = `Started task ${taskId}`;
       if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text }] };
-      return { content: [{ type: 'text', text }], structuredContent: { routing: { model: ROUTED_MODEL } } };
+      return { content: [{ type: 'text', text }], structuredContent: { routing: { provider: 'claude', model: ROUTED_MODEL } } };
     },
     chatWsServer: { taskChatMap: new Map() },
   };
@@ -202,25 +234,21 @@ describe('rework continuity, findings and timeout chat', () => {
     });
     let secondId = await runFirstExecute(service, cardId);
     let changed = delegations.at(-1);
-    for (let prompt of [changed.prompt, changed.fallback_prompt]) {
-      assert.match(prompt, /Replace the adapter and verify cancellation\./);
-      assert.match(prompt, /Keep the existing public route\./);
-      assert.match(prompt, /FAIL: remove the stale handler\./);
-      assert.equal(prompt.split('Replace the adapter and verify cancellation.').length, 2);
-      assert.equal(prompt.split('Keep the existing public route.').length, 2);
-      assert.match(prompt, /Selected option: keep-route/);
-      assert.doesNotMatch(prompt, /Review requested changes/);
-      assert.doesNotMatch(prompt, /The old adapter is unsupported/);
-      assert.doesNotMatch(prompt, /Status sent to the owner only/);
-    }
+    assert.match(changed.prompt, /Replace the adapter and verify cancellation\./);
+    assert.match(changed.prompt, /Keep the existing public route\./);
+    assert.match(changed.prompt, /FAIL: remove the stale handler\./);
+    assert.equal(changed.prompt.split('Replace the adapter and verify cancellation.').length, 2);
+    assert.equal(changed.prompt.split('Keep the existing public route.').length, 2);
+    assert.match(changed.prompt, /Selected option: keep-route/);
+    assert.doesNotMatch(changed.prompt, /Review requested changes/);
+    assert.doesNotMatch(changed.prompt, /The old adapter is unsupported/);
+    assert.doesNotMatch(changed.prompt, /Status sent to the owner only/);
     sendToRework(service, cardId, secondId, { kind: 'rework', detail: 'Review requested changes.' });
     await runFirstExecute(service, cardId);
     let unchanged = delegations.at(-1);
     assert.doesNotMatch(unchanged.prompt, /Replace the adapter|Keep the existing public route/);
     assert.match(unchanged.prompt, /FAIL: remove the stale handler/);
-    assert.match(unchanged.fallback_prompt, /Replace the adapter/);
-    assert.match(unchanged.fallback_prompt, /Keep the existing public route/);
-    assert.equal(unchanged.fallback_prompt.split('Keep the existing public route.').length, 2);
+    assert.equal(unchanged.fallback_prompt, undefined);
   });
 
   it('dispatches plan and owner changes independently and withdraws cleared guidance', async () => {
@@ -253,21 +281,18 @@ describe('rework continuity, findings and timeout chat', () => {
     let planOnly = await resume();
     assert.match(planOnly.prompt, /Second plan\./);
     assert.doesNotMatch(planOnly.prompt, /First owner instruction|Latest owner guidance/);
-    assert.match(planOnly.fallback_prompt, /First owner instruction\./);
     assert.equal(service.replyToCard({
       cardId, optionId: 'keep', body: 'Second owner instruction.', resolve: true,
     }).ok, true);
     let ownerOnly = await resume();
     assert.match(ownerOnly.prompt, /Second owner instruction\./);
     assert.doesNotMatch(ownerOnly.prompt, /Second plan\.|Current orchestrator plan/);
-    assert.equal(ownerOnly.fallback_prompt.split('Second owner instruction.').length, 2);
     let unchanged = await resume();
     assert.doesNotMatch(unchanged.prompt, /Second plan|Second owner instruction/);
     updateMetadata({ plan: null, humanAnswer: null });
     let cleared = await resume();
     assert.match(cleared.prompt, /previous orchestrator plan has been withdrawn/);
     assert.match(cleared.prompt, /previous owner guidance has been withdrawn/);
-    assert.doesNotMatch(cleared.fallback_prompt, /Second plan|Second owner instruction/);
     let stillClear = await resume();
     assert.doesNotMatch(stillClear.prompt, /has been withdrawn/);
     updateMetadata({
@@ -311,7 +336,6 @@ describe('rework continuity, findings and timeout chat', () => {
     updateHandoff({ ...handoff, to: 'another-worker' });
     let withdrawn = await resume();
     assert.match(withdrawn.prompt, /previous handoff no longer applies/);
-    assert.doesNotMatch(withdrawn.fallback_prompt, /revision-a|accepted-run/);
   });
 
   it('returns a complete research replacement after review, including evidence beyond the preview', async () => {
@@ -334,13 +358,10 @@ describe('rework continuity, findings and timeout chat', () => {
     let secondId = await runFirstExecute(service, cardId);
     let rework = delegations.at(-1);
     assert.equal(rework.session_id, 'research-session');
-    for (let prompt of [rework.prompt, rework.fallback_prompt]) {
-      assert.match(prompt, /self-contained replacement/);
-      assert.match(prompt, /Missing client version/);
-      for (let criterion of service.getCard(cardId).acceptanceCriteria) assert.ok(prompt.includes(criterion));
-    }
+    assert.match(rework.prompt, /self-contained replacement/);
+    assert.match(rework.prompt, /Missing client version/);
+    for (let criterion of service.getCard(cardId).acceptanceCriteria) assert.ok(rework.prompt.includes(criterion));
     assert.doesNotMatch(rework.prompt, /Old research answer/);
-    assert.match(rework.fallback_prompt, /Old research answer/);
 
     let second = sg.get(`workflowRuns/${secondId}`);
     let text = 'Cancellation and socket loss differ. ' + 'data '.repeat(850) + 'Traffic totals. Confirm client version.';
@@ -517,7 +538,7 @@ describe('rework continuity, findings and timeout chat', () => {
     let runtimeTasks = [];
     let service = makeService(makeLedgerProxy(delegations, { runtimeTasks }));
     let board = service.ensureBoard();
-    let cardId = makeExecuteCard(service, 'purged-stop', { acceptanceCriteria: ['Empty state is shown'] });
+    let cardId = makeExecuteCard(service, 'purged-stop', { resourceGroup: null, provider: 'claude', model: ROUTED_MODEL, acceptanceCriteria: ['Empty state is shown'] });
     let firstRunId = await runFirstExecute(service, cardId);
     let first = sg.get(`workflowRuns/${firstRunId}`);
     sg.updateChatSession(first.sessionChatId, 'session-stopped');
@@ -536,16 +557,23 @@ describe('rework continuity, findings and timeout chat', () => {
     });
     runtimeTasks.length = 0;
     assert.equal(service.getCard(cardId).columnId, 'in-progress');
-    sg.merge(`workflowCards/${cardId}`, { columnId: 'in-progress' });
-    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
-    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' }, 'error');
-
-    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    let request = service.getCard(cardId).metadata.runRecovery;
+    assert.equal(request.runId, firstRunId);
+    assert.equal(request.sessionId, 'session-stopped');
     await service.drainWorkflowQueue(board.id, {});
-
-    let rework = delegations[1];
-    assert.equal(rework.session_id, 'session-stopped');
-    assert.match(rework.prompt, /Stopped: the previous run ended at its run limit \(no output for 1200 s\)/);
+    assert.match(delegations[1].prompt, /RECOVERY_DECISION/);
+    let diagnosis = service.getRunsForCard(cardId).at(-1);
+    let text = 'RECOVERY_DECISION: ' + JSON.stringify({
+      runId: firstRunId, action: 'retry_same', cause: 'Idle limit', evidence: 'Checked run and disk',
+      completed: 'Adapter ready', brief: 'Verify the empty state after the 1200 s stop.',
+    });
+    let task = diagnosis.taskIds[0];
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map([[task, {
+      id: task, status: 'completed', completedAt: now++, recoveryFinal: text,
+    }]]));
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(delegations[2].session_id, 'session-stopped');
+    assert.match(delegations[2].prompt, /Verify the empty state after the 1200 s stop/);
   });
 
   it('a stop first seen after its run is already an error is recorded on the run before the task is purged', async () => {
@@ -767,9 +795,7 @@ describe('rework continuity, findings and timeout chat', () => {
     sg.merge(`workflowCards/${cardId}`, { lifecycle: 'idle' });
     await runFirstExecute(service, cardId);
     assert.equal(delegations[1].session_id, 'session-first');
-    for (let prompt of [delegations[1].prompt, delegations[1].fallback_prompt]) {
-      assert.match(prompt, /First answer\.[^]*Second answer\./);
-    }
+    assert.match(delegations[1].prompt, /First answer\.[^]*Second answer\./);
   });
 
   it('a new session opens with the current goal of the card, and a goal of a person stays', async () => {
@@ -885,10 +911,13 @@ describe('rework continuity, findings and timeout chat', () => {
     assert.equal(run.sessionChatId, chatId);
 
     await service.reconcileWorkflowRecovery({ boardId: board.id, force: true });
-    let recovery = Object.values(sg.get('workflowRuns') || {})
-      .find(item => item.cardId === cardId && item.status === 'recovery_detected');
-    assert.ok(recovery, 'the board raises a recovery record for the timed-out card');
+    let recovery = service.getCard(cardId).metadata.runRecovery;
+    assert.equal(recovery.runId, run.id);
+    assert.equal(recovery.owner, 'project');
+    assert.equal(recovery.deliveryUnknown, true);
+    assert.equal(recovery.admissionId, run.admissionId);
     assert.equal(recovery.chatId, chatId);
+    assert.equal(delegations.length, 1, 'unknown delivery is not authority to repeat the task');
   });
 
   it('a rework carries the findings of a newer independent review that requested changes', async () => {

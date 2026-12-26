@@ -169,10 +169,11 @@ const START_CONDITIONS = [
  * @param {object|null} options.orchestration
  * @param {object} options.args delegate_task arguments (prompt, system_prompt, session_id)
  * @param {string|null} options.chatId
+ * @param {boolean} [options.preserveSession] refuse compaction of an explicitly selected recovery session
  * @param {string} [options.chatPrompt] the turn's prompt as the caller appended it to the chat, if it did
  * @returns {{turnContext: TurnContext|null, refusal: {reason: string, message: string}|null}}
  */
-export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatId, chatPrompt = args.prompt }) {
+export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatId, chatPrompt = args.prompt, preserveSession = false }) {
   let target = orchestration && chatId ? orchestratorOfChat(stateGraph, orchestration, chatId) : null;
   if (!target) {
     return {
@@ -224,6 +225,15 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   }) : null;
   let compacted = null;
   if (args.session_id && historyTokens + turnTokens + (mainBlock?.tokens ?? 0) > budget.tokens) {
+    if (preserveSession) {
+      return {
+        turnContext: null,
+        refusal: {
+          reason: 'context_budget_exceeded',
+          message: 'Retrying the original session exceeds the context budget. No conversation was replaced.',
+        },
+      };
+    }
     compacted = {
       reason: 'context_budget',
       replacedSessionId: args.session_id,
@@ -263,11 +273,10 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
       },
     };
   }
-  // The runtime snapshot leads every orchestrator turn, also the fallback brief of a resumed session without transcript.
+  // The runtime snapshot leads every orchestrator turn.
   // Operational memory follows: the checkpoint and the events that woke this turn; everything older is read on demand.
   if (block) args.prompt = `${runtimeText}\n\n${block.text}\n\n${eventsText}${args.prompt}`;
   else args.prompt = `${runtimeText}\n\n${eventsText}${args.prompt}`;
-  if (args.fallback_prompt) args.fallback_prompt = `${runtimeText}\n\n${args.fallback_prompt}`;
   return {
     turnContext,
     refusal: null,

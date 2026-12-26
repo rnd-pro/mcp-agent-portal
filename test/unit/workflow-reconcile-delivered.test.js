@@ -371,7 +371,8 @@ describe('reconcile_delivered closes delivered work idempotently', () => {
     sg.commit([{ op: 'set', path: 'workflowRuns/failed-run', value: run }], 'test:failed-run');
     let tasks = new Map([['failed-task', { id: 'failed-task', status: 'error', error: 'CLI error' }]]);
     await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, tasks);
-    assert.ok(service.getCard(id).metadata.escalation);
+    assert.equal(service.getCard(id).metadata.runRecovery?.owner, 'project');
+    assert.match(service.getCard(id).metadata.orchestratorTurn.outcome, /CLI error/);
     let refused = await service.reconcileDeliveredCard({ cardId: id, reason: 'Unverified' });
     assert.equal(refused.error, 'audit_not_passed');
     assert.notEqual(service.getCard(id).columnId, columnId('close'));
@@ -581,21 +582,21 @@ describe('reconcile_delivered closes delivered work idempotently', () => {
           } },
         ], 'test:replacement');
         return { content: [] };
-    });
-    if (resolve) {
-      await service.reconcileWorkflowAdmissions({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-    } else {
+      });
+      if (resolve) {
+        await service.reconcileWorkflowAdmissions({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      } else {
+        await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map());
+      }
+      let replacement = service.getCard(id);
+      assert.equal(replacement.lifecycle, 'running');
+      assert.equal(sg.get(`workflowLeases/${id}`).runId, 'replacement');
+      assert.ok(sg.get('workflowAdmissions/new'));
+      assert.ok(sg.get('workflowQueueEntries/new'));
+      if (resolve) assert.equal(sg.get(`workflowAdmissionResolution/${id}`).admissionId, 'new');
       await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map());
-    }
-    let replacement = service.getCard(id);
-    assert.equal(replacement.lifecycle, 'running');
-    assert.equal(sg.get(`workflowLeases/${id}`).runId, 'replacement');
-    assert.ok(sg.get('workflowAdmissions/new'));
-    assert.ok(sg.get('workflowQueueEntries/new'));
-    if (resolve) assert.equal(sg.get(`workflowAdmissionResolution/${id}`).admissionId, 'new');
-    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map());
-    assert.equal(service.getCard(id).version, replacement.version);
-    assert.deepEqual(slotReleases, ['old']);
+      assert.equal(service.getCard(id).version, replacement.version);
+      assert.deepEqual(slotReleases, ['old']);
     });
 
   for (let leaseOwner of ['late', 'live']) it(`settles both runs with a ${leaseOwner} lease`, async () => {

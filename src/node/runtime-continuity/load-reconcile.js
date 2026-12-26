@@ -1,3 +1,4 @@
+import { recoveryFinal, resumeEvidence } from '../orchestration/run-recovery.js';
 // What a backend decides at load about a task the previous backend left running. A run is marked lost only
 // when nothing shows it ended or still lives, in this order:
 // 1. the Agent Pool result store: a finished task whose result Portal had not recorded yet is adopted;
@@ -82,7 +83,7 @@ export function createLoadReconciler({ ledgerDir, runControlsDir, readTable = ()
     let at = now();
     let stored = readJson(path.join(ledgerDir, 'results', `${encodeURIComponent(taskId)}.json`));
     let status = POOL_STATUSES[stored?.status];
-    if (status) {
+    if (status && stored.taskId === taskId) {
       let result = stored.result ?? null;
       return {
         outcome: 'adopted',
@@ -92,6 +93,8 @@ export function createLoadReconciler({ ledgerDir, runControlsDir, readTable = ()
           completedAt: stored.completedAt ?? at,
           ...(stored.error ? { error: stored.error } : {}),
           ...(result?.sessionId ? { sessionId: result.sessionId } : {}),
+          ...resumeEvidence(result),
+          ...(stored.status === 'done' ? recoveryFinal(result) : {}),
           ...(result?.providerLimit ? { providerLimit: result.providerLimit } : {}),
           ...(result?.suspended ? {
             suspended: {

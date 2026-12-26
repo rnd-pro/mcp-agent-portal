@@ -171,6 +171,21 @@ describe('runtime continuity', () => {
     assert.deepEqual(restarted.loadOutcomes.map(item => item.outcome).sort(), ['adopted', 'lost', 'process_alive', 'suspended']);
   });
 
+  it('adopts the verified final response and resume evidence only for their own tasks', () => {
+    let ledgerDir = path.join(tmpDir, 'adoption');
+    let load = createLoadReconciler({ ledgerDir, runControlsDir: tmpDir });
+    let resumeFailure = { sessionId: 'session-old', provider: 'codex', evidence: 'uncertain' };
+    let response = 'RECOVERY_DECISION: {"runId":"earlier"}';
+    let result = (id, entry) => {
+      writeJson(path.join(ledgerDir, 'results', id + '.json'), { taskId: id, ...entry });
+      return load(id, { status: 'running' }).task;
+    };
+    assert.deepEqual(result('failed', { status: 'error', result: { resumeFailure } }).resumeFailure, resumeFailure);
+    assert.equal(result('diagnosis', { status: 'done', result: { response } }).recoveryFinal, response);
+    assert.equal(result('stale', { taskId: 'other', status: 'done', result: { response } }).recoveryFinal, undefined);
+    assert.equal(result('partial', { status: 'done', result: { response, softTimeout: true } }).recoveryFinal, undefined);
+  });
+
   it('expires finished cache records across restart while preserving work still in use', t => {
     let now = Date.now();
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now });

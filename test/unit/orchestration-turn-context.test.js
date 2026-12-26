@@ -137,7 +137,7 @@ describe('orchestrator turn context and budget', () => {
   });
 
   it('keeps a resumed session that fits, replaces one that outgrew the budget and starts the new one from the checkpoint', async () => {
-    writePolicy({ contextBudget: { tokens: 5_000 } });
+    writePolicy({ contextBudget: { tokens: 12_000 } });
     harness = createBoardHarness();
     let { service, sg, pool } = harness;
     harness.readyCard('first');
@@ -157,7 +157,14 @@ describe('orchestrator turn context and budget', () => {
     await harness.finish('second', 'Plan: two steps.');
 
     // The history outgrew the budget: the next turn starts a new session from the checkpoint.
-    sg.appendChatMessage(record.chatId, { role: 'agent', text: 'Long report. '.repeat(1_500) });
+    sg.appendChatMessage(record.chatId, { role: 'agent', text: 'Long report. '.repeat(6_000) });
+    let pinned = { session_id: 'session-1', prompt: 'Verify the original conversation' };
+    let held = prepareOrchestratorTurn({
+      stateGraph: sg, orchestration: service.orchestration, args: pinned, chatId: record.chatId, preserveSession: true,
+    });
+    assert.equal(held.refusal.reason, 'context_budget_exceeded');
+    assert.equal(pinned.session_id, 'session-1');
+    assert.equal(sg.readWorkingChat(record.chatId).sessionId, 'session-1');
     harness.readyCard('third');
     await service.orchestrateWorkItem({ cardId: 'third', force: true });
     let compacted = pool.calls.at(-1);

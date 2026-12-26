@@ -1341,9 +1341,15 @@ async function runWorkflowBoardTool(proxyManager, toolName, args, source, option
   let action = String(args.action || '').trim();
   if (action === 'help') return textResult(helpPayload());
 
+  let diagnostic = service => options.context?.verifiedScope?.diagnostic === true
+    || (options.context?.verifiedTaskId && service.isDiagnosticTask?.(options.context.verifiedTaskId));
   if (isProposalAction(action)) {
+    let service = await resolveWorkflowBoardService(proxyManager, { ...options, disableLiveWorkflowBackend: true });
+    if (action !== 'list_proposals' && diagnostic(service)) {
+      return errorResult('This recovery turn may inspect evidence and return a decision only.', { action });
+    }
     let result = callProposalAction(action, args, {
-      service: await resolveWorkflowBoardService(proxyManager, { ...options, disableLiveWorkflowBackend: true }),
+      service,
       stateGraph: options.stateGraph,
       proxyManager,
       context: options.context ?? {},
@@ -1373,6 +1379,9 @@ async function runWorkflowBoardTool(proxyManager, toolName, args, source, option
     return errorResult(error.message, { action });
   }
 
+  if (ACTIONS[action]?.mutates && diagnostic(service)) {
+    return errorResult('This recovery turn may inspect evidence and return a decision only.', { action });
+  }
   let serviceArgs = serviceArgsForAction(action, args);
 
   let method;

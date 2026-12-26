@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { lowDiskWatch } from './low-disk.js';
+import { validSessionId } from './session-id.js';
+import { continuationBrief, diagnosticPrompt, pinRecoveryRoute, recoveryDecision, recoveryRequest } from './orchestration/run-recovery.js';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -251,7 +253,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'rootConvergenceBreached', 'rootDecision', 'countedUnder', 'dependencyDecision', 'humanAnswer',
   'workRevisedAt', 'enteredColumn', 'enteredColumnAt', 'plan', 'auditPlan',
   'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist', 'outputs', 'reportedOutcome',
-  'readFolders', 'executionChildren', 'splitEntry', 'processedIdeaVersion',
+  'runRecovery', 'readFolders', 'executionChildren', 'splitEntry', 'processedIdeaVersion',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -3359,11 +3361,13 @@ export function createWorkflowBoardService(opts = {}) {
     } catch (error) {
       return { refused: true, reason: ROLE_REFUSALS.invalidChoice, message: error.message };
     }
+    let request = card.metadata?.runRecovery;
+    let diagnosis = request?.phase === 'diagnose' || request?.interrupted;
     return resolveStageRole({
       stage: stageRoleKind(automation),
       pool: stageAgentCandidates(automation),
       roleChoice,
-      explicit: args.agent ?? args.agent_slug,
+      explicit: diagnosis ? 'orchestrator' : args.agent ?? args.agent_slug,
       assigned: card.assignedAgent,
       executors: textArray(card.metadata?.executedByAgents),
       specialty: candidates => pickStageAgentFromPool(candidates, card, cardFileScope(card, args), stageAgentSpecialties),
@@ -8285,6 +8289,7 @@ export function createWorkflowBoardService(opts = {}) {
     let metadata = { ...asObject(card.metadata), orchestratorBlock: { ...marker, detail: reason, at: ts } };
     delete metadata.orchestratorTurn;
     delete metadata.orchestratorWait;
+    delete metadata.runRecovery;
     if (notify) {
       let event = normalizeWorkflowReturnEvent(
         { kind: 'discovered', detail: reason, payload: marker },
@@ -9720,7 +9725,8 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
     // An agent orders a card that cannot start once more. After that the cause is the owner's.
-    let held = byAgent && stoppedAtStart(metadata) && metadata.startOrderedByAgent;
+    let held = byAgent && (metadata.orchestratorBlock?.cause === 'run_recovery'
+      || (stoppedAtStart(metadata) && metadata.startOrderedByAgent));
     if (!held) {
       if (byAgent && stoppedAtStart(metadata)) metadata.startOrderedByAgent = true;
       else if (!byAgent) delete metadata.startOrderedByAgent;
@@ -9935,6 +9941,87 @@ export function createWorkflowBoardService(opts = {}) {
     return { ops, complete: true, valid, preserveAcknowledgments };
   }
 
+  // Reuse the card's turn, return and stop. No worker can issue its own replay.
+  function settleRecovery(card, run, tasks, ts, unavailable = false) {
+    let recovery = card.metadata?.runRecovery;
+    let diagnosing = recovery?.phase === 'diagnose';
+    let retry = recovery?.phase === 'approved';
+    let metadata = { ...card.metadata };
+    let scope = stageScopeRevision(card);
+    let task = tasks.get(run.taskIds[0]);
+    if (!task?.sessionId && run.sessionChatId) {
+      let chat = stateGraph.readWorkingChat(run.sessionChatId);
+      if (chat?.pendingTaskId && run.taskIds.includes(chat.pendingTaskId)) task = { ...task, sessionId: chat.sessionId };
+    }
+    let failed = ['error', 'failed'].includes(run.status) || unavailable;
+    if (!recovery && failed && !run.error && !run.projectOrchestrator && !run.stopped && !task?.resumeFailure
+      && !run.lostReason) {
+      let answer = workerFinalAnswer(run, tasks);
+      if (answer?.chatId && lastWorkflowResult(answer.text) === 'blocked') return null;
+    }
+    let error = run.error;
+    let deterministic = !unavailable && (providerLimitWait(run, tasks) !== null
+      || (!task?.resumeFailure && (threadBusy(error, ts) || quotaExhaustion(error, ts))));
+    // A stale heartbeat without a provider result stays on the bounded transport path.
+    if (!recovery && failed && (deterministic || (run.lostReason === RUN_LOST_REASON_QUIET
+      && !task?.resumeFailure && !run.error))) return null;
+    if (!failed && !diagnosing && !retry) return null;
+    if (!recovery && (run.status === 'cancelled' || run.status === 'stopped')) return null;
+
+    delete metadata.orchestratorTurn;
+    delete metadata.orchestratorWait;
+    delete metadata.escalation;
+    let stop = detail => {
+      delete metadata.runRecovery;
+      return {
+        detail,
+        metadata: blockOrchestratorMetadata({ ...card, metadata }, detail, {
+          cause: 'run_recovery', code: 'run_recovery', runId: run.id, sourceRunId: recovery?.runId ?? run.id,
+          actor: run.projectOrchestrator === MAIN_SCOPE ? 'Portal operator'
+            : recovery?.owner === MAIN_SCOPE ? 'MAIN' : 'Project orchestrator',
+          nextAction: detail, wakeOn: 'new evidence on the original card',
+        }, ts),
+      };
+    };
+    if (run.status === 'cancelled' || run.status === 'stopped') {
+      return stop('Recovery was cancelled. Confirm the current task and evidence before continuing.');
+    }
+    if (recovery && (scope !== recovery.scope || card.columnId !== recovery.columnId
+      || run.recoveryFor !== recovery.runId || run.recoveryDecision !== (recovery.decision?.decisionRunId ?? null))) {
+      return stop('The recovery target changed. Inspect the latest card revision and failed run before continuing.');
+    }
+    if (retry && !failed) {
+      delete metadata.runRecovery;
+      if (!recovery.interrupted) return { cleared: true, metadata };
+      // MAIN restored a project diagnostic turn. Its only authority is the original diagnosis.
+      recovery = recovery.interrupted;
+      run = { ...run, recoveryFor: recovery.runId };
+    }
+    if (failed) {
+      let request = recoveryRequest(run, task, card, scope);
+      if (!request.owner || isMainCard(card)) {
+        return stop(`MAIN failed on ${run.id}: ${request.error} Inspect its context and repair access before replying on this card.`);
+      }
+      if (retry || (diagnosing && recovery.owner === MAIN_SCOPE)) {
+        return stop(`Recovery of ${recovery.runId} failed on ${run.id}: ${request.error} Repair the cause and supply new evidence before resuming.`);
+      }
+      if (diagnosing) request.interrupted = recovery;
+      metadata.runRecovery = request;
+      let owner = request.owner === MAIN_SCOPE ? 'MAIN' : 'Project orchestrator';
+      let detail = `${owner} must diagnose ${run.id} (${request.evidence}): ${request.error}`;
+      return { detail, metadata: withOrchestratorTurn(metadata, detail, ts), wake: true };
+    }
+    let decision = task?.id === run.taskIds[0] && ['done', 'completed'].includes(task.status)
+      ? recoveryDecision(recovery, run, task.recoveryFinal) : null;
+    if (!decision) {
+      return stop(`No valid recovery decision for ${recovery.runId} from ${run.id}. Review its evidence and supply a corrected recovery brief.`);
+    }
+    if (decision.action === 'blocked') return stop(`${decision.cause} ${decision.brief}`);
+    metadata.runRecovery = { ...recovery, phase: 'approved', decision };
+    if (recovery.inPlace) metadata = withOrchestratorTurn(metadata, decision.brief, ts);
+    return { metadata, wake: true, detail: decision.brief };
+  }
+
   async function reconcileWorkflowRuntimeTasks(filter = {}, runtimeTasks = readStateGraphRuntimeTasks(), { drive = false } = {}) {
     // Schedule/projection-driven board self-reconciliation: the board's own automation
     // commits these runtime transitions, so the committing identity is the daemon.
@@ -9958,6 +10045,7 @@ export function createWorkflowBoardService(opts = {}) {
     // pass merges its draft into its own card update so neither side is lost).
     let settledTurns = new Map();
     let stageChecks = [];
+    let recoveryChecks = [];
     let ownerReturnDrafts = new Map();
     // Upstream cards whose run reached a terminal-failure this pass — their downstream dependency
     // edges are resolved after the reconcile commit (inv 22) so the upstream's failed status is
@@ -10248,6 +10336,24 @@ export function createWorkflowBoardService(opts = {}) {
             createdAt: latestCard.createdAt,
             updatedAt: currentNow,
           });
+          let request = latestCard.metadata?.runRecovery;
+          if (request) {
+            // A suspended, already launched conversation cannot spend the original fresh start again.
+            let sessionId = validSessionId(reachedCheckpoint.sessionId);
+            let metadata = { ...latestCard.metadata };
+            if (sessionId && run.recoveryFor === request.runId && (!run.requestedSessionId || run.requestedSessionId === sessionId)) {
+              metadata.runRecovery = {
+                ...request, checkpointSessionId: sessionId,
+                checkpointRoute: runtimeTasks.get(reachedCheckpoint.taskId)?.routing ?? run.routing,
+              };
+            } else {
+              delete metadata.runRecovery;
+              metadata = blockOrchestratorMetadata({ ...latestCard, metadata },
+                'Recovery checkpoint has no matching conversation. Verify the suspended task before continuing.',
+                { cause: 'run_recovery', runId: run.id }, currentNow);
+            }
+            latestCard = { ...latestCard, metadata };
+          }
           let suspendedLease = stateGraph.get(`workflowLeases/${latestCard.id}`);
           if (suspendedLease && (!suspendedLease.runId || suspendedLease.runId === run.id)) {
             ops.push({ op: 'delete', path: `workflowLeases/${latestCard.id}` });
@@ -10270,7 +10376,7 @@ export function createWorkflowBoardService(opts = {}) {
               status: 'stopped',
             }],
           }, { id: suspendedEventId, now: currentNow }) });
-          suspendedResumes.push(latestCard.id);
+          if (!latestCard.metadata?.orchestratorBlock) suspendedResumes.push(latestCard.id);
           cardChanged = true;
           continue;
         }
@@ -10297,6 +10403,7 @@ export function createWorkflowBoardService(opts = {}) {
         let routeStop = terminal && !settledByDecomposition ? runtimeRouteStop(run, runtimeTasks) : null;
         let resumableInterruption = !settledByDecomposition && !routeStop
           && nextStatus === 'error'
+          && !run.recoveryFor && (!isOrchestratorRun(run) || watchdogReason === RUN_LOST_REASON_QUIET)
           && (watchdogLost || runInterruptionResumable(run, runtimeTasks))
           && !resumeExhausted;
         // An input revision the run predates has not been delivered to the orchestrator yet: the run's result
@@ -10349,6 +10456,19 @@ export function createWorkflowBoardService(opts = {}) {
         });
         ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: nextRun });
 
+        let settlement = terminal && !settledByDecomposition && !routeStop && !revisionHold && !resumableInterruption
+          && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
+          ? settleRecovery(latestCard, nextRun, runtimeTasks, completedAt ?? currentNow) : null;
+        if (settlement) {
+          recoveryChecks.push({ id: card.id, version: card.version, runId: run.id, status: run.status });
+          if (settlement.cleared) {
+            latestCard = { ...latestCard, metadata: settlement.metadata };
+            cardChanged = true;
+            settlement = null;
+          } else {
+            failedUpstreamIds.delete(card.id);
+          }
+        }
         // A finished run keeps its card where it rests: the orchestrator decides the next column. A resumable
         // interruption or a revision hold is re-picked by an orchestrator turn; the re-pickup carries the resume
         // preamble (buildWorkItemPrompt isResume) so the work continues from prior on-disk state.
@@ -10356,7 +10476,7 @@ export function createWorkflowBoardService(opts = {}) {
         let nextColumnId = latestCard.columnId;
         // Per-column autonomy gate: when the source column's autoAdvance is off, the finished work of a
         // cleanly-completed run waits for a human, marked awaitingHuman so the UI can surface it.
-        let heldForHuman = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition && !revisionHold
+        let heldForHuman = !settlement && terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition && !revisionHold
           && !inPlaceRun && ['orchestrate', 'execute'].includes(cardColumnAction(board, latestCard))
           && Boolean(columnIdByAction(board, 'audit')) && !columnAutoAdvances(board, latestCard.columnId);
         if (heldForHuman) {
@@ -10364,7 +10484,7 @@ export function createWorkflowBoardService(opts = {}) {
           nextColumnId = latestCard.columnId;
         }
         let commitWait = latestCard.metadata?.commitDecisionPending;
-        let commitWake = terminal && nextStatus === 'completed' && commitWait && commitWait.runId !== run.id
+        let commitWake = !settlement && terminal && nextStatus === 'completed' && commitWait && commitWait.runId !== run.id
           && COMMIT_WAKE_RUN_STAGES.has(run.roleRouting?.stage);
         if (commitWake) {
           latestCard = wakeForCompletedRun(latestCard, run, currentNow, principal);
@@ -10418,7 +10538,7 @@ export function createWorkflowBoardService(opts = {}) {
         let nextFlags = [...flags].filter(flag => normalizeRecoveryFlags([flag]).length > 0);
         // A resumable interruption is not an escalation episode (no human decision / rework needed) and
         // does not mint a `failed` return — it is simply re-queued for resume.
-        let escalationDelta = terminal && !resumableInterruption && !settledByDecomposition && !routeStop && !revisionHold
+        let escalationDelta = !settlement && terminal && !resumableInterruption && !settledByDecomposition && !routeStop && !revisionHold
           ? computeTerminalEscalation(board, latestCard, run, nextStatus, runtimeTasks, currentNow)
           : null;
         let nextMetadata = escalationDelta ? escalationDelta.metadata : latestCard.metadata;
@@ -10426,7 +10546,7 @@ export function createWorkflowBoardService(opts = {}) {
         // card there with the plan, and an executor role runs it; the card is not complete, so no return is minted.
         // A turn that names no stage moves nothing: its outcome goes back to the orchestrator.
         let stageFailures = [];
-        let canRequestStage = terminal && !unfinishedPart(latestCard) && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
+        let canRequestStage = !settlement && terminal && !unfinishedPart(latestCard) && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
           && !revisionHold && escalationDelta?.status !== 'raised'
           && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks);
         let requestedStage = canRequestStage ? stageRequest(run, workerFinalAnswerText(run, runtimeTasks), stageFailures) : null;
@@ -10462,7 +10582,7 @@ export function createWorkflowBoardService(opts = {}) {
         }
         // An orchestrate turn that is not handed off holds its card in place: a needs_follow_up turn that does not
         // ask for execute awaits new input, and a turn on a card awaiting its commit decision waits there.
-        let orchestrateTurnKept = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
+        let orchestrateTurnKept = !settlement && terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
           && !revisionHold && !handoffColumnId && !auditRequested && Boolean(orchestratorHandoffColumnId(board, run, latestCard));
         let followUpHeld = stageFailures.length > 0 || repeatedPlan || !waiting && orchestrateTurnKept
           && lastWorkflowResult(workerFinalAnswerText(run, runtimeTasks)) === 'needs_follow_up';
@@ -10557,7 +10677,7 @@ export function createWorkflowBoardService(opts = {}) {
           ? `This run worked on input revision ${staleRevision.runInputRevision}; the task is now at revision ${staleRevision.currentRevision}. The result stands, needs rework, or is replanned: decide.`
           : null;
         // A completed in-place turn is not the card's result: the stage run reported it already.
-        let mintedReturn = terminal && !resumableInterruption && !handoffColumnId && !auditRequested && loop?.next !== 'continue'
+        let mintedReturn = !settlement && terminal && !resumableInterruption && !handoffColumnId && !auditRequested && loop?.next !== 'continue'
           && !(inPlaceRun && nextStatus === 'completed' && !runRequestsReject(run, runtimeTasks))
           ? normalizeWorkflowReturnEvent(
             {
@@ -10570,7 +10690,7 @@ export function createWorkflowBoardService(opts = {}) {
             // routed copy would coalesce onto a single id and only the first ever reaches the orchestrator.
             { now: currentNow, correlationId: latestCard.id, runId: run.id, taskId: uniqueArray(run.taskIds)[0] ?? null, seq: nextRun.version ?? null, raisedBy: ESCALATION_ACTOR, eventId: `term-${crypto.createHash('sha256').update(run.id).digest('hex').slice(0, 20)}` },
           )
-          : returnEvent;
+          : settlement ? null : returnEvent;
         if (mintedReturn) {
           let baseMetadata = nextMetadata && typeof nextMetadata === 'object' ? nextMetadata : {};
           let nextReturns = coalesceReturnEvents(latestCard.metadata?.returns, mintedReturn);
@@ -10595,7 +10715,7 @@ export function createWorkflowBoardService(opts = {}) {
         }
         // Orchestrator-only terminal decisions (reject / needs_human): workers and auditors never park a card
         // into needs_human or reject it directly; any non-orchestrator request routes back to the orchestrator.
-        let isOrchestrateRun = isOrchestratorRun(run) || cardColumnAction(board, latestCard) === 'orchestrate';
+        let isOrchestrateRun = !settlement && (isOrchestratorRun(run) || cardColumnAction(board, latestCard) === 'orchestrate');
         let rejectReason = isOrchestrateRun && terminal && nextStatus === 'completed' && !settledByDecomposition && !handoffColumnId && !revisionHold
           ? runRequestsReject(run, runtimeTasks)
           : null;
@@ -10610,7 +10730,7 @@ export function createWorkflowBoardService(opts = {}) {
             nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
           }
         }
-        let humanAsk = !rejectReason && terminal && nextStatus === 'completed' && !settledByDecomposition && !revisionHold
+        let humanAsk = !settlement && !rejectReason && terminal && nextStatus === 'completed' && !settledByDecomposition && !revisionHold
           ? runRequestsHumanDecision(run, runtimeTasks)
           : null;
         if (humanAsk) {
@@ -10653,7 +10773,7 @@ export function createWorkflowBoardService(opts = {}) {
         // a safety stop until new input.
         if (routeStop) {
           let detail = routeStopDetail(latestCard.id, routeStop);
-          let patch = isOrchestrateRun
+          let patch = isOrchestrateRun || run.recoveryFor
             ? {
               blocked: true,
               returns: orchestratorReturnCount(latestCard, returnCapFor(board)),
@@ -10668,7 +10788,12 @@ export function createWorkflowBoardService(opts = {}) {
           nextColumnId = patch.blocked ? latestCard.columnId : patch.columnId;
           nextMetadata = patch.blocked
             ? blockOrchestratorMetadata({ ...latestCard, metadata: nextMetadata }, patch.reason, {
-              cause: 'route_stopped', returns: patch.returns, cap: patch.cap, runId: run.id,
+              cause: run.recoveryFor ? 'run_recovery' : 'route_stopped',
+              returns: patch.returns, cap: patch.cap, runId: run.id,
+              ...(run.recoveryFor ? {
+                code: 'route_stopped', sourceRunId: run.recoveryFor, actor: 'Portal operator',
+                nextAction: detail, wakeOn: 'authorized route change',
+              } : {}),
             }, completedAt ?? currentNow)
             : patch.metadata;
           nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
@@ -10703,6 +10828,10 @@ export function createWorkflowBoardService(opts = {}) {
           nextMetadata = turnMetadata;
         }
         // An interrupted or revision-held run is re-picked by an orchestrator turn where the card rests.
+        if (revisionHold && nextMetadata.runRecovery) {
+          nextMetadata = { ...nextMetadata };
+          delete nextMetadata.runRecovery;
+        }
         if ((resumableInterruption || revisionHold) && cardStays) {
           if (latestCard.columnId !== columnIdByAction(board, 'orchestrate')) {
             nextMetadata = withOrchestratorTurn(asObject(nextMetadata), resumableInterruption
@@ -10710,6 +10839,21 @@ export function createWorkflowBoardService(opts = {}) {
               : `Run ${run.id} ended on an input revision the orchestrator has not read; decide on its result.`, completedAt ?? currentNow);
           }
           turns.push(latestCard.id);
+        }
+        if (settlement) {
+          nextMetadata = settlement.metadata;
+          nextFlags = normalizeRecoveryFlags(latestCard.recoveryFlags);
+          if (nextStatus === 'error') {
+            let event = normalizeWorkflowReturnEvent({
+              kind: 'failed', detail: settlement.detail,
+              payload: { recovery: nextMetadata.runRecovery ?? null },
+            }, {
+              now: currentNow, correlationId: card.id, runId: run.id, taskId: run.taskIds[0] ?? null,
+              eventId: 'recovery-' + run.id, raisedBy: ESCALATION_ACTOR,
+            });
+            nextMetadata.returns = coalesceReturnEvents(nextMetadata.returns, { ...event, consumedAt: currentNow });
+          }
+          if (settlement.wake && !heldByPause(card.id)) handoffs.push(card.id);
         }
         let waitsForWork = Boolean(waiting?.waitingFor.length) && cardStays && !commitWaitHeld
           && !heldForHuman && !humanAsk && !routeStop
@@ -10924,6 +11068,11 @@ export function createWorkflowBoardService(opts = {}) {
     let committed = false;
     let displaced = ownershipChecks.filter(check => !check.valid());
     if (displaced.length) return abortOwnershipPass();
+    for (let check of recoveryChecks) {
+      let current = stateGraph.get(`workflowCards/${check.id}`);
+      let run = stateGraph.get(`workflowRuns/${check.runId}`);
+      if (current?.version !== check.version || run?.status !== check.status) return abortOwnershipPass();
+    }
     for (let check of stageChecks) {
       let liveCard = stateGraph.get(`workflowCards/${check.cardId}`);
       let liveRun = stateGraph.get(`workflowRuns/${check.runId}`);
@@ -10938,7 +11087,7 @@ export function createWorkflowBoardService(opts = {}) {
       // the reconcile would not commit (fail-closed).
       let result = gate('daemon.bookkeeping', principal, { boardId: board.id });
       if (result.ok) {
-        let durable = stageChecks.length > 0 || [...settledTurns.values()].some(turn => turn.waiting);
+        let durable = recoveryChecks.length > 0 || stageChecks.length > 0 || [...settledTurns.values()].some(turn => turn.waiting);
         stateGraph.commit(ops, sourceForPrincipal(principal), { durable });
         committed = true;
         for (let turn of settledTurns.values()) applyTurnDependencies(board, turn, principal);
@@ -11065,6 +11214,18 @@ export function createWorkflowBoardService(opts = {}) {
         let parent = stateGraph.get(`workflowCards/${entry.parentId}`);
         if (!parent || parent.createdAt !== entry.parentCreatedAt || closedAs(parent)) continue;
         await driveSplitChildren(board, [child], { principal });
+      }
+    }
+    // The durable decision may have committed before pause, shutdown or queue admission.
+    if (drive && ['armed', 'autonomous'].includes(board.mode)) {
+      for (let card of workCards()) {
+        let request = card.metadata?.runRecovery;
+        if (card.boardId !== board.id || !['diagnose', 'approved'].includes(request?.phase)
+          || card.lifecycle !== 'idle' || heldByPause(card.id) || card.blockers?.length
+          || card.metadata.orchestratorBlock || hasActiveEscalation(card)
+          || activeRunForCard(card.id) || liveQueueEntryForCard(board.id, card.id)
+          || request.columnId !== card.columnId || request.scope !== stageScopeRevision(card)) continue;
+        enqueueWorkItem(board, clone(card));
       }
     }
     if (drive) wakeMainForHandover(board);
@@ -13280,7 +13441,24 @@ export function createWorkflowBoardService(opts = {}) {
     let explicitRoute = args.provider || args.model || card.provider || card.model;
     let resourceGroup = textOrNull(card.resourceGroup ?? args.resource_group)
       ?? (choice || !explicitRoute ? activeGroup() : null);
-    let groupColumn = isMainCard(card) ? 'main' : stageColumnId(board, card);
+    let recovery = card.metadata?.runRecovery;
+    let diagnose = recovery?.phase === 'diagnose' || Boolean(recovery?.interrupted);
+    let approved = recovery?.phase === 'approved' ? recovery : null;
+    let mainTurn = isMainCard(card) || (recovery?.phase === 'diagnose' && recovery.owner === MAIN_SCOPE);
+    let groupColumn = mainTurn ? 'main' : stageColumnId(board, card);
+    let refuseRecovery = message => ({
+      ok: false, taskIds: [], chatId: recovery?.chatId,
+      routing: { refused: true, kind: 'context', reason: 'recovery_changed', message, stage: routedStage },
+      sideEffects: [{ type: 'delegate_task', status: 'failed', error: message, runId: run.id }],
+    });
+    if (recovery && (stageScopeRevision(card) !== recovery.scope || card.columnId !== recovery.columnId
+      || (diagnose && !orchestratorTurn)
+      || (approved && (approved.stage !== routedStage || approved.agent !== desiredAgent)))) {
+      return refuseRecovery('The task, stage or role changed since diagnosis. Check the original work.');
+    }
+    if (approved?.chatId && !stateGraph.readWorkingChat(approved.chatId)) {
+      return refuseRecovery('The original chat cannot be linked. Restore its record before continuing.');
+    }
     let modelChoice = null;
     try {
       modelChoice = choice ? checkedModelChoice(choice, resourceGroup, groupColumn, desiredAgent) : null;
@@ -13308,7 +13486,9 @@ export function createWorkflowBoardService(opts = {}) {
     // Keep plan-mode research read-only even when the orchestrator delegates it first.
     let approvalMode = textOrNull(args.approval_mode ?? card.approvalMode);
     let research = routedStage === 'execute' && card.kind === 'research';
-    let requestedReadOnly = args.read_only === true || (approvalMode === 'plan' && (routedStage === 'audit' || research));
+    if (approved?.approvalMode) approvalMode = strictestMode([approvalMode, approved.approvalMode]);
+    if (diagnose) approvalMode = 'plan';
+    let requestedReadOnly = diagnose || approved?.readOnly || args.read_only === true || (approvalMode === 'plan' && (routedStage === 'audit' || research));
     let readOnly = readOnlyStageRun({ stage: routedStage, readOnly: requestedReadOnly });
     let worktree = orchestratorTurn || (readOnly && !cardWorktree(card))
       ? null : await ensureCardWorktree(card, board, routedStage);
@@ -13316,18 +13496,21 @@ export function createWorkflowBoardService(opts = {}) {
     let unheld = editsShared ? await runClaims.admit(card, run, routedStage, args) : null;
     if (unheld) return unheld;
 
-    let chatId = textOrNull(card.entityRefs.chatId);
+    let chatId = approved?.chatId ?? textOrNull(card.entityRefs.chatId);
     let parentChatId = null;
     let projectSession = null;
     if (orchestratorTurn) {
-      projectSession = isMainCard(card) ? {
+      projectSession = mainTurn ? {
         chatId: orchestration.ensureMain().chatId,
         record: { key: MAIN_SCOPE, cwd: projectRoot },
       } : projectOrchestrators.ensure({
         projectId: card.projectId,
         cwd: cardBaseRepo(card),
-        provider: route.provider ?? defaultProvider(),
+        provider: recovery ? null : route.provider ?? defaultProvider(),
       });
+      if (approved?.chatId && approved.chatId !== projectSession.chatId) {
+        return refuseRecovery('The project conversation changed before recovery. Check the new project turn first.');
+      }
       // One turn at a time per project session: a resumed session cannot run twice at once. The card
       // waits (an admission refusal, not a failure) and is admitted again when the running turn ends.
       let busyRun = runningProjectOrchestratorTurn(projectSession.record.key, run.id);
@@ -13456,7 +13639,7 @@ export function createWorkflowBoardService(opts = {}) {
       sessionChatId: chatId,
     }, WORKFLOW_SOURCE);
     let cwd = projectSession?.record.cwd ?? (worktree?.path || textOrNull(args.cwd) || cardWorkingDir(card));
-    let previousExecutor = routedStage === 'execute' ? await previousExecutorRun(card, run.id, context) : null;
+    let previousExecutor = !approved && routedStage === 'execute' ? await previousExecutorRun(card, run.id, context) : null;
     let continuity = previousExecutor
       ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: modelChoice?.model ?? route.model ?? null })
       : null;
@@ -13487,6 +13670,16 @@ export function createWorkflowBoardService(opts = {}) {
         leftSession: continuity.sessionId,
       };
     }
+    if (approved) {
+      continuity = approved.decision.action === 'new_session'
+        ? { resume: false, reason: 'orchestrator_decision', leftSession: approved.sessionId }
+        : { resume: true, reason: 'orchestrator_decision', sessionId: approved.sessionId };
+      leavesSession = !continuity.resume;
+    }
+    if (recovery?.checkpointSessionId) {
+      continuity = { resume: true, reason: 'checkpoint', sessionId: recovery.checkpointSessionId };
+      leavesSession = false;
+    }
     let sessionContinuity = continuity ? {
       resume: continuity.resume,
       reason: continuity.reason,
@@ -13495,9 +13688,9 @@ export function createWorkflowBoardService(opts = {}) {
     // Recorded before the start: a run that ends early has left the session as well.
     if (leavesSession) stateGraph.merge(`workflowRuns/${run.id}`, { sessionContinuity }, WORKFLOW_SOURCE);
     let resumed = continuity?.resume === true;
-    let rework = resumed || (Boolean(research || checklistRound || endedNormally || leavesSession) && Boolean(previousExecutor));
+    let rework = Boolean(previousExecutor && (resumed || research || checklistRound || endedNormally || leavesSession));
     let sharedBrief = await sharedCopies.brief(card);
-    let stageProtocol = projectSession && projectSession.record.key !== MAIN_SCOPE ? 'tool' : 'directive';
+    let stageProtocol = !diagnose && projectSession && projectSession.record.key !== MAIN_SCOPE ? 'tool' : 'directive';
     let ownerGuidance = routedStage === 'execute' ? ownerGuidanceOf(card) : null;
     let workItemArgs = {
       ...args, stage: routedStage, resourceGroup, projectSession: projectSession?.record ?? null,
@@ -13534,7 +13727,6 @@ export function createWorkflowBoardService(opts = {}) {
         remaining: card.acceptanceCriteria,
       }
       : null;
-    // The fallback may run in a fresh thread without the original work or findings.
     let audited = routedStage === 'audit' ? await auditArtifactRevision(card) : null;
     let auditRevision = routedStage === 'audit' ? {
       artifactRevision: audited?.key ?? null,
@@ -13545,7 +13737,7 @@ export function createWorkflowBoardService(opts = {}) {
     } : null;
     let fresh;
     try {
-      fresh = [routedStage === 'audit'
+      fresh = [diagnose ? diagnosticPrompt(card, recovery.interrupted ?? recovery) : routedStage === 'audit'
         ? buildWorkItemPrompt(card, {
           ...workItemArgs, auditRevision: auditRevision.artifactRevision, outputs: auditRevision.outputs,
         })
@@ -13582,10 +13774,10 @@ export function createWorkflowBoardService(opts = {}) {
         ownerGuidanceCleared: false, handoffCleared: false, sessionHoldsBrief: false,
       }));
     }
-    let prompt = resumed && routedStage !== 'audit'
+    if (approved) fresh.push(continuationBrief(approved));
+    let prompt = !recovery && resumed && previousExecutor && routedStage !== 'audit'
       ? `${reworkDeltaBrief(delta)}${sharedBrief ? sharedCopyHint(sharedBrief) : ''}\n\n${executorRules(card)}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
       : fresh.join('\n\n');
-    let fallbackPrompt = resumed ? fresh.join('\n\n') : null;
     // The route comes from the resource policy (prepareDelegateTaskCall resolves it from the project,
     // role, stage, complexity and rework escalation); a card's own provider/model is the task layer's
     // explicit override. The run limits are the route's unless the caller passes a timeout.
@@ -13599,7 +13791,6 @@ export function createWorkflowBoardService(opts = {}) {
       context_mode: args.context_mode === 'off' ? 'off' : 'auto',
       ...workItemRoutingArgs(card, routedStage),
       work_item: cardWorkItem(card, id => stateGraph.get(`workflowCards/${id}`)),
-      ...(fallbackPrompt ? { fallback_prompt: fallbackPrompt } : {}),
     };
     // The orchestrator runs in the project checkout and reviews the files earlier runs left in the card worktree.
     // It may only read them: include_dirs would also load skills and agents a worker wrote there.
@@ -13631,6 +13822,7 @@ export function createWorkflowBoardService(opts = {}) {
       delegateArgs.admission_priority = effectiveAdmissionPriority(card, board);
     }
     if (requestedReadOnly) delegateArgs.read_only = true;
+    if (recovery) delegateArgs.recovery_attempt = true;
     // A read-only stage's checkout is pinned now and compared when the run ends (workflow-read-only-check.js).
     let readOnlyCheck = readOnly ? await pinReadOnlyCheckout(delegateArgs.cwd, worktree?.shared ? sharedCopies.heldFiles(card) : null) : null;
     let folderCheck = await pinHandedFolders(handedFolders.paths);
@@ -13644,9 +13836,13 @@ export function createWorkflowBoardService(opts = {}) {
     // that lands, MCP principals still fall back to the WS-AUTH-P least-privilege default.
     if (desiredAgent) delegateArgs.verified_slug = desiredAgent;
     if (previousExecutor) delegateArgs.preparation_trigger = 'rework';
-    if (resumed) delegateArgs.session_id = continuity.sessionId;
+    // The explicit group disables chat inheritance in the proxy. Pin a diagnostic
+    // to its existing coordinator conversation before checking the context budget.
+    let existingSession = diagnose && !approved && !resumed
+      ? validSessionId(stateGraph.readWorkingChat(chatId)?.sessionId) : null;
+    if (resumed || existingSession) delegateArgs.session_id = resumed ? continuity.sessionId : existingSession;
     // An incompatible rework starts fresh: the chat's own session must not be inherited by the routing.
-    if (routedStage === 'audit' || (previousExecutor && !resumed)) delegateArgs.new_session = true;
+    if (!resumed && (approved || routedStage === 'audit' || previousExecutor)) delegateArgs.new_session = true;
     if (approvalMode) delegateArgs.approval_mode = approvalMode;
     if (resourceGroup) {
       delegateArgs.resource_group = resourceGroup;
@@ -13670,7 +13866,8 @@ export function createWorkflowBoardService(opts = {}) {
         dir: resultsFolderOf(card.id).dir,
         reports: reportFolders,
       },
-      ...(projectSession && projectSession.record.key !== MAIN_SCOPE ? {
+      preserveSession: Boolean(recovery),
+      ...(projectSession && !diagnose && projectSession.record.key !== MAIN_SCOPE ? {
         resolveStagePrompt: async resolved => {
           let routes = resolved.route ? [resolved.route]
             : (resolved.resource_group_routes ?? []).map(item => item.route);
@@ -13678,6 +13875,7 @@ export function createWorkflowBoardService(opts = {}) {
           if (stageProtocol !== workItemArgs.stageProtocol) {
             workItemArgs.stageProtocol = stageProtocol;
             prompt = await prepareWorkItemPrompt(card, workItemArgs);
+            if (approved) prompt += '\n\n' + continuationBrief(approved);
           }
           return prompt;
         },
@@ -13692,6 +13890,33 @@ export function createWorkflowBoardService(opts = {}) {
     if (projectSession) {
       stateGraph.merge(`workflowRuns/${run.id}`, { stageProtocol }, WORKFLOW_SOURCE);
     }
+    if (recovery) {
+      let live = stateGraph.get(`workflowCards/${card.id}`);
+      let chat = stateGraph.readWorkingChat(chatId);
+      let session = chat?.sessionId;
+      let expected = recovery.checkpointSessionId ?? approved?.sessionId;
+      let target = recovery.checkpointSessionId ? recovery.checkpointRoute : approved;
+      let inherited = Boolean(existingSession);
+      if (inherited) {
+        let previous = storedRuns().filter(item => item.sessionChatId === chatId && item.id !== run.id && item.routing)
+          .sort((a, b) => b.startedAt - a.startedAt)[0];
+        target = previous?.routing ?? chat;
+        expected = existingSession;
+      }
+      let mismatch = (inherited && session !== existingSession)
+        || ((resumed || inherited) && (prepared.args.session_id !== expected || !pinRecoveryRoute(prepared.args, target)))
+        || (recovery.checkpointSessionId && session !== expected)
+        || (approved && (approved.cwd && approved.cwd !== cwd || approved.chatId !== chatId
+          || (expected && session && session !== expected)));
+      if (mismatch || heldByPause(card.id) || !live || stageScopeRevision(live) !== recovery.scope
+        || live.metadata?.runRecovery?.runId !== recovery.runId || !RUNNING_RUN_STATUSES.has(stateGraph.get(`workflowRuns/${run.id}`)?.status)) {
+        if (projectSession) {
+          orchestratorInboxes.abandon(projectSession.record.key, run.id);
+          orchestratorLeases?.release(projectSession.record.key, run.id);
+        }
+        return refuseRecovery('Recovery ownership, conversation or route changed. Inspect the original session before continuing.');
+      }
+    }
     // A card that waited for capacity re-sends the same prompt: the chat keeps it once.
     let lastMessage = lastConversationMessage(stateGraph.readWorkingChat(chatId)?.messages);
     if (!(lastMessage?.role === 'user' && lastMessage.text === prompt)) {
@@ -13702,6 +13927,13 @@ export function createWorkflowBoardService(opts = {}) {
     let contextRefused = prepared.args.route?.refused && prepared.args.route.kind === 'context';
     let unready = worktree?.shared && !contextRefused ? await runClaims.begin(card, run, routedStage, args, { edits: editsShared }) : null;
     if (unready) return unready;
+    if (recovery && (heldByPause(card.id) || !RUNNING_RUN_STATUSES.has(stateGraph.get(`workflowRuns/${run.id}`)?.status))) {
+      return refuseRecovery('The recovery was interrupted before delegation.');
+    }
+    stateGraph.merge(`workflowRuns/${run.id}`, {
+      diagnostic: diagnose, routedStage, readOnly, approvalMode: prepared.args.approval_mode ?? approvalMode,
+      requestedSessionId: prepared.args.session_id ?? null,
+    }, WORKFLOW_SOURCE);
     let result = contextRefused ? {
       isError: true,
       content: [{ type: 'text', text: prepared.args.route.message }],
@@ -13713,7 +13945,8 @@ export function createWorkflowBoardService(opts = {}) {
       keepAlive: () => delegateRunStillProgressing(chatId, run.id, context),
     });
     let taskId = result?.isError ? null : extractTaskIdFromDelegateResult(result);
-    if (projectSession && !taskId) {
+    let endedDuringStart = ['cancelled', 'stopped'].includes(stateGraph.get(`workflowRuns/${run.id}`)?.status);
+    if (projectSession && (!taskId || endedDuringStart)) {
       orchestratorInboxes.abandon(projectSession.record.key, run.id);
       orchestratorLeases?.release(projectSession.record.key, run.id);
     }
@@ -13736,9 +13969,11 @@ export function createWorkflowBoardService(opts = {}) {
         },
         preparation: prepared.preparation ?? null,
       }, WORKFLOW_SOURCE);
-      stateGraph.updateChatTask(chatId, taskId);
-      pm.chatWsServer?.taskChatMap?.set?.(taskId, chatId);
-      if (projectSession && projectSession.record.key !== MAIN_SCOPE) {
+      if (!endedDuringStart) {
+        stateGraph.updateChatTask(chatId, taskId);
+        pm.chatWsServer?.taskChatMap?.set?.(taskId, chatId);
+      }
+      if (!endedDuringStart && projectSession && projectSession.record.key !== MAIN_SCOPE) {
         projectOrchestrators.recordTurn(projectSession.record.key, {
           cardId: card.id,
           runId: run.id,
@@ -13770,6 +14005,7 @@ export function createWorkflowBoardService(opts = {}) {
       technicalContext: prepared.technicalContext ?? null,
       auditRevision: taskId ? auditRevision : null,
       projectOrchestrator: projectSession?.record.key ?? null,
+      requestedSessionId: prepared.args.session_id,
       readOnlyCheck: taskId ? readOnlyCheck : null,
       folderCheck: taskId ? folderCheck : null,
       workingDir: cwd,
@@ -14457,6 +14693,9 @@ export function createWorkflowBoardService(opts = {}) {
       if (refusal) throw new Error(`Orchestration of ${card.id} ${refusal}. Nothing was started.`);
     }
     let inPlace = inPlaceTurnDue(board, card);
+    if (card.metadata?.runRecovery && (args.force || args.delegate === false)) {
+      throw transientAdmissionError('The pending recovery must use its single board admission.');
+    }
     if (card.metadata?.orchestratorBlock) throw transientAdmissionError(card.metadata.orchestratorBlock.detail);
     if (card.metadata?.orchestratorWait?.operation) {
       throw transientAdmissionError(card.metadata.orchestratorWait.reason);
@@ -14576,6 +14815,8 @@ export function createWorkflowBoardService(opts = {}) {
       admissionId: effectiveArgs.admission_id ?? effectiveArgs.admissionId,
       taskIds: effectiveArgs.taskIds ?? effectiveArgs.task_ids,
       inputRevision: workRevisionOf(card),
+      recoveryFor: card.metadata?.runRecovery?.runId,
+      recoveryDecision: card.metadata?.runRecovery?.decision?.decisionRunId,
       acceptanceCriteria: card.acceptanceCriteria,
       childOutcomes: stageAction === 'orchestrate' ? childOutcomes.readableBy(card.id) : null,
       roleRouting: { stage: stageAction, agent: stageRole.agent, source: stageRole.source, reason: stageRole.reason },
@@ -14595,6 +14836,7 @@ export function createWorkflowBoardService(opts = {}) {
         let runChatId = stateGraph.get(`workflowRuns/${run.id}`)?.sessionChatId ?? card.entityRefs.chatId;
         delegated = {
           ok: false,
+          deliveryUnknown: error.deliveryUnknown === true || error.code === 'ETIMEDOUT' || /^Request timed out after /.test(error.message),
           sideEffects: [{
             type: 'delegate_task',
             status: 'failed',
@@ -14604,7 +14846,7 @@ export function createWorkflowBoardService(opts = {}) {
             runId: run.id,
             error: error.message,
             // Without a process of Agent Pool no card can start: the wait is not the card's failure.
-            admission: error.code === 'server_not_running' && error.server === 'agent-pool' ? {
+            admission: !error.deliveryUnknown && error.code === 'server_not_running' && error.server === 'agent-pool' ? {
               notStarted: true,
               reason: error.code,
               message: error.message,
@@ -14680,7 +14922,13 @@ export function createWorkflowBoardService(opts = {}) {
       routing: routeRefusal ?? delegated.routing ?? run.routing,
       preparation: delegated.preparation ?? run.preparation,
       technicalContext: technicalContextSummary(delegated.technicalContext) ?? run.technicalContext,
-      projectOrchestrator: delegated.projectOrchestrator ?? null,
+      projectOrchestrator: delegated.projectOrchestrator ?? storedRun?.projectOrchestrator ?? null,
+      requestedSessionId: delegated.requestedSessionId ?? storedRun?.requestedSessionId,
+      diagnostic: storedRun?.diagnostic,
+      deliveryUnknown: delegated.deliveryUnknown,
+      routedStage: storedRun?.routedStage,
+      readOnly: storedRun?.readOnly,
+      approvalMode: storedRun?.approvalMode,
       readOnlyCheck: delegated.readOnlyCheck ?? run.readOnlyCheck,
       folderCheck: delegated.folderCheck ?? run.folderCheck,
       auditRevision: delegated.auditRevision ?? run.auditRevision,
@@ -14779,7 +15027,17 @@ export function createWorkflowBoardService(opts = {}) {
       ops.push({ op: 'delete', path: `workflowLeases/${card.id}` });
     }
     let asksOwner = false;
-    if (parkForRoute) {
+    // No accepted task means no failed conversation. Retain bounded admission retries,
+    // except when delivery was ambiguous or an existing recovery would be replayed.
+    if (delegationFailed && !advancedRun && (card.metadata?.runRecovery || delegated.deliveryUnknown)) {
+      nextRun.error ??= delegated.sideEffects[0]?.reason ?? 'The task could not start.';
+      let failure = settleRecovery(nextCard, nextRun, new Map(), now(), true);
+      if (failure) {
+        nextCard.metadata = failure.metadata;
+        nextCard.recoveryFlags = card.recoveryFlags;
+        delete nextCard.metadata.startFailureFlag;
+      }
+    } else if (parkForRoute) {
       let reason = routeRefusalDecisionText(board, card, routeRefusal, stageRole.agent);
       asksOwner = ['prompt', 'start'].includes(routeRefusal.kind) && stageAction === 'orchestrate' && isMainCard(card);
       let refusalRecord = {
@@ -14828,6 +15086,13 @@ export function createWorkflowBoardService(opts = {}) {
     stateGraph.commit(ops, sourceForPrincipal(principal));
     if (asksOwner) driveNeedsDecisionParking(board, principal, now());
     if (delegated.ok) endMissingCli(nextRun.routing?.provider ?? card.provider);
+    // Control can settle the run before Agent Pool returns the id to stop.
+    if (delegated.ok && ['cancelled', 'stopped'].includes(nextRun.status)) {
+      let lateIds = delegated.taskIds.filter(id => !storedRun.taskIds.includes(id));
+      let action = nextRun.status === 'cancelled' ? 'cancel' : 'stop';
+      delegated.sideEffects.push(...await stopTasks(context.proxyManager ?? proxyManager, lateIds, action));
+      return { ok: true, card: nextCard, run: nextRun, lease, capacity, boardCapacity, slotRejected, sideEffects: delegated.sideEffects };
+    }
     await suspendTasks(context.proxyManager ?? proxyManager, latePauseTaskIds, nextRun.suspension?.reason);
     // S5 wiring: a persisted JOIN subscription materializes a synthetic join card that depends on the
     // members; when the join policy is satisfied its release wakes THIS owner through the return-loop
@@ -15161,7 +15426,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (affectsWork) releaseOrchestratorBlock(metadata);
     if (replan) {
       // A commit hold stays: the orchestrator decides it on the revised card, as the commit gate checks the audited manifest.
-      for (let key of ['plan', 'escalation', 'awaitingHuman', 'resolution', 'commitDecision', 'orchestratorTurn']) delete metadata[key];
+      for (let key of ['plan', 'escalation', 'awaitingHuman', 'resolution', 'commitDecision', 'orchestratorTurn', 'runRecovery']) delete metadata[key];
     }
     let nextCard = normalizeWorkflowCardInput({
       ...card,
@@ -15375,6 +15640,26 @@ export function createWorkflowBoardService(opts = {}) {
     return isDaemonPrincipal(resolvePrincipal(context)) ? 'daemon.bookkeeping' : 'card.control';
   }
 
+  async function stopTasks(pm, taskIds, action) {
+    let sideEffects = [];
+    if (pm?.requestFromChild && (action === 'stop' || action === 'cancel')) {
+      let toolName = action === 'stop' ? 'finish_task' : 'cancel_task';
+      for (let taskId of taskIds) {
+        try {
+          let answer = await pm.requestFromChild('agent-pool', 'tools/call', {
+            name: toolName,
+            arguments: { task_id: taskId },
+          }, 60_000);
+          if (answer?.isError) throw new Error(answer.content?.[0]?.text ?? 'Task control refused');
+          sideEffects.push({ type: toolName, status: 'requested', taskId });
+        } catch (error) {
+          sideEffects.push({ type: toolName, status: 'failed', taskId, error: error.message });
+        }
+      }
+    }
+    return sideEffects;
+  }
+
   async function controlCard(cardId, args, context) {
     let principal = resolvePrincipal(context);
     let actor = principal.label;
@@ -15394,20 +15679,7 @@ export function createWorkflowBoardService(opts = {}) {
     let liveRuns = getRunsForCard(card.id).filter(run => RUNNING_RUN_STATUSES.has(run.status));
     let suspendTaskIds = action === 'pause' ? uniqueArray(liveRuns.flatMap(run => run.taskIds)) : [];
     sideEffects.push(...await suspendTasks(pm, suspendTaskIds, args.reason));
-    if (pm?.requestFromChild && (action === 'stop' || action === 'cancel')) {
-      let toolName = action === 'stop' ? 'finish_task' : 'cancel_task';
-      for (let taskId of taskIds) {
-        try {
-          await pm.requestFromChild('agent-pool', 'tools/call', {
-            name: toolName,
-            arguments: { task_id: taskId },
-          }, 60_000);
-          sideEffects.push({ type: toolName, status: 'requested', taskId });
-        } catch (error) {
-          sideEffects.push({ type: toolName, status: 'failed', taskId, error: error.message });
-        }
-      }
-    }
+    sideEffects.push(...await stopTasks(pm, taskIds, action));
     // The suspend and stop calls above await Agent Pool: rebase on the stored card so a field another writer
     // saved meanwhile (an audit record, a blocker) is kept rather than written back from the earlier read.
     card = getCard(card.id);
@@ -15461,6 +15733,13 @@ export function createWorkflowBoardService(opts = {}) {
     let blockers = new Set(card.blockers);
     if (action === 'pause') blockers.add(textOrNull(args.reason) ?? 'Paused by workflow control.');
     let withdrawn = action === 'pause' ? null : checklistLoop.withdraw(card);
+    if (action !== 'pause' && card.metadata?.runRecovery) {
+      let metadata = { ...(withdrawn ?? card.metadata) };
+      delete metadata.runRecovery;
+      withdrawn = blockOrchestratorMetadata({ ...card, metadata },
+        'Recovery was stopped by workflow control. Review the last attempt before resuming.',
+        { cause: 'run_recovery', sourceRunId: card.metadata.runRecovery.runId }, ts);
+    }
     let queuedContinuation = withdrawn && liveQueueEntryForCard(card.boardId, card.id);
     let nextCard = normalizeWorkflowCardInput({
       ...card,
@@ -15573,11 +15852,16 @@ export function createWorkflowBoardService(opts = {}) {
     for (let task of tasks) {
       let id = task?.id || task?.taskId;
       if (!id) continue;
-      // Agent Pool's list has no effort check: the one the task router stored with the result is kept.
-      let effortCheck = tasksById.get(id)?.effortCheck;
+      // An older in-flight list cannot undo a terminal notification or erase the correlated result.
+      let cached = tasksById.get(id);
+      let terminal = status => ['completed', 'done', 'error', 'failed', 'cancelled'].includes(status);
+      if (terminal(cached?.status) && !terminal(task.status)) continue;
+      let sameResult = terminal(cached?.status) && (cached.status === task.status
+        || [cached.status, task.status].every(status => ['completed', 'done'].includes(status)));
       tasksById.set(id, {
         id,
-        ...(effortCheck ? { effortCheck } : {}),
+        ...(cached?.effortCheck ? { effortCheck: cached.effortCheck } : {}),
+        ...(sameResult ? cached : {}),
         ...task,
         runtimeSource: 'agent_pool',
       });
@@ -16795,6 +17079,7 @@ export function createWorkflowBoardService(opts = {}) {
     defineWorkflowGate,
     releaseDependencies,
     escalateStaleCards,
+    isDiagnosticTask: taskId => storedRuns().some(run => run.diagnostic && run.taskIds?.includes(taskId)),
     completeCard: cardDelivery.completeCard,
     commitCardForCard: cardDelivery.commitCardForCard,
     claimFiles: runClaims.claimFiles,

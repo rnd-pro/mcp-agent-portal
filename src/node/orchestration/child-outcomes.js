@@ -48,7 +48,7 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
     if (closedAs(child)) return closing(child);
     let { orchestratorBlock: stop, escalation } = child.metadata ?? {};
     // The convergence limit holds the parent too, and the restart limit is reported when it is reached.
-    if (stop && !['root_convergence', RESTART_CAP].includes(stop.cause)) {
+    if (stop && !['root_convergence', 'run_recovery', RESTART_CAP].includes(stop.cause)) {
       return {
         key: `stopped:${stop.at}`,
         kind: 'discovered',

@@ -34,7 +34,7 @@ describe('checklist loop on the board', () => {
     assert.match(call.prompt, /^ITEM C2: DONE - <evidence/m, 'the report format is repeated');
     assert.doesNotMatch(call.prompt, /settings page/);
     assert.equal(call.session_id, 'session-loop');
-    assert.ok(call.fallback_prompt.includes(`${CONTINUATION_MESSAGE}\n- [ ] C2: chat page`), 'a lost session gets the message too');
+    assert.equal(call.fallback_prompt, undefined);
     assert.equal(runs('orchestrate').length, 1);
     assert.equal(runs('execute').length, 2);
   });

@@ -58,7 +58,8 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     if (closedAs(card)) return enteredColumnAt ?? card.updatedAt;
     let askedAt = hasActiveEscalation(card) && escalation.kind === 'needs_human' ? escalation.lastAt ?? card.updatedAt : null;
     if (asksOwner(card)) return askedAt ?? enteredColumnAt ?? card.updatedAt;
-    return orchestratorBlock ? orchestratorBlock.at : askedAt;
+    // A technical stop already has an actor and a wake condition. It cannot re-enter a failed MAIN.
+    return orchestratorBlock && orchestratorBlock.cause !== 'run_recovery' ? orchestratorBlock.at : askedAt;
   }
 
   function isRejected(child) {

@@ -243,6 +243,6 @@ describe('checklist loop sessions, counters and switch', () => {
     await stop(`ITEM C1: DONE - ok\n${DONE}`);
     let marker = 'Safety rules of every execute run:';
     assert.deepEqual(board.harness.pool.calls.map(call => call.prompt.split(marker).length - 1), [0, 1, 1]);
-    assert.equal(board.harness.pool.calls.at(-1).fallback_prompt.split(marker).length - 1, 1);
+    assert.equal(board.harness.pool.calls.at(-1).fallback_prompt, undefined);
   });
 });

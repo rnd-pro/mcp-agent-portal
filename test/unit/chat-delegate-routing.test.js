@@ -199,8 +199,7 @@ describe('chat delegate routing', () => {
       prompt: 'Continue same route',
     }, { stateGraph: sg, source: 'test' });
     assert.equal(inherited.args.session_id, 'claude-session');
-    assert.match(inherited.args.fallback_prompt, /earlier messages of this chat are not available/);
-    assert.ok(inherited.args.fallback_prompt.endsWith(inherited.args.prompt));
+    assert.equal(inherited.args.fallback_prompt, undefined);
 
     let switched = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
       chat_id: chat.id,

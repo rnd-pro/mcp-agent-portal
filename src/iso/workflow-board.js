@@ -2141,6 +2141,14 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     guidanceFingerprints: normalizeGuidanceFingerprints(input.guidanceFingerprints),
     stageProtocol: ['tool', 'directive'].includes(input.stageProtocol) ? input.stageProtocol : null,
     stageScopeRevision: textOrNull(input.stageScopeRevision),
+    requestedSessionId: textOrNull(input.requestedSessionId),
+    readOnly: input.readOnly === true,
+    approvalMode: textOrNull(input.approvalMode),
+    routedStage: textOrNull(input.routedStage),
+    deliveryUnknown: input.deliveryUnknown === true,
+    diagnostic: input.diagnostic === true,
+    recoveryFor: textOrNull(input.recoveryFor),
+    recoveryDecision: textOrNull(input.recoveryDecision),
     stageIntent: input.stageIntent && typeof input.stageIntent === 'object' ? { ...input.stageIntent } : null,
     // The models the run used against its route (Agent Pool's observed-model check): requested and
     // actual models, deviations, unauthorized models and the action taken; null before it reports.
