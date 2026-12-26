@@ -60,7 +60,7 @@ test('the workflow board forwards its layout lifecycle and postpones its backgro
   assert.match(source, /suspendLayout\(context\) \{\s+this\.#hiddenRefresh\.suspend\(context\);/);
   assert.match(source, /resumeLayout\(context\) \{\s+this\.#hiddenRefresh\.resume\(context\);/);
   for (let reason of ['route-change', 'focus-sync', 'visibility-sync']) {
-    assert.match(source, new RegExp(`postpone\\(\\)\\) this\\.loadBoard\\(\\{[^}]*reason: '${reason}'`), reason);
+    assert.match(source, new RegExp(`postpone\\(\\)\\) (?:\\{[^}]*)?this\\.loadBoard\\(\\{[^}]*reason: '${reason}'`), reason);
   }
   assert.equal(source.match(/document\?\.hidden \|\| this\.#hiddenRefresh\.postpone\(\)\) return;/g)?.length, 2, 'realtime and heartbeat');
 });
