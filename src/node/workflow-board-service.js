@@ -8988,12 +8988,20 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
-  // Whether an open or recorded commit decision owns the next step of a card. In an execute column it does not: the
+  // The verdict of an audit counts no more once another one was ordered, also while that one waits for its start.
+  function precedesAuditOrder(card, run) {
+    return Number(run.startedAt) < Number(card.metadata?.auditRequestedAt);
+  }
+
+  // Whether an open or recorded commit decision owns the next step of a card: not once the audit it
+  // rests on was replaced or refused. In an execute column it does not: the
   // release tail closes no card there, and no run starts before a stage request replaces the decision. In an
   // orchestrate column an open one is what the turn had to settle.
   function heldByCommitDecision(board, card) {
     let { commitDecisionPending: open, commitDecision: recorded } = asObject(card.metadata);
     let action = cardColumnAction(board, card);
+    let { audit } = getChecks(card.id);
+    if (audit && !checkPassed(audit)) return false;
     return action === 'orchestrate' ? Boolean(recorded && !open) : Boolean(open || recorded) && action !== 'execute';
   }
 
@@ -9394,7 +9402,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (latestCard.columnId === auditColumnId && publishColumnId) {
         let finished = cardRuns
           .filter(run => TERMINAL_RUN_STATUSES.has(run.status))
-          .filter(run => isAuditStageRun(run, board, auditColumnId, latestCard));
+          .filter(run => isAuditStageRun(run, board, auditColumnId, latestCard) && !precedesAuditOrder(latestCard, run));
         let latestFinished = finished.sort(
           (a, b) => (Number(a.completedAt ?? a.updatedAt ?? 0) - Number(b.completedAt ?? b.updatedAt ?? 0)),
         ).at(-1);
@@ -13426,7 +13434,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!executor && !audit) return '';
     let tasks = readStateGraphRuntimeTasks();
     let matches = Boolean(revision && audit?.auditRevision?.artifactRevision === revision
-      && audit.auditRevision.scopeRevision === scopeRevision(card));
+      && audit.auditRevision.scopeRevision === scopeRevision(card) && !precedesAuditOrder(card, audit));
     let incomplete = Boolean(audit) && audit.status !== 'completed';
     let evidence = executionEvidence(card, revision);
     let answer = executor && revision && executor.verification?.artifactRevision === revision

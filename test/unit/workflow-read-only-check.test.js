@@ -458,7 +458,7 @@ describe('read-only stage worktree check', () => {
   });
 
   // The pool has no free place, so a start waits in the queue.
-  function fillPool() {
+  function fillPool(refusal = {}) {
     let request = harness.pool.proxy.requestFromChild;
     harness.pool.proxy.requestFromChild = async (server, method, params, timeout) => {
       if (params?.name !== 'delegate_task') return request(server, method, params, timeout);
@@ -476,6 +476,7 @@ describe('read-only stage worktree check', () => {
             notStarted: true,
             reason: 'capacity',
             message,
+            ...refusal,
           },
         },
       };
@@ -825,7 +826,7 @@ describe('read-only stage worktree check', () => {
   let columnOf = cardId => harness.service.getCard(cardId).columnId;
 
   // The audit passed, and the turn that reads it ends with or without the decision that closes the card.
-  async function passed(cardId, { isDecided = false } = {}) {
+  async function passed(cardId, { isDecided = false, hasEnded = true } = {}) {
     await auditingOnTicks(cardId);
     await ends(cardId, PASS, {
       status: 'completed',
@@ -836,7 +837,7 @@ describe('read-only stage worktree check', () => {
     await tick(1);
     assert.equal(harness.runOf(cardId).roleRouting.stage, 'orchestrate');
     if (isDecided) await decide(cardId);
-    await harness.finish(cardId, 'Read.\nWORKFLOW_RESULT: completed');
+    if (hasEnded) await harness.finish(cardId, 'Read.\nWORKFLOW_RESULT: completed');
   }
 
   async function decide(cardId) {
@@ -944,6 +945,141 @@ describe('read-only stage worktree check', () => {
       free();
       await tick(2);
       assert.deepEqual([harness.runOf('ps').roleRouting.stage, harness.runOf('ps').status], ['audit', 'running']);
+    });
+  }
+
+  // Another card takes the one place of the board, so an order of an audit waits.
+  async function limited() {
+    let limit = value => harness.service.updateWorkflowBoard({
+      automation: {
+        globalParallelLimit: value,
+      },
+    }, { gatedBy: 'board.control' });
+    harness.readyCard('other', {
+      projectId: 'shop',
+    });
+    await order('other');
+    limit(1);
+    return () => limit(99);
+  }
+
+  let waits = {
+    'the limit of the board': limited,
+    'a time the pool named': () => {
+      let until = Date.now() + 60 * 60_000;
+      return fillPool({
+        reason: 'provider_limit',
+        until,
+      });
+    },
+  };
+  let orders = {
+    'a person after the decision': async start => {
+      await passed('ps', { isDecided: true });
+      let free = await start();
+      await order('ps', { force: false });
+      return free;
+    },
+    'a person without a decision': async start => {
+      await passed('ps');
+      let free = await start();
+      await order('ps', { force: false });
+      return free;
+    },
+    'the orchestrator': async start => {
+      await passed('ps', { hasEnded: false });
+      let free = await start();
+      await harness.finish('ps', 'Audit it again.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: audit');
+      return free;
+    },
+  };
+  for (let [wait, start] of Object.entries(waits)) {
+    for (let [who, ordered] of Object.entries(orders)) {
+      it(`takes no older pass while an audit ordered by ${who} waits for ${wait}`, async () => {
+        let free = await ordered(start);
+        await tick(1);
+        assert.equal(queued('ps'), 1);
+        await tick(4);
+        assert.deepEqual([auditStatus('ps'), columnOf('ps'), queued('ps')], ['stale', 'quality-audit', 1]);
+        let result = await harness.service.completeCard({
+          cardId: 'ps',
+          reason: 'Nothing to commit.',
+        });
+        assert.equal(result.ok, false);
+        free();
+        for (let entry of Object.values(harness.sg.get('workflowQueueEntries'))) {
+          harness.sg.merge(`workflowQueueEntries/${entry.admissionId}`, {
+            notBefore: null,
+            capacityWait: null,
+          }, 'test');
+        }
+        await tick(2);
+        assert.deepEqual(runsOf('ps', 'audit').map(run => run.status), ['completed', 'running']);
+        assert.equal(auditStatus('ps'), 'stale');
+        await ends('ps', PASS, {
+          status: 'completed',
+        });
+        await harness.service.reconcileTick.tickOnce();
+        assert.equal(auditStatus('ps'), 'passed');
+      });
+    }
+  }
+
+  let blockOf = cardId => harness.service.getCard(cardId).metadata.orchestratorBlock?.cause;
+
+  for (let [moment, isDecided] of Object.entries(moments)) {
+    it(`goes on with an audit ordered ${moment} the decision when its place in the queue got lost`, async () => {
+      await passed('ps', { isDecided });
+      let free = fillPool();
+      await order('ps', { force: false });
+      free();
+      let [entry] = Object.values(harness.sg.get('workflowQueueEntries'));
+      harness.sg.commit([
+        {
+          op: 'delete',
+          path: `workflowQueueEntries/${entry.admissionId}`,
+        },
+        {
+          op: 'merge',
+          path: 'workflowCards/ps',
+          value: {
+            lifecycle: 'idle',
+          },
+        },
+      ], 'test');
+      await tick(2);
+      assert.deepEqual([harness.runOf('ps').roleRouting.stage, harness.runOf('ps').status], ['audit', 'running']);
+    });
+
+    it(`tells what to do after a stop of a waiting audit ordered ${moment} the decision`, async () => {
+      await passed('ps', { isDecided });
+      let free = fillPool();
+      await order('ps', { force: false });
+      await control('ps', 'stop');
+      free();
+      let turns = runsOf('ps', 'orchestrate').length;
+      await tick(4);
+      assert.deepEqual([columnOf('ps'), queued('ps'), runsOf('ps', 'orchestrate').length], ['quality-audit', 0, turns]);
+      await harness.service.replyToCard({
+        cardId: 'ps',
+        body: 'What is next?',
+      });
+      await tick(1);
+      assert.match(harness.pool.calls.at(-1).prompt, /"latestAudit":\{[^}]*"matchesCurrentArtifact":false,"verdict":null/);
+      await harness.finish('ps', 'Nothing to do now.\nWORKFLOW_RESULT: completed');
+      await tick(2);
+      assert.equal(blockOf('ps'), 'undecided');
+    });
+
+    it(`stops a card whose audit ordered ${moment} the decision ended badly when its turn names no next step`, async () => {
+      await passed('ps', { isDecided });
+      await order('ps');
+      await ends('ps', NO_VERDICT);
+      let turns = runsOf('ps', 'orchestrate').length;
+      await tick(8, {
+        ps: 'Nothing to do now.\nWORKFLOW_RESULT: completed',
+      });
+      assert.deepEqual([blockOf('ps'), runsOf('ps', 'orchestrate').length], ['undecided', turns + 1]);
     });
   }
 
