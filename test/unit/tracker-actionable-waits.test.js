@@ -141,8 +141,13 @@ describe('a claimed row and the return to its orchestrator', () => {
     await harness.finish(CARD, `WAIT_FOR: check | ${WHY}\n${DONE}`);
     harness.sg.merge('tasks/check', { status: 'done', suspended: { at: 1000 } });
     await tick();
-    assert.equal(harness.pool.calls.length, 1);
-    assert.match(row().notification, /suspended.*Reconcile task check/);
+    // The orchestrator that set the wait hears of it once.
+    assert.equal(harness.pool.calls.length, 2);
+    assert.match(harness.pool.calls[1].prompt, /suspended[^]*Reconcile task check/);
+    await harness.finish(CARD, `WAIT_FOR: check | ${WHY}\n${DONE}`);
+    await tick();
+    assert.equal(harness.pool.calls.length, 2);
+    assert.match(row().notification, /cannot wait for check/);
     assert.equal(row().status, 'In progress');
     assert.equal(harness.alerts.length, 0);
   });

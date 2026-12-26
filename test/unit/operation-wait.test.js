@@ -128,7 +128,34 @@ it('ends a wait for a run whose card was deleted', async () => {
   h.service.deleteWorkItem({ cardId: 'upstream', force: true }, HUMAN);
   await h.tick();
   assert.equal(operationOf(h), undefined);
-  assert.match(JSON.stringify(h.card().metadata), /The card of that run was deleted/);
+  assert.equal(h.turns().length, 2, 'the turn that set the wait is asked first');
+  assert.match(h.pool.calls.at(-1).prompt, /The card of that run was deleted/);
+  assert.equal(h.card().metadata.escalation, undefined);
+});
+
+it('returns a silent task once to the orchestrator that waits for it, and then asks the owner', async () => {
+  let h = open();
+  await h.poll();
+  runCheck(h);
+  await h.finish(MAIN, WAIT);
+  let hours = async count => {
+    for (let hour = 0; hour < count; hour++) {
+      h.clock.value += 3_600_000;
+      await h.tick();
+    }
+  };
+  await hours(1);
+  assert.equal(operationOf(h), 'check');
+  h.sg.merge('tasks/check', { pid: null });
+  for (let hour = 0; hour < 48 && h.turns().length < 2; hour++) await hours(1);
+  assert.equal(h.turns().length, 2);
+  assert.match(h.pool.calls.at(-1).prompt, /No recent activity or confirmed result/);
+  await h.finish(MAIN, WAIT);
+  await hours(48);
+  await h.poll();
+  assert.equal(h.turns().length, 2);
+  assert.equal(h.row('T-1').status, 'Waiting for user');
+  assert.match(h.card().metadata.escalation.detail, /cannot wait for check/);
 });
 
 describe('the reason of a wait', () => {

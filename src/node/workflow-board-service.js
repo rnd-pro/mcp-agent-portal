@@ -6305,7 +6305,10 @@ export function createWorkflowBoardService(opts = {}) {
       let { problem, status = 'unconfirmed', answer } = outcome;
       let nextAction = `Reconcile ${op.kind} ${op.id} before requesting more work.`;
       // Beside open child cards or a queued return a block would keep their news from the orchestrator.
-      if (problem && turnLeftUndecided(board, { ...card, metadata })) {
+      // The orchestrator that set the wait hears of the loss once. If it waits for the same again, the levels above decide.
+      let lost = metadata.lostOperations ?? [];
+      if (problem) metadata.lostOperations = [...new Set([...lost, op.id])].slice(-20);
+      if (problem && lost.includes(op.id) && turnLeftUndecided(board, { ...card, metadata })) {
         let actor = isMainCard(card) ? 'MAIN' : 'Project orchestrator';
         let reason = `${actor}: ${problem}. ${sentence(wait.reason)} ${nextAction}`;
         metadata = blockOrchestratorMetadata({ ...card, metadata }, reason, {
