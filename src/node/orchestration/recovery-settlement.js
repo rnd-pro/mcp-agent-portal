@@ -1,6 +1,6 @@
 // What the end of a failed run, or of a turn that recovers one, leaves on its card: a diagnosis, one approved attempt, a
 // normal deciding turn or a stop.
-import { isWakeDrivingReturn } from '../../iso/workflow-board.js';
+import { isCardReply, isWakeDrivingReturn } from '../../iso/workflow-board.js';
 import { sentence } from '../run-answer-turns.js';
 import { orchestratorReturnCount, withOrchestratorTurn } from '../workflow-orchestrator-return.js';
 import { unpackStopDetail } from '../workflow-run-controls.js';
@@ -35,10 +35,12 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
    * The replies and child results that a turn has to read before the card goes on or rests. The notice of an earlier stop
    * is no news, and an agent cannot start a failed MAIN again.
    * @param {object} card
+   * @param {string} [failedRunId] a run that took the replies along and failed with them
    * @returns {boolean}
    */
-  function hasNews(card) {
-    return Boolean(card.metadata?.returns?.some(item => isWakeDrivingReturn(item) && !item.eventId.startsWith('guard-')
+  function hasNews(card, failedRunId) {
+    return Boolean(card.metadata?.returns?.some(item => !item.eventId.startsWith('guard-')
+      && (isWakeDrivingReturn(item) || (failedRunId && isCardReply(item) && item.readBy === failedRunId))
       && !(isMain(card) && item.eventId.startsWith('agent-reply-'))));
   }
 
@@ -171,7 +173,7 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
     delete metadata.escalation;
     let replaced = why => ({ detail: why, metadata: withDecidingTurn({ ...card, metadata }, why, ts, recovery ?? recoveryRequest(run, task, card, scopeOf(card))) });
     let stop = (detail, { missingSession = null, final = false } = {}) => {
-      if (!final && !missingSession && hasNews(card) && orchestratorReturnCount(card, returnCapOf(card)) < returnCapOf(card)) {
+      if (!final && !missingSession && hasNews(card, failed ? run.id : undefined) && orchestratorReturnCount(card, returnCapOf(card)) < returnCapOf(card)) {
         return replaced(detail);
       }
       return {

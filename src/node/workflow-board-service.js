@@ -3614,6 +3614,22 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  // A prerequisite that can never be met: the card was deleted or rejected. Only a decision on the edge helps.
+  function deadUpstreamOf(board, card) {
+    let dead = card.metadata?.joinPolicy ? null
+      : openUpstreamOf(board, card).find(item => (item.id ? closedAs(item) === 'rejected' : !item.circle));
+    return dead ? `It depends on "${dead.title}", which ${dead.id ? 'was rejected' : 'no longer exists'}. Release or replace that dependency.` : null;
+  }
+
+  // Whether a prerequisite, or one of its own, stopped. The stop has its own actor, who is asked for it.
+  function waitsForStop(board, card, seen = new Set([card.id])) {
+    return openUpstreamOf(board, card).some(item => {
+      if (!item.id || seen.has(item.id)) return false;
+      seen.add(item.id);
+      return Boolean(item.metadata?.orchestratorBlock || heldRunOf(item) || stopLadder.stopOf(item)) || waitsForStop(board, item, seen);
+    });
+  }
+
   // The stored child cards, without a copy: asked for many cards in each pass, and callers only read them.
   function childCardsForParent(parentId) {
     let id = textOrNull(parentId);
@@ -4606,7 +4622,12 @@ export function createWorkflowBoardService(opts = {}) {
   // The orchestrator of the dependent has read this failure already: only another one is news.
   function isKnownFailure(board, card, edge, upstream) {
     return !['release', 'cancel_self'].includes(edge.onUpstreamFailure)
-      && card.metadata?.dependencyReturns?.[edge.cardId] === upstreamFailureKey(board, upstream);
+      && (card.metadata?.dependencyReturns?.[edge.cardId] === upstreamFailureKey(board, upstream) || parentDecides(card, upstream));
+  }
+
+  // An open part goes on by itself or stops at the card above it, which decides for the parts that wait for it as well.
+  function parentDecides(card, upstream) {
+    return Boolean(upstream?.parentCardId && !closedAs(upstream) && upstream.parentCardId === card.parentCardId);
   }
 
   // Apply the policy of one edge whose upstream failed or was deleted.
@@ -4789,7 +4810,14 @@ export function createWorkflowBoardService(opts = {}) {
       }
       let block = dependencyBlockState(live);
       let waitedMs = currentNow - Number(block?.blockedAt) - (block?.limitedMs ?? 0);
-      if (Number.isFinite(waitedMs) && waitedMs >= MAX_BLOCKED_AGE_MS && !hasActiveEscalation(live)) {
+      if (Number.isFinite(waitedMs) && waitedMs >= MAX_BLOCKED_AGE_MS && !hasActiveEscalation(live) && !live.metadata?.orchestratorBlock) {
+        if (waitsForStop(board, live)) {
+          // The horizon starts again: a turn here would change nothing about that stop.
+          persistCardMetadata(live, metadata => {
+            metadata.dependencyBlock = { ...block, limitedMs: currentNow - Number(block.blockedAt) };
+          });
+          continue;
+        }
         // A card blocked past the horizon returns to the orchestrator, which decides whether to wait, release,
         // reroute or cancel it; past the return cap automatic retries stop.
         escalateBlockedDependent(
@@ -5019,25 +5047,34 @@ export function createWorkflowBoardService(opts = {}) {
   // The question is void once the orchestrator can act again: only the question this block raised counts as answered.
   function ownerHoldAnswered(card) {
     let question = card.metadata?.ownerHoldQuestion;
+    // The reply closed the question itself; the card still rests where the question put it.
+    if (question?.key.startsWith('stop:') && !card.metadata.escalation && question.runId
+      && card.columnId === decisionColumnId(ensureBoard(card.boardId))) {
+      return !stopNeedsPerson(stateGraph.get(`workflowRuns/${question.runId}`), now());
+    }
     if (!question || card.metadata.escalation?.kind !== 'needs_human' || card.metadata.escalation.lastAt !== question.at) return false;
-    if (question.key.startsWith('stop:')) return !runStillUnproven(card, question.runId);
+    if (question.key.startsWith('stop:')) return !stopNeedsPerson(stateGraph.get(`workflowRuns/${question.runId}`), now());
     return !card.metadata.orchestratorBlock;
-  }
-
-  function runStillUnproven(card, runId) {
-    let run = storedRunsOf(card.id).find(item => item.id === runId);
-    return stopNeedsPerson(run, now());
   }
 
   function stopPidList(run) {
     return run.stopRequest.processes?.map(item => item.pid).join(', ') || 'unknown';
   }
 
+  // An unproven run of a card below that holds the conversation of this card's own orchestrator: its turn, which would
+  // read about that run, cannot start.
+  function heldSessionRunOf(board, card) {
+    if (liveQueueEntryForCard(board.id, card.id)?.capacityWait?.reason !== 'orchestrator_busy') return null;
+    let key = turnSessionKeyOf(card);
+    return allCardsBelow(card.id, { open: true }).flatMap(below => storedRunsOf(below.id))
+      .find(run => run.projectOrchestrator === key && stopNeedsPerson(run, now())) ?? null;
+  }
+
   // A run whose stop is not confirmed and whose end cannot be proven: the owner is asked once for it, by MAIN or by a card
   // without one.
   function ownerStopHold(board, card) {
     let runs = storedRunsOf(card.id);
-    let run = runs.find(item => stopNeedsPerson(item, now()));
+    let run = runs.find(item => stopNeedsPerson(item, now())) ?? heldSessionRunOf(board, card);
     if (!run) return null;
     let key = `stop:${run.id}:${run.stopRequest.at}`;
     if (card.metadata?.ownerHoldQuestion?.key === key) return null;
@@ -5056,7 +5093,9 @@ export function createWorkflowBoardService(opts = {}) {
     let metadata = { ...card.metadata };
     delete metadata.escalation;
     let next = { ...card, metadata };
-    let columnId = card.metadata.ownerHoldQuestion.columnId;
+    let { columnId, key } = card.metadata.ownerHoldQuestion;
+    // The end of a run is asked for once in any case, and a later stay in the decision lane has another reason.
+    if (key.startsWith('stop:')) delete metadata.ownerHoldQuestion;
     let returned = columnId && card.columnId === decisionColumnId(board) && runtimeAdvanceCardOps(
       board,
       next,
@@ -6414,6 +6453,10 @@ export function createWorkflowBoardService(opts = {}) {
         }
         if (stateGraph.get(`workflowCards/${entry.cardId}`)?.metadata?.orchestratorBlock?.cause === 'root_convergence') {
           skipped.push({ admissionId: entry.admissionId, cardId: entry.cardId, reason: 'root_convergence' });
+          continue;
+        }
+        if (heldSessionRunOf(liveBoard, getCard(entry.cardId))) {
+          skipped.push({ admissionId: entry.admissionId, cardId: entry.cardId, reason: 'orchestrator_busy' });
           continue;
         }
         // A full explicit limit is known here: the entry waits without an attempt, so it cannot spend the
@@ -9318,7 +9361,7 @@ export function createWorkflowBoardService(opts = {}) {
       && !heldByCommitDecision(board, card)
       && !card.metadata?.awaitingHuman
       && audit !== 'pending' && audit !== 'running'
-      && allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card))
+      && (allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card)) || Boolean(deadUpstreamOf(board, card)))
       && !liveQueueEntryForCard(board.id, card.id)
       && !hasQueuedActionableReturn(card)
       && !childCardsForParent(card.id).some(mainResults.isOpen)
@@ -9340,7 +9383,7 @@ export function createWorkflowBoardService(opts = {}) {
       cause = 'stage_request_outdated';
     }
     let undelivered = mainResults.undeliveredChild(card);
-    let gap = unfinishedPart(card)?.reason
+    let gap = deadUpstreamOf(ensureBoard(card.boardId), card) ?? unfinishedPart(card)?.reason
       ?? (undelivered ? `Child card ${undelivered.id} closed without a delivered result.` : null);
     if (gap && cause === 'undecided' && !waiting) detail = `${gap} ${detail}`;
     if (cause === 'undecided' && restartSpent(card)) {
@@ -13460,7 +13503,7 @@ export function createWorkflowBoardService(opts = {}) {
   function releaseUnprovenStopOps(card, principal, ts) {
     let question = card.metadata?.ownerHoldQuestion;
     if (!question?.key?.startsWith('stop:')) return [];
-    let run = storedRunsOf(card.id).find(item => item.id === question.runId);
+    let run = stateGraph.get(`workflowRuns/${question.runId}`);
     let request = run?.stopRequest;
     if (request?.state !== 'unconfirmed' || request.released || question.key !== `stop:${run.id}:${request.at}`) return [];
     if (hasRecordedProcess(request, [], run.workerProcesses ?? [])) return [];

@@ -341,11 +341,15 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   // Wake carve-outs, computed once for every record: an unconsumed hard-interrupt (a blocked child's
   // question that cannot self-clear) and an unconsumed human reply (a person speaking, AU06) each
   // override a wait — the consuming driver reads them off the record instead of re-scanning the inbox.
+  // While the owner is asked whether an unproven run has ended, only the answer to that question starts anything: an
+  // earlier reply waits with it.
+  let asksForEnd = escalation?.kind === 'needs_human' && metadata.ownerHoldQuestion?.key?.startsWith('stop:')
+    && metadata.ownerHoldQuestion.at === escalation.lastAt;
   let returns = Array.isArray(metadata.returns) ? metadata.returns : [];
   let wake = {
     actionableReturn: returns.some(event => isWakeDrivingReturn(event)),
     hardInterrupt: returns.some(event => event?.hardInterrupt === true && !event?.consumedAt),
-    humanReply: returns.some(event => event && !event.consumedAt && isWakeDrivingReturn(event)
+    humanReply: !asksForEnd && returns.some(event => event && !event.consumedAt && isWakeDrivingReturn(event)
       && typeof event.eventId === 'string' && event.eventId.startsWith(HUMAN_REPLY_EVENT_PREFIX)),
   };
 
