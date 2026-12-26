@@ -9,6 +9,7 @@
 //   parks the card instead of running it.
 // Roles and skills are not part of the checkpoint: the run preparation (team-memory/run-preparation.js)
 // loads the current versions on every turn, resumed or new, and its instructions count against the budget.
+import { TECHNICAL_WAIT_RULE } from './turn-wait.js';
 import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { CARD_ORDERING_RULE } from '../workflow-card-ordering.js';
 import { proposalRecordingPrompt } from '../improvement-proposals/recording-trial.js';
@@ -191,6 +192,7 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
       'Reflection is optional and needs evidence. Keep Observe bounded and read-only. Improve requires separate authority. Never start an automatic follow-up loop.',
       'For a new owner request, identify or create its global parent card before using decompose. Give each child a registered projectId, owner and acceptance criteria. Dispatch through project orchestration columns.',
       `${CARD_ORDERING_RULE} You manage every card below your global tasks, in all projects.`,
+      TECHNICAL_WAIT_RULE,
       ...START_CONDITIONS,
       'Ask the owner about ambiguous scope or missing authority. On return verify evidence and blockers across all children, then deliver one owner summary. A closed parent alone does not prove delivery.',
       'Registered projects (id, name): ' + JSON.stringify(projects),

@@ -579,7 +579,22 @@ keeps its column, worktree and outcome in `metadata.orchestratorBlock`. The
 Only the orchestrator's explicit request for a human decision parks the card
 for a person.
 
-A turn that ends without a stage decision leaves its card undecided. An
+When work depends on another card, end the turn with
+`WAIT_FOR: card-id, other-card-id | reason` before `WORKFLOW_RESULT: completed`.
+For a specific operation, name one active upstream run ID or one task ID
+delegated by the turn. Route new technical work through authorized project
+stages or child cards. Children already report to their parent. A process
+guard refusal is evidence of a blocked check and grants no permission.
+
+The card records its reason and targets. A delegated result or failure
+returns once to its orchestrator, including after restart. Only a stage
+decision can send the work to audit. The tracker keeps the claim and shows
+the stage and next action during technical waits, quota delays and recovery.
+Only an owner decision changes the status to Waiting for user.
+
+A self-reference or invalid target cannot authorize a wait. The card reports
+the refusal and retains any valid prerequisite edges. A turn without a stage
+decision or actionable wait leaves its card visibly undecided. An
 orchestrator may start that card again with `transition` or `link_dependency`:
 MAIN any card below its global tasks, a project orchestrator any card of its
 project. Paused cards, cards that wait for the owner and running cards are

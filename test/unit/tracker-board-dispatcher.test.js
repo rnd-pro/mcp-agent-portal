@@ -212,7 +212,7 @@ describe('board dispatcher progress snapshot', () => {
     let report = await snapshotDispatcher(cardIn('execute'), { waiting: { reason: 'capacity' } }).status('tracker-t-1');
     assert.equal(report.state, 'waiting');
     assert.equal(report.progress, 40);
-    assert.equal(report.stage, 'Waiting: capacity');
+    assert.equal(report.stage, 'Waiting: capacity. Scheduler retries Execute when capacity is available.');
   });
 
   it('names the limited provider and the time a card waits for', async () => {
@@ -225,10 +225,15 @@ describe('board dispatcher progress snapshot', () => {
       [limit('cooldown', '⏸️ Provider "codex" cooldown active until x', later.getTime()), 'Waiting: Codex limit, next try 2100-01-02 09:05'],
       [limit('cooldown', '⏸️ Provider cooldown active until x', null), 'Waiting: Provider limit'],
       [limit('host_cpu', 'Host is constrained', null), 'Waiting: capacity (host_cpu)'],
-      [{ reason: 'backoff', dueAt: today.getTime() }, 'Waiting: backoff'],
+      [
+        { reason: 'backoff', dueAt: today.getTime() },
+        'Waiting: Execute: backoff. Scheduler checks recovery at 14:30.',
+      ],
     ]) {
       let report = await snapshotDispatcher(cardIn('execute'), { waiting }).status('tracker-t-1');
-      assert.equal(report.stage, stage);
+      let retry = waiting.reason === 'capacity'
+        ? '. Scheduler retries Execute when capacity is available.' : '';
+      assert.equal(report.stage, stage + retry);
       assert.equal(report.state, 'waiting');
       assert.equal(report.kind, waiting.reason);
     }
@@ -378,7 +383,7 @@ describe('board dispatcher waiting rollup', () => {
     let descendants = [schema, interrupted];
     let report = await rollupDispatcher(parent, { descendants, waits }).status(parent.id);
     assert.equal(report.state, 'running');
-    assert.equal(report.stage, 'Execute: Docs');
+    assert.equal(report.stage, 'Docs: Execute: run_error. Scheduler checks recovery on reconciliation.');
     let recovered = await rollupDispatcher(parent, {
       descendants,
       waits: { [docs.id]: { reason: 'paused' } },

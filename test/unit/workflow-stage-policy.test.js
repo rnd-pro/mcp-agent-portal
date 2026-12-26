@@ -42,6 +42,14 @@ it('offers the close commands only while the close decision of the card is open'
     assert.match(closed, /not open in this turn.*do not call `commit_review`, `commit_card` or `complete_card`/);
     assert.match(closed, /finish the card, also without changes, request the audit stage/);
   }
+  let armedDelivery = { publishColumnId: 'deliver', closeColumnId: 'finished' };
+  let armed = block({}, { armedDelivery });
+  assert.match(armed, /Reuse a current PASS/);
+  assert.match(armed, /from "quality-audit" to "deliver"/);
+  assert.match(armed, /clean diff and hygiene checks.*from "deliver" to "finished"/);
+  assert.doesNotMatch(armed, /PASS opens|request the audit stage/);
+  assert.match(block({}, { armedDelivery: {} }), /missing delivery route/);
+  assert.doesNotMatch(block({}, { isMain: true, armedDelivery }), /Reuse a current PASS/);
   assert.doesNotMatch(block({}, { auditColumnId: null }), /request the audit stage/);
   assert.doesNotMatch(block({}, { isMain: true }), /complete_card|request the audit stage/);
 });

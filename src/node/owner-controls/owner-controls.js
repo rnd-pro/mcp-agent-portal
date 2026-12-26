@@ -91,7 +91,7 @@ export function createOwnerControls({ service, stateGraph, now, deps }) {
         detail: state.card.metadata.handoff.to,
       };
     }
-    return actions.unavailable(action, state, params);
+    return actions.unavailable(action, state, params, context);
   }
 
   /**

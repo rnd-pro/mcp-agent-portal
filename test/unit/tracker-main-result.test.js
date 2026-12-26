@@ -227,7 +227,8 @@ describe('the result of a MAIN task on its row', () => {
     await harness.tick();
     await harness.poll();
     assert.equal(harness.row('T-1').status, 'Ready for Review');
-    assert.equal(harness.row('T-2').stage, 'Waiting: dependency on #1');
+    assert.equal(harness.row('T-2').stage,
+      'Waiting: dependency on #1 — the layout. Board resumes Tasks on upstream release.');
     let waited = harness.turns('tracker-t-2').length;
     await harness.close();
     harnesses = [];
@@ -325,7 +326,8 @@ describe('the result of a MAIN task on its row', () => {
     assert.equal(harness.service.cardWaiting(MAIN).reason, 'acceptance');
     assert.equal(harness.row('T-1').status, 'Ready for Review');
     assert.match(harness.row('T-1').output, /Closed as rejected, not delivered: "Part b"\.\s+Both parts are in place\./);
-    assert.equal(harness.row('T-2').stage, 'Waiting: dependency on #1');
+    assert.equal(harness.row('T-2').stage,
+      'Waiting: dependency on #1 — the layout. Board resumes Tasks on upstream release.');
     let waited = harness.turns('tracker-t-2').length;
 
     harness.editRow('T-1', { status: 'Done' });
@@ -769,6 +771,18 @@ describe('a MAIN card that waits for its open child cards', () => {
     assert.equal(asked(harness).length, 1, 'the owner is asked once');
     assert.equal(harness.service.cardWaiting(MAIN).reason, 'human');
   }
+
+  it('does not turn a technical stop with a remedy into an owner question after an hour', async () => {
+    let harness = await started(['a']);
+    let turns = harness.turns().length;
+    await harness.finish('a', 'WAIT_FOR: a | Browser permission denied\nWORKFLOW_RESULT: completed');
+    await readNews(harness, turns);
+    await hours(harness, 3);
+    assert.equal(asked(harness).length, 0);
+    assert.equal(harness.row('T-1').status, 'In progress');
+    assert.match(harness.row('T-1').notification, /Project orchestrator.*Browser permission denied/);
+    assert.equal(harness.turns().length, turns + 1);
+  });
 
   it('asks the owner once about a child that nothing starts again, without more turns', async () => {
     let stops = {
@@ -1826,7 +1840,9 @@ describe('what wakes MAIN while its child cards work', () => {
     harness.closeChild('b');
     await harness.tick();
     await harness.poll();
-    assert.equal(harness.row('T-1').notification, 'Waiting: capacity (orchestrator_busy)\n\nThe margin is wide now.');
+    assert.equal(harness.row('T-1').notification,
+      'Waiting: capacity (orchestrator_busy). Orchestrator retries Tasks when capacity is available.'
+      + '\n\nThe margin is wide now.');
     await harness.finish('tracker-t-2', `WAIT_FOR: ${MAIN} | the layout\nWORKFLOW_RESULT: completed`);
     await harness.tick();
     await harness.poll();

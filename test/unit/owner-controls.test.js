@@ -9,6 +9,13 @@ import path from 'node:path';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { TASK_RECORD_TTL_MS, restoreTaskRecordPurges } from '../../src/node/proxy/task-record-purge.js';
 import { commitAuditOf } from '../../src/node/workflow-commit-gate.js';
+import {
+  OWNER_PAUSE_REASON,
+  REASSIGNED_PAUSE_REASON,
+  TRACKER_PAUSE_REASON,
+  WORKFLOW_PAUSE_REASON,
+} from '../../src/node/orchestration/card-pause.js';
+import { HANDOFF_PAUSE_REASON } from '../../src/node/owner-controls/handoff.js';
 import { derivePrincipal } from '../../src/node/server/principal.js';
 
 function configHash(file) {
@@ -105,6 +112,60 @@ describe('owner controls', () => {
     let again = await controls().apply({ cardId: 'c1', action: 'change_priority', commandId: 'p1', expectedVersion: harness.service.getCard('c1').version, params: { priority: 'low' } }, {});
     assert.equal(again.status, 'duplicate', 'a repeated click is applied once');
     assert.equal(harness.service.getCard('c1').priority, 'high');
+  });
+
+  it('resumes one named pause once after the tracker release and leaves a child paused', async () => {
+    let cardId = 'root';
+    let reason = 'Hold until the workflow fix is verified.';
+    harness.readyCard(cardId);
+    harness.readyCard('kid', { parentCardId: cardId });
+    let pause = (id, text) => harness.service.controlWorkItem({ cardId: id, action: 'pause', reason: text });
+    await pause('kid', OWNER_PAUSE_REASON);
+    await pause(cardId, reason);
+    await pause(cardId, TRACKER_PAUSE_REASON);
+    harness.service.resumeWorkItem({ cardId, reason: TRACKER_PAUSE_REASON });
+    let args = { cardId, action: 'resume_branch' };
+    let preview = await controls().preview(args);
+    assert.equal(preview.available, true);
+    assert.equal(preview.current, reason);
+    assert.deepEqual(preview.affected.map(row => row.cardId), [cardId]);
+    let request = { ...args, expectedVersion: preview.version, commandId: 'resume-once' };
+    let agent = { principal: derivePrincipal({ channel: 'mcp', verifiedSlug: 'worker' }) };
+    assert.equal((await controls().apply(request, agent)).reason, 'not_permitted');
+    assert.equal((await controls().apply({ ...request, expectedVersion: preview.version - 1 })).status, 'stale');
+    let resumed = await controls().apply(request);
+    assert.equal(resumed.status, 'resumed');
+    assert.deepEqual(resumed.event.sideEffects[0].before.blockers, [reason]);
+    assert.deepEqual(resumed.current.blockers, []);
+    assert.deepEqual(harness.service.getCard(cardId).metadata.pauseReasons, []);
+    assert.deepEqual(harness.service.getCard('kid').blockers, [OWNER_PAUSE_REASON]);
+    assert.equal((await controls().apply(request)).status, 'duplicate');
+    assert.deepEqual(harness.service.getCard('kid').blockers, [OWNER_PAUSE_REASON]);
+  });
+
+  it('does not infer a custom release for protected, ambiguous, inherited or ordinary blockers', async () => {
+    let pause = (cardId, reason) => harness.service.controlWorkItem({ cardId, action: 'pause', reason });
+    let protectedReasons = [
+      TRACKER_PAUSE_REASON,
+      REASSIGNED_PAUSE_REASON,
+      WORKFLOW_PAUSE_REASON,
+      HANDOFF_PAUSE_REASON,
+    ];
+    for (let [index, reason] of protectedReasons.entries()) {
+      let id = `guard-${index}`;
+      harness.readyCard(id);
+      if (index === 0) harness.readyCard('kid', { parentCardId: id });
+      await pause(id, reason);
+      assert.equal((await command(id, 'resume_branch')).reason, 'not_paused');
+      await pause(id, 'Hold');
+      assert.equal((await command(id, 'resume_branch')).reason, 'not_paused');
+      assert.deepEqual(harness.service.getCard(id).blockers, [reason, 'Hold']);
+    }
+    harness.readyCard('ordinary', { blockers: ['Hold'] });
+    assert.equal((await command('ordinary', 'resume_branch')).reason, 'not_paused');
+    await pause('kid', 'Wait');
+    assert.equal((await command('kid', 'resume_branch')).reason, 'not_paused');
+    assert.deepEqual(harness.service.getCard('kid').blockers, ['Wait']);
   });
 
   it('pauses and resumes a branch and cancels selected descendants without undoing a publication', async () => {

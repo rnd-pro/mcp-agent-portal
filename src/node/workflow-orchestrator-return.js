@@ -95,7 +95,7 @@ export function withOrchestratorTurn(metadata, outcome, at) {
 }
 
 // The run guard admits the close commands, and the board accepts them, only after a passed audit opened the decision.
-function closeInstructions(card, { auditColumnId, isMain }) {
+function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
   if (card.metadata?.commitDecisionPending) {
     return [
       '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
@@ -105,8 +105,22 @@ function closeInstructions(card, { auditColumnId, isMain }) {
     ];
   }
   if (isMain) return [];
+  let closed = '- the close decision is not open in this turn: do not call `commit_review`, `commit_card` or `complete_card`;';
+  if (armedDelivery) {
+    let { publishColumnId, closeColumnId } = armedDelivery;
+    return [
+      closed,
+      '- This board is armed. A PASS requires independent gate checks. Reuse a current PASS on unchanged work.',
+      '- Read the recorded checks. Report any missing sign-off and its owner. Never sign your own checks.',
+      publishColumnId && closeColumnId
+        ? `- With the independent audit check, use gated \`transition\` from "${auditColumnId}" to "${publishColumnId}". `
+          + `Only after authorized delivery and clean diff and hygiene checks, transition from "${publishColumnId}" `
+          + `to "${closeColumnId}". Stop on refusal. These transitions grant no Git or publication authority.`
+        : '- Inspect the configured transitions and report any missing delivery route.',
+    ];
+  }
   return [
-    '- the close decision is not open in this turn: do not call `commit_review`, `commit_card` or `complete_card`;',
+    closed,
     auditColumnId
       ? '- to finish the card, also without changes, request the audit stage. Its PASS opens the close decision in your next turn;' : '',
   ];
@@ -115,10 +129,12 @@ function closeInstructions(card, { auditColumnId, isMain }) {
 /**
  * Prompt block of an orchestrator turn on a card that rests outside the orchestrate column.
  * @param {object} card
- * @param {{columnId: string, auditColumnId: string|null, stageProtocol?: string, runId?: string, isMain?: boolean}} position
+ * @param {{columnId: string, auditColumnId: string|null, stageProtocol?: string, runId?: string,
+ *   isMain?: boolean, armedDelivery?: {publishColumnId?: string, closeColumnId?: string}|null}} position
  * @returns {string}
  */
-export function orchestratorPositionBlock(card, { columnId, auditColumnId, stageProtocol, runId, isMain = false }) {
+export function orchestratorPositionBlock(card, position) {
+  let { columnId, auditColumnId, stageProtocol, runId, isMain = false, armedDelivery } = position;
   let outcome = card.metadata?.orchestratorTurn?.outcome;
   return [
     '',
@@ -134,6 +150,7 @@ export function orchestratorPositionBlock(card, { columnId, auditColumnId, stage
     stageProtocol !== 'tool'
       ? '- On a handoff, put `WORKFLOW_RESULT:` before the final standalone stage directive.' : '',
     ...closeInstructions(card, {
+      armedDelivery,
       auditColumnId,
       isMain,
     }),
