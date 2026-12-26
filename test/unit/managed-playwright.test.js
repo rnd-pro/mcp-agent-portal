@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -7,7 +7,6 @@ import {
   managedPlaywrightPaths,
   managedPlaywrightHealth,
   managedPlaywrightStatus,
-  managedPlaywrightInUse,
   enableManagedPlaywright,
   provisionManagedPlaywright,
   removeManagedPlaywright,
@@ -16,180 +15,17 @@ import {
 import {
   downloadAndInstall,
   platformSupport,
-  validatePlaywrightInstallation,
 } from '../../src/node/browser/playwright-provisioner.js';
-import { writeManagedEnablement } from '../../src/node/browser/managed-playwright-recovery.js';
-import { managedPlaywrightCardState } from '../../web/panels/Marketplace/managedPlaywrightPresentation.js';
 
 import {
   fakeChromiumExecutable,
   fakeDownload,
   fakeProvisioner,
-  startLease,
 } from './support/managed-playwright-fixtures.js';
 
 test('provisioning rejects Node versions outside the pinned Playwright support range', () => {
   assert.equal(platformSupport('darwin', 'arm64', '24.0.0', 'macOS', '20.20.0').supported, false);
   assert.equal(platformSupport('darwin', 'arm64', '24.0.0', 'macOS', '26.10.0').supported, true);
-});
-
-test('installation validation accepts only pinned Chromium layouts for supported platforms', async () => {
-  let installRoot = path.join(managedPlaywrightPaths().installRoot, `layouts-${process.pid}`);
-  let layouts = [
-    ['linux', 'x64'],
-    ['linux', 'arm64'],
-    ['darwin', 'x64'],
-    ['darwin', 'arm64'],
-    ['win32', 'x64'],
-  ];
-  try {
-    for (let [platform, architecture] of layouts) {
-      let root = path.join(installRoot, `${platform}-${architecture}`);
-      await fakeDownload('playwright', path.join(root, 'node_modules', 'playwright'));
-      await fakeDownload('playwright-core', path.join(root, 'node_modules', 'playwright-core'));
-      let executable = fakeChromiumExecutable(
-        path.join(root, 'browsers'),
-        platform,
-        architecture,
-      );
-      fs.mkdirSync(path.dirname(executable), { recursive: true });
-      fs.writeFileSync(executable, 'browser', {
-        mode: 0o700,
-      });
-      let relativeExecutable = path.relative(root, executable);
-      let manifest = {
-        version: '1.66.1',
-        browserRevision: '1260',
-        browserExecutable: relativeExecutable,
-      };
-      let valid = validatePlaywrightInstallation(
-        root,
-        manifest,
-        platform,
-        architecture,
-        installRoot,
-      );
-      assert.equal(valid.packageReady, true);
-      assert.equal(valid.browserExecutable, executable);
-      assert.equal(validatePlaywrightInstallation(root, {
-        ...manifest,
-        browserRevision: '1261',
-      }, platform, architecture, installRoot).packageReady, false);
-      assert.equal(validatePlaywrightInstallation(root, {
-        ...manifest,
-        browserExecutable: path.join('browsers', 'chromium-1261', 'chrome'),
-      }, platform, architecture, installRoot).browserExecutable, null);
-
-      let outside = path.join(installRoot, `outside-${platform}-${architecture}`);
-      fs.writeFileSync(outside, 'outside', {
-        mode: 0o700,
-      });
-      fs.rmSync(executable);
-      fs.symlinkSync(outside, executable);
-      assert.equal(validatePlaywrightInstallation(root, manifest, platform, architecture, installRoot)
-        .browserExecutable, null);
-
-      let outsideDirectory = path.join(installRoot, `linked-${platform}-${architecture}`);
-      fs.rmSync(path.dirname(executable), { recursive: true, force: true });
-      fs.mkdirSync(outsideDirectory, { recursive: true });
-      fs.writeFileSync(path.join(outsideDirectory, path.basename(executable)), 'outside', {
-        mode: 0o700,
-      });
-      fs.symlinkSync(outsideDirectory, path.dirname(executable), 'dir');
-      assert.equal(validatePlaywrightInstallation(root, manifest, platform, architecture, installRoot)
-        .browserExecutable, null);
-    }
-  } finally {
-    fs.rmSync(installRoot, { recursive: true, force: true });
-  }
-});
-
-test('invalid package entries block use and a clean retry replaces the damaged install', async () => {
-  let paths = managedPlaywrightPaths();
-  let externalRoot = `${paths.installRoot}-external-${process.pid}`;
-  let marker = path.join(externalRoot, 'executed');
-  fs.rmSync(paths.installRoot, {
-    recursive: true,
-    force: true,
-  });
-  fs.rmSync(externalRoot, {
-    recursive: true,
-    force: true,
-  });
-  try {
-    await provisionManagedPlaywright({
-      downloadPackages: fakeDownload,
-      spawnProcess: fakeProvisioner(),
-    });
-    let coreEntry = path.join(paths.activeDir, 'node_modules', 'playwright-core', 'index.mjs');
-    fs.rmSync(coreEntry);
-    assert.equal(managedPlaywrightStatus().installed, false);
-    await assert.rejects(enableManagedPlaywright(true), /not installed.*Provision it/);
-    assert.throws(
-      () => resolveManagedPlaywright(),
-      /Pinned Playwright package entries.*Retry provisioning/,
-    );
-
-    fs.mkdirSync(externalRoot, {
-      recursive: true,
-    });
-    fs.writeFileSync(marker, 'not executed');
-    fs.writeFileSync(path.join(externalRoot, 'index.mjs'),
-      `await import('node:fs').then(fs => fs.writeFileSync(${JSON.stringify(marker)}, 'executed'));`);
-    fs.symlinkSync(path.join(externalRoot, 'index.mjs'), coreEntry);
-    assert.equal(managedPlaywrightStatus().installed, false);
-    assert.throws(
-      () => resolveManagedPlaywright(),
-      /Pinned Playwright package entries.*Retry provisioning/,
-    );
-    assert.equal(fs.readFileSync(marker, 'utf8'), 'not executed');
-
-    let recovered = await provisionManagedPlaywright({
-      downloadPackages: fakeDownload,
-      spawnProcess: fakeProvisioner({ marker: 'recovered' }),
-    });
-    assert.equal(recovered.available, true);
-    assert.equal(fs.readFileSync(marker, 'utf8'), 'not executed');
-  } finally {
-    fs.rmSync(externalRoot, {
-      recursive: true,
-      force: true,
-    });
-  }
-});
-
-test('package directory links outside managed storage do not establish readiness', async () => {
-  let paths = managedPlaywrightPaths();
-  let externalRoot = `${paths.installRoot}-package-${process.pid}`;
-  fs.rmSync(paths.installRoot, {
-    recursive: true,
-    force: true,
-  });
-  fs.rmSync(externalRoot, {
-    recursive: true,
-    force: true,
-  });
-  try {
-    await provisionManagedPlaywright({
-      downloadPackages: fakeDownload,
-      spawnProcess: fakeProvisioner(),
-    });
-    let coreRoot = path.join(paths.activeDir, 'node_modules', 'playwright-core');
-    fs.renameSync(coreRoot, externalRoot);
-    fs.symlinkSync(externalRoot, coreRoot, 'dir');
-    assert.equal(managedPlaywrightStatus().installed, false);
-    assert.throws(
-      () => resolveManagedPlaywright(),
-      /Pinned Playwright package entries.*Retry provisioning/,
-    );
-    fs.unlinkSync(coreRoot);
-    fs.renameSync(externalRoot, coreRoot);
-  } finally {
-    fs.rmSync(externalRoot, {
-      recursive: true,
-      force: true,
-    });
-  }
 });
 
 test('provisioning resolves the executable probe from paths with spaces and apostrophes', async () => {

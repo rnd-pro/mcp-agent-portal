@@ -19,8 +19,8 @@ export function packageContractReady(root, manifest, managedRoot, version, brows
     let coreRoot = path.join(nodeModulesRoot, 'playwright-core');
     if (fs.realpathSync(playwrightRoot) !== playwrightRoot
       || fs.realpathSync(coreRoot) !== coreRoot
-      || !packageTreeHasNoLinks(playwrightRoot)
-      || !packageTreeHasNoLinks(coreRoot)) return false;
+      || !packageTreeIsSafe(playwrightRoot)
+      || !packageTreeIsSafe(coreRoot)) return false;
 
     let playwrightPackage = readManagedPackage(playwrightRoot);
     let corePackage = readManagedPackage(coreRoot);
@@ -60,14 +60,19 @@ function readableManagedFile(packageRoot, relativePath) {
   return true;
 }
 
-function packageTreeHasNoLinks(packageRoot) {
+function packageTreeIsSafe(packageRoot) {
   let pending = [packageRoot];
   while (pending.length) {
     let directory = pending.pop();
+    if (fs.existsSync(path.join(directory, 'node_modules', 'playwright-core'))) return false;
     for (let entry of fs.readdirSync(directory, { withFileTypes: true })) {
       if (entry.isSymbolicLink()) return false;
-      if (entry.isDirectory()) pending.push(path.join(directory, entry.name));
-      else if (!entry.isFile()) return false;
+      if (entry.isDirectory()) {
+        let child = path.join(directory, entry.name);
+        pending.push(child);
+      } else if (!entry.isFile()) {
+        return false;
+      }
     }
   }
   return true;
