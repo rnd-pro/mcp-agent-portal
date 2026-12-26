@@ -67,7 +67,7 @@ function text(value, fallback = '') {
 
 // An idle card has no live status: its lane says where it is (Done, Backlog, Needs Decision).
 function laneTitle(card, board) {
-  let columnId = text(card?.columnId || card?.raw?.columnId);
+  let columnId = text(card?.displayColumnId || card?.columnId || card?.raw?.columnId);
   let column = Array.isArray(board?.columns) ? board.columns.find(item => item.id === columnId) : null;
   return text(column?.title) || formatColumnId(columnId);
 }

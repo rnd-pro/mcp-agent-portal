@@ -10,7 +10,8 @@ import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-mai
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
 import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
-import { WORKFLOW_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
+import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
+import { pauseTree, resumeTree, WORKFLOW_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import { hasActiveEscalation } from '../../src/iso/workflow-board.js';
 
 const AGENT = {
@@ -209,13 +210,33 @@ async function projectSplit() {
   return { h, result, ids };
 }
 
+function displayedParent(harness, expected) {
+  let projection = harness.service.getWorkspaceBoard({ boardId: harness.board.id, projectId: 'shop' });
+  let board = normalizeWorkflowBoardPayload({ projection });
+  let columns = board.columns.filter(column => column.cards.some(card => card.id === MAIN));
+  assert.deepEqual(columns.map(column => column.id), [expected]);
+  return board.cards.find(card => card.id === MAIN);
+}
+
+it('keeps the coordinating task in progress while a branch pause masks the wait', async () => {
+  let { h } = await projectSplit();
+  await h.finish(MAIN, 'Split into steps.\nWORKFLOW_RESULT: needs_follow_up');
+  await pauseTree(h.service, MAIN, WORKFLOW_PAUSE_REASON, HUMAN);
+  assert.equal(displayedParent(h, 'in-progress').waiting.reason, 'paused');
+  resumeTree(h.service, MAIN, WORKFLOW_PAUSE_REASON, HUMAN);
+  await h.tick();
+  assert.equal(displayedParent(h, 'in-progress').waiting.cause, 'child_cards');
+  assert.equal(h.turns().length, 1);
+  assert.equal(h.turns(MAIN).length, 1);
+});
+
 it('runs a project tracker split in dependency order and keeps the same claim through restart', async () => {
   let { h, result, ids } = await projectSplit();
   assert.deepEqual([result.parentClosed, ...ids.map(id => h.card(id).columnId)], [false, 'ready', 'ready', 'ready']);
   await h.finish(MAIN, 'Split into steps.\nWORKFLOW_RESULT: needs_follow_up');
   await h.tick();
   await h.poll();
-  assert.equal(h.service.cardWaiting(MAIN)?.cause, 'child_cards');
+  assert.equal(displayedParent(h, 'in-progress').waiting.cause, 'child_cards');
   assert.deepEqual(ids.map(id => h.turns(id).length), [1, 0, 0]);
   for (let id of ids.slice(1)) assert.equal(h.service.cardWaiting(id)?.reason, 'dependency');
   let row = h.readRows()[0];
@@ -232,6 +253,7 @@ it('runs a project tracker split in dependency order and keeps the same claim th
   await again.tick();
   await again.poll();
   assert.equal(again.readRows()[0].claim, row.claim);
+  assert.equal(displayedParent(again, 'in-progress').waiting.cause, 'child_cards');
   assert.deepEqual([MAIN, ...ids].map(id => again.turns(id).length), [1, 1, 0, 0]);
 
   async function deliver(id) {
@@ -260,6 +282,11 @@ it('runs a project tracker split in dependency order and keeps the same claim th
   for (let [index, id] of ids.entries()) {
     assert.equal(again.runOf(id).status, 'running');
     await deliver(id);
+    let parent = displayedParent(again, 'in-progress');
+    if (index < 2) {
+      assert.equal(parent.waiting.cause, 'child_cards');
+      assert.equal(parent.raw.lease, null);
+    }
     assert.equal(again.readRows()[0].status, 'In progress');
     assert.equal(again.turns().length, index === 2 ? 2 : 1);
     if (index === 0) {
@@ -277,6 +304,7 @@ it('runs a project tracker split in dependency order and keeps the same claim th
   assert.equal(unaudited.error, 'execution_delivery');
   assert.match(unaudited.reason, /passing audit/);
   await deliver(MAIN);
+  assert.equal(displayedParent(again, 'done').displayColumnId, undefined);
   assert.equal(again.readRows()[0].status, 'Ready for Review');
 });
 

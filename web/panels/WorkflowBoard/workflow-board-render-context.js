@@ -114,7 +114,9 @@ export function buildWorkflowBoardProjectionFromContext(context = {}) {
     let raw = asObject(card.raw);
     return {
       id: card.id,
-      columnId: card.columnId,
+      columnId: card.displayColumnId || card.columnId,
+      parentCardId: card.parentCardId ?? raw.parentCardId,
+      waiting: card.waiting,
       title: card.title,
       priority: card.priority,
       status: card.status,
@@ -177,7 +179,9 @@ export function workflowBoardGraphTopologySignature(context = {}) {
       return {
         id: normalizeText(card.id),
         title: normalizeText(card.title),
-        columnId: normalizeText(card.columnId),
+        columnId: normalizeText(card.displayColumnId || card.columnId),
+        parentCardId: normalizeText(card.parentCardId ?? raw.parentCardId),
+        waiting: normalizeText(card.waiting?.cause || card.waiting?.reason),
         priority: normalizeText(card.priority),
         lifecycle: normalizeText(raw.lifecycle ?? card.lifecycle ?? 'idle'),
         dependsOn: asArray(raw.dependsOn ?? raw.depends_on ?? card.dependsOn).map(dependencySignature),

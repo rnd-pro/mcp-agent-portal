@@ -1,6 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
+import {
+  buildWorkflowBoardProjectionFromContext,
+  createWorkflowBoardRenderContext,
+  workflowBoardGraphTopologySignature,
+} from '../../web/panels/WorkflowBoard/workflow-board-render-context.js';
+
 const {
   buildWorkflowBoardCanvasGraphModel,
   buildWorkflowBoardGraphModel,
@@ -78,6 +85,52 @@ describe('workflow board graph model', () => {
     assert.ok(columnNodes.some(node => node.id === 'column:ready' && node.params.columnId === 'ready'));
     assert.ok(cardNodes.some(node => node.id === 'card:card-a' && node.params.columnId === 'ready'));
     assert.deepEqual(model.views.canvas.roots, model.nodes.map(node => node.id));
+  });
+
+  it('shows a coordinating task with the work it owns and keeps directed links through the canvas', () => {
+    let raw = {
+      board: { id: 'delivery' },
+      columns: [
+        { id: 'tasks', automation: { action: 'orchestrate' }, cards: [
+          {
+            id: 'parent', title: 'Plugin', columnId: 'tasks',
+            waiting: { reason: 'dependency', cause: 'child_cards' },
+            childCardIds: ['install', 'route', 'verify'],
+            runs: [{ id: 'planning', status: 'completed' }],
+          },
+          { id: 'route', parentCardId: 'parent', lifecycle: 'blocked', dependsOn: [{ cardId: 'install' }] },
+          { id: 'verify', parentCardId: 'parent', lifecycle: 'blocked', dependsOn: [{ cardId: 'route' }] },
+          { id: 'manual', childCardIds: ['outside'] },
+        ] },
+        { id: 'doing', automation: { action: 'execute' }, cards: [
+          { id: 'install', parentCardId: 'parent', lifecycle: 'running' },
+        ] },
+      ],
+    };
+    let board = normalizeWorkflowBoardPayload({ projection: raw });
+    let context = createWorkflowBoardRenderContext(board);
+    assert.deepEqual(context.columns.map(column => column.cards.length), [3, 2]);
+    let parent = board.cards.find(item => item.id === 'parent');
+    assert.equal(parent.columnId, 'tasks', 'commands still address the stored lane');
+    assert.equal(parent.displayColumnId, 'doing');
+    let model = buildWorkflowBoardCanvasGraphModel(buildWorkflowBoardProjectionFromContext(context));
+    let links = kind => model.edges.filter(edge => edge.kind === 'workflow.board.' + kind);
+    assert.deepEqual(links('decomposition').map(edge => edge.to).sort(), ['card:install', 'card:route', 'card:verify']);
+    assert.ok(links('decomposition').every(edge => edge.from === 'card:parent' && edge.direction === 'forward'));
+    assert.deepEqual(links('dependency').map(edge => [edge.from, edge.to]), [
+      ['card:install', 'card:route'], ['card:route', 'card:verify'],
+    ]);
+    assert.ok(model.edges.some(edge => edge.from === 'column:doing' && edge.to === 'card:parent'));
+    let first = workflowBoardGraphTopologySignature(context);
+    board.cards.find(card => card.id === 'verify').parentCardId = 'elsewhere';
+    assert.notEqual(workflowBoardGraphTopologySignature(context), first);
+    let filtered = buildWorkflowBoardGraphModel(buildWorkflowBoardProjectionFromContext(context));
+    assert.equal(filtered.metadata.decompositionCount, 2);
+    assert.equal(filtered.metadata.dependencyCount, 2);
+    let paused = raw.columns[0].cards[0];
+    paused.waiting = { reason: 'paused' };
+    assert.equal(normalizeWorkflowBoardPayload({ projection: raw }).columns[1].cards.length, 2);
+    assert.equal(paused.columnId, 'tasks');
   });
 
   it('maps transitions to forward and recovery edges and card dependencies to dependency edges', () => {

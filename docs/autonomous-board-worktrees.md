@@ -38,6 +38,12 @@ eligible for shortened planning can use the original task as the plan.
   returns to the project orchestrator. Closing the parent requires audited
   delivery of the required children and an audit of the assembled result.
   MAIN keeps its existing owner acceptance flow.
+  Kanban and Graph show a coordinating task in In Progress, including during a
+  pause. Waiting for child cards uses no executor slot. Its orchestration
+  column still receives the results. Graph links each visible parent to its
+  children and each visible prerequisite to its dependent card. The graph
+  toolbar lists these links by name in that order. Selecting a card node
+  opens the same inspector as selecting its Kanban card.
 - For an older tracker task retired by a single project split into untouched
   Backlog cards, first verify the row is still claimed here and the original
   request intended execution. An owner can POST to `/api/workflow-board/decompose`
