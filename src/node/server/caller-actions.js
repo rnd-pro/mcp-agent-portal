@@ -1,6 +1,6 @@
 // Which caller action each mutating HTTP route performs, for the caller rules and the journal. `settings.limits`,
 // `process.*`, `state.reset` and `continuity.*` are refused for identified agent runs (principal.js; MAIN's own turn
-// may restart, drain and release). The other actions are recorded only. Previews, reads, UI layout, chats, goals, project tabs,
+// may restart, drain and release). `interface.theme` is refused for every caller but the owner's page. The other actions are recorded only. Previews, reads, UI layout, chats, goals, project tabs,
 // review and card commands are not listed: they change no persistent settings or limits, and the board tool path
 // records card changes itself. Settings-dependent routes (POST /api/settings, POST /api/state/commit,
 // POST /api/state/reset) decide their action from the request and call runCallerAction themselves. MCP_CALLER_ACTIONS
@@ -18,6 +18,10 @@ function record(target) {
 
 function replace(action) {
   return { action: 'process.replace', target: `desktop.${action}` };
+}
+
+function interfaceTheme(step) {
+  return { action: 'interface.theme', target: `interface-theme.${step}` };
 }
 
 export const CALLER_ACTIONS = {
@@ -41,6 +45,12 @@ export const CALLER_ACTIONS = {
   'POST /api/runtime/continuity/desktop/stage': replace('stage'),
   'POST /api/runtime/continuity/desktop/stage-development': replace('stage-development'),
   'POST /api/runtime/continuity/desktop/start': replace('start'),
+  'POST /api/interface-themes/approve': interfaceTheme('approve'),
+  'POST /api/interface-themes/revoke': interfaceTheme('revoke'),
+  'POST /api/interface-themes/attempts': interfaceTheme('start'),
+  'POST /api/interface-themes/attempts/confirm': interfaceTheme('confirm'),
+  'POST /api/interface-themes/attempts/abandon': interfaceTheme('abandon'),
+  'POST /api/interface-themes/standard': interfaceTheme('standard'),
   'POST /api/workspaces/settings': record('POST /api/workspaces/settings'),
   'POST /api/workspaces/pin': record('POST /api/workspaces/pin'),
   'POST /api/workspaces/worktrees': record('POST /api/workspaces/worktrees'),

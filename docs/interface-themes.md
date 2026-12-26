@@ -159,8 +159,10 @@ export function deactivate({ root, themeId }) {
 
 To remove a theme, revoke it and delete its folder. On the desktop app, see "Way back" if the theme blocks the page.
 
-The same actions are available to scripts: `POST /api/interface-themes/approve` with `{"id", "packageDigest"}` and
-`POST /api/interface-themes/revoke` with `{"id"}`. Both need the Portal page headers, as the gallery sends them.
+Approving, revoking, starting and ending a theme are a person's actions on the Portal page of this machine. The Portal
+refuses them for an agent run, a local tool, the command line and any caller it cannot identify, and records each
+request in the caller journal. A program of the same user that forges the page headers and names no agent or tool is
+not recognized; see "Who asks for a change" in [SECURITY.md](../SECURITY.md).
 
 ## Checklist before delivery
 
