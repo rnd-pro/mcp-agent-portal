@@ -235,6 +235,36 @@ describe('preview of a card in the shared copy', () => {
     assert.deepEqual([shown('one.webp'), shown('two.webp')], ['image one\0', 'image two, again\0']);
   });
 
+  it('keeps the files, the commit review and the claims of a card apart from a merge of the base', async () => {
+    await work('one', undefined, FIRST);
+    await audit('one');
+    let landed = await commit('one', Object.keys(FIRST));
+    let first = await publish();
+    assert.equal(first.ok, true, first.reason);
+    // The base gets the published files with a commit of its own, and work of others.
+    writeFiles(place.repo, { ...FIRST, 'src/c.js': 'newer\n', 'other/page.html': '<p>base</p>\n' });
+    git(['add', '--', ...Object.keys(FIRST), 'src/c.js', 'other/page.html'], place.repo);
+    git(['commit', '-qm', 'feat: publish a page'], place.repo);
+
+    reopen('one', ['preview/two.webp']);
+    await start('one', { files: ['preview/two.webp'], force: true });
+    assert.equal(git(['rev-parse', 'HEAD^1'], copy()), landed.sha);
+    assert.equal(read(copy(), 'src/c.js'), 'newer\n');
+    writeFiles(copy(), { 'preview/two.webp': 'image two, again\0' });
+    await finish('one');
+    assert.deepEqual(Object.values(stateGraph.get('workflowSharedCopies'))[0].claims.map(claim => claim.path), ['preview/two.webp']);
+    await audit('one');
+    let second = await publish();
+    assert.equal(second.ok, true, second.reason);
+    assert.deepEqual([shown('one.webp'), shown('two.webp')], ['image one\0', 'image two, again\0']);
+    let foreign = await publish('one', { ...ALBUM, path: 'other' });
+    assert.equal(foreign.error, 'foreign_file', 'a file of the base is no file of the card');
+    let again = await commit('one', ['preview/two.webp']);
+    assert.deepEqual(again.paths, ['preview/two.webp']);
+    assert.equal(git(['show', '--format=', '--name-only', again.sha], copy()), 'preview/two.webp');
+    assert.equal((await publish()).ok, true);
+  });
+
   it('refuses to publish without a file of the card that another card deleted, before and after the commit', async () => {
     await work('one', undefined, FIRST);
     await audit('one');

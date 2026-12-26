@@ -72,6 +72,17 @@ describe('owner question for the unproven stop of MAIN\'s own run', () => {
     return harness.runOf(cardId);
   }
 
+  // An execute run of a card that no MAIN card stands above.
+  async function runningAlone(cardId) {
+    harness.readyCard(cardId);
+    await harness.service.orchestrateWorkItem({ cardId, force: true });
+    await harness.finish(cardId, 'Plan: do the work.\nNEXT_STAGE: execute');
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    let run = harness.runOf(cardId);
+    harness.sg.merge(`workflowRuns/${run.id}`, { routing: { ...run.routing, limits: { ...run.routing?.limits, hardSeconds: 60 } } }, 'test');
+    return harness.runOf(cardId);
+  }
+
   async function silentPass(run, pid) {
     let tasks = new Map(run.taskIds.map(taskId => [taskId, { id: taskId, status: 'running', pid }]));
     await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, tasks, { drive: true });
@@ -139,7 +150,7 @@ describe('owner question for the unproven stop of MAIN\'s own run', () => {
     assert.equal(card.metadata.escalation?.kind, 'needs_human', 'the owner is asked');
     assert.equal(
       card.metadata.escalation.detail,
-      `Run ${run.id} of this task was asked to stop and its end is not confirmed (process ${child.pid}). No second process is started; work goes on by itself once the process has ended. End this process on the computer, then reply here; or cancel the task.`,
+      `Run ${run.id} of this task was asked to stop and its end is not confirmed (process ${child.pid}). No second process is started; work goes on by itself once the process has ended. The number can belong to another program by now: end the process on the computer only if it is still the program of this run, then reply here. Or cancel the task.`,
     );
     assert.equal(card.metadata.ownerHoldQuestion.key, `stop:${run.id}:${stop.at}`);
     assert.equal(card.columnId, 'needs-decision', 'the card is parked in the decision column');
@@ -242,7 +253,7 @@ describe('owner question for the unproven stop of MAIN\'s own run', () => {
     await once(second, 'exit');
   });
 
-  // Round 6: an interrupted run with no recorded process has no end to wait for. Only a person's answer releases it.
+  // An interrupted run with no recorded process has no end to wait for. Only a person's answer releases it.
   const NO_PROCESS_TEXT = (runId) => `Run ${runId} of this task was interrupted and no process was recorded for it, so its end cannot be checked. No second process is started. If no process of this run is running on the computer any more, reply here: your reply confirms this and the work goes on. Or cancel the task.`;
 
   function answerTaskEndWith(answer) {
@@ -291,6 +302,81 @@ describe('owner question for the unproven stop of MAIN\'s own run', () => {
     await harness.service.orchestrateWorkItem({ cardId: 'own-no-process', force: true });
     assert.equal(runsOf('own-no-process').length, runCount + 1, 'exactly one resume run is started');
     assert.equal(questionsOf('own-no-process'), 1, 'no second question over the passes that follow');
+  });
+
+  it('starts one run after the reply on the ticks of the board, and none after that run has ended', async () => {
+    harness = createBoardHarness();
+    answerTaskEnd();
+    let run = await runningMain('own-ticks');
+    let ticks = async (count, ms = PASS_MS) => {
+      for (let tick = 0; tick < count; tick += 1) {
+        harness.clock.value += ms;
+        await harness.service.reconcileTick.tickOnce();
+      }
+    };
+    await ticks(1, 10 * HOUR_MS);
+    await ticks(3);
+    assert.equal(cardOf('own-ticks').metadata.escalation?.detail, NO_PROCESS_TEXT(run.id));
+    harness.service.replyToCard({ cardId: 'own-ticks', body: 'No process of this run is running any more.' });
+    await ticks(3);
+    console.log('AFTER', JSON.stringify(runsOf('own-ticks').map(r => [r.id, r.status, r.columnId])), cardOf('own-ticks').columnId, cardOf('own-ticks').recoveryFlags, harness.pool.calls.length);
+    let started = () => runsOf('own-ticks').filter(item => item.id !== run.id && item.status !== 'recovery_detected').map(item => item.id);
+    let resumed = harness.runOf('own-ticks');
+    assert.equal(resumed.status, 'running');
+    assert.deepEqual(started(), [resumed.id], 'the board starts one run by itself');
+    await harness.finish('own-ticks', 'The task is done.\nWORKFLOW_RESULT: completed');
+    let delegated = harness.pool.calls.length;
+    await ticks(30);
+    console.log('END', JSON.stringify(runsOf('own-ticks').map(r => [r.id, r.status])), cardOf('own-ticks').columnId, harness.pool.calls.length, delegated);
+    assert.deepEqual(started(), [resumed.id], 'no run after its end');
+    assert.equal(harness.pool.calls.length, delegated);
+  });
+
+  it('asks once for a held card without a MAIN card, and goes on after the reply', async () => {
+    harness = createBoardHarness();
+    answerTaskEnd();
+    let run = await runningAlone('alone');
+    for (let pass = 0; pass < 8; pass += 1) {
+      harness.clock.value += PASS_MS + (pass === 0 ? 10 * HOUR_MS : 0);
+      await silentPass(run, null);
+    }
+    assert.equal(questionsOf('alone'), 1, 'exactly one question');
+    assert.equal(cardOf('alone').columnId, 'needs-decision');
+    assert.equal(cardOf('alone').metadata.escalation.detail, NO_PROCESS_TEXT(run.id));
+    harness.service.replyToCard({ cardId: 'alone', body: 'No process of this run is running any more.' });
+    assert.ok(stoppedRunOf('alone').stopRequest.released, 'the reply releases the hold');
+    harness.clock.value += PASS_MS;
+    await silentPass(run, null);
+    assert.equal(stoppedRunOf('alone'), null);
+    assert.equal(cardOf('alone').metadata.escalation?.kind === 'needs_human', false);
+    assert.equal(questionsOf('alone'), 1);
+    harness.clock.value += PASS_MS;
+    await silentPass(run, null);
+    assert.equal(harness.runOf('alone').status, 'running', 'the work goes on by itself');
+  });
+
+  it('withdraws the question of a card without a MAIN card when the process has ended', async () => {
+    harness = createBoardHarness();
+    answerTaskEnd();
+    let run = await runningAlone('alone-ended');
+    let { columnId } = cardOf('alone-ended');
+    let child = await spawnChild();
+    for (let pass = 0; pass < 6; pass += 1) {
+      harness.clock.value += PASS_MS + (pass === 0 ? 10 * HOUR_MS : 0);
+      await silentPass(run, child.pid);
+    }
+    assert.equal(questionsOf('alone-ended'), 1);
+    assert.equal(cardOf('alone-ended').columnId, 'needs-decision');
+    child.kill('SIGKILL');
+    await once(child, 'exit');
+    harness.clock.value += PASS_MS;
+    await silentPass(run, child.pid);
+    await silentPass(run, child.pid);
+    let card = cardOf('alone-ended');
+    assert.equal(card.metadata.escalation?.kind === 'needs_human', false);
+    assert.equal(questionsOf('alone-ended'), 1);
+    assert.equal(card.columnId, columnId, 'the card is back in its column');
+    assert.equal(harness.runOf('alone-ended').status, 'running', 'the work goes on by itself');
   });
 
   it('keeps the hold and asks again when a process becomes known after the release', async () => {

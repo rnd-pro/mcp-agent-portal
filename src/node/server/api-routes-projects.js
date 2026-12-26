@@ -26,7 +26,7 @@ import { projectTabsFor } from '../project-tabs.js';
 import { workspaceKeyWarnings } from '../team-memory/project-rule.js';
 import { workspaceKey } from '../team-memory/project-workspace.js';
 import { projectTabSummary } from '../project-tab-summary.js';
-import { copySettingWarnings } from '../shared-copy/provision-copy.js';
+import { copySettingWarnings, endUnusedLimit } from '../shared-copy/provision-copy.js';
 import { json, parseBody } from './routes/http.js';
 
 function parseOptionalInteger(value, name, { min = 0 } = {}) {
@@ -180,7 +180,10 @@ export function createProjectRoutes(deps = {}) {
         let warnings = updates.teamMemoryKey
           ? await workspaceKeyWarnings(sg.get('projects'), id, deps.teamMemory)
           : [];
-        if ('workingCopy' in updates) warnings.push(...await copySettingWarnings(sg.get('projects'), id));
+        if ('workingCopy' in updates) {
+          warnings.push(...await copySettingWarnings(sg.get('projects'), id));
+          await endUnusedLimit(sg.get('projects'), sg.get(`projects/${id}`)?.path);
+        }
         if ('archived' in updates || 'archivedAt' in updates) {
           let archived = Boolean(updates.archived ?? updates.archivedAt);
           let lifecycle = createChatLifecycle({ stateGraph: sg });

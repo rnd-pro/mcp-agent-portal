@@ -6,7 +6,7 @@ import { treePause } from './card-pause.js';
 import { eventRecords, journalEventId, journalEvents } from './orchestration-journal.js';
 import { boardProgress, cardStatus } from '../tracker-queue/board-progress.js';
 import { rollupTitle } from '../tracker-queue/tracker-reports.js';
-import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
+import { isRunWorking } from '../workflow-run-end.js';
 
 const QUESTION = 'owner_question';
 const DECISION = 'owner_answer';
@@ -51,7 +51,7 @@ export function createOwnerAnswers({
   let { orchestration } = service;
 
   function hasLiveRun(card) {
-    return service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
+    return service.getRunsForCard(card.id).some(run => isRunWorking(run, Date.now()));
   }
 
   function unreadReplies(card) {

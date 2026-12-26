@@ -322,7 +322,7 @@ describe('lost run with unproven process end', () => {
     }
   });
 
-  // Audit finding 2 (round 6): when Agent Pool's own end call ends the process, the task is `cancelled`, not lost. The
+  // When Agent Pool's own end call ends the process, the task is `cancelled`, not lost. The
   // run is then the orchestrator's decision: no error, no resume, no lost reason.
   it('ends a run whose task Agent Pool cancelled as cancelled, not as lost, and starts nothing beside it', async () => {
     harness = createBoardHarness();

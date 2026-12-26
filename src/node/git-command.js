@@ -57,6 +57,8 @@ const PLAIN_CONFIG = [
   'gc.auto=0',
   'maintenance.auto=false',
   'log.showRoot=true',
+  // The graft file above would put this advice before every error.
+  'advice.graftFileDeprecated=false',
 ].flatMap(setting => ['-c', setting]);
 
 /**

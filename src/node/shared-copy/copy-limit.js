@@ -10,10 +10,22 @@ import { withFileLock } from '../ops/file-lock.js';
 export const MAX_COPIES = 2;
 export const SHARED_BRANCH = 'agent-portal-shared';
 
+// The short-lived checkout of a preview publication. It is no copy for a card, so it does not count.
+export const SITE_CHECKOUT = {
+  prefix: 'portal-preview-site-',
+  folder: 'site',
+};
+
 const LIMIT_FILE = 'agent-portal-copy-limit.json';
 const CREATION_LOCK = 'agent-portal-copies.lock';
 const CREATION_WAIT_MS = 180_000;
 const STALE_MS = 30 * 60_000;
+const SITE_LOCK = 'agent-portal-site-checkout.lock';
+const SITE_WAIT_MS = 60_000;
+const SITE_STALE_MS = 2 * 60 * 60_000;
+
+/** @type {Map<string, Promise<any>>} the last publication of each limited repository in this process */
+let publications = new Map();
 
 /**
  * Every checkout Git lists for a repository, the main one first. A record whose folder is gone counts too.
@@ -34,6 +46,14 @@ export async function copiesOf(repoRoot) {
       head: fields.HEAD ?? null,
     };
   });
+}
+
+/**
+ * @param {{ path: string }} copy
+ * @returns {boolean} whether it is the checkout of a preview publication
+ */
+export function isSiteCheckout({ path: dir }) {
+  return path.basename(dir) === SITE_CHECKOUT.folder && path.basename(path.dirname(dir)).startsWith(SITE_CHECKOUT.prefix);
 }
 
 /**
@@ -70,7 +90,7 @@ export async function withinCopyLimit(repoRoot, create, { isShared = false } = {
   let common = await commonGitDir(repoRoot);
   if (!common || !isShared && !await isLimited(common)) return { refusal: null, value: await create() };
   return withFileLock(path.join(common, CREATION_LOCK), async () => {
-    let copies = isShared ? [] : await copiesOf(repoRoot);
+    let copies = isShared ? [] : (await copiesOf(repoRoot)).filter(copy => !isSiteCheckout(copy));
     // The place of the shared copy is kept for it, also before the first card made it.
     let count = copies.length + (isShared || copies.some(copy => copy.branch === SHARED_BRANCH) ? 0 : 1);
     if (count >= MAX_COPIES) {
@@ -80,4 +100,29 @@ export async function withinCopyLimit(repoRoot, create, { isShared = false } = {
     }
     return { refusal: null, value: await create() };
   }, { timeoutMs: CREATION_WAIT_MS, staleMs: STALE_MS });
+}
+
+/**
+ * Runs one publication, which may add one temporary checkout. In a repository at its limit they run one after the other.
+ * @template T
+ * @param {string} repoRoot
+ * @param {() => Promise<T>} publish
+ * @param {(problem: Error|null) => Error} refusal when another process publishes, or with the problem that keeps the lock from being written
+ * @returns {Promise<T>}
+ */
+export async function inPublicationTurn(repoRoot, publish, refusal) {
+  let common = await commonGitDir(repoRoot);
+  if (!common || !await isLimited(common)) return publish();
+  let turn = (publications.get(common) ?? Promise.resolve()).then(async () => {
+    let isStarted = false;
+    return withFileLock(path.join(common, SITE_LOCK), () => {
+      isStarted = true;
+      return publish();
+    }, { timeoutMs: SITE_WAIT_MS, staleMs: SITE_STALE_MS }).catch(error => {
+      // The wait for another process ends without a code; a problem of the file system has one.
+      throw isStarted ? error : refusal(error.code ? error : null);
+    });
+  });
+  publications.set(common, turn.catch(() => {}));
+  return turn;
 }

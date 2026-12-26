@@ -110,8 +110,12 @@ is `own`, the worktree per card described above.
   cards in the shared copy finish in it, and new cards get their own copy.
 - A repository then has at most two checkouts: the main one and the shared copy.
   The Portal checks this before every `git worktree add`, also for copies people
-  request in the workspace settings and for the site of a design preview. An old
-  project above the limit still gets its shared copy.
+  request in the workspace settings. An old project above the limit still gets its
+  shared copy. The publication of a design preview adds a temporary checkout and
+  removes it at its end. It does not count, and in such a repository publications
+  run one after the other.
+- The limit ends when the last project of the repository goes back to own copies,
+  also while earlier cards still finish in the shared copy.
 - The limit belongs to the repository. If two projects have the same one, give
   both the same setting: while one shares, no card of the other gets a new copy.
   The answer of `POST /api/projects/update` warns about such projects.
@@ -124,6 +128,18 @@ is `own`, the worktree per card described above.
   Portal checks again before each commit: a hook installed since makes it refuse,
   and the edits stay held until a person removes the hook. Hooks of the user or
   the machine are allowed.
+- When a card starts and the copy is free (no held files, no runs, no changed
+  files), the copy takes the newer commits of its base: the branch of the main
+  checkout or its upstream, whichever contains the other. The Portal fetches that
+  one branch first, waits a few seconds at most, and does not repeat the fetch at
+  once. It never moves the main checkout or its branch. If the two have diverged,
+  the copy follows the local branch. This, a failed fetch and a missing upstream
+  are named in the prompt of the run and in the copies report. Beside commits of cards the base comes in with a merge commit, which
+  belongs to no card. Commits are never rewritten. If the merge conflicts, or
+  changed files that no card holds are in the way, nothing changes: the card that
+  starts is told, and the copies report names the files while the copy is behind.
+  To solve a conflict, merge the base into the shared branch by hand, or let a
+  card bring these files in line with it.
 - Finish or pause the cards in the shared copy before you go back to a Portal
   version without it: that version does not know the held files. Pausing alone
   parks nothing until another card needs the file, so check the copy for changes.

@@ -29,7 +29,8 @@ import {
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
 import { isProcessAlive } from './ops/process.js';
 import { portalStateDir } from './ops/portal-paths.js';
-import { readStateJson } from '../../packages/agent-pool-mcp/src/isolation/state-file.js';
+import { CorruptStateError, readStateJson } from '../../packages/agent-pool-mcp/src/isolation/state-file.js';
+import { parseLogEntry, readLogLines, replaceLogKeepingNewerSync, writeAllAsync, writeAllSync } from './state-log.js';
 import { createLoadReconciler } from './runtime-continuity/load-reconcile.js';
 import { restoreTaskRecordPurges } from './proxy/task-record-purge.js';
 import { conversationMessageCount, lastConversationMessage, storeChatEvent } from './chat-events/chat-event.js';
@@ -235,6 +236,8 @@ export class StateGraph extends EventEmitter {
     this._walQueue = [];
     this._walTimer = null;
     this._walFlushing = false;
+    /** @type {Promise<void> | null} the append of the _flushWal in flight, awaited before the log is replaced */
+    this._walAppend = null;
     this._chatCache = new Map();
     this._chatCacheLimit = Number.isFinite(opts.chatCacheLimit) ? Math.max(0, Math.floor(opts.chatCacheLimit)) : CHAT_CACHE_LIMIT;
     // chatId -> key -> small value read from that chat, kept until the chat is written or deleted
@@ -259,6 +262,10 @@ export class StateGraph extends EventEmitter {
     // ── Snapshot compaction tracking ──
     this._commitsSinceSnapshot = 0;
     this._snapshotVersion = 0;
+    // Counts every published snapshot, sync or async: an async compaction that started before a sync one
+    // publishes nothing (its snapshot is older).
+    this._snapshotsPublished = 0;
+    this._compacting = false;
 
     // ── Single-writer ownership guard (opt-in) ──
     // When two long-lived backends point at the same snapshot, both rewrite + compact it from their own
@@ -547,8 +554,6 @@ export class StateGraph extends EventEmitter {
 
     let snapshotLoaded = false;
 
-
-
     // 1. Load the snapshot. A damaged one throws (CorruptStateError) and stays as it is: starting from the
     //    default state would write it over at the next compaction.
     let snapshot = readStateJson(this._snapshotPath, {
@@ -563,46 +568,43 @@ export class StateGraph extends EventEmitter {
     }
 
     // 2. Replay WAL entries — version-sorted, so replay is order-independent.
-    //    Durable synchronous writes and async group-commits append to the same
-    //    WAL and can interleave on disk; sorting by version keeps recovery
-    //    correct regardless of physical order.
-    if (fs.existsSync(this._walPath)) {
-      try {
-        let lines = fs.readFileSync(this._walPath, 'utf8').split('\n').filter(Boolean);
-        let entries = [];
-        for (let line of lines) {
-          try { entries.push(JSON.parse(line)); }
-          catch { /* skip corrupt line */ }
-        }
-        // Sort by global version, then by the per-writer fence so colliding same-version records from
-        // concurrent writers replay in a deterministic order (lowest fence wins, the rest are dropped
-        // by the `entry.v > this._version` guard below).
-        entries.sort((a, b) => (a.v || 0) - (b.v || 0) || (a.fence || 0) - (b.fence || 0));
-        let prevEntry = null;
-        let writerCollisions = 0;
-        for (let entry of entries) {
-          // Same-version records are adjacent after the sort; differing writer stamps on the same
-          // version are the multi-writer signature the stamp exists to surface.
-          if (prevEntry && prevEntry.v === entry.v && entry.writer && prevEntry.writer
-              && entry.writer !== prevEntry.writer) {
-            writerCollisions++;
-          }
-          prevEntry = entry;
-          if (entry.v > this._version) {
-            for (let op of entry.ops) _applyOp(this._state, op);
-            this._version = entry.v;
-            this._state._v = entry.v;
-            this._state._ts = entry.ts;
-            // Also populate ring buffer for immediate delta sync
-            this._ring.push(entry);
-          }
-        }
-        if (writerCollisions > 0) {
-          console.warn(`[StateGraph] WAL replay: dropped ${writerCollisions} version-colliding record(s) from a superseded concurrent writer.`);
-        }
-      } catch (err) {
-        console.error('[StateGraph] WAL replay failed:', err.message);
+    //    Durable and group-commit appends share the WAL in any physical order;
+    //    replay sorts by version and skips only damaged lines.
+    // The log is read in fixed-size pieces and only entries newer than the snapshot are kept. An unreadable
+    // log throws before anything is applied: starting from the snapshot alone would lose the newer commits.
+    // Sort by global version, then by the per-writer fence so colliding same-version records from
+    // concurrent writers replay in a deterministic order (lowest fence wins, the rest are dropped
+    // by the `entry.v > this._version` guard below).
+    let entries = this._readNewerWalEntries();
+    entries.sort((a, b) => a.v - b.v || (a.fence || 0) - (b.fence || 0));
+    let applied = [];
+    let writerCollisions = 0;
+    let prevEntry = null;
+    for (let entry of entries) {
+      // Same-version records are adjacent after the sort; differing writer stamps on the same
+      // version are the multi-writer signature the stamp exists to surface.
+      if (prevEntry && prevEntry.v === entry.v && entry.writer && prevEntry.writer
+          && entry.writer !== prevEntry.writer) {
+        writerCollisions++;
       }
+      prevEntry = entry;
+      if (entry.v > this._version) {
+        try {
+          for (let op of entry.ops) _applyOp(this._state, op);
+        } catch (err) {
+          console.error(`[StateGraph] WAL entry v${entry.v} failed to apply and was skipped: ${err.message}`);
+          continue;
+        }
+        this._version = entry.v;
+        this._state._v = entry.v;
+        this._state._ts = entry.ts;
+        applied.push(entry);
+      }
+    }
+    entries = null;
+    this._ring = applied.slice(-RING_BUFFER_SIZE);
+    if (writerCollisions > 0) {
+      console.warn(`[StateGraph] WAL replay: dropped ${writerCollisions} version-colliding record(s) from a superseded concurrent writer.`);
     }
 
     // 3. Migrate from old config if no snapshot exists
@@ -676,6 +678,29 @@ export class StateGraph extends EventEmitter {
     this._walTimer.unref(); // Don't keep process alive for WAL flush
   }
 
+  // Reads the log in pieces and keeps the entries newer than the loaded snapshot. Throws CorruptStateError
+  // when the log exists but cannot be read; a missing log is an empty one.
+  _readNewerWalEntries() {
+    let entries = [];
+    try {
+      for (let bytes of readLogLines(this._walPath)) {
+        let entry = parseLogEntry(bytes);
+        if (entry && entry.v > this._version) entries.push(entry);
+      }
+    } catch (err) {
+      if (err.code === 'ENOENT') return [];
+      throw new CorruptStateError(this._walPath, 'Portal state log', `unreadable: ${err.code ?? err.message}`);
+    }
+    return entries;
+  }
+
+  // Text for an append. Every batch starts on a new line, so a partial line left by a failed append, or the bytes
+  // of an append still in flight, stay one damaged line and never glue onto the first entry of this batch.
+  // Blank lines are skipped on replay and compaction.
+  _walText(batch) {
+    return '\n' + batch.join('\n') + '\n';
+  }
+
   // Flush pending WAL entries to disk (async).
   async _flushWal() {
     this._walTimer = null;
@@ -689,16 +714,9 @@ export class StateGraph extends EventEmitter {
     if (!this._ownsSnapshot()) { this._signalOwnershipLost(); this._walQueue = []; return; }
 
     this._walFlushing = true;
-    let batch = this._walQueue.splice(0);
-
     try {
-      let dir = path.dirname(this._walPath);
-      await fsp.mkdir(dir, { recursive: true }).catch(() => {});
-      await fsp.appendFile(this._walPath, batch.join('\n') + '\n');
-    } catch (err) {
-      console.error('[StateGraph] WAL write failed:', err.message);
-      // Re-queue failed entries
-      this._walQueue.unshift(...batch);
+      this._walAppend = this._appendWalAsync(this._walQueue.splice(0));
+      await this._walAppend;
     } finally {
       this._walFlushing = false;
       // If more entries arrived during flush, schedule again
@@ -706,11 +724,38 @@ export class StateGraph extends EventEmitter {
     }
   }
 
-  // Synchronously flush pending WAL entries with an fsync barrier.
-  // writeSync + fsyncSync forces the bytes to stable storage, not just the OS
-  // page cache, so a hard crash cannot lose a durable commit. Replay is
-  // version-sorted, so this may interleave on disk with the async group-commit
-  // without breaking recovery.
+  // Appends one batch in a single write, without rejecting. A short write is a failure: the batch goes back to
+  // the front of the queue and the next append starts a new line, because the written part may be a partial line.
+  // `fsync` makes the bytes durable before the caller goes on (the compaction flush).
+  async _appendWalAsync(batch, { fsync = false } = {}) {
+    let data = Buffer.from(this._walText(batch));
+    try {
+      await fsp.mkdir(path.dirname(this._walPath), { recursive: true }).catch(() => {});
+      let fh = await fsp.open(this._walPath, 'a');
+      try {
+        let { bytesWritten } = await fh.write(data, 0, data.length);
+        if (bytesWritten !== data.length) {
+          throw new Error(`short write: ${bytesWritten} of ${data.length} bytes`);
+        }
+        if (fsync) await fh.sync();
+      } finally {
+        await fh.close();
+      }
+    } catch (err) {
+      console.error('[StateGraph] WAL write failed:', err.message);
+      this._walQueue.unshift(...batch);
+    }
+  }
+
+  // Waits until no _flushWal append is in flight. Called only where nothing else is awaited before the
+  // log is replaced, so no append can start between this check and the replacement.
+  async _waitWalAppends() {
+    while (this._walFlushing) await this._walAppend;
+  }
+
+  // Synchronously flush pending WAL entries with an fsync barrier, so a hard crash cannot lose a durable
+  // commit once this returns. It may land between async appends: every batch starts with a newline (see
+  // _walText), so an entry is never glued to a partial line left by an earlier failed write.
   _flushWalDurable() {
     if (this._walTimer) {
       clearTimeout(this._walTimer);
@@ -723,14 +768,25 @@ export class StateGraph extends EventEmitter {
     // Fresh on-disk ownership re-check before a durable append, closing the same heartbeat-sized window
     // as _flushWal: a writer that just lost ownership must not fsync a version-colliding record.
     if (!this._ownsSnapshot()) { this._signalOwnershipLost(); this._walQueue = []; return; }
-    let batch = this._walQueue.splice(0);
+    try {
+      this._appendWalSync(this._walQueue.splice(0));
+    } catch (err) {
+      // Surface: a durable commit must never report success when the bytes are not on disk.
+      throw new Error(`Durable WAL write failed: ${err.message}`);
+    }
+  }
+
+  // Appends one batch with an fsync barrier. On failure the batch goes back to the front of the queue and
+  // the error is rethrown. The batch starts with a newline (see _walText), as every append does.
+  _appendWalSync(batch) {
+    let text = this._walText(batch);
     let dir = path.dirname(this._walPath);
     try {
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       let existedBefore = fs.existsSync(this._walPath);
       let fd = fs.openSync(this._walPath, 'a');
       try {
-        fs.writeSync(fd, batch.join('\n') + '\n');
+        writeAllSync(fd, Buffer.from(text));
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
@@ -740,10 +796,8 @@ export class StateGraph extends EventEmitter {
       // parent-directory link).
       if (!existedBefore) this._fsyncDir(dir);
     } catch (err) {
-      // Re-queue and surface: a durable commit must never report success when
-      // the bytes are not on disk.
       this._walQueue.unshift(...batch);
-      throw new Error(`Durable WAL write failed: ${err.message}`);
+      throw err;
     }
   }
 
@@ -762,109 +816,67 @@ export class StateGraph extends EventEmitter {
 
   // ── Persistence: Snapshot Compaction ────────────────────
 
-  // Async snapshot write + WAL truncation — power-failure durable.
-  // Mirrors the fsync barriers and ordering of _writeSnapshotSync() while
-  // staying async (called fire-and-forget from commit(), so it must not block
-  // the event loop with synchronous fsync on large state). The ordering is
-  // load-bearing: the snapshot (and its directory entry) must be durable on
-  // disk BEFORE the WAL is truncated, otherwise a power failure can land the
-  // truncation while the snapshot's data blocks are still in cache — losing
-  // every commit since the previous snapshot.
+  // Async snapshot write + WAL compaction, power-failure durable. Called fire-and-forget from commit(), so
+  // it never rejects. Order: the snapshot is fsynced in a private tmp file; then, with no append of the WAL in
+  // flight, the snapshot is published and its directory entry fsynced; ownership is checked again, and only
+  // then is the WAL replaced by the lines newer than the snapshot. A commit that lands in the WAL during the
+  // async writes is kept. A superseded instance leaves the log as it is.
   async _writeSnapshot() {
     // Single-writer guard: a superseded instance must NOT rewrite/compact the shared snapshot — that
     // is the multi-backend clobber that drops the live owner's un-snapshotted commits.
     if (!this._ownsSnapshot()) { this._signalOwnershipLost(); return; }
+    if (this._compacting) return;
+    this._compacting = true;
     this._commitsSinceSnapshot = 0;
-    let snap = JSON.stringify(this._state, null, 2);
-    let v = this._version;
-
+    let dir = path.dirname(this._snapshotPath);
+    let tmpPath = this._snapshotPath + '.compact.tmp';
     try {
-      let dir = path.dirname(this._snapshotPath);
+      let v = this._version;
+      let published = this._snapshotsPublished;
+      let snap = JSON.stringify(this._state, null, 2);
       await fsp.mkdir(dir, { recursive: true }).catch(() => {});
 
-      // 1. Flush pending WAL durably (append + fsync) so nothing committed
-      //    since the last flush is lost before we truncate below.
-      if (this._walQueue.length > 0) {
-        let batch = this._walQueue.splice(0);
-        let wfh = await fsp.open(this._walPath, 'a');
-        try {
-          await wfh.write(batch.join('\n') + '\n');
-          await wfh.sync();
-        } finally { await wfh.close(); }
-      }
+      // 1. Flush pending WAL entries so nothing committed since the last flush is lost before the log is replaced.
+      if (this._walQueue.length > 0) await this._appendWalAsync(this._walQueue.splice(0), { fsync: true });
 
-      // 2. Write the snapshot to tmp and fsync it BEFORE the rename, so the
-      //    rename can only ever publish fully-durable bytes.
-      let tmpPath = this._snapshotPath + '.tmp';
+      // 2. Write the snapshot to a private tmp file and fsync it before anything can publish it.
       let sfh = await fsp.open(tmpPath, 'w');
       try {
-        await sfh.write(snap);
+        await writeAllAsync(sfh, Buffer.from(snap));
         await sfh.sync();
       } finally { await sfh.close(); }
 
-      // Re-check ownership before the two steps below that actually mutate the SHARED durable state
-      // (the rename that publishes the snapshot, and the WAL truncation). Everything above this point
-      // only wrote to our own private tmp file, so losing ownership up to here is harmless — but the
-      // entry check at the top of this function is stale by now: the WAL flush + snapshot write + fsync
-      // above are several awaits deep, long enough for a NEWER instance to claim ownership and start
-      // writing its own snapshot/WAL from a newer `_state`. Publishing this (now-stale) snapshot or
-      // truncating the WAL after that would silently clobber the new owner's durable state with ours.
+      // 3. Let every in-flight append finish. Nothing is awaited after this point before the log is replaced.
+      await this._waitWalAppends();
+
+      // Re-check ownership and the publication count in the same synchronous step as the rename: a newer
+      // instance or a sync snapshot that published meanwhile makes this (older) snapshot obsolete.
       if (!this._ownsSnapshot()) {
         this._signalOwnershipLost();
         await fsp.unlink(tmpPath).catch(() => {});
         return;
       }
-
-      // 3. Atomically publish, then fsync the directory so the new file's
-      //    directory entry is durable. Only after this is the snapshot truly
-      //    durable on disk.
-      await fsp.rename(tmpPath, this._snapshotPath);
-      await this._fsyncDirAsync(dir);
-
-      // Re-check once more: the rename + directory fsync above are themselves awaits a takeover could
-      // land inside. The WAL truncation below is the second and final mutation of shared state — if
-      // ownership was lost even after our rename won the race, we must NOT also truncate the WAL out
-      // from under the new owner's in-flight commits.
-      if (!this._ownsSnapshot()) { this._signalOwnershipLost(); return; }
-
-      // 4. Compact the WAL. A durable commit (version > v) can land on the WAL
-      //    file during the async writes above — truncating to empty would lose
-      //    it, since it is not in this snapshot. Read-filter-rewrite
-      //    SYNCHRONOUSLY so no commit can interleave between the read and the
-      //    rewrite, keep only entries newer than the snapshot, and fsync so the
-      //    compaction is itself crash-safe. Everything <= v is now durable in
-      //    the snapshot.
-      let kept = [];
-      if (fs.existsSync(this._walPath)) {
-        for (let line of fs.readFileSync(this._walPath, 'utf8').split('\n')) {
-          if (!line) continue;
-          let keep = false;
-          try { keep = JSON.parse(line).v > v; } catch { keep = false; }
-          if (keep) kept.push(line);
-        }
+      if (published !== this._snapshotsPublished) {
+        await fsp.unlink(tmpPath).catch(() => {});
+        return;
       }
-      let wfd = fs.openSync(this._walPath, 'w');
-      try {
-        fs.writeSync(wfd, kept.length ? kept.join('\n') + '\n' : '');
-        fs.fsyncSync(wfd);
-      } finally { fs.closeSync(wfd); }
 
+      // 4. Publish the snapshot and make its directory entry durable, then replace the log in the same step.
+      fs.renameSync(tmpPath, this._snapshotPath);
+      this._snapshotsPublished++;
+      this._fsyncDir(dir);
+      if (!this._ownsSnapshot()) { this._signalOwnershipLost(); return; }
+      if (replaceLogKeepingNewerSync(this._walPath, v, () => this._ownsSnapshot()) === 'superseded') {
+        this._signalOwnershipLost();
+        return;
+      }
+      this._fsyncDir(path.dirname(this._walPath));
       this._snapshotVersion = v;
     } catch (err) {
       console.error('[StateGraph] Snapshot write failed:', err.message);
-    }
-  }
-
-  // Best-effort async fsync of a directory entry (local filesystems only;
-  // directory fsync is unsupported on some platforms/filesystems).
-  async _fsyncDirAsync(dir) {
-    let dfh;
-    try {
-      dfh = await fsp.open(dir, 'r');
-      await dfh.sync();
-    } catch { /* best-effort: not all platforms allow directory fsync */ }
-    finally {
-      if (dfh !== undefined) { try { await dfh.close(); } catch { /* ignore */ } }
+      await fsp.unlink(tmpPath).catch(() => {});
+    } finally {
+      this._compacting = false;
     }
   }
 
@@ -878,25 +890,20 @@ export class StateGraph extends EventEmitter {
       fs.mkdirSync(snapDir, { recursive: true });
       fs.mkdirSync(path.dirname(this._walPath), { recursive: true });
       // Flush pending WAL synchronously with an fsync barrier.
-      if (this._walQueue.length > 0) {
-        let wfd = fs.openSync(this._walPath, 'a');
-        try {
-          fs.writeSync(wfd, this._walQueue.join('\n') + '\n');
-          fs.fsyncSync(wfd);
-        } finally { fs.closeSync(wfd); }
-        this._walQueue = [];
-      }
+      if (this._walQueue.length > 0) this._appendWalSync(this._walQueue.splice(0));
 
       // Write the snapshot durably: tmp + fsync, atomic rename, fsync dir.
       let tmpPath = this._snapshotPath + '.tmp';
       let sfd = fs.openSync(tmpPath, 'w');
       try {
-        fs.writeSync(sfd, JSON.stringify(this._state, null, 2));
+        writeAllSync(sfd, Buffer.from(JSON.stringify(this._state, null, 2)));
         fs.fsyncSync(sfd);
       } finally { fs.closeSync(sfd); }
       fs.renameSync(tmpPath, this._snapshotPath);
+      this._snapshotsPublished++;
       this._fsyncDir(snapDir);
-      // WAL is now compacted into the snapshot.
+      // The snapshot holds every commit so far, so the log is emptied in place. An append of the async path
+      // that lands after this holds only commits already in the snapshot, so it is harmless.
       fs.writeFileSync(this._walPath, '');
       this._snapshotVersion = this._version;
       this._commitsSinceSnapshot = 0;
@@ -2252,11 +2259,14 @@ export function getStateGraph() {
     // Only the long-lived backend process (PORTAL_BACKEND=1) enforces single-writer ownership; ephemeral
     // CLI invocations that read state must not claim it.
     let ownershipGuard = process.env.PORTAL_BACKEND === '1';
-    _instance = new StateGraph({
+    // Published only after a successful load: a failed load must not leave an unloaded default state behind
+    // that a later call would write over the files.
+    let instance = new StateGraph({
       ownershipGuard,
       ...(ownershipGuard ? { reconcileRunningTask: defaultLoadReconciler() } : {}),
     });
-    _instance.load();
+    instance.load();
+    _instance = instance;
 
     if (ownershipGuard) {
       _instance.on('ownership-lost', () => {

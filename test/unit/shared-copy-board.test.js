@@ -162,6 +162,48 @@ describe('board with one shared copy', () => {
     assert.equal(runOf('one').status, 'stopped');
   });
 
+  it('keeps a held run listed until its end is proven, so that its late file stays with its card', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    stopAnswer = { ended: false, reason: 'the process did not exit within the wait', processes: [] };
+    let run = runOf('one');
+    let child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      let identity = null;
+      for (let attempt = 0; attempt < 50 && !identity; attempt += 1) {
+        identity = readProcessIdentity(child.pid);
+        if (!identity) await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      stateGraph.merge(`workflowRuns/${run.id}`, {
+        workerProcesses: [{ pid: child.pid, startedAt: identity.startedAt, name: identity.name }],
+      }, 'test');
+      let pass = () => service.reconcileWorkflowRuntimeTasks({ boardId: run.boardId }, new Map(run.taskIds.map(taskId => [taskId, {
+        id: taskId, status: 'lost', updatedAt: clock,
+      }])), { drive: false });
+      let listed = () => Object.values(stateGraph.get('workflowSharedCopies'))[0].runs.map(item => item.runId);
+      await pass();
+      assert.equal(runOf('one').stopRequest?.state, 'unconfirmed');
+      assert.deepEqual(listed(), [run.id], 'the pass that holds the run');
+      await pass();
+      assert.deepEqual(listed(), [run.id], 'a later pass');
+      // The held process writes one more file while a run of another card works.
+      await start('two');
+      writeFiles(copyOf('one').path, { 'src/c.js': 'late\n' });
+      await finish('two');
+      let [record] = Object.values(stateGraph.get('workflowSharedCopies'));
+      assert.deepEqual(record.claims.filter(claim => claim.path === 'src/c.js'), [], 'the file is not given to the other card');
+      assert.deepEqual(record.unassigned.map(entry => [entry.path, entry.cards.toSorted()]), [['src/c.js', ['one', 'two']]]);
+      child.kill('SIGKILL');
+      await once(child, 'exit');
+      await pass();
+      await pass();
+      assert.deepEqual(listed(), []);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+
   it('keeps the changed files of a card whose stop is confirmed', async () => {
     createCard('one', ['src/a.js']);
     createCard('two', ['src/a.js']);
@@ -257,6 +299,24 @@ describe('board with one shared copy', () => {
     assert.equal(busy.integration.ready, false);
     assert.match(busy.integration.blocked[0], /1 changed files/);
     assert.equal(read(place.repo, 'src/c.js'), 'a person edits\n');
+  });
+
+  it('tells the orchestrator once that the copy cannot follow its base', async () => {
+    createCard('one', ['src/a.js']);
+    await start('one');
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n' });
+    await finish('one');
+    await commit('one', ['src/a.js']);
+    writeFiles(place.repo, { 'src/a.js': 'of the base\n' });
+    git(['commit', '-qam', 'newer'], place.repo);
+    createCard('two', ['src/b.js']);
+    await start('two');
+    let notes = () => cardOf('two').metadata.returns.filter(item => /behind main, because its own commits conflict in src\/a\.js/.test(item.detail));
+    assert.equal(notes().length, 1);
+    assert.match(delegated().at(-1).prompt, /1 commits behind main, because its own commits conflict in src\/a\.js/);
+    await finish('two');
+    await start('two', { force: true });
+    assert.equal(notes().length, 1);
   });
 
   it('judges a read-only run by the files of its card', async () => {

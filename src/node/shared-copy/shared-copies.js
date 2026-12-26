@@ -9,12 +9,13 @@ import {
 } from './copy-files.js';
 import { createCardRevisions } from './card-revisions.js';
 import { claimPaths } from './claim-paths.js';
-import { setCopyLimit } from './copy-limit.js';
 import {
   changesOfRun, claimConflicts, heldBy, waitCycle, withClaims, withGitNames, withoutClaims, withRun, withWait,
 } from './file-claims.js';
+import { baseGapText } from './follow-base.js';
 import { createIgnoredRelease } from './ignored-files.js';
-import { copyIdOf, provisionSharedCopy } from './provision-copy.js';
+import { interruptedMove } from './interrupted-move.js';
+import { copyIdOf, endUnusedLimit, isSharedRepository, provisionSharedCopy } from './provision-copy.js';
 import { commitSharedManifest, recoverLanded, reviewSharedCommit } from './shared-commit.js';
 
 const COPIES = 'workflowSharedCopies';
@@ -82,26 +83,19 @@ export function createSharedCopies({
     }
   }
 
-  // Several projects can have one repository. The limit ends with the last one that shares.
-  async function sharesRepository(repository) {
-    for (let project of Object.values(stateGraph.get('projects') ?? {})) {
-      if (project?.workingCopy === 'shared' && project.path && (await copyIdOf(project.path))?.repository === repository) return true;
-    }
-    return false;
-  }
-
   /**
    * The working copy of a card that has none yet or already works in the shared one.
    * @param {any} card
    * @param {string} repoRoot
-   * @returns {Promise<{ record: object }|{ error: string }|null>} null: the card gets its own copy
+   * @returns {Promise<{ record: object, notice: { text: string, eventId: string }|null }|{ error: string }|null>} null: the
+   *   card gets its own copy; `notice`: the copy cannot follow its base until someone acts
    */
   async function ensure(card, repoRoot) {
     let current = card.metadata?.worktree;
     if (current?.path && !current.shared) return null;
     if (!current?.shared && !isSharedProject(card.projectId)) {
       let named = await copyIdOf(repoRoot);
-      if (named && recordOf(named.id) && !await sharesRepository(named.repository)) await setCopyLimit(repoRoot, false);
+      if (named && recordOf(named.id)) await endUnusedLimit(stateGraph.get('projects'), repoRoot);
       return null;
     }
     let made = await provisionSharedCopy({
@@ -114,6 +108,9 @@ export function createSharedCopies({
         return !record || !record.claims.length && !record.runs.length;
       },
       knownBase: id => recordOf(id)?.baseRef ?? null,
+      now,
+      isLimited: async () => isSharedProject(card.projectId)
+        || isSharedRepository(stateGraph.get('projects'), (await copyIdOf(repoRoot))?.repository ?? ''),
     }).catch(error => ({ ok: /** @type {const} */ (false), reason: error.message }));
     if (!made.ok) return { error: made.reason };
     let { copy } = made;
@@ -125,6 +122,10 @@ export function createSharedCopies({
         shared: copy.id, path: copy.path, branch: copy.branch, baseRef: copy.baseRef, repoRoot: copy.repoRoot,
         provisionedAt: current?.provisionedAt ?? now(),
       },
+      notice: copy.baseGap && copy.baseGap.reason !== 'busy' ? {
+        text: baseGapText(copy.baseGap),
+        eventId: `shared-copy-base:${copy.baseGap.reason}:${copy.baseGap.base}`,
+      } : null,
     };
   }
 
@@ -230,18 +231,26 @@ export function createSharedCopies({
         let [saved, present] = [await heldAt(dir, entry.commit, entry.paths), await heldNow(dir, entry.paths)];
         for (let file of entry.paths) if (saved.get(file) === present.get(file)) changed.delete(file);
       }
-      let answer = decide(card.id, id, paths, adopt ? new Set() : changed);
+      let answer = decide(card.id, id, paths, adopt ? new Set() : changed, (await interruptedMove(dir))?.files);
       if (answer.granted) await unpark(recordOf(id), card.id);
       return answer;
     });
   }
 
-  function decide(cardId, id, paths, changed) {
+  function decide(cardId, id, paths, changed, unfinished = []) {
     let record = recordOf(id);
     let conflicts = claimConflicts(record, cardId, paths);
     if (!conflicts.length) {
       let own = new Set(heldBy(record, cardId));
       let unowned = paths.filter(file => changed.has(file) && !own.has(file));
+      let ofMove = unowned.filter(file => unfinished.includes(file));
+      if (ofMove.length) {
+        return {
+          granted: false, kind: 'refused',
+          reason: `${ofMove.join(', ')} changed in an interrupted move of the shared copy to its base. This is no work of a card, so no card claims it. `
+            + 'A free copy sets back what it can at the next start of a card, and a person the rest.',
+        };
+      }
       if (unowned.length) {
         return {
           granted: false, kind: 'refused',
@@ -417,6 +426,9 @@ export function createSharedCopies({
       path: record.path,
       branch: record.branch,
       baseRef: record.baseRef,
+      baseName: record.baseName ?? record.baseRef,
+      baseNote: record.baseNote ?? null,
+      baseGap: record.baseGap ? baseGapText(record.baseGap) : null,
       folder: cardFolder(card.id),
       held,
       commit: (await commitOf(card, record))?.sha ?? null,
@@ -469,6 +481,9 @@ export function createSharedCopies({
  * @property {string} path
  * @property {string} branch
  * @property {string|null} baseRef
+ * @property {string|null} baseName
+ * @property {string|null} baseNote
+ * @property {string|null} baseGap why the copy lacks commits of the base
  * @property {string} folder
  * @property {string[]} held
  * @property {string|null} commit

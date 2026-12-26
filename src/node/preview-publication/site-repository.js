@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { compactRedacted } from '../chat-events/redaction.js';
 import { git as runGit } from '../git-command.js';
-import { withinCopyLimit } from '../shared-copy/copy-limit.js';
+import { inPublicationTurn, SITE_CHECKOUT } from '../shared-copy/copy-limit.js';
 import { runProcessWithWatchdog } from '../ops/process.js';
 import { hasEndedOwner, makeScratchFolder, removeScratchFolder } from '../scratch-folder.js';
 import { commitMessageRefusal } from '../workflow-commit-gate.js';
@@ -19,8 +19,7 @@ const NETWORK_TIMEOUT_MS = 5 * 60_000;
 const COMMAND_TIMEOUT_MS = 30 * 60_000;
 const VERIFY_SECONDS = 15 * 60;
 const OUTPUT_LIMIT = 64 * 1024 * 1024;
-const CHECKOUT_PREFIX = 'portal-preview-site-';
-const CHECKOUT_FOLDER = 'site';
+const { prefix: CHECKOUT_PREFIX, folder: CHECKOUT_FOLDER } = SITE_CHECKOUT;
 const REMOVED = 'removed';
 const COMMAND_VARIABLE = /^(?:PATH|HOME|USER|LANG|TMPDIR|TEMP|SystemRoot)$/;
 const PUSH_VARIABLE = /^(?!GIT_)[A-Z_][A-Z0-9_]*$/i;
@@ -164,9 +163,7 @@ export function createSiteRepository({ git = runGit } = {}) {
     let dir = path.join(holder, CHECKOUT_FOLDER);
     try {
       await dropLostCheckouts(checkout);
-      let { refusal } = await withinCopyLimit(checkout, () => gitOrFail(['worktree', 'add', '--detach', dir, commit], checkout,
-        'site_unavailable', 'no clean checkout of the site could be made'));
-      if (refusal !== null) throw new PreviewRefusal('site_unavailable', refusal);
+      await gitOrFail(['worktree', 'add', '--detach', dir, commit], checkout, 'site_unavailable', 'no clean checkout of the site could be made');
       return await work(dir);
     } finally {
       await git(['worktree', 'remove', '--force', dir], checkout);
@@ -327,9 +324,16 @@ export function createSiteRepository({ git = runGit } = {}) {
     return evidence;
   }
 
+  let inTurn = ({ checkout }, publish) => inPublicationTurn(checkout, publish,
+    problem => new PreviewRefusal('site_unavailable', problem ? `the lock for publications to this site cannot be written: ${problem.message}`
+      : 'another process publishes to this site now; ask again'));
+
   return {
     repositoryName,
-    deliver,
-    verify,
+    // The turn begins before the fetch, so a publication that waited starts from the newest site.
+    /** @type {typeof deliver} */
+    deliver: (settings, ...rest) => inTurn(settings, () => deliver(settings, ...rest)),
+    /** @type {typeof verify} */
+    verify: (settings, ...rest) => inTurn(settings, () => verify(settings, ...rest)),
   };
 }
