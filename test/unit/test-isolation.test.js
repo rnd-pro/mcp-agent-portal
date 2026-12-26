@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,6 +34,27 @@ describe('test isolation from the real ~/.agent-portal', () => {
     // A test file is in isolation mode by its entry point too, so an environment without the runner's
     // variables does not lift the refusal.
     assert.throws(() => refuseRealHomeUnderTest(path.join(realPortalHome, 'projects'), {}), { code: 'real-profile' });
+  });
+
+  it('leaves nothing behind when a test process used the state of the Portal', () => {
+    let preload = fileURLToPath(new URL('../setup/isolated-home.js', import.meta.url));
+    let source = new URL('../../src/node/state-graph.js', import.meta.url).href;
+    let script = `
+      let { getStateGraph } = await import(${JSON.stringify(source)});
+      getStateGraph().set('settings/example', true, 'test');
+      console.log(process.env.HOME);
+    `;
+    let home = execFileSync(process.execPath, [
+      '--import',
+      preload,
+      '--input-type=module',
+      '--eval',
+      script,
+    ], {
+      encoding: 'utf8',
+    }).trim();
+    assert.notEqual(home, os.homedir());
+    assert.equal(fs.existsSync(path.dirname(home)), false);
   });
 
   it('drops the variables a running Portal passes to an agent', () => {

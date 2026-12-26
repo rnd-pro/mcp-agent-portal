@@ -2293,7 +2293,8 @@ export function getStateGraph() {
 
     process.on('beforeExit', () => _instance.flush());
     // Synchronous and independent of other listeners: a handler that calls process.exit() first still flushes here.
-    process.on('exit', () => _instance.flush());
+    // First of all, as an isolated run removes its state folder at exit.
+    process.prependListener('exit', () => _instance.flush());
     process.on('SIGINT', () => process.exit(0));
     process.on('SIGTERM', () => process.exit(0));
   }
