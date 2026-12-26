@@ -20,18 +20,23 @@ function upstreamName(card) {
 // A turn that could not start, with the time of the next try.
 const START_WAITS = new Set(['start_failed', 'server_not_running']);
 
-// The open cards a waiting card depends on, by task number or title.
+// The open cards a waiting card depends on, by task number or title. `limited`: a provider limit of one explains the wait.
 function dependencyReason(service, card) {
   let upstream = (card.dependsOn ?? [])
     .map(dep => service.orchestration.stateGraph.get(`workflowCards/${dep.cardId}`))
     .filter(Boolean);
   let open = upstream.filter(item => boardOf(service, item)?.columns
     .find(column => column.id === item.columnId)?.automation?.action !== 'close');
+  let limited = false;
   let names = (open.length ? open : upstream).map(item => {
     let limit = limitReason(service.cardWaiting(item.id));
+    limited ||= Boolean(limit);
     return limit ? `${upstreamName(item)} (${limit})` : upstreamName(item);
   });
-  return names.length ? `dependency on ${names.join(', ')}` : 'dependency';
+  return {
+    target: names.length ? `dependency on ${names.join(', ')}` : 'dependency',
+    limited,
+  };
 }
 
 function timeOf(dueAt) {
@@ -60,8 +65,8 @@ function waitReason(service, card, column, waiting) {
   if (reason === 'guard') return nextAction ? `${stage}: ${message}` : message ?? label;
   if (reason === 'dependency') {
     if (actor) return `${stage}: ${actor} — ${sentence(message)} ${nextAction}`;
-    let target = dependencyReason(service, card);
-    if (target === 'dependency') return target;
+    let { target, limited } = dependencyReason(service, card);
+    if (limited || target === 'dependency') return target;
     return `${sentence(message ? `${target} — ${message}` : target)} Board resumes ${stage} on upstream release.`;
   }
   if (reason === 'capacity' && cause !== 'cli_missing') {
