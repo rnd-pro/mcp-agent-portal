@@ -22,13 +22,14 @@ export const NO_CONTENT_REVISION = sha256('').slice(0, 12);
  * dirty (tracked diff and untracked file contents).
  *
  * @param {string} checkout
+ * @param {Record<string, string>|null} [env] index selection, for example GIT_INDEX_FILE of a scratch index
  * @returns {Promise<{sha: string, dirty: boolean, digest: string|null, key: string}|null>} null outside git
  */
-export async function workingRevision(checkout) {
+export async function workingRevision(checkout, env = null) {
   let head = await plainGit(['rev-parse', 'HEAD'], checkout, { timeout: 5000 });
   if (!head.ok) return null;
   let sha = head.stdout.trim();
-  let status = await plainGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'], checkout, { timeout: 15_000 });
+  let status = await plainGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'], checkout, { timeout: 15_000, env });
   if (!status.ok) return null;
   if (!status.stdout) {
     return {
@@ -38,7 +39,7 @@ export async function workingRevision(checkout) {
       key: sha,
     };
   }
-  let diff = await plainGit(['diff', 'HEAD', '--no-ext-diff', '--no-textconv', '--binary'], checkout, { timeout: 30_000 });
+  let diff = await plainGit(['diff', 'HEAD', '--no-ext-diff', '--no-textconv', '--binary'], checkout, { timeout: 30_000, env });
   if (!diff.ok) return null;
   let untracked = status.stdout.split('\0')
     .filter(entry => entry.startsWith('?? ')).map(entry => entry.slice(3));

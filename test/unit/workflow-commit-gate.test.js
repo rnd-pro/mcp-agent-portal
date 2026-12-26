@@ -127,6 +127,36 @@ describe('/commit gate for card worktrees (real git fixtures)', () => {
     assert.equal(git(['rev-parse', 'HEAD']), baseBefore, 'the base is not merged into');
   });
 
+  it('commits and merges a card cut from a detached base checkout, only while it stays on that commit', async () => {
+    git(['checkout', '-q', '--detach']);
+    let base = git(['rev-parse', 'HEAD']);
+    card = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-detached' });
+    assert.equal(card.baseRef, base);
+    writeFile('src/a.js', 'export const a = 3;\n');
+    let input = {
+      worktreePath: card.path, repoRoot, manifest: ['src/a.js'], message: MESSAGE, title: 'Add the gate',
+      audit: APPROVED_AUDIT, revision: 'rev-1', reviewChecks: REVIEW_CHECKS,
+    };
+    let reviewed = await reviewCardCommit({ ...input, targetBranch: base });
+    assert.equal(reviewed.committable, true, JSON.stringify(reviewed.checks));
+    let ship = () => commitWorktree({ worktreePath: card.path, repoRoot, baseRef: base, approval: reviewed.approval, cardId: 'card-detached', title: 'Add the gate' });
+
+    git(['commit', '-q', '--allow-empty', '-m', 'moved']);
+    assert.match((await ship()).reason, /target branch mismatch/, 'another commit');
+    git(['checkout', '-q', 'main']);
+    assert.equal(git(['rev-parse', 'HEAD']), base);
+    assert.match((await ship()).reason, /target branch mismatch/, 'a branch, though on the same commit');
+    git(['checkout', '-q', '--detach']);
+    let short = await reviewCardCommit({ ...input, targetBranch: base.slice(0, 12) });
+    assert.match(short.reason, /target branch mismatch/, 'a short commit name');
+
+    let committed = await ship();
+    assert.equal(committed.committed, true, committed.reason);
+    let merged = await mergeWorktree({ repoRoot, branch: card.branch, baseRef: base, message: 'merge' });
+    assert.equal(merged.merged, true, merged.detail);
+    assert.equal(git(['show', 'HEAD:src/a.js']), 'export const a = 3;');
+  });
+
   it('refuses a stale approval after the diff changed, then commits after revalidation', async () => {
     writeFile('src/a.js', 'export const a = 4;\n');
     let reviewed = await review();

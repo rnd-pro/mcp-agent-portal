@@ -247,7 +247,7 @@ export function createSharedCopies({
       if (ofMove.length) {
         return {
           granted: false, kind: 'refused',
-          reason: `${ofMove.join(', ')} changed in an interrupted move of the shared copy to its base. This is no work of a card, so no card claims it. `
+          reason: `${ofMove.join(', ')} changed, and an interrupted move of the shared copy to its base can have left this, so no card claims it. `
             + 'A free copy sets back what it can at the next start of a card, and a person the rest.',
         };
       }

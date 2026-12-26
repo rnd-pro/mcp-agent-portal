@@ -2265,6 +2265,8 @@ function normalizeReadOnlyCheck(value) {
     after: textOrNull(value.after),
     changed: typeof value.changed === 'boolean' ? value.changed : null,
     ...(Array.isArray(value.files) ? { files: textArray(value.files) } : {}),
+    ...(textOrNull(value.content) ? { content: textOrNull(value.content) } : {}),
+    ...(value.stagingOnly === true ? { stagingOnly: true } : {}),
   };
 }
 
