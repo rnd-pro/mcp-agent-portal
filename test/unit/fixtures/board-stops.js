@@ -76,7 +76,7 @@ async function toWorker(h, id) {
   if (h.card(id).columnId !== 'backlog') await execute(h, id);
 }
 
-async function execute(h, id) {
+export async function execute(h, id) {
   if (h.card(id).columnId === 'backlog') h.patchCard(id, {}, { columnId: 'ready' });
   await h.finish(id, 'Build it.\nNEXT_STAGE: execute');
   await h.tick();

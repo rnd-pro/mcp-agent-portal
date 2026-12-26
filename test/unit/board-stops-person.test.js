@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { unreadReplies } from '../../src/node/orchestration/card-replies.js';
-import { CAUSES, NOTHING, PARENTS, allRuns, asks, fail, openQuestions, reopen, rest } from './fixtures/board-stops.js';
-import { AGENT, HUMAN, MAIN, closeTasks, started } from './fixtures/tracker-task-board.js';
+import { CAUSES, NOTHING, PARENTS, allRuns, asks, execute, fail, openQuestions, reopen, rest } from './fixtures/board-stops.js';
+import { AGENT, HOUR, HUMAN, MAIN, closeTasks, started } from './fixtures/tracker-task-board.js';
 
 const REPLY = 'Use the other build folder.';
 
@@ -64,6 +64,66 @@ describe('a card that a person stopped', () => {
       }
     }
   }
+});
+
+describe('a card that a person stopped and started again', () => {
+  let start = (h, id) => h.service.orchestrateWorkItem({ cardId: id }, HUMAN);
+  let stop = (h, id) => h.service.controlWorkItem({ cardId: id, action: 'stop', reason: 'Not now.' }, HUMAN);
+  // One session works for all parts of MAIN, so a part may have to wait for it.
+  async function untilRunning(h, id) {
+    for (let hour = 0; hour < 4 && h.runOf(id).status !== 'running'; hour++) {
+      h.clock.value += HOUR;
+      await h.tick();
+      let busy = h.turns(MAIN).at(-1);
+      if (id !== MAIN && h.runOf(id).status !== 'running' && busy.status === 'running') await h.finish(MAIN, NOTHING);
+    }
+    assert.equal(h.runOf(id).status, 'running');
+    return h.runOf(id).roleRouting.stage;
+  }
+
+  for (let [parent, begin] of Object.entries(PARENTS)) {
+    it(`goes on after its orchestrator turn, parent: ${parent}`, async () => {
+      let { h, id } = await begin();
+      if (h.card(id).columnId === 'backlog') h.patchCard(id, {}, { columnId: 'ready' });
+      await stop(h, id);
+      await start(h, id);
+      assert.equal(await untilRunning(h, id), 'orchestrate');
+      assert.equal(h.card(id).metadata.orchestratorBlock, undefined);
+      await h.finish(id, 'Build it.\nNEXT_STAGE: execute');
+      await h.tick();
+      assert.equal(await untilRunning(h, id), 'execute');
+    });
+
+    it(`goes on after its execution, parent: ${parent}`, async () => {
+      let { h, id } = await begin();
+      await execute(h, id);
+      await stop(h, id);
+      await start(h, id);
+      assert.equal(await untilRunning(h, id), 'execute');
+      await h.finish(id, 'Built.\nWORKFLOW_RESULT: completed');
+      await h.tick();
+      assert.equal(await untilRunning(h, id), 'orchestrate');
+      await h.finish(id, NOTHING);
+      await rest(h, CAUSES['a missing decision'], null);
+      assert.equal(openQuestions(h).length, 1);
+    });
+  }
+});
+
+describe('a stopped card whose new start waits', () => {
+  it('starts as soon as the limit of its column allows it', async () => {
+    let h = await started(['a', 'b']);
+    for (let id of ['a', 'b']) h.patchCard(id, {}, { columnId: 'ready' });
+    await h.service.controlWorkItem({ cardId: 'b', action: 'stop', reason: 'Not now.' }, HUMAN);
+    h.service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { parallelLimit: 1 } } });
+    assert.equal(h.runOf('a').status, 'running');
+    let result = await h.service.orchestrateWorkItem({ cardId: 'b' }, HUMAN);
+    assert.equal(result.waiting, true, JSON.stringify(result));
+    assert.equal(h.card('b').metadata.orchestratorBlock, undefined);
+    await h.finish('a', NOTHING);
+    await rest(h, CAUSES['a missing decision'], null);
+    assert.ok(h.turns('b').some(run => run.status === 'completed'));
+  });
 });
 
 describe('a cancelled task', () => {

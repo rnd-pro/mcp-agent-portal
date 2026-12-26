@@ -8973,6 +8973,13 @@ export function createWorkflowBoardService(opts = {}) {
     return cardWithMetadata(card, { metadata }, now(), principal);
   }
 
+  // The same for a start: stored with the run or the queue entry, as later writers read the stored card.
+  function startedByPersonOps(cardId, principal) {
+    let stored = getCard(cardId);
+    let released = startedByPerson(stored, principal);
+    return released === stored ? [] : [{ op: 'set', path: `workflowCards/${cardId}`, value: released }];
+  }
+
   // Whether a card stopped because its turns could not start.
   function stoppedAtStart(metadata) {
     return metadata?.orchestratorBlock?.cause === 'reengagement_cap' && metadata.routeRefusal?.kind === 'start';
@@ -15814,6 +15821,8 @@ export function createWorkflowBoardService(opts = {}) {
     let limitRefusal = args.force ? null : explicitLimitRefusal(capacity, boardCapacity);
     if (limitRefusal && !activeRunForCard(card.id)) {
       if (stageAction === 'audit') replacePassedAudit(card, principal);
+      let released = startedByPersonOps(card.id, principal);
+      if (released.length) stateGraph.commit(released, sourceForPrincipal(principal));
       return waitForExplicitLimit(board, getCard(card.id), limitRefusal, args);
     }
     let occupancy = columnOccupancyAvailable(board, card, automation);
@@ -15907,6 +15916,7 @@ export function createWorkflowBoardService(opts = {}) {
     stateGraph.commit([
       { op: 'set', path: `workflowRuns/${run.id}`, value: run },
       { op: 'set', path: `workflowLeases/${card.id}`, value: lease },
+      ...startedByPersonOps(card.id, principal),
     ], sourceForPrincipal(principal));
 
     let delegated = args.delegate === false
