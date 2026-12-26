@@ -2,6 +2,7 @@
 // reads the selection through the Portal routes, imports the approved entry and styles from the digest path, and
 // mounts the theme beside the present interface. Decisions live in interface-theme-sequence.js.
 import { tPortal } from './localization.js';
+import { fetchInterfaceStatus } from './interface-theme-gallery.js';
 import { mountInterfaceTheme, unmountInterfaceTheme } from './interface-theme-host.js';
 import { hideInterfaceNotice, setWayBackVisible, showInterfaceNotice } from './interface-theme-notice.js';
 import { markReturned, newThemeRun, returnToStandardSequence, startThemeSequence } from './interface-theme-sequence.js';
@@ -291,21 +292,9 @@ function sequenceDeps() {
  * @returns {Promise<{ ok: boolean, detail?: string, value?: ThemeSelection & { notice: { reason: string }|null }, themes?: ThemeStatus[] }>}
  */
 async function readSelection() {
-  let response;
-  try {
-    response = await fetch(API);
-  } catch (error) {
-    return { ok: false, detail: error.message };
-  }
-  if (response.status === 404) return { ok: true, value: EMPTY_SELECTION, themes: [] };
-  if (!response.ok) return { ok: false, detail: `HTTP ${response.status}` };
-  let data;
-  try {
-    data = await response.json();
-  } catch (error) {
-    return { ok: false, detail: error.message };
-  }
-  return { ok: true, value: data.selection ?? EMPTY_SELECTION, themes: data.themes ?? [] };
+  let read = await fetchInterfaceStatus();
+  if (!read.ok) return { ok: false, detail: read.detail };
+  return { ok: true, value: read.selection ?? EMPTY_SELECTION, themes: read.themes };
 }
 
 /**

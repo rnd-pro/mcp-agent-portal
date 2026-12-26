@@ -80,15 +80,17 @@ export function withInterfaceEntries(catalog, statuses) {
 
 /**
  * Reads the Portal's status of installed packs. A failed request is a result, not an exception: the gallery shows
- * the failure and its other entries stay usable.
- * @returns {Promise<{ ok: true, themes: Array<Record<string, any>> } | { ok: false, detail: string }>}
+ * the failure and its other entries stay usable. A Portal without interface themes (404) and a page they are not
+ * offered to, such as an approved browser on another machine (403), have none; that is not a failure.
+ * @returns {Promise<{ ok: boolean, detail?: string, themes?: import('./interface-theme-sequence.js').ThemeStatus[], selection?: (import('./interface-theme-sequence.js').ThemeSelection & { notice: { reason: string }|null })|null }>}
  */
 export async function fetchInterfaceStatus() {
   try {
     let response = await fetch(STATUS_API);
+    if (response.status === 403 || response.status === 404) return { ok: true, themes: [], selection: null };
     if (!response.ok) return { ok: false, detail: `HTTP ${response.status}` };
     let body = await response.json();
-    return { ok: true, themes: Array.isArray(body.themes) ? body.themes : [] };
+    return { ok: true, themes: Array.isArray(body.themes) ? body.themes : [], selection: body.selection ?? null };
   } catch (error) {
     return { ok: false, detail: error.message };
   }
