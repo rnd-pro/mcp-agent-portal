@@ -85,10 +85,9 @@ export function baseGapText({ ref, behind, reason, files, detail, mark }) {
   let causes = {
     interrupted: detail
       ? `an earlier move to it was interrupted or still runs: ${detail} is there. When no Git process works in the copy, a person removes that file, and the next start goes on`
-      : mark ? `an earlier move to it was interrupted, and its commit is gone, so nothing says whether ${names} came from it. No card claims these files. A person `
-        + `settles them and then removes ${mark}`
-      : `an earlier move to it was interrupted and left ${names} unfinished. This is no work of a card, so no card claims it. A person compares these `
-        + 'files with the commit of the copy and sets them back',
+      : `an earlier move to it was interrupted${mark
+        ? `, and its commit is gone, so nothing says whether ${names} came from it. No card claims these files. A person settles them and then removes ${mark}`
+        : ` and left ${names} unfinished. This is no work of a card, so no card claims it. A person compares these files with the commit of the copy and sets them back`}`,
     unsupported: `${ref} cannot be shared: ${detail}. Nothing was changed, and cards go on with the state before it`,
     busy: 'cards hold files or runs work in it. It follows at the next start of a card when it is free',
     changed: `it has changed files no card holds: ${names}`,
