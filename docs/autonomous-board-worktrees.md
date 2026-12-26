@@ -104,8 +104,12 @@ failed recovery or a stale decision prevents automatic replay.
   and the next resume continues the session that answered. The next deciding turn
   reads that the earlier conversation may be missing there.
 - When the saved conversation of MAIN is missing, the owner chooses in the
-  tracker between a new conversation with the present state and waiting. Any
-  other reply is kept for MAIN and repeats the question once.
+  tracker between a new conversation with the present state and waiting. Only a
+  clear line added after the question counts. Any other reply is kept for MAIN and
+  repeats the question once. One choice frees every task that waits for it.
+- When the saved conversation of a personal chat is missing, the chat says so. The
+  next message starts a new conversation, whose prompt says that the earlier
+  messages are not available there. The chat keeps showing them.
 - A conversation that the rule for finished work removed is no failure: ordinary
   work goes on in a fresh session with its whole brief. An approved recovery
   still needs another decision for that.

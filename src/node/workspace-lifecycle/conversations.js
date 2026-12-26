@@ -94,6 +94,18 @@ export function orchestratorChatsOf(stateGraph) {
 }
 
 /**
+ * A chat of a person belongs to no card and no orchestrator.
+ * @param {any} stateGraph
+ * @param {string|null|undefined} chatId
+ * @param {Set<string>} [orchestratorChats]
+ * @returns {boolean}
+ */
+export function isDirectChat(stateGraph, chatId, orchestratorChats = orchestratorChatsOf(stateGraph)) {
+  let chat = chatId && stateGraph.get(`chats/${chatId}`);
+  return Boolean(chat) && !chat.workItemKey && !chat.parentChatId && !orchestratorChats.has(chatId);
+}
+
+/**
  * The cards behind one record of the state, by its collection. Each throws `Kept` when something can go on with the session or
  * uses it. A start resumes only the session its chat names (`savedSessionOf`), and the chats of an open card are open.
  *
@@ -114,10 +126,8 @@ function createOwners(stateGraph) {
     return Boolean(card) && !history.closed(card);
   }
 
-  // A chat of a person belongs to no card and no orchestrator.
   function assertNotDirect(chatId) {
-    let chat = chatId && stateGraph.get(`chats/${chatId}`);
-    if (chat && !chat.workItemKey && !chat.parentChatId && !orchestratorChats.has(chatId)) throw new Kept('it is a direct chat');
+    if (isDirectChat(stateGraph, chatId, orchestratorChats)) throw new Kept('it is a direct chat');
   }
 
   function ofWorkCard(card, id, sessionId) {

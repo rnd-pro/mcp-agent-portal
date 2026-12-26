@@ -60,7 +60,7 @@ How it runs:
 - Switch: the Portal setting `conversationArchiveHours`, also in `POST /api/workspaces/settings`: a number of one or more, `null` for never, none for 24. Nothing is removed while packing is off.
 - Clock: nothing is removed until the clock has run evenly for an hour, after a start of the Portal and after each jump. Memory pressure holds removal back, a full disk does not.
 - Note: `<session>.removed.json` is written before the first file goes and holds the time, the hours and the stamps of the archives. The oldest archive goes first, each before its record: after a kill the last archive is still whole, or the note is true, and the next pass clears the records left. Notes are small and stay; no rule removes them.
-- A later start gets a fresh session with its whole brief and the line that the conversation was removed, and when. Without the note Agent Pool only says that the session is missing.
+- A later start gets a fresh session with its whole brief and the line that the conversation was removed, and when. Without the note Agent Pool only says that the session is missing; in a personal chat the next message then starts a new conversation.
 
 ### Damaged archive
 

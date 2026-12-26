@@ -18,6 +18,7 @@ import { delegationTechnicalContext } from '../project-graph/delegation-step.js'
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
 import { appendRunConfigurationEvents } from '../chat-events/config-events.js';
 import { savedSessionOf } from '../session-id.js';
+import { HISTORY_UNAVAILABLE_NOTICE, isMissingConversation } from './missing-conversation.js';
 import { removalNotice } from '../workspace-lifecycle/conversation-removals.js';
 
 export { DEFAULT_CHAT_AGENT, resolveChatCreationAgent };
@@ -339,6 +340,9 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   // The rule for finished work removed the conversation on purpose: the start says so and goes on in a fresh one. An
   // approved recovery names its session, and only another decision may replace it.
   let removed = next.session_id && options.preserveSession !== true ? await removalNotice(next.session_id) : null;
+  if (!removed && next.session_id && source === 'chat' && isMissingConversation(sg, contextChatId, next.session_id)) {
+    removed = HISTORY_UNAVAILABLE_NOTICE;
+  }
   if (removed) delete next.session_id;
 
   if (contextChat) {
@@ -465,6 +469,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     parentChatId,
     chatSessionId: contextChat?.sessionId ?? null,
     routingOverride: hasRoutingOverride,
+    historyMissing: Boolean(removed),
   });
   delete next.project_id;
   delete next.complexity;

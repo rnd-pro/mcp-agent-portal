@@ -4,6 +4,7 @@ import { getStateGraph } from '../state-graph.js';
 import { recoveryFinal, resumeEvidence } from '../orchestration/run-recovery.js';
 import { validSessionId } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
+import { noteMissingConversation } from './missing-conversation.js';
 import { endedRunAnswer, extractFinalAgentResponse } from './task-router-text.js';
 import { runUsage, runCost, reportedEstimate } from './task-usage.js';
 import { scheduleTaskRecordPurge, scheduleUnrefTimer } from './task-record-purge.js';
@@ -188,6 +189,7 @@ export class TaskRouter {
         sg.commit(ops, `agent-pool:${type}`);
         if (isTerminalTaskNotificationType(type)) {
           scheduleTaskRecordPurge(sg, taskId, taskUpdate.completedAt);
+          if (chatId) noteMissingConversation(sg, chatId, taskId, taskUpdate.resumeFailure);
         }
       } catch (err) {
         console.error(`[TaskNotify] StateGraph commit failed for ${taskId}:`, err.message);
