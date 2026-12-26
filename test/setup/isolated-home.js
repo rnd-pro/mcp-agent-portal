@@ -10,8 +10,9 @@
 // the path helpers (src/node/ops/isolation.js) install the same guards.
 // The preload also drops what a running Portal passes to its backend and agent runs, so a suite started from an
 // agent's shell gives the same results as one started from a terminal.
+import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 
 import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/isolated-run.js';
 import { assertDestination } from '../../packages/agent-pool-mcp/src/isolation/path-guard.js';
@@ -37,6 +38,10 @@ const { home } = await startIsolatedRun({
   ],
   productEnv: harnessIsolatedEnv,
 });
+
+// What a test forgets in the temp folder goes with the run. The name is short: a socket path may have 104 characters.
+process.env.TMPDIR = join(dirname(home), 't');
+mkdirSync(process.env.TMPDIR, { recursive: true });
 
 const { portalConfigPath, portalStateDir, sharedPortalDir } = await import('../../src/node/ops/portal-paths.js');
 for (let resolved of [home, sharedPortalDir(), portalConfigPath(), portalStateDir(), getPortalStatePath()]) {
