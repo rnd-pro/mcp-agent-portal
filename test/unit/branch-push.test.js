@@ -351,12 +351,13 @@ describe('push of finished work to development branches', () => {
       'http://127.0.0.1:1/mcp?x=1', 'ws://localhost:3000', 'http://[::1]:80/', `find ${at('', 'Users', '*')} -name x`, `'${at('', 'Users', '$USER', 'a')}'`,
       at('', 'home', '<name>', 'app'), at('', 'Users', 'someone', 'notes'), 'C:\\Users\\you\\app', at('', 'Volumes', 'example', 'app'),
       `https://${docs}/document/d/\${id}/edit`, `\`https://drive.google.com/drive/folders/\${folder.id}\``, `https://${docs}/spreadsheets/d/YOUR_ID`,
-      `https://example.com/share/${zero}`,
+      `https://example.com/share/${zero}`, at('~', '.config', 'tool'), `"${at('~', '.example-tool')}"`,
     ];
     let real = [
       'http://192.168.1.4:80/', 'http://portal.local/mcp', at('', 'Users', 'dev', 'app'), at('', 'Users', 'user1', 'app'), at('', 'Users', 'you.smith', 'app'),
       at('', 'home', 'username2', 'app'), at('', 'Volumes', 'Work', 'app'), `https://${docs}/document/d/1AbC2dEf3GhI4jKl/edit`,
       `https://${docs}/document/d/\${id}/edit?share=1AbC2dEf3GhI4jKl`, `https://${docs}/document/d/example1AbC2dEf3GhI`,
+      at('~', 'Projects', 'app'), at('~', 'Documents', 'x'), at('~', 'Library', 'x'), at('~', '.tool', 'projects', '-Users-dev-app'),
       'https://example.com/share/3f2a9c41-77de-4b1c-9d10-5a6b7c8d9e0f', `https://example.com/chat/aB3dE5fG7h/share/${zero}`,
       ['someone', 'mail-host.org'].join('@'), `${at('', 'Users', 'you', 'a')}:${at('', 'Users', 'dev', 'a')}`,
       'http://127.0.0.1:1/?next=http://10.0.0.7/', `http://localhost:1/ api_key = "${'k3y0'.repeat(6)}"`,
