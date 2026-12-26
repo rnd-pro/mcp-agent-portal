@@ -336,4 +336,189 @@ describe('read-only stage worktree check', () => {
     await tick(4, wait);
     assert.equal(returns(), 2, 'another failed run is news');
   });
+
+  async function ends(cardId, text, task = {}) {
+    let run = harness.runOf(cardId);
+    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(run.taskIds.map(id => [id, {
+      id,
+      status: 'error',
+      completedAt: harness.clock.value,
+      events: [
+        {
+          text,
+        },
+      ],
+      ...task,
+    }])));
+  }
+
+  let commit = (cwd, args) => gitIn(cwd, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'x', ...args]);
+  let executable = cwd => fs.chmodSync(path.join(cwd, 'page.md'), 0o755);
+  let FAIL = 'The page is wrong.\nCOMPLETION_PROOF: FAIL\nWORKFLOW_RESULT: completed';
+  let PASS = 'Looks good.\nCOMPLETION_PROOF: PASS\nWORKFLOW_RESULT: completed';
+  let endings = {
+    'a FAIL and a changed file mode': [FAIL, 'completed', executable, /verdict FAIL: it changed the checkout[^]*The page is wrong/],
+    'a FAIL and an empty commit': [FAIL, 'completed', cwd => commit(cwd, ['--allow-empty']), /verdict FAIL: it changed the checkout/],
+    'a FAIL and a commit of the work': [FAIL, 'completed', cwd => commit(cwd, []), /verdict FAIL: it changed the checkout/],
+    'a FAIL and an error of its task': [FAIL, 'error', () => {}, /verdict FAIL[^]*The page is wrong/],
+    'a PASS and a changed file mode': [PASS, 'completed', executable, /verdict PASS, which does not count: it changed the checkout/],
+    'a PASS and an error of its task': [PASS, 'error', () => {}, /verdict PASS, which does not count/],
+    'no verdict and a changed file mode': [NO_VERDICT, 'completed', executable, /gave no verdict: it changed the checkout/],
+    'verdicts that contradict each other': [`${FAIL}\nCOMPLETION_PROOF: PASS`, 'error', () => {}, /gave no readable verdict/],
+    'a verdict that is cut off': ['The page is wrong.\nWORKFLOW_RESULT: completed\nCOMPLETION_PROOF: FA', 'error', () => {}, /gave no readable verdict/],
+    'a verdict inside a sentence': [`My verdict is **FAIL**.\n${NO_VERDICT}`, 'error', () => {}, /gave no readable verdict/],
+  };
+  for (let [name, [text, status, change, detail]] of Object.entries(endings)) {
+    it(`returns a card without a repeat after ${name}`, async () => {
+      let run = await auditingOnTicks('v1');
+      change(run.readOnlyCheck.cwd);
+      await ends('v1', text, {
+        status,
+      });
+      assert.notEqual(harness.runOf('v1').status, 'completed');
+      let turns = runsOf('v1', 'orchestrate').length;
+      await tick(3);
+      assert.equal(runsOf('v1', 'audit').length, 1);
+      assert.equal(runsOf('v1', 'orchestrate').length, turns + 1);
+      assert.match(harness.service.getCard('v1').metadata.escalation.lastEscalation.detail, detail);
+      assert.notEqual(harness.sg.get('workflowChecks/v1')?.checks?.audit?.status, 'passed');
+    });
+  }
+
+  it('repeats an audit after a provider limit only when the limit is over', async () => {
+    await auditingOnTicks('li');
+    let until = harness.clock.value + 40 * 60_000;
+    await ends('li', NO_VERDICT, {
+      error: 'Usage limit reached',
+      providerLimit: {
+        until,
+      },
+    });
+    await tick(7);
+    assert.ok(harness.clock.value < until);
+    assert.equal(runsOf('li', 'audit').length, 1);
+    await tick(2);
+    assert.equal(runsOf('li', 'audit').length, 2);
+    assert.equal(harness.service.getCard('li').metadata.orchestratorReturns, undefined);
+  });
+
+  // The pool has no free place, so a start waits in the queue.
+  function fillPool() {
+    let request = harness.pool.proxy.requestFromChild;
+    harness.pool.proxy.requestFromChild = async (server, method, params, timeout) => {
+      if (params?.name !== 'delegate_task') return request(server, method, params, timeout);
+      let message = 'No free place';
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: message,
+          },
+        ],
+        structuredContent: {
+          admission: {
+            notStarted: true,
+            reason: 'capacity',
+            message,
+          },
+        },
+      };
+    };
+    return () => {
+      harness.pool.proxy.requestFromChild = request;
+    };
+  }
+
+  let queued = cardId => Object.values(harness.sg.get('workflowQueueEntries') ?? {}).filter(entry => entry.cardId === cardId).length;
+
+  for (let action of ['stop', 'cancel']) {
+    it(`does not start a repeat that waits in the queue after a ${action}`, async () => {
+      await auditingOnTicks('qu');
+      await ends('qu', NO_VERDICT);
+      let free = fillPool();
+      await tick(1);
+      assert.equal(queued('qu'), 1);
+      let audits = runsOf('qu', 'audit').length;
+      assert.equal((await harness.service.controlWorkItem({
+        cardId: 'qu',
+        action,
+      })).ok, true);
+      assert.equal(queued('qu'), 0);
+      assert.equal(harness.service.getCard('qu').lifecycle, 'idle');
+      free();
+      await tick(4);
+      assert.equal(runsOf('qu', 'audit').length, audits);
+
+      // An order after the stop starts an audit again.
+      await harness.service.orchestrateWorkItem({
+        cardId: 'qu',
+        force: true,
+      });
+      assert.equal(harness.runOf('qu').status, 'running');
+    });
+
+    it(`does not repeat an audit after a ${action} that comes before the next tick`, async () => {
+      await auditingOnTicks('be');
+      await ends('be', NO_VERDICT);
+      await harness.service.controlWorkItem({
+        cardId: 'be',
+        action,
+      });
+      await tick(4);
+      assert.equal(runsOf('be', 'audit').length, 1);
+    });
+  }
+
+  function waitsForUp() {
+    harness.readyCard('down', {
+      cwd: repo,
+    });
+    link();
+    return () => harness.service.getCard('down').metadata.orchestratorReturns?.count ?? 0;
+  }
+
+  function link() {
+    harness.service.linkDependency({
+      cardId: 'down',
+      dependsOn: [
+        {
+          cardId: 'up',
+          condition: 'run_success',
+        },
+      ],
+    });
+  }
+
+  const WAIT = {
+    down: 'WAIT_FOR: up | its audit\nWORKFLOW_RESULT: completed',
+  };
+
+  it('returns a dependent only when the repeat has failed too', async () => {
+    await auditingOnTicks('up');
+    let returns = waitsForUp();
+    await ends('up', NO_VERDICT);
+    assert.equal(returns(), 0, 'the repeat is still to come');
+    let free = fillPool();
+    await tick(1);
+    assert.equal(returns(), 0, 'the repeat waits in the queue');
+    free();
+    await tick(2);
+    assert.deepEqual([harness.runOf('up').roleRouting.stage, harness.runOf('up').status, returns()], ['audit', 'running', 0]);
+    await ends('up', NO_VERDICT);
+    await tick(2, WAIT);
+    assert.equal(returns(), 1);
+  });
+
+  it('returns a dependent when a stop ends the repeat', async () => {
+    await auditingOnTicks('up');
+    let returns = waitsForUp();
+    await ends('up', NO_VERDICT);
+    await harness.service.controlWorkItem({
+      cardId: 'up',
+      action: 'stop',
+    });
+    await tick(2, WAIT);
+    assert.equal(returns(), 1);
+  });
 });

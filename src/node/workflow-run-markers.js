@@ -5,6 +5,8 @@ const PROOF_LINE_PATTERN = /^[ \t]*(?:COMPLETION_PROOF|RELEASE_AUTH_PACKET)[ \t]
 const NEXT_STAGE_LINE_PATTERN = /^NEXT_STAGE[ \t]*:[ \t]*(execute|audit)$/i;
 const PASS_RESULT_VALUES = ['pass', 'passed', 'ok', 'success'];
 const FAIL_RESULT_VALUES = ['fail', 'failed', 'blocked', 'rejected'];
+const PROOF_MENTION_PATTERN = /COMPLETION_PROOF|RELEASE_AUTH_PACKET|\b(?:PASS|FAIL)(?:ED)?\b/;
+const OTHER_RESULT_PATTERN = /WORKFLOW_RESULT(?!\W*completed\b)/i;
 
 /**
  * Read a consistent explicit audit verdict from a worker's final answer.
@@ -17,6 +19,17 @@ export function auditVerdict(text) {
   if (PASS_RESULT_VALUES.includes(result)) verdicts.add('pass');
   if (FAIL_RESULT_VALUES.includes(result)) verdicts.add('fail');
   return verdicts.size === 1 ? [...verdicts][0] : null;
+}
+
+/**
+ * Whether an answer names a verdict anywhere, also one that `auditVerdict` cannot read: contradicting, cut off, quoted
+ * or in an earlier turn. Such an audit is never treated as one without a verdict.
+ * @param {string|null|undefined} text
+ * @returns {boolean}
+ */
+export function namesVerdict(text) {
+  let value = String(text ?? '');
+  return PROOF_MENTION_PATTERN.test(value) || OTHER_RESULT_PATTERN.test(value);
 }
 
 /**
