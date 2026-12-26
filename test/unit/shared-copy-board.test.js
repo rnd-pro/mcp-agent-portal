@@ -204,6 +204,28 @@ describe('board with one shared copy', () => {
     }
   });
 
+  it('keeps the claim of a held run on a new file that Git ignores, on the ticks of the board', async () => {
+    createCard('one', ['src/a.js', 'src/new.gen']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    await start('two');
+    let run = runOf('one');
+    fs.appendFileSync(path.join(place.repo, '.git/info/exclude'), '*.gen\n');
+    writeFiles(copyOf('one').path, { 'src/new.gen': 'of one\n' });
+    stopAnswer = { ended: false, reason: 'no answer', processes: [] };
+    stateGraph.commit([{ op: 'set', path: `tasks/${run.taskIds[0]}`, value: { id: run.taskIds[0], status: 'lost', updatedAt: clock, runtimeSource: 'state_graph' } }], 'test');
+    let record = () => Object.values(stateGraph.get('workflowSharedCopies'))[0];
+    for (let tick = 0; tick < 3; tick += 1) {
+      clock += 61_000;
+      await service.reconcileTick.tickOnce();
+      assert.equal(stateGraph.get(`workflowRuns/${run.id}`).stopRequest?.state, 'unconfirmed');
+      assert.ok(record().runs.some(item => item.runId === run.id));
+    }
+    await finish('two');
+    assert.deepEqual(record().claims.filter(claim => claim.path === 'src/new.gen').map(claim => claim.cardId), ['one']);
+    assert.deepEqual(record().unassigned, []);
+  });
+
   it('keeps the changed files of a card whose stop is confirmed', async () => {
     createCard('one', ['src/a.js']);
     createCard('two', ['src/a.js']);
