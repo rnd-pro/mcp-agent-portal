@@ -1040,12 +1040,15 @@ describe('publication of an audited card preview', () => {
     let copies = () => gitIn(site.checkout, ['worktree', 'list']).toString().trim().split('\n').length;
     let most = 0;
     let added = 0;
+    // The removal begins while the second check runs: before a check it would take the preview away from it.
+    let { promise: secondTurn, resolve: startRemoval } = Promise.withResolvers();
     let repository = createSiteRepository({
       git: async (args, ...rest) => {
         let result = await git(args, ...rest);
         if (args[0] === 'worktree' && args[1] === 'add') {
           added += 1;
           most = Math.max(most, copies());
+          if (added === 2) startRemoval();
         }
         return result;
       },
@@ -1056,7 +1059,7 @@ describe('publication of an audited card preview', () => {
     let results = await Promise.allSettled([
       failing,
       repository.verify(settings, request, preview.commit),
-      repository.deliver(settings, { ...card, kind: 'remove' }, async () => {}),
+      secondTurn.then(() => repository.deliver(settings, { ...card, kind: 'remove' }, async () => {})),
     ]);
     assert.deepEqual(results.map(result => result.status), ['rejected', 'fulfilled', 'fulfilled'], JSON.stringify(results));
     assert.deepEqual([added, most, copies()], [3, 3, 2], 'the main checkout, the shared copy and one more');
