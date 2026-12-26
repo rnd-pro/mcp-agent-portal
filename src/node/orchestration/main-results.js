@@ -38,12 +38,17 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return runsOf(card.id).filter(isOrchestratorRun).at(-1) ?? null;
   }
 
+  // A card that split its execution closed with an audit of the assembled parts.
+  function deliversParts(card) {
+    return Boolean(card.metadata?.executionChildren) && closedAs(card) === 'done';
+  }
+
   // The cards that carry the work below a card.
   function workBelow(card, seen = new Set([card.id])) {
     return childrenOf(card.id).filter(child => !seen.has(child.id)).flatMap(child => {
       seen.add(child.id);
       let below = closedAs(child) ? workBelow(child, seen) : [];
-      return below.length ? below : [child];
+      return below.length && !(deliversParts(child) && below.every(closedAs)) ? below : [child];
     });
   }
 
@@ -81,6 +86,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
 
   function isDelivered(child) {
     if (closedAs(child) !== 'done' || auditHolds(child)) return false;
+    if (deliversParts(child)) return auditPassed(child.id) && !isOpen(child);
     let below = childrenOf(child.id);
     return below.every(isDelivered) && (below.length > 0 || auditPassed(child.id));
   }

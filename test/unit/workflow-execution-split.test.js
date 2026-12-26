@@ -222,4 +222,25 @@ describe('a card that split its execution', () => {
     assert.equal(result.reason, 'audit_running');
     assert.equal(harness.sg.get('workflowCards/late'), undefined);
   });
+
+  it('delivers to MAIN with its own audit although one of its parts was rejected', async () => {
+    await open({ main: true });
+    await harness.split(TASK, ['x'], { childColumnId: 'backlog' });
+    await harness.finish(TASK, 'WAIT_FOR: x | the part\nWORKFLOW_RESULT: completed');
+    let part = harness.card('x');
+    harness.sg.set('workflowCards/x', {
+      ...part,
+      columnId: 'ready',
+    });
+    await harness.split('x', ['x1', 'x2'], { childColumnId: 'ready' });
+    await harness.closePart('x1');
+    await harness.closePart('x2', { column: 'rejected', audit: null });
+    harness.clock.value += 1_000;
+    await harness.closePart('x');
+    await harness.tick();
+    await harness.tick();
+    await harness.finish(TASK, 'The plugin is in place.\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    assert.match(harness.card(TASK).metadata.awaitingAcceptance?.summary ?? '', /The plugin is in place/);
+  });
 });
