@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
+import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { filesRevision } from '../../src/node/shared-copy/copy-files.js';
 import { StateGraph } from '../../src/node/state-graph.js';
@@ -16,6 +19,7 @@ let stateGraph;
 let service;
 let calls;
 let clock;
+let stopAnswer;
 
 function cardOf(id) {
   return service.getCard(id);
@@ -57,6 +61,7 @@ beforeEach(() => {
   place = temporaryRepo();
   clock = Date.now();
   calls = [];
+  stopAnswer = null;
   stateGraph = new StateGraph({
     snapshotPath: path.join(place.root, 'state.json'), walPath: path.join(place.root, 'state.wal'), chatsDir: path.join(place.root, 'chats'),
   });
@@ -71,6 +76,7 @@ beforeEach(() => {
     proxyManager: {
       requestFromChild: async (server, _method, payload) => {
         calls.push(payload);
+        if (['finish_task', 'cancel_task'].includes(payload.name)) return { content: [], structuredContent: { stop: stopAnswer } };
         return { content: [{ type: 'text', text: `Started task ${String(calls.length).padStart(8, '0')}-0000-4000-8000-000000000000` }] };
       },
       chatWsServer: { taskChatMap: new Map() },
@@ -121,6 +127,54 @@ describe('board with one shared copy', () => {
     await commit('one', ['src/a.js']);
     assert.equal((await start('two')).ok, true);
     assert.equal(read(copyOf('two').path, 'src/a.js'), 'a2\n');
+  });
+
+  it('keeps the files of a stopped card for it, and parks nothing while the end of its run is not proven', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/a.js']);
+    await start('one');
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n' });
+    let keepsFiles = async () => {
+      assert.equal((await start('two')).refusal.reason, 'file_claims');
+      let [record] = Object.values(stateGraph.get('workflowSharedCopies'));
+      assert.deepEqual([record.claims.map(claim => [claim.cardId, claim.path]), record.parked], [[['one', 'src/a.js']], []]);
+      assert.equal(read(copyOf('one').path, 'src/a.js'), 'a2\n');
+    };
+
+    let child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      await once(child, 'spawn');
+      stopAnswer = { ended: false, reason: 'process_alive_or_unknown', processes: [{ ...readProcessIdentity(child.pid), state: 'alive' }] };
+      let stopped = await service.controlWorkItem({ cardId: 'one', action: 'stop', reason: 'Stopped by the owner.' });
+      assert.equal(stopped.stopUnconfirmed, true);
+      await finish('one');
+      assert.equal(runOf('one').stopRequest.state, 'unconfirmed');
+      let [{ runs }] = Object.values(stateGraph.get('workflowSharedCopies'));
+      assert.deepEqual(runs.map(run => run.runId), [runOf('one').id], 'the run still counts in the copy');
+      // A pause would park the files of a card that does not run.
+      await service.controlWorkItem({ cardId: 'one', action: 'pause', reason: 'Paused by the owner.' });
+      await keepsFiles();
+    } finally {
+      child.kill('SIGKILL');
+      await once(child, 'exit');
+    }
+    await finish('one');
+    assert.equal(runOf('one').status, 'stopped');
+  });
+
+  it('keeps the changed files of a card whose stop is confirmed', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/a.js']);
+    await start('one');
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n' });
+    stopAnswer = { ended: true, reason: null, processes: [] };
+    let stopped = await service.controlWorkItem({ cardId: 'one', action: 'stop', reason: 'Stopped by the owner.' });
+    assert.equal(stopped.stopUnconfirmed, false);
+    assert.equal(runOf('one').status, 'stopped');
+    assert.equal((await start('two')).refusal.reason, 'file_claims');
+    let [record] = Object.values(stateGraph.get('workflowSharedCopies'));
+    assert.deepEqual([record.claims.map(claim => claim.cardId), record.parked], [['one'], []]);
+    assert.equal(read(copyOf('one').path, 'src/a.js'), 'a2\n');
   });
 
   it('starts no card without files, and returns it to the orchestrator with the reason', async () => {

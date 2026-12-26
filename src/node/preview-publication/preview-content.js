@@ -133,14 +133,14 @@ export function ignoredFiles(cwd, paths) {
   return listFiles(cwd, ['--others', '--ignored'], paths);
 }
 
-async function previewFolder(root, folder) {
+async function previewFolder(root, folder, { committed }) {
   let wanted = path.resolve(root, folder);
-  let real = await fs.realpath(wanted).catch(() => null);
+  let real = committed ? wanted : await fs.realpath(wanted).catch(() => null);
   if (!wanted.startsWith(root + path.sep) || (real && real !== wanted)) {
     throw new PreviewRefusal('outside_preview', 'the preview folder must be a real folder inside the card worktree');
   }
-  if (!real || !(await fs.stat(real)).isDirectory()) throw new PreviewRefusal('invalid_path', 'the preview folder does not exist');
-  return path.relative(root, real).split(path.sep).join('/');
+  if (!committed && (!real || !(await fs.stat(real)).isDirectory())) throw new PreviewRefusal('invalid_path', 'the preview folder does not exist');
+  return path.relative(root, wanted).split(path.sep).join('/');
 }
 
 // The revision an audit records, with the copied bytes in place of the worktree's. A file the audit was not shown as
@@ -181,18 +181,22 @@ export async function copiedContentHash(dir, { slug, title }) {
 /**
  * Copies the preview folder into `target`, under the same path, and returns the hash its publication is bound to and the
  * revision an audit has to have passed.
- * @param {{ worktreePath: string, baseSha: string, baseHead?: string|null, request: ReturnType<typeof previewRequest>, target: string }} input
+ * @param {{ worktreePath: string, baseSha?: string, baseHead?: string|null, shared?: import('../shared-copy/preview-source.js').PreviewSource|null,
+ *   request: ReturnType<typeof previewRequest>, target: string }} input `shared`: the files of the card in a shared copy, which has no `baseSha`
  * @returns {Promise<{ contentHash: string, revision: string, folder: string }>}
  */
-export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, request, target }) {
+export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, shared = null, request, target }) {
   let root = await fs.realpath(worktreePath);
-  let folder = await previewFolder(root, request.path);
-  let [unaudited] = await ignoredFiles(root, [folder]);
+  let committed = Boolean(shared?.committed);
+  let folder = await previewFolder(root, request.path, { committed });
+  let [unaudited] = committed ? [] : await ignoredFiles(root, [folder]);
   if (unaudited) throw new PreviewRefusal('not_audited', `Git ignores this file, so the audit did not cover it: ${unaudited}`);
 
+  let present = committed ? [] : await listFiles(root, ['--cached', '--others'], [folder]);
+  let { files, from } = shared ? await shared.open(folder, present, target) : { files: present, from: root };
   let copied = [];
-  for (let listed of (await listFiles(root, ['--cached', '--others'], [folder])).sort()) {
-    let source = path.join(root, listed);
+  for (let listed of files.sort()) {
+    let source = path.join(from, listed);
     let stat = await fs.lstat(source).catch(() => null);
     // Deleted in the worktree, but not in the index yet.
     if (!stat) continue;
@@ -211,7 +215,8 @@ export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, 
   if (!copied.length) throw new PreviewRefusal('invalid_path', 'the preview folder is empty');
   return {
     contentHash: await copiedContentHash(path.join(target, folder), request),
-    revision: await copiedRevision(root, { baseSha, baseHead }, folder, copied, target),
+    revision: shared ? await shared.revision(folder, copied, target)
+      : await copiedRevision(root, { baseSha, baseHead }, folder, copied, target),
     folder,
   };
 }

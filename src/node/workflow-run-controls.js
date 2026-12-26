@@ -2,6 +2,8 @@
 // observed-model check (an unauthorized model stopped the run) and a suspension at a safe checkpoint
 // (an owner pause). Pure readers of the runtime task records the task router keeps.
 
+import { CRITICAL_ERRORS, isCriticalError } from '../../packages/agent-pool-mcp/src/runner/critical-errors.js';
+
 function runTasks(run, runtimeTasks) {
   if (!(runtimeTasks instanceof Map)) return [];
   return [...new Set(run?.taskIds ?? [])].map(taskId => ({
@@ -58,6 +60,36 @@ export function runtimeEffortCheck(run, runtimeTasks) {
 export function runtimeRouteStop(run, runtimeTasks) {
   let check = runtimeRouteCheck(run, runtimeTasks);
   return check?.action === 'stop' ? check : null;
+}
+
+/**
+ * The critical error that ended the run's process, or null. A model stop comes from the route check; the
+ * other reasons come from the task record Agent Pool reported with the violation.
+ * @param {object} run
+ * @param {Map<string, object>} runtimeTasks
+ * @returns {{reason: string, message: string, check: object|null}|null}
+ */
+export function runtimeCriticalStop(run, runtimeTasks) {
+  let modelCheck = runtimeRouteStop(run, runtimeTasks);
+  if (modelCheck) return { reason: 'model_unauthorized', message: '', check: modelCheck };
+  let violation = runTasks(run, runtimeTasks).map(item => item.task.routeViolation)
+    .filter(item => isCriticalError(item?.reason)).at(-1) ?? null;
+  return violation ? { reason: violation.reason, message: violation.message ?? '', check: null } : null;
+}
+
+/**
+ * The decision a critical stop hands to a person or the orchestrator.
+ * @param {string} cardId
+ * @param {{reason: string, message: string, check: object|null}} stop
+ * @returns {string}
+ */
+export function criticalStopDetail(cardId, stop) {
+  if (stop.check) return routeStopDetail(cardId, stop.check);
+  return [
+    `Agent Pool ended the process of ${cardId}: ${CRITICAL_ERRORS[stop.reason]}`,
+    stop.message,
+    'The process was ended and the run is not retried. Agents cannot approve this.',
+  ].filter(Boolean).join(' ');
 }
 
 /**

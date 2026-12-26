@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { committedBytesRefusal } from '../../src/node/workflow-commit-bytes.js';
-import { scratchTreeOf } from '../../src/node/workflow-commit-changes.js';
+import { scratchTreeOf, stagedPaths, withIndexRollback } from '../../src/node/workflow-commit-changes.js';
 import { commitWorktree, provisionWorktree, reviewCardCommit } from '../../src/node/workflow-worktree.js';
 
 const LIB = 'vendor/lib';
@@ -166,6 +166,35 @@ describe('commits hold the bytes the audit read (real git fixtures)', () => {
     else process.env.GIT_CONFIG_GLOBAL = savedConfig;
     fs.rmSync(configDir, { recursive: true, force: true });
   });
+
+  // A file and an index of the same second, then an edit of the same size in that second.
+  function editWithinSecond(fraction) {
+    let second = Math.floor(Date.now() / 1000) - 60;
+    let file = path.join(repoRoot, 'a.txt');
+    // The change time of a file cannot be set.
+    git(['config', 'core.trustctime', 'false'], repoRoot);
+    fs.utimesSync(file, second, second);
+    git(['update-index', '--refresh'], repoRoot);
+    fs.utimesSync(path.join(repoRoot, '.git/index'), second + fraction, second + fraction);
+    fs.writeFileSync(file, 'edit\n');
+    fs.utimesSync(file, second, second);
+  }
+
+  for (let fraction of [0, 0.9997]) {
+    it(`stages an edit of the same size made within the same second as the index (${fraction} s)`, async () => {
+      editWithinSecond(fraction);
+      let tree = await scratchTreeOf(repoRoot, ['a.txt']);
+      assert.equal(tree.ok, true, tree.reason);
+      assert.equal(git(['show', `${tree.tree}:a.txt`], repoRoot), 'edit');
+    });
+
+    it(`sees such an edit after a refused commit (${fraction} s)`, async () => {
+      editWithinSecond(fraction);
+      await withIndexRollback(repoRoot, async () => ({ ok: false, committed: false }));
+      assert.deepEqual((await stagedPaths(repoRoot)).paths, []);
+      assert.equal(git(['diff-files', '--name-only'], repoRoot), 'a.txt');
+    });
+  }
 
   for (let [where, folder, file] of [['the parent', '.', 'a.txt'], ['a submodule', LIB, 'x.js']]) {
     let manifest = [path.posix.join(folder, file)];

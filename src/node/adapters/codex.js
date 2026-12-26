@@ -1,5 +1,6 @@
 // @ctx adapters.ctx
 import child_process from 'node:child_process';
+import { codexShellControls } from '../../../packages/agent-pool-mcp/src/runner/shell-environment.js';
 import { withoutRequestedPort } from '../server/network-access.js';
 
 let DEFAULT_TIMEOUT_SEC = 300;
@@ -178,6 +179,8 @@ export function createCodexAdapter(config = {}) {
             '--json',
             '-s', 'danger-full-access',
           ];
+          let shellControls = codexShellControls();
+          args.push(...shellControls.args);
 
           let effectiveModel = model ?? config.model;
           if (typeof effectiveModel === 'string') effectiveModel = effectiveModel.trim();
@@ -198,7 +201,12 @@ export function createCodexAdapter(config = {}) {
 
           let spawnOpts = {
             cwd: cwd || process.env.HOME,
-            env: { ...withoutRequestedPort(process.env), TERM: 'dumb', CI: '1' },
+            env: {
+              ...withoutRequestedPort(process.env),
+              ...shellControls.env,
+              TERM: 'dumb',
+              CI: '1',
+            },
             stdio: ['pipe', 'pipe', 'pipe'],
             detached: true,
           };

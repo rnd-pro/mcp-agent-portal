@@ -96,6 +96,12 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
             wakes.push(payload.arguments.message);
             return { content: [{ type: 'text', text: JSON.stringify({ delivered: true }) }] };
           }
+          if (['finish_task', 'cancel_task'].includes(payload?.name)) {
+            return {
+              content: [{ type: 'text', text: 'stopped' }],
+              structuredContent: { stop: { ended: true, reason: null, processes: [] } },
+            };
+          }
           if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text: 'ok' }] };
           prompts.push(payload.arguments.prompt);
           return { content: [{ type: 'text', text: 'ok' }], taskId: delegate?.() };
@@ -1131,13 +1137,16 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
   }
 
+  // No process has this id on the test host, so a dead turn's recorded process is proven ended.
+  const ENDED_PROCESS_PID = 2_147_483_000;
+
   function endTurns(id, status = 'completed') {
     for (let run of runsOf(id).filter(item => item.status === 'running')) {
       for (let taskId of run.taskIds) {
         sg.merge(`tasks/${taskId}`, {
           id: taskId,
           status,
-          ...(status === 'completed' ? {} : { error: 'The turn died.' }),
+          ...(status === 'completed' ? {} : { error: 'The turn died.', pid: ENDED_PROCESS_PID }),
           completedAt: now++,
           events: status !== 'completed' ? [] : [{ text: 'Nothing to do.\nWORKFLOW_RESULT: completed' }],
         }, 'test:ended');
