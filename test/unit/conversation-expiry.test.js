@@ -9,6 +9,7 @@ import path from 'node:path';
 import { conversationFolders, restoreConversation } from '../../packages/agent-pool-mcp/src/runner/conversation-archive.js';
 import { takeLock } from '../../packages/agent-pool-mcp/src/runner/conversation-files.js';
 import { prepareDelegateTaskCall } from '../../src/node/proxy/chat-delegate-routing.js';
+import { agentPrincipal } from '../../src/node/server/principal.js';
 import { createQueueJournal, sourceKeyOf } from '../../src/node/tracker-queue/queue-journal.js';
 import { createRowEndCheck } from '../../src/node/tracker-queue/row-end.js';
 import { createClockCheck, removeOldConversations } from '../../src/node/workspace-lifecycle/conversation-expiry.js';
@@ -218,18 +219,18 @@ describe('removing packed conversations of finished work', () => {
     await assertRemoved();
   });
 
-  it('keeps it after a real reply of a person on the closed root', async () => {
-    let at = Date.now() - 30 * HOUR_MS;
-    // Closed without the stamp of the board: the reply then sets the time of the end.
-    let harness = createBoardHarness({
-      now: () => at,
-    });
-    try {
+  describe('on a real board', () => {
+    let harness;
+    let at;
+
+    // Each card with the one above it, closed 30 hours ago; the conversation is of `card`, and `leaf` had a run too.
+    function closeCards(parents, { isStamped = true } = {}) {
       let { sg, service } = harness;
-      harness.readyCard('root');
-      harness.readyCard('card', {
-        parentCardId: 'root',
-      });
+      for (let [id, parentCardId] of Object.entries(parents)) {
+        harness.readyCard(id, {
+          parentCardId,
+        });
+      }
       let chat = sg.createChat({
         name: 'Card',
         agent: 'backend-engineer',
@@ -240,28 +241,126 @@ describe('removing packed conversations of finished work', () => {
       sg.commit([
         { op: 'merge', path: `chats/${chat.id}`, value: { archivedAt: at } },
         { op: 'set', path: 'workflowRuns/first', value: { ...state.workflowRuns.first, sessionChatId: chat.id } },
-        ...['root', 'card'].map(id => ({
+        { op: 'set', path: 'workflowRuns/run-leaf', value: runFor('leaf', LATER_TASK) },
+        ...Object.keys(parents).map(id => ({
           op: 'merge',
           path: `workflowCards/${id}`,
           value: {
             columnId: 'done',
-            metadata: { ...service.getCard(id).metadata, enteredColumnAt: at },
+            metadata: { ...service.getCard(id).metadata, enteredColumnAt: at, ...(isStamped ? { enteredColumn: 'done' } : {}) },
           },
         })),
       ], 'test');
       stateGraph = sg;
+    }
+
+    const TREE = {
+      root: null,
+      middle: 'root',
+      card: 'middle',
+      leaf: 'middle',
+    };
+    let write = {
+      reply: (cardId, context) => harness.service.replyToCard({ cardId, body: 'Please show me how this was done.' }, context),
+      comment: (cardId, context) => harness.service.addCardComment({ cardId, body: 'I want to look at this again.' }, context),
+    };
+    let ofAgent = {
+      principal: agentPrincipal({
+        slug: 'backend-engineer',
+      }),
+    };
+    let writeMuch = (cardId) => {
+      for (let index = 0; index < 60; index += 1) assert.equal(write.comment(cardId, ofAgent).ok, true);
+      assert.ok(harness.sg.get(`workflowCards/${cardId}`).metadata.comments.every(comment => comment.authorRole === 'agent'));
+    };
+
+    beforeEach(() => {
+      at = Date.now() - 30 * HOUR_MS;
+      harness = createBoardHarness({
+        now: () => at,
+      });
+    });
+
+    afterEach(async () => {
+      await harness.close();
+      harness.remove();
+    });
+
+    it('keeps it after a reply of a person on the closed root', async () => {
+      // Closed without the stamp of the board: the reply then sets the time of the end.
+      closeCards({ root: null, card: 'root' }, { isStamped: false });
       let before = await remove({ isDryRun: true });
       assert.deepEqual([before.removed, before.kept, before.failed], [1, {}, []]);
       at += HOUR_MS;
-      assert.equal(service.replyToCard({
-        cardId: 'root',
-        body: 'Please show me how this was done.',
-      }).ok, true);
+      assert.equal(write.reply('root').ok, true);
       await assertKept(/person wrote/);
-    } finally {
-      await harness.close();
-      harness.remove();
+    });
+
+    for (let way of ['reply', 'comment']) {
+      it(`keeps it after a ${way} of a person on a leaf that was deleted later`, async () => {
+        closeCards(TREE);
+        at += HOUR_MS;
+        assert.equal(write[way]('leaf').ok, true);
+        at += HOUR_MS;
+        assert.equal(harness.service.deleteWorkItem({ cardId: 'leaf' }).ok, true);
+        await assertKept(/person wrote/);
+      });
+
+      for (let cardId of ['root', 'middle']) {
+        it(`keeps it after a ${way} of a person on the ${cardId} card and 60 comments of agents`, async () => {
+          closeCards(TREE);
+          at += HOUR_MS;
+          assert.equal(write[way](cardId).ok, true);
+          writeMuch(cardId);
+          await assertKept(/person wrote/);
+        });
+      }
     }
+
+    it('keeps it after a comment of a person on a deleted card without a run, when the journal names its parent', async () => {
+      closeCards(TREE);
+      let split = id => harness.sg.commit([{ op: 'set', path: `workflowTransitions/split-${id}`, value: {
+        id: `split-${id}`,
+        eventType: 'decomposition',
+        cardId: 'root',
+        createdAt: at,
+        sideEffects: [{
+          type: 'child_card_created',
+          cardId: id,
+          parentCardId: 'root',
+        }],
+      } }], 'test');
+      split('quiet');
+      assert.equal((await remove({ isDryRun: true })).removed, 1, 'nobody wrote on it');
+      harness.readyCard('asked', {
+        parentCardId: 'root',
+      });
+      split('asked');
+      assert.equal(write.comment('asked').ok, true);
+      harness.service.deleteWorkItem({ cardId: 'asked' });
+      await assertKept(/deleted/);
+    });
+
+    it('keeps it for a day after a leaf was deleted', async () => {
+      closeCards(TREE);
+      at = Date.now() + 2 * HOUR_MS;
+      harness.service.deleteWorkItem({ cardId: 'leaf' });
+      await assertKept(/finished a short time ago/);
+      later += 2 * HOUR_MS;
+      await assertRemoved();
+    });
+
+    it('removes it when a person wrote during the work only, also with a deleted leaf', async () => {
+      at -= HOUR_MS;
+      harness.readyCard('leaf');
+      assert.equal(write.reply('leaf').ok && write.comment('leaf').ok, true);
+      at += HOUR_MS;
+      closeCards(TREE);
+      at += HOUR_MS;
+      writeMuch('leaf');
+      harness.service.deleteWorkItem({ cardId: 'leaf' });
+      await assertRemoved();
+    });
   });
 
   it('removes all archives of a session together', async () => {

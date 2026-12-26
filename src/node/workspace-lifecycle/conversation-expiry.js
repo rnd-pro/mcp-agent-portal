@@ -12,7 +12,7 @@ import { isOrchestratorAgent } from '../project-orchestrators.js';
 import { packingRefusal } from './conversation-host.js';
 import { finishRemovals, removeArchives } from './conversation-removals.js';
 import { findMentions, followState, namesInText, orchestratorChatsOf } from './conversations.js';
-import { readFinishTimes, readTrees } from './finished-cards.js';
+import { readDeletedCards, readFinishTimes, readTrees } from './finished-cards.js';
 import { PACKING } from './settings.js';
 import { createPacer } from './sliced.js';
 
@@ -93,18 +93,48 @@ function roleProblem(stateGraph, { byTask }, id, places, chatIds, inChats) {
   return runs.length && runs.every(run => HELPER_STAGES.has(run?.roleRouting?.stage)) ? null : UNKNOWN.role;
 }
 
+const isFromPerson = ({ kind, authorRole }) => authorRole === 'human' || kind === 'reply' && authorRole !== 'agent';
+
+// When a person last wrote on each card. The board journal has every comment, also of a deleted card; a card has its last 50.
+// It also names the parent of a card a decomposition made: a deleted one without a run gets its place in `deleted` from there.
+async function readPersonTimes(stateGraph, deleted) {
+  let times = new Map();
+  let parents = new Map();
+  let pace = createPacer();
+  for (let { eventType, cardId, createdAt, sideEffects } of Object.values(stateGraph.get('workflowTransitions') ?? {})) {
+    let isComment = eventType === 'comment' && sideEffects?.some(effect => effect.type === 'comment' && isFromPerson(effect));
+    if (isComment) times.set(cardId, Math.max(createdAt ?? Infinity, times.get(cardId) ?? 0));
+    for (let effect of sideEffects ?? []) if (effect.type === 'child_card_created') parents.set(effect.cardId, effect.parentCardId);
+    await pace();
+  }
+  let cards = stateGraph.get('workflowCards') ?? {};
+  for (let id of times.keys()) {
+    if (!cards[id] && !deleted.has(id) && parents.has(id)) deleted.set(id, {
+      above: [parents.get(id)],
+    });
+  }
+  return times;
+}
+
 // What a person wrote after the end of the work makes it a personal chat, which stays. The task record that says so too is
 // soon deleted. A chat from before `personAt` only has its messages; those of the host are older than the end.
-function personProblem(stateGraph, chatIds, cards, tree, endOf) {
+function personProblem(stateGraph, chatIds, cards, tree, { finishedAt, deleted, personTimes }) {
   let ofPerson = 'a person wrote in its chat or on its card';
   // A reply can stamp the end of a card anew, with its own time.
   let isLater = (at, end) => !(at < end);
-  let isFromPerson = ({ kind, authorRole }) => authorRole === 'human' || kind === 'reply' && authorRole !== 'agent';
   for (let id of tree) {
-    let comments = stateGraph.get('workflowCards')?.[id]?.metadata?.comments ?? [];
-    if (comments.some(comment => isFromPerson(comment) && isLater(comment.at, endOf(id)))) return ofPerson;
+    let card = stateGraph.get('workflowCards')?.[id];
+    // Without the time a deleted card was done, everything a person wrote there counts.
+    let end = card ? finishedAt(id) : deleted.get(id)?.doneAt ?? 0;
+    let times = [
+      personTimes.get(id),
+      card?.metadata?.humanAnswer?.at,
+      deleted.get(id)?.ownerInputAt,
+      ...(card?.metadata?.comments ?? []).filter(isFromPerson).map(comment => comment.at ?? Infinity),
+    ];
+    if (times.some(at => at && isLater(at, end))) return ofPerson;
   }
-  let end = Math.min(...cards.map(endOf));
+  let end = Math.min(...cards.map(finishedAt));
   for (let chatId of chatIds) {
     if (chatAccess(stateGraph, chatId)?.personAt) return ofPerson;
     let chat = stateGraph.readWorkingChat(chatId);
@@ -170,24 +200,28 @@ export async function removeOldConversations({
   let readView = async () => {
     if (view?.version === follower.version()) return;
     let version = follower.version();
+    let deleted = readDeletedCards(stateGraph);
+    let personTimes = await readPersonTimes(stateGraph, deleted);
     view = {
       version,
       finishedAt: await readFinishTimes(stateGraph, now),
       history: taskHistory(stateGraph),
-      treeOf: readTrees(stateGraph.get('workflowCards') ?? {}),
+      deleted,
+      treeOf: readTrees(stateGraph.get('workflowCards') ?? {}, deleted),
+      personTimes,
     };
   };
 
-  function cardProblem(tree, before) {
+  function cardProblem(tree, worked, before) {
     let cards = stateGraph.get('workflowCards') ?? {};
     for (let id of tree) {
       let card = cards[id];
-      if (!card) return 'a card of the work was deleted';
-      if (card.blockers?.length || card.metadata?.orchestratorBlock) return 'a card of the work is blocked';
+      if (!card && (worked.includes(id) || !view.deleted.get(id)?.deletedAt)) return 'a card of the work was deleted';
+      if (card?.blockers?.length || card?.metadata?.orchestratorBlock) return 'a card of the work is blocked';
       let finishedAt = view.finishedAt(id);
       if (finishedAt === null) return 'a card of the work is open, held or still needed';
       if (finishedAt > before) return 'the work was finished a short time ago';
-      let row = card.metadata?.tracker ? readRowEnd(card.metadata.tracker) : 'over';
+      let row = card?.metadata?.tracker ? readRowEnd(card.metadata.tracker) : 'over';
       if (row !== 'over') return row === 'open' ? 'the owner may still review the task' : UNKNOWN.row;
     }
     return null;
@@ -213,7 +247,7 @@ export async function removeOldConversations({
     let trees = worked.map(view.treeOf);
     if (trees.some(({ hasRoot }) => !hasRoot)) return UNKNOWN.tree;
     let tree = new Set(trees.flatMap(({ ids }) => [...ids]));
-    return cardProblem(tree, before) ?? personProblem(stateGraph, chatIds, worked, tree, view.finishedAt);
+    return cardProblem(tree, worked, before) ?? personProblem(stateGraph, chatIds, worked, tree, view);
   }
 
   async function removeUnderLock(session, known) {

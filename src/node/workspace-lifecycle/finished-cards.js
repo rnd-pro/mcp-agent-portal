@@ -35,19 +35,36 @@ function* lineOf(cardId, cards) {
 }
 
 /**
+ * What the runs of the deleted cards keep of them. A card without a run leaves nothing here.
+ *
+ * @param {{get: (path: string) => any}} stateGraph
+ * @returns {Map<string, {above: string[], rootCardId?: string|null, deletedAt?: number|null, doneAt?: number|null, ownerInputAt?: number|null}>}
+ */
+export function readDeletedCards(stateGraph) {
+  let cards = stateGraph.get('workflowCards') ?? {};
+  return new Map(Object.values(stateGraph.get('workflowRuns') ?? {})
+    .filter(run => run.deletedCard && !cards[run.cardId]).map(run => [run.cardId, run.deletedCard]));
+}
+
+/**
  * The cards of each tree: a root and everything below it, by each link. A card that is named but gone is one of them.
  *
  * @param {Record<string, any>} cards
+ * @param {ReturnType<typeof readDeletedCards>} deleted
  * @returns {(cardId: string) => {ids: Set<string>, hasRoot: boolean}} without a root the links go in a circle
  */
-export function readTrees(cards) {
+export function readTrees(cards, deleted) {
   let trees = new Map();
+  let linksOf = (id) => {
+    let { rootCardId, above = [] } = deleted.get(id) ?? {};
+    return cards[id] ? linksAbove(cards[id]) : [rootCardId, ...above].filter(other => other && other !== id);
+  };
   let treeOf = (id) => {
     if (!trees.has(id)) trees.set(id, new Set([id]));
     return trees.get(id);
   };
-  for (let [id, card] of Object.entries(cards)) {
-    for (let above of linksAbove(card)) {
+  for (let id of [...Object.keys(cards), ...deleted.keys()]) {
+    for (let above of linksOf(id)) {
       let [small, large] = [treeOf(id), treeOf(above)].sort((left, right) => left.size - right.size);
       if (small === large) continue;
       for (let member of small) {
@@ -60,7 +77,7 @@ export function readTrees(cards) {
     let ids = trees.get(cardId) ?? new Set([cardId]);
     return {
       ids,
-      hasRoot: [...ids].some(id => !linksAbove(cards[id]).length),
+      hasRoot: [...ids].some(id => !linksOf(id).length),
     };
   };
 }
