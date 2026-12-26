@@ -125,7 +125,7 @@ import { getStateGraph } from './state-graph.js';
 import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal } from './workflow-card-ordering.js';
 import { cleanCapacityWait, continueCapacityWait, phaseCount } from '../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
-import { classifyAdmissionRefusal, isHostWideRefusal, providerLimitRefusal, withMissingCliRetry } from './admission-refusal.js';
+import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from './admission-refusal.js';
 import { isRecordId, withoutPrototypeKeys } from '../iso/safe-keys.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
 import {
@@ -1000,8 +1000,8 @@ function cardWithMetadata(card, patch, at, principal) {
 // admission scheduler re-queues these. A permanent pre-delegate error (ineligible column, missing
 // owner/acceptance, mode disallows) is NOT tagged, so admitQueueEntry routes it to the hard-failure
 // branch instead of re-queuing it forever with zero runs (AU02).
-function transientAdmissionError(message, refusal = null) {
-  let error = Object.assign(new Error(message), { refusal });
+function transientAdmissionError(message) {
+  let error = new Error(message);
   error.admissionTransient = true;
   return error;
 }
@@ -2698,7 +2698,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  function requestTransition(input = {}, principal = resolvePrincipal(), { ordered = false, stageRun = null } = {}) {
+  function requestTransition(input = {}, principal = resolvePrincipal(), { ordered = false, stageRun = null, byDecidingTurn = false } = {}) {
     let actor = principal.label;
     let request = normalizeWorkflowTransitionRequest({ ...input, actor });
     let board = ensureBoard(request.boardId);
@@ -2713,8 +2713,9 @@ export function createWorkflowBoardService(opts = {}) {
     // Rework authorization is the board's own return/escalation re-engagement waking a dormant
     // orchestrator (e.g. quality-audit → ready). It is honored ONLY for the daemon board-self-drive —
     // a caller-supplied flag from a human/agent transition is ignored, so the rework edge stays governed.
-    // The turn that decides in place of a recovery is such a re-engagement: the failed run is its reason.
-    let decidesAnew = Boolean(card.metadata?.orchestratorTurn) && card.metadata.orchestratorReturns?.cause === REPLACED;
+    // The turn that decides in place of a recovery is such a re-engagement: the failed run is its reason. No other caller
+    // passes with it.
+    let decidesAnew = byDecidingTurn && Boolean(card.metadata?.orchestratorTurn) && card.metadata.orchestratorReturns?.cause === REPLACED;
     let reworkAuthorized = decidesAnew || (isDaemonPrincipal(principal)
       && (input.reworkAuthorized === true || input.rework_authorized === true));
     // The restart of an undecided card in its own column passes no column gate.
@@ -6870,7 +6871,6 @@ export function createWorkflowBoardService(opts = {}) {
         ok: false,
         error: error.message,
         slotRejected: Boolean(error?.admissionTransient) || isCapacityRejectionError(error.message),
-        refusal: error?.refusal ?? null,
         sideEffects: [],
       };
     }
@@ -13328,7 +13328,11 @@ export function createWorkflowBoardService(opts = {}) {
     if (routeRefusal) return { ok: false, status: 'refused', reason: 'limit_refused', detail: routeRefusal, cardId };
     let { run: stageRun, refusal: stageRefusal } = stageRequestOnMove(args, cardId, context);
     if (stageRefusal) return { ok: false, status: 'refused', reason: 'stage_request_recorded', detail: stageRefusal, cardId };
-    let transition = requestTransition(args, principal, { ordered, stageRun });
+    let transition = requestTransition(args, principal, {
+      ordered,
+      stageRun,
+      byDecidingTurn: isInDecidingTurn(cardId, context),
+    });
     if (transition.status !== 'accepted') {
       return { ok: true, ...transition, orchestration: null, sideEffects: [] };
     }
@@ -13344,6 +13348,12 @@ export function createWorkflowBoardService(opts = {}) {
       orchestration,
       sideEffects: orchestration.sideEffects || [],
     };
+  // Whether the call comes from the running orchestrator turn of this card.
+  function isInDecidingTurn(cardId, { verifiedTaskId }) {
+    let run = verifiedTaskId ? activeRunForCard(cardId) : null;
+    return isDecidingTurn(run) && run.taskIds.includes(verifiedTaskId);
+  }
+
   }
 
   function deleteWorkItem(args = {}, context = {}) {
@@ -14760,7 +14770,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
       let mismatch = (inherited && session !== existingSession)
         || ((resumed || inherited) && (prepared.args.session_id !== expected || !pinRecoveryRoute(prepared.args, target)))
-        || (recovery.checkpointSessionId && session !== expected)
+        || (recovery.checkpointSessionId && session && session !== expected)
         || (approved && (approved.cwd && approved.cwd !== cwd || approved.chatId !== chatId
           || (expected && session && session !== expected)));
       if (mismatch || heldByPause(card.id) || !live || stageScopeRevision(live) !== recovery.scope
@@ -15587,8 +15597,6 @@ export function createWorkflowBoardService(opts = {}) {
       throw transientAdmissionError('The pending recovery must use its single board admission.');
     }
     if (card.metadata?.orchestratorBlock) throw transientAdmissionError(card.metadata.orchestratorBlock.detail);
-    let limit = providerLimitRefusal(card, now());
-    if (limit) throw transientAdmissionError(limit.message, limit);
     if (operationHolds(card)) {
       throw transientAdmissionError(card.metadata.orchestratorWait.reason);
     }
@@ -17308,8 +17316,8 @@ export function createWorkflowBoardService(opts = {}) {
       if (!orchestrateStageId) continue;
       card = withoutReplacedRecovery(card);
       if (card.metadata.orchestratorBlock?.code === 'provider_credits') continue;
-      // The diagnosis ends first: its decision reads the news (recovery-settlement.js).
-      if (card.metadata.runRecovery?.phase === 'diagnose' || card.metadata.runRecovery?.interrupted) continue;
+      // The recovery goes first. The end of a diagnosis reads the news, and an approved attempt takes it along when it starts.
+      if (card.metadata.runRecovery) continue;
       // A person's reply takes a card out of the decision lane; every other wake leaves it where it rests.
       let repliedInLane = humanReplyWake && Boolean(laneId) && card.columnId === laneId;
       let inPlace = card.columnId !== orchestrateStageId && !repliedInLane;

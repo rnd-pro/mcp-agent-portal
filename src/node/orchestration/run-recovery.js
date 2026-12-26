@@ -98,6 +98,22 @@ export function repeatedRecovery(recovery, task, run, counter) {
 }
 
 /**
+ * The approved attempt. It opens its own conversation or resumes that of the failed run, so nothing of the diagnosis
+ * session goes with it, and its repeats count anew.
+ * @param {object} request
+ * @param {object} decision
+ * @returns {object}
+ */
+export function approvedRecovery(request, decision) {
+  let { checkpointSessionId, checkpointRoute, limitedRuns, lostRuns, ...rest } = request;
+  return {
+    ...rest,
+    phase: 'approved',
+    decision,
+  };
+}
+
+/**
  * Whether a new reply or child result on the card replaces the open recovery. The turn that reads it decides. A diagnosis
  * by MAIN goes on: the card's own orchestrator, which has to read the news, is what failed. Its approved attempt is
  * itself the turn that reads them.

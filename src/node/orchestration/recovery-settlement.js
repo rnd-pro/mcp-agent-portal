@@ -8,7 +8,8 @@ import { outOfCredits, providerLimitWait, threadBusy } from '../workflow-run-err
 import { RUN_LOST_REASON_QUIET } from '../workflow-run-liveness.js';
 import { lastWorkflowResult } from '../workflow-run-markers.js';
 import { MAIN_SCOPE } from './checkpoint-fold.js';
-import { recoveryDecision, recoveryFacts, recoveryRequest, repeatedRecovery, yieldsToNews } from './run-recovery.js';
+import { isPersonReply } from './card-replies.js';
+import { approvedRecovery, recoveryDecision, recoveryFacts, recoveryRequest, repeatedRecovery, yieldsToNews } from './run-recovery.js';
 
 export const REPLACED = 'recovery_replaced';
 
@@ -36,13 +37,18 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
    * is no news, and an agent cannot start a failed MAIN again.
    * @param {object} card
    * @param {string} [failedRunId] a run that took the replies along and failed with them
-   * @returns {boolean}
+   * @returns {object[]}
    */
-  function hasNews(card, failedRunId) {
-    return Boolean(card.metadata?.returns?.some(item => !item.eventId.startsWith('guard-')
+  function newsOf(card, failedRunId) {
+    return (card.metadata?.returns ?? []).filter(item => !item.eventId.startsWith('guard-')
       && (isWakeDrivingReturn(item) || (failedRunId && isCardReply(item) && item.readBy === failedRunId))
-      && !(isMain(card) && item.eventId.startsWith('agent-reply-'))));
+      && !(isMain(card) && item.eventId.startsWith('agent-reply-')));
   }
+
+  let hasNews = card => newsOf(card).length > 0;
+  // The return limit stops the loops of agents. A person is always heard.
+  let mayReturn = (card, news) => news.some(isPersonReply)
+    || (news.length > 0 && orchestratorReturnCount(card, returnCapOf(card)) < returnCapOf(card));
 
   /**
    * The card with one normal deciding turn due instead of its recovery. The returns stay open: only a turn that started
@@ -85,12 +91,8 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
         runId: recovery.runId, code: 'provider_credits',
       });
     }
-    let limit = record?.providerLimit;
-    if (limit?.until) {
-      let metadata = withDecidingTurn(card, 'A provider limit ended the run.', at);
-      metadata.orchestratorTurn.providerLimit = { provider: recovery.provider, until: limit.until };
-      return metadata;
-    }
+    // The orchestrator can run on another provider. Agent Pool holds every start on the limited one.
+    if (record?.providerLimit?.until) return withDecidingTurn(card, 'A provider limit ended the run.', at);
     return hasNews(card) && yieldsToNews(recovery)
       ? withDecidingTurn(card, 'The card has news since the run failed.', at) : null;
   }
@@ -182,7 +184,7 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
     delete metadata.escalation;
     let replaced = why => ({ detail: why, metadata: withDecidingTurn({ ...card, metadata }, why, ts, recovery ?? recoveryRequest(run, task, card, scopeOf(card))) });
     let stop = (detail, { missingSession = null, final = false, code = undefined } = {}) => {
-      if (!final && !missingSession && hasNews(card, failed && !code ? run.id : undefined) && orchestratorReturnCount(card, returnCapOf(card)) < returnCapOf(card)) {
+      if (!final && !missingSession && mayReturn(card, newsOf(card, failed && !code ? run.id : undefined))) {
         return replaced(detail);
       }
       return {
@@ -241,7 +243,7 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
         return stop(`No valid recovery decision for ${target.runId} from ${run.id}. Review its evidence and supply a corrected recovery brief.`);
       }
       if (made.action === 'blocked') return stop(`${sentence(made.cause)} ${made.brief}`);
-      let approved = { ...target, phase: 'approved', decision: made };
+      let approved = approvedRecovery(target, made);
       if (hasNews(card) && yieldsToNews(approved)) {
         return {
           detail: made.brief,
