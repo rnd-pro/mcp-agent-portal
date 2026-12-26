@@ -1079,7 +1079,7 @@ describe('project orchestrator sessions', () => {
     assert.equal(service.getCard('absent').metadata.plan, undefined);
   });
 
-  it('retains an external wait while dropping its own task reference', async () => {
+  it('rejects its own task and an unregistered external task', async () => {
     readyCard('waiting');
     await service.orchestrateWorkItem({ cardId: 'waiting', force: true });
     let run = runOf('waiting');
@@ -1087,7 +1087,9 @@ describe('project orchestrator sessions', () => {
       + 'WORKFLOW_RESULT: completed';
     await finish('waiting', answer);
     let inbox = sg.get(`orchestratorInboxes/${run.projectOrchestrator}`);
-    assert.deepEqual(inbox.waiting?.waitingFor, ['external-task']);
+    assert.equal(inbox.waiting, null);
+    let stop = service.getCard('waiting').metadata.orchestratorBlock;
+    assert.match(stop.detail, /Self dependency refused.*external-task.*external result/);
   });
 
   it('ignores text directives and self waits on tool turns', async () => {

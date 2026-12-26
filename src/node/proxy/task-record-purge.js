@@ -10,6 +10,10 @@ function pendingTasks(sg) {
     if (!RUNNING_RUN_STATUSES.has(run?.status)) continue;
     for (let id of run.taskIds ?? []) pending.add(id);
   }
+  for (let card of Object.values(sg.get('workflowCards') ?? {})) {
+    let op = card?.metadata?.orchestratorWait?.operation;
+    if (op?.kind === 'task') pending.add(op.id);
+  }
   for (let chat of Object.values(sg.get('chats') ?? {})) {
     if (chat?.pendingTaskId) pending.add(chat.pendingTaskId);
   }

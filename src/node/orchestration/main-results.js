@@ -17,6 +17,7 @@ const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
  * @property {'works'|'person'|'gap'|null} proof `person`: a person paused it or has its open question on the row;
  *   `gap`: it changed a short time ago, which only delays the question
  * @property {object[]} [upstream] the cards it waits for, or the `Progress` with a title of one that proves nothing
+ * @property {boolean} [technical] the row already names the remedy and its actor
  * @property {boolean} [anyUpstream] one of them is enough
  * @property {string} [reason] the best known reason of its rest
  */
@@ -118,6 +119,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return Object.assign(result, {
       reason: root ? `It waits for "${root.title}", which cannot go on: ${root.reason}`
         : held ? `It waits for "${held.title}" in a circle of cards that wait for each other.` : own.reason,
+      technical: Boolean(root?.technical || own.technical),
       circle: Boolean(held?.circle),
       root,
     });
@@ -153,7 +155,10 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
       at: lastTurn(card).completedAt,
       titles: open.map(child => child.title),
       goesOn,
-      stops: goesOn || progress.some(item => item.proof === 'gap') ? [] : progress.filter(item => !item.proof),
+      // A known technical stop already has an actor and a remedy on the row. Age alone
+      // does not turn it into an owner decision.
+      stops: goesOn || progress.some(item => item.proof === 'gap') ? []
+        : progress.filter(item => !item.proof && !item.technical),
     };
   }
 

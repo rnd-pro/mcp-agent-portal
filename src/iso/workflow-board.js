@@ -362,6 +362,7 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     return {
       ...waitingRecord('guard', guard.at, null, 'orchestrator', 'resume', wake),
       message: guard.detail,
+      ...(guard.code ? { cause: guard.code, actor: guard.actor, nextAction: guard.nextAction } : {}),
     };
   }
 
@@ -387,7 +388,26 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     let since = Number(block.blockedAt);
     let horizon = Number(opts.maxBlockedAgeMs);
     let dueAt = Number.isFinite(since) && Number.isFinite(horizon) ? since + horizon + (Number(block.limitedMs) || 0) : null;
-    return waitingRecord('dependency', since, dueAt, 'upstream', 'upstream_release', wake);
+    let waiting = waitingRecord('dependency', since, dueAt, 'upstream', 'upstream_release', wake);
+    let declared = metadata.orchestratorWait;
+    return declared && !declared.operation ? {
+      ...waiting,
+      message: [declared.reason, ...declared.rejected].join(' '),
+      targets: declared.waitingFor,
+      nextAction: 'Resume after the prerequisites finish.',
+    } : waiting;
+  }
+
+  let operation = metadata.orchestratorWait?.operation;
+  if (operation) {
+    return {
+      ...waitingRecord('dependency', metadata.orchestratorWait.at, null, 'upstream', 'return', wake),
+      cause: operation.kind,
+      actor: operation.actor,
+      targets: [operation.id],
+      message: metadata.orchestratorWait.reason,
+      nextAction: `Return the result of ${operation.kind} ${operation.id} to the orchestrator.`,
+    };
   }
 
   // 3. Host capacity — queued, and Agent Pool has not admitted it yet; the admission drain retries.

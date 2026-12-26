@@ -281,10 +281,11 @@ describe('a turn that waits for an unknown id', () => {
     }
   });
 
-  it('is not held while a task it names still runs', async () => {
+  it('waits only for the task this turn actually delegated', async () => {
     let harness = openBoard();
     await projectTurn(harness);
     let run = harness.runOf('a');
+    harness.sg.set('tasks/worker-1', { status: 'running', delegatedBy: run.taskIds[0] });
     await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map([
       [run.taskIds[0], {
         id: run.taskIds[0],

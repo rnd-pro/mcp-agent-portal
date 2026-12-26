@@ -253,7 +253,8 @@ describe('start conditions of tracker rows', () => {
     }
     await harness.tick();
     await harness.poll();
-    assert.equal(harness.row('T-4').stage, 'Waiting: dependency on #3');
+    assert.equal(harness.row('T-4').stage,
+      'Waiting: dependency on #3. Board resumes Tasks on upstream release.');
     assert.equal(harness.row('T-4').status, 'In progress');
     for (let id of ['T-2', 'T-5']) assert.equal(harness.row(id).status, 'Waiting for user', id);
     assert.match(harness.row('T-2').notification, /The base layer is not on the board/);
@@ -290,7 +291,8 @@ describe('start conditions of tracker rows', () => {
     assert.equal(harness.card(4).lifecycle, 'blocked');
     assert.equal(harness.row('T-3').status, 'Waiting for user');
     assert.equal(harness.row('T-4').status, 'In progress');
-    assert.equal(harness.row('T-4').stage, 'Waiting: dependency on #3');
+    assert.equal(harness.row('T-4').stage,
+      'Waiting: dependency on #3 — the audit comes first. Board resumes Tasks on upstream release.');
 
     harness.moveCard('tracker-t-3', 'done');
     await harness.tick();
