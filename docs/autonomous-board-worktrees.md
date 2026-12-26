@@ -28,8 +28,30 @@ eligible for shortened planning can use the original task as the plan.
   `NEXT_STAGE: execute` or `NEXT_STAGE: audit`. A quoted example or an instruction
   followed by prose does not start work. An unresolved turn or repeated plan
   waits for new input.
-- A board may close a parent at the explicit decomposition command. An older
-  set of children cannot close a reopened parent.
+- `decompositionClosesParent` applies to idea intake. Splitting an execution
+  card keeps its turn and lease until the turn ends. On an orchestrator turn,
+  omit `childColumnId` to start work in the board's on-enter orchestration
+  column. Supply a distinct id, owner and acceptance criteria per child.
+  Use `dependsOn` for prerequisites. An explicit Backlog keeps its intake policy.
+  The board records dependency waits before admission. A successful intermediate
+  result releases the next eligible step. A stop, a question or the final result
+  returns to the project orchestrator. Closing the parent requires audited
+  delivery of the required children and an audit of the assembled result.
+  MAIN keeps its existing owner acceptance flow.
+  Kanban and Graph show a coordinating task in In Progress, including during a
+  pause. Waiting for child cards uses no executor slot. Its orchestration
+  column still receives the results. Graph links each visible parent to its
+  children and each visible prerequisite to its dependent card. The graph
+  toolbar lists these links by name in that order. Selecting a card node
+  opens the same inspector as selecting its Kanban card.
+- For an older tracker task retired by a single project split into untouched
+  Backlog cards, first verify the row is still claimed here and the original
+  request intended execution. An owner can POST to `/api/workflow-board/decompose`
+  with `cardId`, `recoverEventId` (the accepted decomposition), `expectedVersion`
+  (its parent version), and the ordered original `childCardIds`. Recovery
+  checks the recorded family, turn and policy, reopens it in one transaction
+  and preserves the existing claim. Repeating that request returns the receipt.
+  No restart scans Backlog for work to promote.
 
 - A card in an intake column (Ideas, Backlog) stays there and wakes the
   orchestrator once: it puts the plan of an idea into Backlog as child cards,

@@ -262,9 +262,11 @@ pg-workflow-board .wb-graph-stats {
   min-width: 0;
   color: var(--sn-sys-on-surface-dim);
   font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-block-size: 8lh;
+  line-height: 1.5;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
 }
 
 pg-workflow-board .wb-graph-canvas {

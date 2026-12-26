@@ -1059,10 +1059,7 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   defaultApprovalMode: 'plan',
   orchestratorReturnCap: DEFAULT_ORCHESTRATOR_RETURN_CAP,
   fallbackAgents: ['orchestrator'],
-  // A decomposed parent's own work IS the decomposition: once it spawns children, the idea is
-  // processed, so it auto-closes to the terminal column instead of lingering in an active lane. The
-  // children carry the idea forward (inherited context + parentCardId), so nothing is lost. Opt out
-  // per board to keep the parent in place.
+  // Only intake ideas can close on decomposition. Execution cards wait for audited delivery.
   decompositionClosesParent: true,
   // Per-card git worktree isolation (autonomous mode). Each file-mutating card runs in its own worktree
   // on a dedicated branch; after its audit the project orchestrator commits that branch through /commit. With isolation on,

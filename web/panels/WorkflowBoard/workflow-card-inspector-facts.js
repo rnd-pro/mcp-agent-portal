@@ -132,7 +132,7 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
     ...tree.children.map(child => tPortal('inspector.node.child', {
       indent: '  '.repeat(child.depth - 1),
       title: child.title,
-      column: child.columnId ?? '-',
+      column: child.displayColumnId ?? child.columnId ?? '-',
     })),
     ...tree.runNodes.map(node => tPortal(`inspector.node.${node.kind}`, {
       id: node.id,

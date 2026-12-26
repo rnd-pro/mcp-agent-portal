@@ -420,7 +420,8 @@ describe('the caller and the cards of an order', () => {
     let first = harness.runOf('a').taskIds[0];
     assertRefused(await boardCall(harness, 'foreign', decompose('a', [item('x', 'shop')]), { verifiedScope: { stage: 'orchestrate' } }), NO_RUN, 'a foreign task');
     assert.equal((await harness.call('a', decompose('a', [item('p1', 'shop')]))).ok, true);
-    assert.equal(harness.card('a').columnId, 'done');
+    assert.equal(harness.card('a').columnId, 'ready');
+    assert.equal(harness.runOf('a').status, 'running');
     for (let route of ROUTES) {
       let id = `p2-${route}`;
       let result = await harness.call('a', decompose('a', [item(id, 'shop', { dependsOn: ['p1'] })]), { route });
@@ -430,11 +431,13 @@ describe('the caller and the cards of an order', () => {
     let refusals = [
       [decompose('a', [item('x', 'docs')]), /cards of your project/],
       [decompose('a', [item('x', 'shop', { columnId: 'in-progress' })]), /own stage request/],
-      [decompose('b', [item('x', 'shop')]), /Only a live orchestrator turn/],
-      [move('b'), /Only a live orchestrator turn/],
-      [link('p1', 'b'), /Only a live orchestrator turn/],
+
     ];
     for (let [args, pattern] of refusals) assertRefused(await harness.call('a', args), pattern, JSON.stringify(args));
+    await harness.finish('a', 'Waiting for the parts.\nWORKFLOW_RESULT: needs_follow_up');
+    for (let args of [decompose('b', [item('x', 'shop')]), move('b'), link('p1', 'b')]) {
+      assertRefused(await boardCall(harness, first, args), /Only a live orchestrator turn/, args.action);
+    }
     let run = harness.runOf('a');
     harness.sg.set('workflowRuns/run-later', {
       ...run,

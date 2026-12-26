@@ -79,6 +79,7 @@ export function settledDeliveryCard(card, at, { closing = false } = {}) {
 export function createCardDelivery(deps) {
   let {
     requestCardTick,
+    splitRefusal,
     gate,
     resolvePrincipal,
     getCard,
@@ -353,6 +354,8 @@ export function createCardDelivery(deps) {
   }
 
   async function completionRefusal(card) {
+    let pending = splitRefusal(card);
+    if (pending) return { ok: false, error: 'execution_delivery', reason: pending, cardId: card.id };
     let decision = card.metadata?.commitDecision;
     if (!decision || card.metadata?.orchestratorBlock) {
       return { ok: false, error: 'card_blocked', cardId: card.id };
@@ -403,6 +406,8 @@ export function createCardDelivery(deps) {
     if (!verdict.ok) return verdict;
     let refusal = executorRefusal(card, principal);
     if (refusal) return refusal;
+    let outstanding = splitRefusal(card);
+    if (outstanding) return { ok: false, error: 'execution_delivery', reason: outstanding, cardId: card.id };
     let prior = card.metadata?.commitDecision;
     let reason = textOrNull(args.reason);
     if (!reason) return { ok: false, error: 'reason_required', cardId: card.id };
@@ -464,6 +469,8 @@ export function createCardDelivery(deps) {
     if (args.preview !== undefined && args.preview !== null) {
       return cardPreview.request(card, args.preview, { person: principal.kind === 'human' });
     }
+    let outstanding = splitRefusal(card);
+    if (outstanding) return { ok: false, error: 'execution_delivery', reason: outstanding, cardId: card.id };
     if (card.metadata?.commitDecision?.decision === 'committed' && !card.metadata?.commitDecisionPending) {
       return { ok: false, error: 'already_decided', cardId: card.id };
     }
@@ -586,6 +593,8 @@ export function createCardDelivery(deps) {
     }
     let verdict = gate('card.control', principal, { boardId: card.boardId, cardId: card.id });
     if (!verdict.ok) return verdict;
+    let pending = splitRefusal(card);
+    if (pending) return { ok: false, error: 'execution_delivery', reason: pending, cardId: card.id };
     let existing = card.metadata?.releaseRecord;
     if (existing?.reconciled === true) {
       if (isSuccessfulClose(ensureBoard(card.boardId), card.columnId)) {
@@ -645,6 +654,8 @@ export function createCardDelivery(deps) {
     let live = getCard(card.id);
     if (live.version !== card.version) return { ok: false, error: 'card_changed', cardId: card.id, reason: 'the card changed while its commits were verified; retry' };
     let ts = now();
+    let outstanding = splitRefusal(live);
+    if (outstanding) return { ok: false, error: 'execution_delivery', reason: outstanding, cardId: card.id };
     let reason = textOrNull(args.reason) ?? 'Work delivered: audit PASSED; closed by reconcile_delivered.';
     let releaseRecord = {
       reconciled: true,

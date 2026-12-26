@@ -278,6 +278,10 @@ export class WorkflowBoard extends Symbiote {
     this.ref.kanbanViewBtn.onclick = () => this.setView('kanban');
     this.ref.graphViewBtn.onclick = () => this.setView('graph');
     this.ref.graphFitBtn.onclick = () => this.#fitGraph();
+    this.ref.graphCanvas.addEventListener('file-selected', (event) => {
+      let node = this.#graphRenderCache?.graphModel.nodes.find(item => item.id === event.detail?.path);
+      if (node?.params.cardId) this.selectCard(node.params.cardId);
+    });
     this.#syncViewControls();
     this.ref.region.setAttribute('retry-text', tPortal('text.retry'));
     this.ref.region.addEventListener('async-state-retry', () => this.loadBoard({ reason: 'retry' }));
@@ -1214,13 +1218,31 @@ export class WorkflowBoard extends Symbiote {
   #renderGraphStats(model) {
     let summary = summarizeWorkflowBoardGraphModel(model);
     let metadata = summary.metadata || {};
-    this.ref.graphStats.textContent = [
+    let counts = [
       tPortal('workflow.graph.columns', { count: metadata.columnCount ?? 0 }),
       tPortal('workflow.graph.cards', { count: metadata.cardCount ?? 0 }),
       tPortal('workflow.graph.transitions', { count: metadata.transitionCount ?? 0 }),
+      metadata.decompositionCount ? tPortal('workflow.graph.children', { count: metadata.decompositionCount }) : '',
       metadata.dependencyCount ? tPortal('workflow.graph.deps', { count: metadata.dependencyCount }) : '',
       metadata.blockedOnDependencyCount ? tPortal('workflow.graph.blocked', { count: metadata.blockedOnDependencyCount }) : '',
     ].filter(Boolean).join(' · ');
+    // CanvasGraph draws undirected strokes. Read the direction and names from the same visible edges.
+    let names = new Map(model.nodes.map(node => [node.id, node.params.title || node.label]));
+    let lines = [counts];
+    for (let [kind, key] of [['decomposition', 'inspector.children'], ['dependency', 'text.dependencies']]) {
+      let groups = new Map();
+      for (let edge of model.edges) {
+        if (edge.kind !== 'workflow.board.' + kind) continue;
+        let from = edge.source.nodeId;
+        if (!groups.has(from)) groups.set(from, []);
+        groups.get(from).push(names.get(edge.target.nodeId));
+      }
+      for (let [from, targets] of groups) {
+        lines.push(`${tPortal(key)} · ${names.get(from)} → ${targets.join(' / ')}`);
+      }
+    }
+    let text = lines.join('\n');
+    if (this.ref.graphStats.textContent !== text) this.ref.graphStats.textContent = text;
   }
 
   #fitGraph() {
@@ -1481,7 +1503,7 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #toKanbanCard(card, downstream = new Map(), showProject = true) {
-    let nextColumn = getAdjacentColumn(this.#board, card.columnId, 1);
+    let nextColumn = card.displayColumnId ? null : getAdjacentColumn(this.#board, card.columnId, 1);
     // The stage role of the newest routed run (e.g. qa-engineer in audit), else the card's owner.
     let agent = normalizeText(card.routing?.role) || agentName(card, latestRun(card));
     let blockedBy = asArray(card.raw?.dependsOn ?? card.dependsOn).length;
@@ -1504,7 +1526,7 @@ export class WorkflowBoard extends Symbiote {
 
     return {
       id: card.id,
-      columnId: card.columnId,
+      columnId: card.displayColumnId || card.columnId,
       title: workflowCardDisplayTitle(card),
       // Backward-compat only: the fixed-geometry card no longer renders a summary line (long texts
       // live in the inspector), but the normalized model still accepts the field.
@@ -1515,7 +1537,7 @@ export class WorkflowBoard extends Symbiote {
       meta: cardMetaChips(card, { showProject, projectName }),
       footer,
       actions: this.#cardActions(card, nextColumn),
-      draggable: !isDiscussionCard(card) && !this.#pendingCardIds.has(card.id),
+      draggable: !card.displayColumnId && !isDiscussionCard(card) && !this.#pendingCardIds.has(card.id),
       raw: card,
     };
   }
@@ -1536,7 +1558,7 @@ export class WorkflowBoard extends Symbiote {
         icon: 'play_arrow',
         title: tPortal('workflow.cardAction.launchTo', { column: nextColumn.title }),
       });
-    } else if (card.columnId === 'ready') {
+    } else if (!card.displayColumnId && card.columnId === 'ready') {
       actions.push({
         id: 'orchestrate',
         icon: 'play_arrow',

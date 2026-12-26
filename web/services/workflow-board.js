@@ -575,8 +575,16 @@ function deriveLastActivityAt(source, cards, events) {
 
 function assignCardsToColumns(columns, cards) {
   let byColumn = new Map(columns.map(column => [column.id, { ...column, cards: [] }]));
+  let execution = [...byColumn.values()].find(column => column.automation.action === 'execute');
   for (let card of sortCards(cards)) {
     let column = byColumn.get(card.columnId);
+    // A delegated parent keeps its orchestration address for commands and child returns.
+    // A pause can mask the child wait. History distinguishes it from unstarted intake.
+    if (execution && column?.automation.action === 'orchestrate' && !card.raw.terminal
+      && (card.waiting?.cause === 'child_cards' || (card.childCardIds.length && card.runs.length))) {
+      card.displayColumnId = execution.id;
+      column = execution;
+    }
     if (column) column.cards.push(card);
   }
   return [...byColumn.values()];
