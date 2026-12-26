@@ -60,9 +60,29 @@ export function extractFinalAgentResponse(text = '') {
   if (startIdx >= 0) {
     body = body.substring(startIdx + '## Agent Response'.length).trim();
   }
-  let endIdx = body.search(/\n+(?:(?:---\n+)?(?:## Tools Used|## Errors|## Stats))/i);
-  if (endIdx > 0) {
+  let endIdx = body.search(/(?:^|\n+)(?:(?:---\n+)?(?:## Tools Used|## Errors|## Stats))/i);
+  if (endIdx >= 0) {
     body = body.substring(0, endIdx).trim();
   }
   return stripProgressPreface(body);
+}
+
+const NO_ANSWER = 'The run ended without an answer.';
+
+/**
+ * What the chat keeps as the answer of an ended run: its final answer, else what it said before its end, with the
+ * failure or the missing answer named after it.
+ * @param {object} end
+ * @param {string} end.text the result text; of a failed run, its failure
+ * @param {string|null} [end.response] the final answer of the structured result
+ * @param {string} [end.said] the last text the chat has of the run
+ * @param {boolean} [end.failed]
+ * @returns {string}
+ */
+export function endedRunAnswer({ text, response = null, said = '', failed = false }) {
+  let answer = failed || response !== null && !response.trim() ? '' : extractFinalAgentResponse(text);
+  if (answer) return answer;
+  let note = failed ? text || 'Task failed.' : NO_ANSWER;
+  let kept = (response?.trim() || said).trimEnd();
+  return !kept || kept.endsWith(note) ? kept || note : `${kept}\n\n${note}`;
 }

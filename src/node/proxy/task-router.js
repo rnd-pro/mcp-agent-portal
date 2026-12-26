@@ -3,7 +3,7 @@ import { portalCycleEnabled } from '../ops/isolation.js';
 import { getStateGraph } from '../state-graph.js';
 import { validSessionId } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
-import { extractFinalAgentResponse } from './task-router-text.js';
+import { endedRunAnswer, extractFinalAgentResponse } from './task-router-text.js';
 import { runUsage, runCost, reportedEstimate } from './task-usage.js';
 import { scheduleTaskRecordPurge, scheduleUnrefTimer } from './task-record-purge.js';
 import { findChatForTask, replayTaskNotifications, streamMetaDelta, taskEventSummary } from './task-router-stream.js';
@@ -44,8 +44,8 @@ function terminalStatusForType(type) {
   return null;
 }
 
-/** @param {object} proxy @param {string} taskId */
-async function settledResult(proxy, taskId) {
+/** @param {object} proxy @param {string} taskId @param {string} type the end Agent Pool reported */
+async function settledResult(proxy, taskId, type) {
   let structured = portalCycleEnabled();
   let report = await fetchTaskResult(proxy, taskId, { structured });
   if (structured) {
@@ -55,12 +55,14 @@ async function settledResult(proxy, taskId) {
       throw new Error('No verified settlement for this task.');
     }
     let parsedResult = { ...record.result, status: record.status, mode: record.mode };
-    let text = parsedResult.response || redactText(record.error || parsedResult.errors?.join('\n') || '');
+    let text = record.status === 'error' ? redactText(record.error || parsedResult.errors?.join('\n') || '')
+      : parsedResult.response ?? '';
     return { text, parsedResult, structured };
   }
   let text = report.content?.[0]?.text ?? '';
   let payload = report.content?.find(item => item.text?.startsWith('__RESULT_JSON__:'))?.text;
-  return { text, parsedResult: payload ? JSON.parse(payload.substring(16)) : null, structured };
+  let parsedResult = { ...(payload ? JSON.parse(payload.substring(16)) : {}), status: type === 'done' ? 'done' : 'error' };
+  return { text, parsedResult, structured };
 }
 
 /** Routes task notifications from child servers to WebSocket subscribers. */
@@ -213,7 +215,7 @@ export class TaskRouter {
             this._finalizeCancelledTask(chatId, taskId, chatWsServer);
             return;
           }
-          settledResult(this.mcpProxy, taskId).then(({ text, parsedResult, structured }) => {
+          settledResult(this.mcpProxy, taskId, type).then(({ text, parsedResult, structured }) => {
             this._persistFinalTaskResult(chatId, taskId, text, data?.meta?.startedAt, parsedResult, structured);
           }).catch(err => {
             console.error(`[TaskRouter] Failed to fetch final task result:`, err.message);
@@ -236,7 +238,7 @@ export class TaskRouter {
       this._endStreamState(chatId, taskId);
 
       let method = type === 'done' ? 'chat.done' : 'chat.error';
-      settledResult(this.mcpProxy, taskId).then(({ text, parsedResult, structured }) => {
+      settledResult(this.mcpProxy, taskId, type).then(({ text, parsedResult, structured }) => {
         if (chatId) {
           if (sg.sessionSettled?.(chatId, taskId)) return;
           this._persistFinalTaskResult(chatId, taskId, text, data?.meta?.startedAt, parsedResult, structured);
@@ -348,11 +350,15 @@ export class TaskRouter {
     msgs = mergeRunToolMessages(msgs, taskId, parsedResult);
 
     let meta = {};
-    if (text) {
-      let body = structured ? text : extractFinalAgentResponse(text);
+    let failed = parsedResult?.status === 'error';
+    let response = typeof parsedResult?.response === 'string' ? parsedResult.response : null;
+    if (text || failed || response !== null) {
       let lastAgentIndex = msgs.findLastIndex(m => m.role === 'agent' && m.taskId === taskId);
       if (lastAgentIndex < 0) lastAgentIndex = msgs.findLastIndex(m => m.role === 'agent');
       let lastAgent = msgs[lastAgentIndex];
+      let body = structured && !failed && text ? text : endedRunAnswer({
+        text, response, failed, said: lastAgent?.taskId === taskId ? lastAgent.text : '',
+      });
       if (lastAgent?.taskId === taskId && body) {
         msgs[lastAgentIndex] = {
           ...lastAgent,
@@ -498,7 +504,9 @@ export class TaskRouter {
       }
     }
 
-    let lastTaskStatus = stopped || parsedResult?.status === 'error' || (meta.exitCode !== undefined && meta.exitCode !== 0) ? 'error' : 'done';
+    // The status Agent Pool reported decides; only a result without one is judged by its exit code.
+    let isError = parsedResult?.status ? failed : meta.exitCode !== undefined && meta.exitCode !== 0;
+    let lastTaskStatus = stopped || isError ? 'error' : 'done';
     sg.replaceChatMessages(chatId, msgs, {
       kind: 'turn/end', taskId, status: lastTaskStatus, requestId: 'terminal:' + taskId,
     });
