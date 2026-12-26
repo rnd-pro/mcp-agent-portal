@@ -8199,7 +8199,8 @@ export function createWorkflowBoardService(opts = {}) {
     // A run that ended on an error of its environment (the provider's spent allowance, a refused sandbox call, a
     // thread another process holds) is not a failed attempt of the card: it gives the attempt back, so the cap counts
     // only turns that ran. Such a retry waits (a backoff that doubles with every earlier failure) and is bounded by
-    // INFRASTRUCTURE_FAILURE_LIMIT earlier failures, after which the attempts count again. A limit with a distant reset never counts: Agent Pool holds the next run until then.
+    // INFRASTRUCTURE_FAILURE_LIMIT earlier failures, after which the attempts count again. A limit with a distant reset
+    // never counts: Agent Pool holds the next run until then.
     let tolerances = groupTolerances(isOrchestratorRun(run) ? 'orchestrate' : cardColumnAction(board, card));
     let earlierFailures = existing?.history?.length ?? 0;
     let limitWait = providerLimitWait(run, runtimeTasks);

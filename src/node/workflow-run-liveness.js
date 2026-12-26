@@ -91,7 +91,8 @@ export function hasLiveWorker(runs, runtimeTasks, isAlive = isProcessAlive) {
 
 /**
  * The named wait of a run whose task hit the delegate soft timeout while its worker process still runs. Agent Pool
- * settles such a task as done, so the run stays in flight until the late result arrives or the process exits.
+ * keeps such a task running or, in some results, settles it as done; either way the run stays in flight until the late
+ * result arrives or the process exits.
  * @param {{taskIds?: string[]}} run
  * @param {Map<string, object>|object} runtimeTasks
  * @param {(pid: number) => boolean} [isAlive]
