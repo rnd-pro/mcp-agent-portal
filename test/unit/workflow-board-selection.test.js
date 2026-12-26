@@ -43,6 +43,59 @@ describe('workflow board selection per workspace', () => {
     }
   });
 
+  it('clears a confirmed filtered selection and recovers within the same workspace', () => {
+    let workspace = {};
+    let otherWorkspace = {};
+    let seen = [];
+    let listener = event => seen.push(event.detail);
+    selectionEvents.addEventListener('workflow-board-selection-change', listener);
+    try {
+      setWorkflowBoardSelection({
+        card: {
+          id: 'other',
+        },
+      }, {
+        scope: otherWorkspace,
+      });
+      setWorkflowBoardSelection({
+        card: {
+          id: 'selected',
+        },
+      }, {
+        scope: workspace,
+      });
+      seen.length = 0;
+      setWorkflowBoardSelection({
+        card: null,
+      }, {
+        scope: workspace,
+        preserveEmpty: true,
+      });
+      assert.equal(getWorkflowBoardSelection(workspace).card.id, 'selected');
+      assert.equal(seen.length, 0);
+      setWorkflowBoardSelection({
+        card: null,
+      }, {
+        scope: workspace,
+        preserveEmpty: false,
+      });
+      assert.equal(getWorkflowBoardSelection(workspace).card, null);
+      assert.equal(getWorkflowBoardSelection(otherWorkspace).card.id, 'other');
+      assert.deepEqual(seen.map(detail => [detail.scope, detail.selection.card]), [[workspace, null]]);
+      setWorkflowBoardSelection({
+        card: {
+          id: 'restored',
+        },
+      }, {
+        scope: workspace,
+      });
+      assert.equal(getWorkflowBoardSelection(workspace).card.id, 'restored');
+      assert.equal(seen.length, 2);
+    } finally {
+      selectionEvents.removeEventListener('workflow-board-selection-change', listener);
+    }
+  });
+
   it('sends a related card request with the workspace of the inspector', () => {
     let home = {};
     let requests = [];
