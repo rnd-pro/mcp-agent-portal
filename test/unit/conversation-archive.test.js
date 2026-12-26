@@ -259,6 +259,34 @@ describe('packing the conversations of finished cards', () => {
     });
   }
 
+  it('packs one that a run was prepared with and that records mention', async () => {
+    state.runPreparations = {
+      [CHAT]: {
+        sessionId: SESSION,
+      },
+    };
+    state.improvementProposals = {
+      idea: {
+        history: [{
+          taskId: SESSION,
+        }],
+      },
+    };
+    state.improvementProposalCalls = {
+      call: {
+        taskId: SESSION,
+      },
+    };
+    state.orchestrationCheckpoints = {
+      main: {
+        pendingCallbacks: [{
+          taskId: SESSION,
+        }],
+      },
+    };
+    assert.deepEqual((await pack()).packed, [SESSION]);
+  });
+
   it('packs the earlier session of a project orchestrator once the project has no open work', async () => {
     reasons['it belongs to a project orchestrator whose project has open work']();
     addCard('next', 30);

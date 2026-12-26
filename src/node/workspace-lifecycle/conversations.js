@@ -131,6 +131,13 @@ function createOwners(stateGraph) {
     return [];
   }
 
+  // It was prepared for the chat it is stored under.
+  function ofPreparation(preparation, chatId) {
+    let chat = stateGraph.get(`chats/${chatId}`);
+    return chat ? ofChat(chat, chatId) : [];
+  }
+
+  let onlyNamesIt = () => [];
   let byCollection = {
     workflowCards: (card, id) => ofCard(id),
     workflowLeases: (lease, id) => ofCard(id),
@@ -140,6 +147,10 @@ function createOwners(stateGraph) {
     projectOrchestrators: (record, id) => ofOrchestrator(id),
     orchestrationMain: () => ofOrchestrator(MAIN_SCOPE),
     orchestratorInboxes: ofInbox,
+    improvementProposals: onlyNamesIt,
+    improvementProposalCalls: onlyNamesIt,
+    orchestrationCheckpoints: onlyNamesIt,
+    runPreparations: ofPreparation,
     chats: ofChat,
     tasks: (task, id) => ofTask(task, id),
   };
