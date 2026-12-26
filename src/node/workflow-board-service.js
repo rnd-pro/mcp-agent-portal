@@ -217,7 +217,7 @@ import { groupTolerances } from './resource-policy/group-tolerances.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
 import {
-  auditCloseFailure, auditHolds, independentAuditOf, scopeRevision,
+  auditCloseFailure, auditHolds, auditOpen, independentAuditOf, scopeRevision,
 } from './owner-controls/independent-audit.js';
 import { handoffPromptBlock } from './owner-controls/handoff.js';
 import {
@@ -7950,7 +7950,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   // What an audit that did not complete said last: its final answer, and the result of its task when that says more.
   function endedAuditText(run, runtimeTasks) {
-    let responses = run.taskIds.map(id => textOrNull(runtimeTasks.get(id)?.result?.response));
+    let responses = (run.taskIds ?? []).map(id => textOrNull(runtimeTasks.get(id)?.result?.response));
     return uniqueArray([workerFinalAnswerText(run, runtimeTasks), ...responses]).join('\n\n') || null;
   }
 
@@ -11457,7 +11457,10 @@ export function createWorkflowBoardService(opts = {}) {
       let enteredAt = Number(card.metadata?.enteredColumnAt);
       if (auditNeedsOrder(board, card)) {
         let audit = lastAuditOf(board, card);
-        if (audit.id === runs.at(-1).id && ['failed', 'error'].includes(audit.status)) returnEndedAudit(board, card, audit, principal);
+        if (audit.id !== runs.at(-1).id || !['failed', 'error', 'cancelled'].includes(audit.status)) continue;
+        // The release tail closes a card whose commit decision still holds.
+        if (await closesByDecision(board, card, runs) || getCard(card.id)?.version !== card.version) continue;
+        returnEndedAudit(board, card, audit, principal);
         continue;
       }
       let refusals = runs.filter(run => run.status === 'failed' && !run.taskIds?.length && Number(run.startedAt) >= enteredAt);
@@ -11510,15 +11513,14 @@ export function createWorkflowBoardService(opts = {}) {
   function auditNeedsOrder(board, card) {
     if (cardStageAction(board, card) !== 'audit') return false;
     let run = lastAuditOf(board, card);
-    return auditIsStopped(board, card) || Boolean(run?.taskIds.length && Number(run.startedAt) >= auditOrderedAt(card)
+    return auditIsStopped(board, card) || Boolean(run?.taskIds?.length && Number(run.startedAt) >= auditOrderedAt(card)
       && TERMINAL_RUN_STATUSES.has(run.status) && run.status !== 'completed' && !run.suspension);
   }
 
   // An audit that did not complete never counts: the orchestrator reads its cause and answer once and decides.
   function returnEndedAudit(board, card, run, principal) {
-    let { commitDecisionPending, commitDecision, orchestratorReturns } = card.metadata ?? {};
-    if (hasActiveEscalation(card) || hasQueuedActionableReturn(card) || auditHolds(card) || card.blockers?.length || liveQueueEntryForCard(board.id, card.id)
-      || commitDecisionPending || commitDecision || Number(orchestratorReturns?.at) >= Number(run.updatedAt)) return;
+    if (hasActiveEscalation(card) || hasQueuedActionableReturn(card) || auditOpen(card) || card.blockers?.length || liveQueueEntryForCard(board.id, card.id)
+      || Number(card.metadata?.orchestratorReturns?.at) >= Number(run.updatedAt)) return;
     let returned = returnToOrchestratorOps(board, clone(card), {
       cause: 'audit_failed',
       detail: auditReturnDetail(run, endedAuditText(run, readStateGraphRuntimeTasks())),

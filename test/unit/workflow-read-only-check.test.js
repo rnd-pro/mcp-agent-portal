@@ -660,6 +660,179 @@ describe('read-only stage worktree check', () => {
     assert.equal(returns(), 1);
   });
 
+  let review = cardId => harness.service.getCard(cardId).metadata.independentAudit;
+
+  // The owner asks for a review of the resting card; its reviewer ends with the given answer.
+  async function ownerReview(cardId, answer) {
+    let result = await harness.service.ownerControls.apply({
+      cardId,
+      action: 'request_audit',
+      commandId: `review-${harness.clock.value}`,
+      expectedVersion: harness.service.getCard(cardId).version,
+      params: {},
+      reason: 'A second look.',
+    }, {});
+    assert.equal(result.status, 'audit_requested');
+    if (answer) await endReview(cardId, answer);
+  }
+
+  async function endReview(cardId, answer) {
+    harness.sg.merge(`tasks/${review(cardId).taskId}`, {
+      status: 'completed',
+      completedAt: harness.clock.value,
+      events: [
+        {
+          text: answer,
+        },
+      ],
+    }, 'test');
+    await harness.service.ownerControls.reconcile({}, {});
+  }
+
+  function changeWork(cardId) {
+    fs.appendFileSync(path.join(harness.service.getCard(cardId).metadata.worktree.path, 'page.md'), 'later\n');
+  }
+
+  // The turn that reads the note of the review orders a new audit, and that one runs.
+  async function orderedAudit(cardId) {
+    await harness.service.replyToCard({
+      cardId,
+      body: 'Audit it again.',
+    });
+    await tick(1);
+    assert.equal(harness.runOf(cardId).roleRouting.stage, 'orchestrate');
+    await harness.finish(cardId, 'Audit it.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: audit');
+    await tick(1);
+    assert.deepEqual([harness.runOf(cardId).roleRouting.stage, harness.runOf(cardId).status], ['audit', 'running']);
+  }
+
+  async function assertReturnedOnce(cardId, turns) {
+    let audits = runsOf(cardId, 'audit').length;
+    await tick(6, {
+      [cardId]: 'Nothing to do now.\nWORKFLOW_RESULT: completed',
+    });
+    assert.deepEqual([runsOf(cardId, 'orchestrate').length, runsOf(cardId, 'audit').length], [turns + 1, audits]);
+  }
+
+  let reviews = {
+    approved: cardId => ownerReview(cardId, 'Good.\nCOMPLETION_PROOF: PASS'),
+    changes_requested: cardId => ownerReview(cardId, 'Not good.\nCOMPLETION_PROOF: FAIL'),
+    failed: cardId => ownerReview(cardId, 'I could not tell.'),
+    stale: async cardId => {
+      await ownerReview(cardId, 'Good.\nCOMPLETION_PROOF: PASS');
+      changeWork(cardId);
+      await harness.service.ownerControls.reconcile({}, {});
+    },
+  };
+  for (let [status, settle] of Object.entries(reviews)) {
+    it(`returns a card with a review of the owner that is ${status} when its ordered audit did not complete`, async () => {
+      await auditingOnTicks('ow');
+      await ends('ow', NO_VERDICT);
+      await settle('ow');
+      assert.equal(review('ow').status, status);
+      await orderedAudit('ow');
+      await ends('ow', NO_VERDICT);
+      let turns = runsOf('ow', 'orchestrate').length;
+      assert.equal(review('ow').status, status);
+      await assertReturnedOnce('ow', turns);
+    });
+  }
+
+  it('waits for an open review of the owner, and returns the ended audit after it', async () => {
+    await auditingOnTicks('ow');
+    await ends('ow', NO_VERDICT);
+    await ownerReview('ow');
+    let turns = runsOf('ow', 'orchestrate').length;
+    await tick(3);
+    assert.deepEqual([review('ow').status, runsOf('ow', 'orchestrate').length], ['running', turns]);
+    harness.sg.merge('workflowCards/ow', {
+      metadata: {
+        ...harness.sg.get('workflowCards/ow').metadata,
+        independentAudit: {
+          ...review('ow'),
+          status: 'pending',
+        },
+      },
+    }, 'test');
+    await tick(2);
+    assert.equal(runsOf('ow', 'orchestrate').length, turns);
+    harness.sg.merge('workflowCards/ow', {
+      metadata: {
+        ...harness.sg.get('workflowCards/ow').metadata,
+        independentAudit: {
+          ...review('ow'),
+          status: 'running',
+        },
+      },
+    }, 'test');
+    await endReview('ow', 'I could not tell.');
+    assert.equal(review('ow').status, 'failed');
+    await assertReturnedOnce('ow', turns);
+  });
+
+  let decisions = {
+    'waits for a commit decision': {
+      commitDecisionPending: {
+        runId: 'run-1',
+        at: 1,
+      },
+    },
+    'has a commit decision that does not close it': {
+      commitDecision: {
+        decision: 'no_commit',
+        reason: 'Nothing to commit.',
+        at: 1,
+      },
+    },
+  };
+  for (let [name, decision] of Object.entries(decisions)) {
+    it(`returns a card that ${name} when its audit did not complete`, async () => {
+      await auditingOnTicks('cd');
+      harness.sg.merge('workflowCards/cd', {
+        metadata: {
+          ...harness.sg.get('workflowCards/cd').metadata,
+          ...decision,
+        },
+      }, 'test');
+      await ends('cd', NO_VERDICT);
+      await assertReturnedOnce('cd', runsOf('cd', 'orchestrate').length);
+    });
+  }
+
+  for (let line of ['WORKFLOW_RESULT: completed', 'WORKFLOW_RESULT: rejected', 'WORKFLOW_RESULT: needs_follow_up', 'WORKFLOW_RESULT: completed\nNEXT_STAGE: audit', '']) {
+    it(`returns a card whose audit was cancelled outside the board after "${line.replace('\n', ' ')}"`, async () => {
+      await auditingOnTicks('ca');
+      await ends('ca', `I could not finish.\n${line}`, {
+        status: 'cancelled',
+      });
+      assert.equal(harness.runOf('ca').status, 'cancelled');
+      assert.equal(harness.service.getCard('ca').columnId, 'quality-audit');
+      await assertReturnedOnce('ca', runsOf('ca', 'orchestrate').length);
+    });
+  }
+
+  for (let action of ['stop', 'cancel']) {
+    it(`stays quiet after a ${action} of a running audit`, async () => {
+      await auditingOnTicks('sq');
+      let turns = runsOf('sq', 'orchestrate').length;
+      await control('sq', action);
+      await tick(4);
+      assert.notEqual(harness.runOf('sq').status, 'running');
+      assert.deepEqual([runsOf('sq', 'audit').length, runsOf('sq', 'orchestrate').length], [1, turns]);
+    });
+  }
+
+  it('goes on with the board when a stored audit run has no list of tasks', async () => {
+    let run = await auditingOnTicks('bad');
+    await ends('bad', NO_VERDICT);
+    let damaged = { ...harness.sg.get(`workflowRuns/${run.id}`) };
+    delete damaged.taskIds;
+    harness.sg.set(`workflowRuns/${run.id}`, damaged, 'test');
+    await auditingOnTicks('ok');
+    await ends('ok', NO_VERDICT);
+    await assertReturnedOnce('ok', runsOf('ok', 'orchestrate').length);
+  });
+
   let unlinks = {
     'unlink call': () => harness.service.unlinkDependency({
       cardId: 'down',
