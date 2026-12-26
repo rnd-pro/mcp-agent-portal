@@ -142,6 +142,7 @@ describe('an orchestrator restarts a card once', () => {
     await harness.service.orchestrateWorkItem({ cardId: 'part', force: true });
     await harness.finish('part', UNDECIDED);
     let told = () => harness.card('b').metadata.returns.filter(entry => /Card part stopped again/.test(entry.detail));
+    await harness.tick();
     assert.equal(told().length, 1);
     await harness.tick();
     assert.equal(told().length, 1);

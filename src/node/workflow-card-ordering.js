@@ -41,10 +41,12 @@ export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is 
 
 /**
  * @param {object|null|undefined} card
- * @returns {boolean} the card rests because its last orchestrator turn named no next step
+ * @returns {boolean} the card rests until an orchestrator orders it: its last turn named no next step, or its recovery
+ *   ended without one. A recovery that ended after such an order already is ordered no more.
  */
 export function isUndecided(card) {
-  return card?.metadata?.orchestratorBlock?.cause === 'undecided';
+  let { orchestratorBlock: block, orchestratorReturns } = card?.metadata ?? {};
+  return block?.cause === 'undecided' || (block?.cause === 'run_recovery' && !orchestratorReturns?.restartedAt);
 }
 
 // Parentage is the parentCardId chain alone: metadata.rootCardId is not checked when a card is written.
@@ -123,7 +125,8 @@ export function orderingRefusal({
   if (cardId !== run.cardId) {
     let unavailable = scopeOf(run, deps).unavailable(cardId);
     if (unavailable) return unavailable;
-    if (card.metadata?.orchestratorBlock?.cause === RESTART_CAP) return restartCapAdvice(cardId);
+    let cause = card.metadata?.orchestratorBlock?.cause;
+    if (cause === RESTART_CAP || (cause === 'run_recovery' && !isUndecided(card))) return restartCapAdvice(cardId);
     let action = deps.columnAction(card, card.columnId);
     let restartable = isUndecided(card) && (PLANNING_ACTIONS.has(action) || STAGE_ACTIONS.has(action));
     let restart = toColumnId === card.columnId;

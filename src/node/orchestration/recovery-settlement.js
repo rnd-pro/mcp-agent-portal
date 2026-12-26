@@ -98,6 +98,20 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
     }, at);
   }
 
+  /**
+   * A child result is new evidence: it gives a card whose recovery had stopped one deciding turn. A missing conversation
+   * reads nothing, and a stop by control stays.
+   * @param {object} card
+   * @param {number} at
+   * @returns {object} metadata
+   */
+  function wokenByNews(card, at) {
+    let { orchestratorBlock: block, ...metadata } = card.metadata;
+    if (block?.cause !== 'run_recovery' || block.missingSession || block.byControl) return card.metadata;
+    metadata.returns = metadata.returns.filter(item => item.consumedAt || !item.eventId.startsWith('guard-'));
+    return withOrchestratorTurn(metadata, block.detail, at);
+  }
+
   function taskOf(run, tasks) {
     let task = tasks.get(run.taskIds[0]);
     if (task?.sessionId || !run.sessionChatId) return task;
@@ -225,5 +239,6 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
     replacedRecovery,
     settle,
     stoppedMetadata,
+    wokenByNews,
   };
 }

@@ -4,7 +4,7 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  AGENT, ENDED_PID, HUMAN, MAIN, closeTasks, decide, failedAttempt, projectSplit, recoveringProject,
+  AGENT, ENDED_PID, HUMAN, MAIN, closeTasks, decide, failedAttempt, projectSplit, recoveringProject, started,
 } from './fixtures/tracker-task-board.js';
 
 afterEach(closeTasks);
@@ -225,5 +225,73 @@ describe('a card that changes while its recovery is open', () => {
     assert.equal(metadata.orchestratorBlock.actor, 'Project orchestrator');
     assert.ok(metadata.orchestratorBlock.nextAction);
     assert.equal(h.service.cardWaiting(MAIN).actor, 'Project orchestrator');
+  });
+});
+
+describe('a missing conversation of MAIN', () => {
+  let questions = h => h.alerts.filter(alert => alert.reason === 'task_needs_decision').length;
+
+  async function lostMain() {
+    let h = await started(['a']);
+    h.sg.updateChatSession(h.runOf(MAIN).sessionChatId, 'original-session');
+    h.closeChild('a');
+    await h.tick();
+    assert.equal(h.pool.calls.at(-1).session_id, 'original-session');
+    await failedAttempt(h, 'No conversation found');
+    await h.tick();
+    await h.poll();
+    return h;
+  }
+
+  it('asks the owner with options and starts one new conversation only on that answer', async () => {
+    let h = await lostMain();
+    let turns = h.turns().length;
+    let row = h.row('T-1');
+    assert.equal(row.status, 'Waiting for user');
+    assert.match(row.notification, /Start a new MAIN conversation with the present state[^]*Do nothing yet/);
+    assert.equal(questions(h), 1);
+
+    for (let body of ['Please look again.', 'And hurry.']) {
+      h.service.replyToCard({ cardId: MAIN, body }, HUMAN);
+      h.clock.value += 3_600_000;
+      await h.tick();
+      await h.poll();
+    }
+    assert.equal(h.turns().length, turns, 'a normal reply resumes nothing');
+    assert.match(h.row('T-1').notification, /Your reply is kept/);
+    assert.equal(questions(h), 2, 'the question is repeated once');
+
+    h.service.replyToCard({ cardId: MAIN, body: 'Start a new MAIN conversation with the present state.' }, HUMAN);
+    await h.tick();
+    await h.tick();
+    assert.equal(h.turns().length, turns + 1);
+    let call = h.pool.calls.at(-1);
+    assert.equal(call.session_id, undefined);
+    assert.match(call.prompt, /Please look again\.[^]*And hurry\.[^]*earlier one is missing[^]*Child card a "Part a": done/);
+    assert.match(call.prompt + call.system_prompt, /Orchestration checkpoint/);
+    assert.equal(h.sg.get('orchestrationMain').session.reason, 'missing_conversation');
+  });
+
+  it('understands the answer the tracker relays', async () => {
+    let h = await lostMain();
+    let turns = h.turns().length;
+    h.service.replyToCard({
+      cardId: MAIN,
+      body: 'Tracker owner response on row 2 (revision 2): the row holds an answer.\ncontext: Do nothing yet\nStart a new MAIN conversation with the present state\n\nNew since the question was shown:\n- Start a new MAIN conversation with the present state',
+    }, HUMAN);
+    await h.tick();
+    assert.equal(h.turns().length, turns + 1);
+    assert.equal(h.pool.calls.at(-1).session_id, undefined);
+  });
+
+  it('rests on "Do nothing yet"', async () => {
+    let h = await lostMain();
+    let turns = h.turns().length;
+    h.service.replyToCard({ cardId: MAIN, optionId: 'wait' }, HUMAN);
+    await h.tick();
+    await h.poll();
+    assert.equal(h.turns().length, turns);
+    assert.equal(h.row('T-1').status, 'Waiting for user');
+    assert.equal(questions(h), 1);
   });
 });

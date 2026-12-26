@@ -250,7 +250,7 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     let { orchestratorBlock } = harness.service.getCard(cardId).metadata;
     assert.deepEqual([orchestratorBlock?.cause, resumes.length], ['run_recovery', attempts]);
     let report = cardReport(harness.service, harness.service.getCard(cardId));
-    assert.deepEqual([report.state, report.kind], ['waiting', 'guard'], 'the tracker row waits for the owner');
+    assert.deepEqual([report.state, report.kind], ['waiting', 'decision'], 'the tracker row waits for the owner');
     let [, reason] = orchestratorBlock.detail.match(/twice in a row\. (Nothing was started.*?)A busy lock.*Damaged archive.*Reply here/);
     assert.match(reason, /could not be unpacked: .*\. $/, 'the reason ends with a whole sentence');
     assert.doesNotMatch(reason, /Its archive(?! is kept\. $)/);

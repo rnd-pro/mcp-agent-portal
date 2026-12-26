@@ -166,7 +166,7 @@ it('blocks a failed MAIN itself through repeated tracker passes and an agent rep
   assert.equal(h.card().metadata.orchestratorBlock?.cause, 'run_recovery');
 });
 
-for (let stopped of [false, true]) it('failed child diagnosis never wakes MAIN twice, route stop ' + stopped, async () => {
+for (let stopped of [false, true]) it('tells MAIN once of a child whose recovery failed, then the owner, route stop ' + stopped, async () => {
   let h = await started(['a']);
   let parent = h.turns().length;
   let fail = async (routeStop = false) => {
@@ -187,9 +187,19 @@ for (let stopped of [false, true]) it('failed child diagnosis never wakes MAIN t
   if (stopped) assert.equal(h.card('a').metadata.orchestratorBlock?.code, 'route_stopped');
   await h.poll();
   await h.tick();
-  assert.equal(h.turns().length, parent);
+  assert.equal(h.turns().length, parent + 1, 'the level that ordered the work reads the stop');
+  assert.match(h.pool.calls.at(-1).prompt, /"Part a" stopped: /);
   assert.equal(h.turns('a').length, 2);
   assert.equal(h.card('a').metadata.orchestratorBlock?.cause, 'run_recovery');
+  await h.finish(MAIN, 'Nothing to change.\nWORKFLOW_RESULT: completed');
+  for (let hour = 0; hour < 4; hour++) {
+    h.clock.value += HOUR;
+    await h.tick();
+  }
+  await h.poll();
+  assert.deepEqual([h.turns().length, h.turns('a').length], [parent + 1, 2]);
+  assert.equal(h.alerts.filter(alert => alert.reason === 'task_needs_decision').length, 1);
+  assert.match(h.row('T-1').notification, /"Part a": .*Reply how to go on, or cancel the task\./);
 });
 
 for (let action of ['stop', 'cancel']) it('controls a late recovery task after ' + action, async () => {
@@ -1178,15 +1188,17 @@ describe('a MAIN card that waits for its open child cards', () => {
     assert.equal(harness.service.cardWaiting(MAIN).reason, 'human');
   }
 
-  it('does not turn a technical stop with a remedy into an owner question after an hour', async () => {
+  it('asks the owner about a technical stop once MAIN has read it and changed nothing', async () => {
     let harness = await started(['a']);
+    recoverAlone(harness);
     let turns = harness.turns().length;
     await harness.finish('a', 'WAIT_FOR: a | Browser permission denied\nWORKFLOW_RESULT: completed');
     await readNews(harness, turns);
-    await hours(harness, 3);
+    await harness.poll();
     assert.equal(asked(harness).length, 0);
     assert.equal(harness.row('T-1').status, 'In progress');
-    assert.match(harness.row('T-1').notification, /Project orchestrator.*Browser permission denied/);
+    await hours(harness, 3);
+    assertAsked(harness, /"Part a": Project orchestrator.*Browser permission denied.*Reply how to go on, or cancel the task\./);
     assert.equal(harness.turns().length, turns + 1);
   });
 
