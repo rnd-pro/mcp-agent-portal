@@ -65,6 +65,12 @@ export async function checkTargetBranch({ repoRoot, targetBranch }) {
   let current = await plainGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { timeout: 5000 });
   if (!current.ok) return { ok: false, reason: `cannot read the checked-out branch: ${(current.stderr || '').trim()}` };
   let name = current.stdout.trim();
+  // A card cut from a detached checkout records its commit (resolveBaseRef).
+  if (name === 'HEAD' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(targetBranch)) {
+    let head = await plainGit(['rev-parse', '--verify', 'HEAD^{commit}'], repoRoot, { timeout: 5000 });
+    if (!head.ok) return { ok: false, reason: `cannot read the checked-out commit: ${(head.stderr || '').trim()}` };
+    name = head.stdout.trim();
+  }
   if (name !== targetBranch) {
     return { ok: false, reason: `target branch mismatch: the card targets ${targetBranch} but the base checkout is on ${name}` };
   }
