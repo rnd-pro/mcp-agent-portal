@@ -1,10 +1,10 @@
 // The newest accepted commit of a base branch: that of the local branch or of its upstream, whichever contains the other.
 // The checkout of the person and its local branch stay as they are; only the remote-tracking branch moves, as with any fetch.
-import { git, plainGit } from './git-command.js';
+import { spawn } from 'node:child_process';
+
+import { plainGit } from './git-command.js';
 
 const FETCH_TIMEOUT_MS = 60_000;
-// After a kill Git's own helpers can still hold its output open.
-const FETCH_END_MS = 62_000;
 // The board starts cards one after the other. A slower fetch goes on, and a later start has its result.
 const START_WAIT_MS = 5000;
 const FRESH_MS = 30_000;
@@ -63,12 +63,30 @@ async function within(work, ms) {
   return isDone;
 }
 
-function runFetch(dir, { remote, remoteRef }) {
-  let fetched = git([
-    '-c', 'core.hooksPath=/dev/null', '-c', 'core.askPass=', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
+async function runFetch(dir, { remote, remoteRef }) {
+  // GIT_SSH_COMMAND of the user wins over the setting by itself.
+  let hasOwnSsh = process.env.GIT_SSH || (await plainGit(['config', '--get', 'core.sshCommand'], dir)).ok;
+  let ssh = hasOwnSsh ? [] : ['-c', 'core.sshCommand=ssh -o BatchMode=yes'];
+  // A process group of its own, so that the time limit also ends the ssh of the fetch.
+  let child = spawn('git', [
+    '-c', 'core.hooksPath=/dev/null', '-c', 'core.askPass=', ...ssh, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
     '--no-auto-maintenance', '--', remote, remoteRef,
-  ], dir, { timeout: FETCH_TIMEOUT_MS, env: QUIET_ENV });
-  return within(fetched.then(result => result.ok), FETCH_END_MS);
+  ], { cwd: dir, detached: true, stdio: 'ignore', env: { ...process.env, ...QUIET_ENV } });
+  return new Promise(resolve => {
+    let timer = setTimeout(() => {
+      try {
+        process.kill(-child.pid, 'SIGTERM');
+      } catch {
+        // The fetch has just ended.
+      }
+    }, FETCH_TIMEOUT_MS);
+    let end = isFetched => {
+      clearTimeout(timer);
+      resolve(isFetched);
+    };
+    child.on('error', () => end(false));
+    child.on('exit', code => end(code === 0));
+  });
 }
 
 // One fetch at a time for a branch, and none when one ran moments ago.
