@@ -5,6 +5,7 @@ import { beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { resetLocalization } from 'symbiote-ui/locale';
 import { configurePortalLocalization, tPortal } from '../../web/common/localization.js';
+import { INTERFACE_THEME_LOCALE_MESSAGES } from '../../web/common/interface-theme-locales.js';
 import { CHROME_LOCALE_MESSAGES } from '../../web/common/chrome-locales.js';
 import { NAVIGATION_LOCALE_MESSAGES } from '../../web/common/navigation-locales.js';
 import { PANE_HEADER_LOCALE_MESSAGES } from '../../web/common/pane-header-locales.js';
@@ -31,7 +32,12 @@ describe('feature locale catalogs', () => {
   });
 
   it('keeps the same keys in en, ru and es', () => {
-    for (let [name, catalog] of Object.entries(FEATURE_CATALOGS)) {
+    // The interface theme notice registers its own catalog, so only its keys are compared here.
+    let catalogs = {
+      ...FEATURE_CATALOGS,
+      interfaceTheme: INTERFACE_THEME_LOCALE_MESSAGES,
+    };
+    for (let [name, catalog] of Object.entries(catalogs)) {
       let english = Object.keys(catalog.en).sort();
       for (let locale of [
         'ru',
