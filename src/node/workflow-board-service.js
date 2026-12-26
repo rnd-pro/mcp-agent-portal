@@ -104,6 +104,7 @@ import {
   orchestratorPositionBlock,
   withOrchestratorTurn,
   contextRetryDelayMs,
+  isDecidingTurn,
   isOrchestratorRun,
   orchestratorReturnCap,
   orchestratorReturnCount,
@@ -4543,7 +4544,7 @@ export function createWorkflowBoardService(opts = {}) {
     let latest = runs[runs.length - 1];
     // Only its orchestrator goes on after an audit that did not complete, and only an open return wakes it.
     let isStranded = !hasActiveEscalation(upstreamCard) && auditNeedsOrder(board ?? ensureBoard(upstreamCard.boardId), upstreamCard);
-    if (latest.providerLimit && !isStranded && restartsByItself(upstreamCard)) return false;
+    if ((latest.providerLimit || upstreamCard.metadata?.runRecovery) && !isStranded && restartsByItself(upstreamCard)) return false;
     // Its orchestrator goes on after a run its own limit stopped (endedAtItsLimit).
     if (latest.stopped && latest.roleRouting?.stage !== 'audit') return false;
     return ['error', 'failed', 'cancelled'].includes(textOrNull(latest.status));
@@ -5112,7 +5113,7 @@ export function createWorkflowBoardService(opts = {}) {
   // Whether the card still has its orchestrator turn at the run limit: no such turn completed since the board gave it.
   function rootDecisionDue(card, runs = storedRunsOf(card.id)) {
     let at = card.metadata?.rootDecision?.at;
-    return Boolean(at) && !runs.some(run => isOrchestratorRun(run) && run.status === 'completed' && run.startedAt >= at);
+    return Boolean(at) && !runs.some(run => isDecidingTurn(run) && run.status === 'completed' && run.startedAt >= at);
   }
 
   // Whether a card at its run limit can take its orchestrator turn now.
@@ -7029,7 +7030,7 @@ export function createWorkflowBoardService(opts = {}) {
       let automation = cardStageAutomation(board, card);
       if (automation.action !== 'orchestrate' || automation.mode === 'manual') continue;
       let runs = getRunsForCard(card.id);
-      let lastTurn = runs.filter(run => isOrchestratorRun(run)).at(-1);
+      let lastTurn = runs.filter(isDecidingTurn).at(-1);
       if (lastTurn && ownChangeState(card, runs) !== 'ended' && !card.metadata?.orchestratorTurn
         && !normalizeRecoveryFlags(card.recoveryFlags).includes('needs_resume')
         && !allCardsBelow(card.id, { open: true }).some(isUndecided)) continue;
@@ -9406,7 +9407,7 @@ export function createWorkflowBoardService(opts = {}) {
   // Whether an orchestrator turn completed after the run: its outcome was delivered and decided on.
   function orchestratorDecidedSince(cardRuns, run) {
     let finishedAt = Number(run.completedAt ?? run.updatedAt ?? 0);
-    return cardRuns.some(item => isOrchestratorRun(item) && item.status === 'completed'
+    return cardRuns.some(item => isDecidingTurn(item) && item.status === 'completed'
       && Number(item.startedAt) >= finishedAt);
   }
 
@@ -10318,16 +10319,19 @@ export function createWorkflowBoardService(opts = {}) {
       if (chat?.pendingTaskId && run.taskIds.includes(chat.pendingTaskId)) task = { ...task, sessionId: chat.sessionId };
     }
     let failed = ['error', 'failed'].includes(run.status) || unavailable;
-    if (!recovery && failed && !run.error && !run.projectOrchestrator && !run.stopped && !task?.resumeFailure
+    // An explicit blocked result without an error is an answer: its question goes the usual way.
+    if (!recovery && failed && !run.error && !run.stopped && !task?.resumeFailure
       && !run.lostReason) {
       let answer = workerFinalAnswer(run, tasks);
-      if (answer?.chatId && lastWorkflowResult(answer.text) === 'blocked') return null;
+      if (answer && lastWorkflowResult(answer.text) === 'blocked') return null;
     }
     let error = run.error;
     let limited = !unavailable && providerLimitWait(run, tasks) !== null;
     let deterministic = limited || (!unavailable && !task?.resumeFailure && threadBusy(error, ts));
     // A run that its time limit or a stop request ended needs no diagnosis: its stage has ended.
     if (!recovery && (run.stopped || run.stopRequest)) return null;
+    // An audit that did not complete has its own return to the orchestrator (returnEndedAudit).
+    if (!recovery && !unavailable && run.roleRouting?.stage === 'audit') return null;
     // A stale heartbeat without a provider result stays on the bounded transport path.
     if (!recovery && failed && (deterministic || (run.lostReason === RUN_LOST_REASON_QUIET
       && !task?.resumeFailure && !run.error))) return null;
@@ -11070,13 +11074,16 @@ export function createWorkflowBoardService(opts = {}) {
         let settlement = terminal && !settledByDecomposition && !routeStop && !revisionHold && !resumableInterruption
           && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
           ? settleRecovery(latestCard, nextRun, runtimeTasks, completedAt ?? currentNow) : null;
+        // Its parent and the cards that depend on it hear of a failure only when nothing restarts the card.
+        let unattended = false;
         if (settlement) {
           recoveryChecks.push({ id: card.id, version: card.version, runId: run.id, status: run.status });
+          unattended = !settlement.cleared && !restartsByItself({ ...latestCard, metadata: settlement.metadata });
           if (settlement.cleared) {
             latestCard = { ...latestCard, metadata: settlement.metadata };
             cardChanged = true;
             settlement = null;
-          } else {
+          } else if (!unattended) {
             failedUpstreamIds.delete(card.id);
           }
         }
@@ -11463,6 +11470,9 @@ export function createWorkflowBoardService(opts = {}) {
               eventId: 'recovery-' + run.id, raisedBy: ESCALATION_ACTOR,
             });
             nextMetadata.returns = coalesceReturnEvents(nextMetadata.returns, { ...event, consumedAt: currentNow });
+            if (settlement.wake && unattended && textOrNull(latestCard.parentCardId)) {
+              routeReturnToParent(latestCard.parentCardId, event, currentNow, principal, ownerReturnDrafts);
+            }
           }
           if (settlement.wake && !heldByPause(card.id)) handoffs.push(card.id);
         }
@@ -15774,7 +15784,7 @@ export function createWorkflowBoardService(opts = {}) {
         : card.recoveryFlags,
       metadata: {
         ...asObject(card.metadata),
-        ...(delegated.ok && isOrchestratorRun(run) ? {
+        ...(delegated.ok && isDecidingTurn(nextRun) ? {
           orchestratorWait: undefined,
           returns: withRepliesRead(card, unread, run.id, ts),
           startOrderedByAgent: undefined,
@@ -16926,7 +16936,7 @@ export function createWorkflowBoardService(opts = {}) {
   async function deliverLiveWake(card, { reason, pm }) {
     let pending = (card.metadata?.returns ?? []).filter(item => isWakeDrivingReturn(item) && !item.consumedAt);
     let running = getRunsForCard(card.id).filter(run => RUNNING_RUN_STATUSES.has(run.status));
-    let taskIds = uniqueArray(running.flatMap(run => run.taskIds));
+    let taskIds = uniqueArray(running.filter(run => !run.diagnostic).flatMap(run => run.taskIds));
     if (!pending.length || !taskIds.length || !pm?.requestFromChild) return null;
     let unread = unreadReplies(card, getRunsForCard(card.id));
     let wakeId = `wake:${card.id}:${pending.map(item => item.eventId).join('+')}`;

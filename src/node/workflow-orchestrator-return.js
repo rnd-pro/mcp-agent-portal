@@ -64,6 +64,16 @@ export function isOrchestratorRun(run) {
 }
 
 /**
+ * Whether a run is an orchestrator turn that reads its card and decides on it. A diagnosis reads one failed run only: the
+ * replies and results on the card wait for the turn after it.
+ * @param {object|null|undefined} run
+ * @returns {boolean}
+ */
+export function isDecidingTurn(run) {
+  return isOrchestratorRun(run) && !run.diagnostic;
+}
+
+/**
  * The escalation detail of a return: the outcome plus the count against the cap and the orchestrator's choices.
  * @param {string} detail
  * @param {number} count

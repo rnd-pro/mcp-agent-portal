@@ -246,6 +246,14 @@ describe('a reply of an agent', () => {
         },
       ],
     });
+    // Nothing restarts the upstream, so the card that depends on it hears of the failure.
+    harness.service.updateWorkflowBoard({
+      automation: {
+        recovery: 'manual',
+      },
+    }, {
+      gatedBy: 'board.control',
+    });
     await harness.finish('a', 'It broke.', 'error');
     let deferred = () => Object.values(harness.sg.get('workflowTransitions'))
       .filter(event => event.sideEffects?.some(effect => effect.type === 'dependency_deferred')).map(event => event.status);

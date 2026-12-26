@@ -1140,6 +1140,21 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
   // No process has this id on the test host, so a dead turn's recorded process is proven ended.
   const ENDED_PROCESS_PID = 2_147_483_000;
 
+  // A diagnosis that ends well approves a new session.
+  function recoveryAnswer(run, status) {
+    if (status !== 'completed' || !run.diagnostic) return {};
+    return {
+      recoveryFinal: `RECOVERY_DECISION: ${JSON.stringify({
+        runId: run.recoveryFor,
+        action: 'new_session',
+        cause: 'The process died.',
+        evidence: 'Its record.',
+        completed: 'Nothing.',
+        brief: 'Decide on the card.',
+      })}`,
+    };
+  }
+
   function endTurns(id, status = 'completed') {
     for (let run of runsOf(id).filter(item => item.status === 'running')) {
       for (let taskId of run.taskIds) {
@@ -1149,9 +1164,20 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
           ...(status === 'completed' ? {} : { error: 'The turn died.', pid: ENDED_PROCESS_PID }),
           completedAt: now++,
           events: status !== 'completed' ? [] : [{ text: 'Nothing to do.\nWORKFLOW_RESULT: completed' }],
+          ...recoveryAnswer(run, status),
         }, 'test:ended');
       }
     }
+  }
+
+  // MAIN diagnoses the turn that died. Its prompt holds no reply or result of the card, and it reads none.
+  async function diagnosed(id) {
+    await ticks(2);
+    let run = runsOf(id).findLast(item => item.diagnostic);
+    assert.deepEqual([run?.projectOrchestrator, run?.status], ['main', 'running'], id);
+    let prompt = prompts.pop();
+    assert.doesNotMatch(prompt, /REPLY-|CHILD-RESULT/, id);
+    endTurns(id);
   }
 
   // The board works until the card rests; its turns decide nothing.
@@ -1519,6 +1545,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
         assert.equal(count(prompts[0], 'CHILD-RESULT.'), 1, id);
         endTurns(id, status);
         if (status === 'completed') reply(id, 'REPLY-ONE');
+        if (status === 'error') await diagnosed(id);
         for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
           now += 3_600_000;
           await ticks(1);
@@ -1568,6 +1595,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
           assert.equal(wakes.length, 1, id);
         }
         endTurns(id, status);
+        if (status === 'error') await diagnosed(id);
         for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
           now += 3_600_000;
           await ticks(1);
@@ -1754,6 +1782,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
     sg.merge('workflowCards/full', { metadata: { ...metadata, returns } }, 'test:children');
     endTurns('full', 'error');
+    await diagnosed('full');
     for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
       now += 3_600_000;
       await ticks(1);
@@ -1774,6 +1803,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
       await ticks(2);
       assert.equal(prompts.length, 1, id);
       endTurns(id, 'error');
+      await diagnosed(id);
       for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
         now += 3_600_000;
         await ticks(1);
@@ -1805,7 +1835,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
         endTurns(id, 'error');
       }
       assert.ok(prompts.length <= 7, `${ends}: ${prompts.length} turns`);
-      assert.equal(service.getCard(id).metadata.orchestratorBlock?.cause, 'reengagement_cap', ends);
+      assert.equal(service.getCard(id).metadata.orchestratorBlock?.cause, ends === 'never starts' ? 'reengagement_cap' : 'run_recovery', ends);
       if (ends === 'never starts') {
         assert.equal(attempts, 6);
         assert.match(service.getCard(id).metadata.orchestratorBlock.detail, /Unknown resource group\./);

@@ -1,7 +1,7 @@
 // What a parent card hears about a child: that it closed, that it stopped, or that it asks a person. A finished
 // stage run is progress of a child that its own orchestrator carries on; it is never reported.
 import { hasActiveEscalation, isCardReply, isWakeDrivingReturn } from '../../iso/workflow-board.js';
-import { isOrchestratorRun } from '../workflow-orchestrator-return.js';
+import { isDecidingTurn } from '../workflow-orchestrator-return.js';
 import { RESTART_CAP } from '../workflow-card-ordering.js';
 import { DEAD_RUN_STATUSES } from './card-replies.js';
 
@@ -115,7 +115,7 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
     if (!parent || closedAs(parent)) return null;
     let outcome = outcomeOf(child);
     if (!outcome || child.metadata?.reportedOutcome === outcome.key) return null;
-    let turn = runsOf(parent.id).filter(isOrchestratorRun).at(-1);
+    let turn = runsOf(parent.id).filter(isDecidingTurn).at(-1);
     if (turn) return wasReadable(turn, child, outcome) ? null : outcome;
     // A parent no orchestrator ever ran for is not started by a child that a person closed without running it.
     return runsOf(child.id).length ? outcome : null;
@@ -137,7 +137,7 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
  * @returns {string}
  */
 export function lostResultsBlock(card, runs) {
-  let turns = runs.filter(isOrchestratorRun);
+  let turns = runs.filter(isDecidingTurn);
   let isDead = run => DEAD_RUN_STATUSES.has(run.status);
   let lost = (card.metadata?.returns ?? []).filter(item => {
     if (!item.routed || !item.payload?.fromCardId || !item.consumedAt || !item.detail || isCardReply(item)) return false;

@@ -4,7 +4,7 @@
 import { hasActiveEscalation } from '../../iso/workflow-board.js';
 import { auditHolds } from '../owner-controls/independent-audit.js';
 import { boundedAnswer, decidingTurn } from '../run-answer-turns.js';
-import { isOrchestratorRun } from '../workflow-orchestrator-return.js';
+import { isDecidingTurn } from '../workflow-orchestrator-return.js';
 import { lastWorkflowResult } from '../workflow-run-markers.js';
 
 const SUMMARY_LIMIT = 3_500;
@@ -35,7 +35,7 @@ const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
  */
 export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf, progressOf, holdDueAt }) {
   function lastTurn(card) {
-    return runsOf(card.id).filter(isOrchestratorRun).at(-1) ?? null;
+    return runsOf(card.id).filter(isDecidingTurn).at(-1) ?? null;
   }
 
   // A card that split its execution closed with an audit of the assembled parts.
