@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
+import { copiesReport } from '../../src/node/shared-copy/copies-report.js';
 import { git, read, sharedFixture, temporaryRepo, writeFiles } from '../setup/shared-copy-repo.js';
 
 let place;
@@ -101,5 +102,65 @@ describe('move of the shared copy to its base that was interrupted', () => {
     endInterruption();
     assert.equal((await start('c')).gap, null);
     assert.equal(git(['rev-parse', 'HEAD'], dir), base);
+  });
+
+  // The interrupted move goes to a merge commit, which only the mark names.
+  async function killedMerge() {
+    writeFiles(dir, { 'src/c.js': 'of the card\n' });
+    git(['commit', '-qam', 'fix: change c'], dir);
+    old = git(['rev-parse', 'HEAD'], dir);
+    let base = newBase({ 'src/b.js': 'newer\n', 'znew.txt': 'new\n' });
+    endGitBy('KILL');
+    await start('b');
+    endInterruption();
+    fs.rmSync(lockFile());
+    return base;
+  }
+
+  it('keeps the commit of the move from the collection of Git until the move has ended', async () => {
+    let base = await killedMerge();
+    git(['-c', 'gc.reflogExpireUnreachable=now', 'gc', '-q', '--prune=now'], place.repo);
+    assert.equal((await start('c')).gap, null);
+    assert.deepEqual(git(['show', '-s', '--format=%P', 'HEAD'], dir).split(' '), [old, base]);
+    assert.equal(git(['for-each-ref', 'refs/agent-portal/base-move'], place.repo), '');
+  });
+
+  it('goes on without the commit of the move: names the mark, and refuses only the changed files', async () => {
+    await killedMerge();
+    if (git(['for-each-ref', 'refs/agent-portal/base-move'], place.repo)) git(['update-ref', '-d', 'refs/agent-portal/base-move'], place.repo);
+    git(['prune', '--expire=now'], place.repo);
+    let mark = path.join(path.dirname(lockFile()), 'agent-portal-base-move.json');
+    let { gap, text } = await start('c');
+    assert.deepEqual([gap.reason, gap.files], ['interrupted', ['src/b.js']]);
+    assert.ok(text.includes(mark));
+    assert.equal(read(dir, 'src/b.js'), 'newer\n', 'nothing proves whose it is');
+    let c = await fixture.card('c');
+    assert.equal((await fixture.copies.hold(c, ['src/a.js'])).granted, true);
+    let claim = await fixture.copies.hold(c, ['src/b.js']);
+    assert.equal(claim.granted, false);
+    assert.doesNotMatch(claim.reason, /adopt/);
+    fixture.copies.release(c);
+
+    git(['restore', '--', 'src/b.js'], dir);
+    assert.equal((await start('d')).gap, null);
+    assert.equal(fs.existsSync(mark), false, 'without a change the mark means nothing');
+  });
+
+  it('sets the files back also when the base went back to the commit of the copy', async () => {
+    newBase({ 'src/b.js': 'newer\n', 'z.txt': 'z2\n' });
+    endGitBy('KILL');
+    await start('b');
+    endInterruption();
+    git(['reset', '-q', '--hard', old], place.repo);
+    assert.match((await start('c')).text, /index\.lock/);
+    fs.rmSync(lockFile());
+    let { gap, text } = await start('d');
+    assert.deepEqual([gap.reason, gap.files, gap.behind], ['interrupted', ['z.txt'], 0]);
+    assert.match(text, /z\.txt unfinished/);
+    assert.equal(read(dir, 'src/b.js'), 'b1\n');
+    let report = await copiesReport(fixture.copies.records()[0], { runsIn: () => [], now: Date.now() });
+    assert.match(report.warnings.join('\n'), /z\.txt unfinished/);
+    writeFiles(dir, { 'z.txt': 'z1\n' });
+    assert.equal((await start('e')).gap, null);
   });
 });

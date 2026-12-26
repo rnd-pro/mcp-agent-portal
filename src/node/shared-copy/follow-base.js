@@ -16,6 +16,7 @@ const SHOWN_FILES = 20;
  * @property {'busy'|'interrupted'|'changed'|'conflict'|'unsupported'|'failed'} reason
  * @property {string[]} files the changed or conflicting files
  * @property {string|null} detail what Git answered, what is not supported, or the index lock of the interrupted move
+ * @property {string|null} [mark] the mark of an interrupted move whose commits are gone
  */
 
 /**
@@ -31,7 +32,7 @@ export async function followBase(dir, { name, sha }, isFree) {
   let failed = result => stay('failed', {
     detail: (result.stderr || result.stdout).trim().slice(0, 500) || (result.error?.signal ? `it was ended by ${result.error.signal}` : 'it gave no reason'),
   });
-  let interrupted = ({ files, lock }) => stay('interrupted', { files, detail: lock });
+  let interrupted = ({ files, lock, mark }) => ({ ...stay('interrupted', { files, detail: lock }), mark });
   let ask = (args, timeout) => plainGit(args, dir, { keepShallow: true, timeout });
 
   let heads = await ask(['rev-parse', `${sha ?? name}^{commit}`, 'HEAD']);
@@ -40,11 +41,12 @@ export async function followBase(dir, { name, sha }, isFree) {
   let counts = await ask(['rev-list', '--left-right', '--count', `${base}...${head}`]);
   if (!counts.ok) return failed(counts);
   let [behind, own] = counts.stdout.trim().split(/\s+/).map(Number);
-  if (!behind) return null;
   gap = { ref: name, base, behind };
-  if (!isFree()) return stay('busy');
+  if (!isFree()) return behind ? stay('busy') : null;
+  // Also when the base went back meanwhile to what the copy has.
   let left = await repairMove(dir);
   if (left) return interrupted(left);
+  if (!behind) return null;
   let changed = await changedIn(dir);
   if (changed.length) return stay('changed', { files: changed });
 
@@ -78,11 +80,13 @@ export async function followBase(dir, { name, sha }, isFree) {
  * @param {BaseGap} gap
  * @returns {string}
  */
-export function baseGapText({ ref, behind, reason, files, detail }) {
+export function baseGapText({ ref, behind, reason, files, detail, mark }) {
   let names = `${files.slice(0, SHOWN_FILES).join(', ')}${files.length > SHOWN_FILES ? ` and ${files.length - SHOWN_FILES} more` : ''}`;
   let causes = {
     interrupted: detail
       ? `an earlier move to it was interrupted or still runs: ${detail} is there. When no Git process works in the copy, a person removes that file, and the next start goes on`
+      : mark ? `an earlier move to it was interrupted, and its commit is gone, so nothing says whether ${names} came from it. No card claims these files. A person `
+        + `settles them and then removes ${mark}`
       : `an earlier move to it was interrupted and left ${names} unfinished. This is no work of a card, so no card claims it. A person compares these `
         + 'files with the commit of the copy and sets them back',
     unsupported: `${ref} cannot be shared: ${detail}. Nothing was changed, and cards go on with the state before it`,

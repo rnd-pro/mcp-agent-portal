@@ -103,7 +103,7 @@ export async function copiesReport(record, { runsIn, now }) {
       note: 'Editors, terminals and people who use the main checkout cannot be detected.',
     },
     warnings: [
-      ...(gap?.behind && record.baseGap ? [baseGapText(record.baseGap)] : []),
+      ...(record.baseGap && (gap?.behind || record.baseGap.behind === 0) ? [baseGapText(record.baseGap)] : []),
       ...(record.baseNote ? [`at the last start of a card: ${record.baseNote}`] : []),
       ...(gap?.waiting > WARN_COMMITS ? [`${gap.waiting} commits wait for the integration`] : []),
       ...(gap?.oldestAt && now - gap.oldestAt > WARN_AGE_MS ? ['the oldest commit waits for the integration for more than a day'] : []),
