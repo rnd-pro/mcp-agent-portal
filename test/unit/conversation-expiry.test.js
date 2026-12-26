@@ -33,6 +33,7 @@ describe('removing packed conversations of finished work', () => {
   let state;
   let stateGraph;
   let later;
+  let chats;
 
   beforeEach(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-expiry-'));
@@ -41,6 +42,15 @@ describe('removing packed conversations of finished work', () => {
       archive: path.join(root, 'state', 'conversation-archive'),
     };
     later = 25 * HOUR_MS;
+    chats = {
+      [CHAT]: {
+        messages: [{
+          role: 'user',
+          text: 'The brief of the run.',
+          ts: Date.now() - 31 * HOUR_MS,
+        }],
+      },
+    };
     state = {
       settings: {},
       chats: {
@@ -80,6 +90,7 @@ describe('removing packed conversations of finished work', () => {
     stateGraph = Object.assign(new EventEmitter(), {
       get: key => (key ? key.split('/').reduce((node, part) => node?.[part], state) : state),
       getSettings: () => state.settings,
+      readWorkingChat: id => chats[id] ?? null,
     });
     save('first');
     await pack();
@@ -185,6 +196,17 @@ describe('removing packed conversations of finished work', () => {
     let note = JSON.parse(fs.readFileSync(path.join(folders.archive, archived()[0]), 'utf8'));
     assert.deepEqual(Object.keys(note).sort(), ['hours', 'removedAt', 'stamps']);
     assert.match(await removalNotice(SESSION, folders), /was removed on \d{4}-.* by the 24-hour rule/);
+  });
+
+  it('removes one with an earlier reply and with words of agents and the host after the end', async () => {
+    let at = hours => Date.now() - hours * HOUR_MS;
+    state.workflowCards.card.metadata.comments = [
+      { kind: 'reply', authorRole: 'human', at: at(31) },
+      { kind: 'reply', authorRole: 'agent', at: at(29) },
+      { kind: 'system', authorRole: 'daemon', at: at(29) },
+    ];
+    chats[CHAT].messages.push({ role: 'agent', ts: at(29) });
+    await assertRemoved();
   });
 
   it('removes all archives of a session together', async () => {
@@ -299,6 +321,44 @@ describe('removing packed conversations of finished work', () => {
           sessionId: SESSION,
         },
       };
+    }],
+    'a person wrote in its chat': [/person wrote/, () => {
+      state.chatAccess = {
+        [CHAT]: {
+          personAt: Date.now() - 29 * HOUR_MS,
+        },
+      };
+    }],
+    'its chat holds a message from after the end': [/person wrote/, () => {
+      chats[CHAT].messages.push({
+        role: 'user',
+        text: 'One more question.',
+        ts: Date.now() - 29 * HOUR_MS,
+      });
+    }],
+    'a message in the chat of its run has no time': [/person wrote/, () => {
+      state.workflowRuns.first.sessionChatId = 'chat-2';
+      state.chats['chat-2'] = {
+        workItemKey: 'card',
+        archivedAt: 5,
+      };
+      chats['chat-2'] = {
+        messages: [{
+          role: 'user',
+          text: 'One more question.',
+        }],
+      };
+    }],
+    'its chat cannot be read': [/chat of it cannot be read/, () => {
+      chats = {};
+    }],
+    'a person replied on its closed card': [/person wrote/, () => {
+      state.workflowCards.card.metadata.comments = [{
+        kind: 'reply',
+        authorRole: 'human',
+        body: 'Thanks. One more question.',
+        at: Date.now() - 29 * HOUR_MS,
+      }];
     }],
     'its original is there': [/project folder/, () => save('first')],
     'a folder with what made way for it is there': [/project folder/, () => {
@@ -559,25 +619,26 @@ describe('removing packed conversations of finished work', () => {
         readRowEnd: createRowEndCheck(path.join(root, 'queue')),
       };
     };
-    let shown = stage => ({
+    let done = rowOver => ({
       state: 'done',
       shown: {
-        stage,
+        stage: 'Done',
       },
+      rowOver,
     });
 
     it('keeps it while the row waits for the review, or something new came in', async () => {
       for (let entry of [
-        shown('Waiting for owner review'),
-        { state: 'running' },
-        { ...shown('Done'), lateInput: 'x' },
-        { ...shown('Done'), delivery: {} },
-        { ...shown('Done'), pending: {} },
+        done(false),
+        { state: 'running', rowOver: true },
+        { ...done(true), lateInput: 'x' },
+        { ...done(true), delivery: {} },
+        { ...done(true), pending: {} },
       ]) assert.equal((await assertKept(/may still review/, passWith(entry))).keptUnknown, 0);
     });
 
     it('counts a row the queue does not know the end of as unknown', async () => {
-      for (let entry of [null, shown('Tests are running')]) {
+      for (let entry of [null, done()]) {
         assert.equal((await assertKept(/end of its tracker row is not known/, passWith(entry))).keptUnknown, 1);
       }
       fs.writeFileSync(path.join(root, 'queue', `${sourceKeyOf('sheet')}.json`), '{');
@@ -585,12 +646,13 @@ describe('removing packed conversations of finished work', () => {
     });
 
     it('removes it after the owner has accepted the result', async () => {
-      await assertRemoved(passWith(shown('Done')));
+      await assertRemoved(passWith(done(true)));
     });
 
     it('removes it after the owner has cancelled the task', async () => {
       await assertRemoved(passWith({
         state: 'cancelled',
+        rowOver: true,
       }));
     });
   });

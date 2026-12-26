@@ -30,6 +30,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {{ fingerprint: string, firstSeenAt: number, answer?: string|null }} [pending] an input edit that is still settling, and
  *   the status the owner set with it to answer a question
  * @property {string} [lastStatus] the row status at the last poll
+ * @property {boolean} [rowOver] whether the last status seen on the row of an ended task was one that accepts or cancels it
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
  * @property {boolean} [paused] paused by a status event
  * @property {number} [statusEvents] status events (pause, resume, cancellation, owner response) delivered so far

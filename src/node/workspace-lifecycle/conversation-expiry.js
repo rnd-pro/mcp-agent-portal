@@ -6,6 +6,7 @@ import path from 'node:path';
 import { conversationFolders, listLeftovers } from '../../../packages/agent-pool-mcp/src/runner/conversation-archive.js';
 import { ignoreMissing, takeLock } from '../../../packages/agent-pool-mcp/src/runner/conversation-files.js';
 import { listArchives } from '../../../packages/agent-pool-mcp/src/runner/conversation-records.js';
+import { chatAccess } from '../orchestration/chat-access.js';
 import { taskHistory } from '../orchestration/task-history.js';
 import { isOrchestratorAgent } from '../project-orchestrators.js';
 import { packingRefusal } from './conversation-host.js';
@@ -26,6 +27,7 @@ const UNKNOWN = {
   use: 'nothing names it any more',
   role: 'the role of a run on it is not known',
   row: 'the end of its tracker row is not known here',
+  chat: 'a chat of it cannot be read',
 };
 
 /**
@@ -76,6 +78,31 @@ function roleProblem(stateGraph, byTask, id, places) {
   }
   if (runs.some(run => run?.projectOrchestrator || run?.roleRouting?.stage === 'orchestrate' || isOrchestratorAgent(run?.roleRouting?.agent))) return ofOrchestrator;
   return runs.length && runs.every(run => HELPER_STAGES.has(run?.roleRouting?.stage)) ? null : UNKNOWN.role;
+}
+
+// What a person wrote after the end of the work makes it a personal chat, which stays. The task record that says so too is
+// soon deleted. A chat from before `personAt` only has its messages; those of the host are older than the end.
+function personProblem(stateGraph, places, cards, endOf) {
+  let ofPerson = 'a person wrote in its chat or on its card';
+  let isLater = (at, end) => !(at <= end);
+  let isFromPerson = ({ kind, authorRole }) => authorRole === 'human' || kind === 'reply' && authorRole !== 'agent';
+  for (let id of cards) {
+    let comments = stateGraph.get('workflowCards')?.[id]?.metadata?.comments ?? [];
+    if (comments.some(comment => isFromPerson(comment) && isLater(comment.at, endOf(id)))) return ofPerson;
+  }
+  let end = Math.min(...cards.map(endOf));
+  let chatIds = new Set(places.map(([collection, key]) => {
+    if (collection === 'chats') return key;
+    let run = collection === 'workflowRuns' ? stateGraph.get(collection)?.[key] : null;
+    return run?.sessionChatId ?? run?.chatId;
+  }).filter(Boolean));
+  for (let chatId of chatIds) {
+    if (chatAccess(stateGraph, chatId)?.personAt) return ofPerson;
+    let chat = stateGraph.readWorkingChat(chatId);
+    if (!chat) return UNKNOWN.chat;
+    if (chat.messages?.some(message => message.role === 'user' && isLater(message.ts, end))) return ofPerson;
+  }
+  return null;
 }
 
 // What a file or folder beside the conversations is named after: an original, a side folder, `.kept-*`, one out of its place.
@@ -170,7 +197,8 @@ export async function removeOldConversations({
     problem = roleProblem(stateGraph, view.byTask, id, places);
     if (problem) return problem;
     if (places.some(place => namesInText(stateGraph, place, id))) return 'a text names it';
-    return cardProblem([...cards, ...session.flatMap(({ manifest }) => manifest.packedFor.cards.map(card => card.id))], before);
+    let worked = [...cards, ...session.flatMap(({ manifest }) => manifest.packedFor.cards.map(card => card.id))];
+    return cardProblem(worked, before) ?? personProblem(stateGraph, places, worked, view.finishedAt);
   }
 
   async function removeUnderLock(session, known) {

@@ -36,6 +36,7 @@ import {
   parseTaskStateResult,
 } from './orchestration-development-map.js';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../iso/workflow-board.js';
+import { recordPersonMessage } from '../orchestration/chat-access.js';
 import { applyTaskSessionToChat } from '../session-id.js';
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
 import { recordDelegation } from '../server/task-stop-scope.js';
@@ -438,6 +439,7 @@ export async function resumeChatTool(proxyManager, args = {}, context = {}) {
   }
 
   sg.appendChatMessage(chatId, { role: 'user', text: prompt });
+  recordPersonMessage(sg, chatId, context?.caller);
   proxyManager.broadcastMonitor?.({ jsonrpc: '2.0', method: 'patch', params: { path: 'chats.updated', value: chatId } });
 
   let delegateArgs = {

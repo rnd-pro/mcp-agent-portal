@@ -1,7 +1,8 @@
 // What the server knows of a chat's access and no agent may write (`chatAccess/<chatId>`):
 // - `working`: whether the run that created the chat was one of a working role; the chat keeps that run's limits;
 // - `ownerLinks`: the Google files linked in the text the owner typed in the chat, released to the cards that a run the
-//   owner started there creates (`ownerChatId` of its task). An older `ownerFiles` also held links of goals: it is ignored.
+//   owner started there creates (`ownerChatId` of its task). An older `ownerFiles` also held links of goals: it is ignored;
+// - `personAt`: when something other than an agent run last wrote in the chat. Its conversation is then never removed by age.
 import { callerRoute, isWorkingRoute } from '../google-workspace/agent-scope.js';
 import { googleIdsIn } from '../google-workspace/google-links.js';
 import { CALLER_TYPE } from '../server/principal.js';
@@ -12,7 +13,7 @@ const MAX_OWNER_LINKS = 200;
 /**
  * @param {object} stateGraph
  * @param {string|null|undefined} chatId
- * @returns {{working?: boolean, ownerLinks?: string[]}|null}
+ * @returns {{working?: boolean, ownerLinks?: string[], personAt?: number}|null}
  */
 export function chatAccess(stateGraph, chatId) {
   return chatId ? stateGraph.get(`${CHAT_ACCESS}/${chatId}`) ?? null : null;
@@ -64,6 +65,20 @@ export function recordOwnerMessage(stateGraph, chatId, ownerText, caller) {
   if (!added.length) return;
   write(stateGraph, chatId, {
     ownerLinks: [...known, ...added].slice(-MAX_OWNER_LINKS),
+  });
+}
+
+/**
+ * Record that a person wrote in a chat. A caller nobody could identify counts as one.
+ * @param {object} stateGraph
+ * @param {string} chatId
+ * @param {{type?: string}|null|undefined} caller
+ * @returns {void}
+ */
+export function recordPersonMessage(stateGraph, chatId, caller) {
+  if (caller?.type === CALLER_TYPE.AGENT_RUN) return;
+  write(stateGraph, chatId, {
+    personAt: Date.now(),
   });
 }
 

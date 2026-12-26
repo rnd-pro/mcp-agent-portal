@@ -44,10 +44,11 @@ After packing, the same pass removes all archives of a conversation together, 24
 
 - Each archive is whole and packed 24 hours ago, and its record names the cards. A fragment, a damaged pair or a link in place of a file or the folder keeps all of them.
 - Only runs of the stages `execute`, `audit` and `publish` used it: no orchestrator, MAIN or direct chat.
-- Its cards and every card above them were closed 24 hours ago, and none is blocked, held or deleted. The owner has accepted or cancelled the tracker task, as the journal of the tracker queue shows; the sheet is not read.
+- Its cards and every card above them were closed 24 hours ago, and none is blocked, held or deleted. The last status the tracker queue saw on the row accepts or cancels the task, on the task tab or in the history; the sheet is not read for this. A row put back to any other status keeps the conversation.
+- No person wrote to it: `personAt` of its chat (`chatAccess`), set by a send on the page or by `resume_chat` from anything but an agent run, keeps it for good. So does a user message in the chat or a reply on the card later than the end of the card.
 - Nothing can go on with it by the rules of packing, no text of a record names it, and no file or folder of it is in a project folder, `.kept-*` included.
 
-These stay for good, because nobody can find out later: archives without `packedFor`, conversations no record names any more or with a run of an unknown role such as consultations, and tasks whose end the queue has not seen, also when a person moved the row to the history tab before the queue had shown the acceptance. The dry run counts them: `conversations.wouldKeep` by reason, `wouldKeepUnknown` together. A moved row that still waited for the review counts there as one the owner may review.
+These stay for good, because nobody can find out later: archives without `packedFor`, conversations no record names any more or with a run of an unknown role such as consultations, conversations with a chat that cannot be read, and tasks whose row the queue has not seen since they ended. The dry run counts them: `conversations.wouldKeep` by reason, `wouldKeepUnknown` together.
 
 - Switch: the Portal setting `conversationArchiveHours`, also in `POST /api/workspaces/settings`: a number of one or more, `null` for never, none for 24. Nothing is removed while packing is off.
 - Clock: nothing is removed until the clock has run evenly for an hour, after a start of the Portal and after each jump. Memory pressure holds removal back, a full disk does not.

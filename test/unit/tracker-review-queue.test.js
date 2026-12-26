@@ -9,6 +9,7 @@ import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js
 import '../../src/node/tracker-queue/google-sheets-source.js';
 import { createTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { createRowEndCheck } from '../../src/node/tracker-queue/row-end.js';
 import { stateDisagreement, stateRulesOf } from '../../src/node/tracker-queue/row-state.js';
 import { trackerBudget } from './fixtures/tracker-host.js';
 import { createFakeGoogle, createInstallationClock, createMemorySecrets, signInFake } from './fixtures/fake-google-sheets.js';
@@ -309,6 +310,41 @@ describe('review end of work on the queue', () => {
     assert.equal(after.Status, 'Ready for Review');
     assert.equal(after.Stage, 'Waiting for owner review');
     assert.notEqual(google.state.grid[1][8], firstFinish, 'the new round writes its own finish date');
+  });
+
+  it('knows a task as over only while the owner\'s last status in the sheet says so', async () => {
+    let { google, source } = setup([HEADER, newRow()]);
+    let queue = queueFor(source);
+    await queue.poll();
+    await queue.poll();
+    let [{ 'Task ID': taskId }] = google.records();
+    let readRowEnd = createRowEndCheck(path.join(tmpDir, 'state-inst-a'));
+    let endOf = () => readRowEnd({
+      sourceId: source.id,
+      taskId,
+    });
+    assert.equal(endOf(), 'unknown', 'the poll that ended the task saw the status before');
+    await queue.poll();
+    assert.equal(endOf(), 'open');
+    for (let [status, expected] of [['Done', 'over'], ['Ready for Review', 'open'], ['Completed', 'over'], ['On hold', 'open']]) {
+      google.state.grid[1][2] = status;
+      await queue.poll();
+      assert.equal(endOf(), expected, status);
+    }
+
+    google.state.grid[1][2] = 'Done';
+    await queue.poll();
+    assert.equal(endOf(), 'over');
+    google.state.grid[1][2] = 'New';
+    let later = createInstallationClock();
+    let laterQueue = () => queueFor(source, {
+      now: () => later.now() + 3600000,
+      sleep: later.sleep,
+    });
+    await laterQueue().poll();
+    await laterQueue().poll();
+    assert.equal(google.records()[0].Status, 'Ready for Review');
+    assert.notEqual(endOf(), 'over', 'the end of an earlier round does not count for the next one');
   });
 
   it('still shows acceptance when the row was moved to another position on the same tab', async () => {

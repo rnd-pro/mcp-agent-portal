@@ -8,6 +8,8 @@ import { awaitsOwnerReview } from './review-stage.js';
 import { createClaimWriter, ownerFields } from './tracker-claim.js';
 import { createArchiveRules } from './archive-rules.js';
 import { createArchivedTasks } from './archived-tasks.js';
+import { outcomeOf } from './acceptance-patch.js';
+import { ENDED } from './row-end.js';
 import { createAcceptanceDisplay } from './tracker-acceptance.js';
 import { createLateInputHint } from './late-input.js';
 import { createArtifactColumn } from './artifact-column.js';
@@ -372,6 +374,16 @@ export function createTrackerQueue(options) {
       assignedHere,
     }),
   });
+  // For the removal of old conversations (row-end.js), which reads no sheet.
+  function noteRowEnd(task) {
+    let entry = journal.get(task.taskId);
+    if (!ENDED.has(entry?.state)) return;
+    let rowOver = outcomeOf(task.status, statusEvents) !== null;
+    if (entry.rowOver !== rowOver) journal.put({
+      ...entry,
+      rowOver,
+    });
+  }
 
   return {
     owner,
@@ -408,6 +420,7 @@ export function createTrackerQueue(options) {
         for (let task of listed) {
           let unique = listed.filter(item => item.taskId === task.taskId).length === 1;
           if (!unique) continue;
+          noteRowEnd(task);
           try {
             await applyAcceptance(journal.get(task.taskId), task, result);
           } catch (error) {
