@@ -19,6 +19,7 @@ import {
 import { getPortalRuntimeLayout } from '../../services/portal-runtime.js';
 import { layoutMatchesSection } from '../../layout-policy.js';
 import { layoutPathForKey, persistLayout, readLayout } from '../../common/ui-state.js';
+import { layoutStorageKey } from '../../common/layout-key.js';
 import { tPortal } from '../../common/localization.js';
 import { applySidebarLabels } from '../../common/chrome-labels.js';
 import { applyProjectAccent } from '../../common/project-accent.js';
@@ -62,12 +63,17 @@ export class PgWorkspace extends Symbiote {
   lastHash = '';
   lastSection = '';
   _projectId = 'global';
+  /** @type {string|null} */
+  _themeScope = null;
+  /** @type {Record<string, object>|null} */
+  defaultTrees = null;
   _wasActive = false;
   _teardown = new AbortController();
 
   renderCallback() {
     // Read project-id from attribute
     this._projectId = this.getAttribute('project-id') || 'global';
+    this._themeScope = this.getAttribute('theme-scope') || null;
     this.$.workspaceProjectId = this._projectId === 'global' ? null : this._projectId;
 
     // Initial CSS
@@ -329,7 +335,7 @@ export class PgWorkspace extends Symbiote {
     clearTimeout(this._scrollSaveTimer);
     let hash = shownHash || (this._currentHashBelongsToWorkspace() ? location.hash : this.lastHash);
     if (!hash) return;
-    persistWorkspaceScroll(this._projectId, parseWorkspaceRoute(hash).section, {
+    persistWorkspaceScroll(this._scrollId(), parseWorkspaceRoute(hash).section, {
       hash,
       positions: captureScroll(this.ref.layout),
     });
@@ -337,7 +343,7 @@ export class PgWorkspace extends Symbiote {
 
   // The positions saved for the route the workspace shows again, kept while its content loads.
   _restoreScroll() {
-    let saved = readWorkspaceScroll(this._projectId, parseWorkspaceRoute(location.hash).section);
+    let saved = readWorkspaceScroll(this._scrollId(), parseWorkspaceRoute(location.hash).section);
     if (!saved || saved.hash !== location.hash || !saved.positions.length) return;
     this._cancelScrollRestore?.();
     this._cancelScrollRestore = restoreScroll(this.ref.layout, saved.positions);
@@ -354,7 +360,7 @@ export class PgWorkspace extends Symbiote {
 
     if (hasSection(section) && section !== this.lastSection) {
       this.lastSection = section;
-      let storageKey = `pg-layout-v4-${this._projectId}-${section}`;
+      let storageKey = layoutStorageKey(this._projectId, section, this._themeScope);
       this._layoutStorageKey = storageKey;
       this.ref.layout.$['@storage-key'] = storageKey;
 
@@ -373,13 +379,22 @@ export class PgWorkspace extends Symbiote {
     }
   }
 
+  _scrollId() {
+    return this._themeScope ? `theme-${this._themeScope}-${this._projectId}` : this._projectId;
+  }
+
   _fallbackLayout(section) {
+    let defaultTree = this.defaultTrees?.[section];
+    if (defaultTree) {
+      this.ref.layout.setLayout(structuredClone(defaultTree));
+      return;
+    }
     let layout = getPortalRuntimeLayout(section, this._projectId === 'global' ? null : this._projectId);
     if (layout) this.ref.layout.setLayout(layout);
   }
 
   _getSubPanelsForSection(section) {
-    let storageKey = `pg-layout-v4-${this._projectId}-${section}`;
+    let storageKey = layoutStorageKey(this._projectId, section, this._themeScope);
     let fallback = getPortalRuntimeLayout(section, this._projectId === 'global' ? null : this._projectId);
     let tree = readLayout(storageKey);
     if (!layoutMatchesSection(section, tree, fallback)) tree = fallback;

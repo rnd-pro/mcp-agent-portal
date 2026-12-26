@@ -36,6 +36,8 @@ import {
 } from './workflow-card-inspector-execution.js';
 import { createInspectorControls } from './workflow-card-inspector-controls.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
+import { replyPending, storeUnsentReply, takeUnsentReply } from '../../services/workflow-reply-hand-over.js';
+import { hostEvents, isPanelParked } from '../../common/interface-host.js';
 import { openResourcePolicy } from '../../common/open-resource-policy.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import { isDiscussionCard } from '../../../src/iso/workflow-board.js';
@@ -115,7 +117,7 @@ export class WorkflowCardInspector extends Symbiote {
   _detailFreshness = new Map();
   _detailErrors = new Map();
   _detailPendingId = '';
-  _replyPending = new Set();
+  _replyPending = replyPending;
 
   initCallback() {
     this.ref.lblStatus.textContent = tPortal('inspector.status');
@@ -128,6 +130,7 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.chatBtnLabel.textContent = tPortal('inspector.openChat');
     this.ref.decisionSendLabel.textContent = tPortal('inspector.decisionSend');
     this.ref.decisionText.placeholder = tPortal('inspector.decisionPlaceholder');
+    this.ref.decisionText.setAttribute('data-keeps-text', '');
 
     this.ref.detailRegion.setAttribute('retry-text', tPortal('text.retry'));
     this.ref.detailRegion.addEventListener('async-state-retry', () => this.#retryCardDetail());
@@ -155,6 +158,9 @@ export class WorkflowCardInspector extends Symbiote {
       if (event.detail.scope === selectionScope(this)) this.renderSelection(event.detail.selection);
     };
     selectionEvents.addEventListener('workflow-board-selection-change', this._selectionHandler);
+    this._hostAbort = new AbortController();
+    hostEvents.addEventListener('host-leave', () => this.#parkUnsentReply(), { signal: this._hostAbort.signal });
+    hostEvents.addEventListener('host-enter', () => this.#restoreUnsentReply(), { signal: this._hostAbort.signal });
     this.renderSelection(getWorkflowBoardSelection(selectionScope(this)));
   }
 
@@ -164,6 +170,7 @@ export class WorkflowCardInspector extends Symbiote {
       selectionEvents.removeEventListener('workflow-board-selection-change', this._selectionHandler);
       this._selectionHandler = null;
     }
+    this._hostAbort?.abort();
     this._detailRequests.dispose();
   }
 
@@ -425,6 +432,7 @@ export class WorkflowCardInspector extends Symbiote {
     if (sameCard && this._sig?.decision === model.signature && !this.ref.decisionSection.hidden) return;
     if (this._sig) this._sig.decision = model.signature;
     this.ref.decisionSection.hidden = false;
+    this.#restoreUnsentReply();
     this.ref.decisionQuestion.textContent = text(
       model.question,
       tPortal('inspector.decisionQuestion'),
@@ -439,6 +447,27 @@ export class WorkflowCardInspector extends Symbiote {
     }));
     this.#setDecisionStatus(pending ? tPortal('inspector.decisionSubmitting') : '', pending ? 'warning' : '');
     this.#decisionDisabled(pending);
+  }
+
+  // A switch that takes this panel out of the host keeps the unsent answer for its card only.
+  #parkUnsentReply() {
+    if (!isPanelParked(this)) return;
+    let boardId = text(this._decisionBoard?.boardId || this._decisionBoard?.id);
+    let cardId = text(this._decisionCard?.id || this._decisionCard?.raw?.id);
+    let body = text(this.ref.decisionText?.value);
+    if (!boardId || !cardId || !body || this._replyPending.has(cardId)) return;
+    storeUnsentReply(boardId, cardId, body);
+    this.ref.decisionText.value = '';
+  }
+
+  // Gives back the answer kept for the card shown, when the field is empty and this panel is in the host again.
+  #restoreUnsentReply() {
+    if (isPanelParked(this) || !this.ref.decisionText || this.ref.decisionText.value) return;
+    let boardId = text(this._decisionBoard?.boardId || this._decisionBoard?.id);
+    let cardId = text(this._decisionCard?.id || this._decisionCard?.raw?.id);
+    if (!boardId || !cardId) return;
+    let body = takeUnsentReply(boardId, cardId);
+    if (body) this.ref.decisionText.value = body;
   }
 
   #decisionDisabled(disabled) {
@@ -483,6 +512,7 @@ export class WorkflowCardInspector extends Symbiote {
       if (this.ref.decisionText) this.ref.decisionText.value = '';
     } catch (error) {
       this._replyPending.delete(cardId);
+      if (isPanelParked(this)) storeUnsentReply(boardId, cardId, body);
       if (this._renderedCardId !== cardId) return;
       this.#setDecisionStatus(error?.message || String(error), 'error');
       this.#decisionDisabled(false);

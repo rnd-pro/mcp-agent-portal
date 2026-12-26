@@ -21,6 +21,7 @@ import {
 } from '../../../demo/mock-data.js';
 import { demoGitChanges, demoGitDiff } from '../../../demo/mock-git-changes.js';
 import {
+  demoInterfaceThemes,
   demoModels,
   demoNetworkAccess,
   demoRuntimeServer,
@@ -981,6 +982,7 @@ export function createServerDemoMode({ projectRoot, env = process.env } = {}) {
         settingsState = mergeDemoSettings(settingsState, body);
         json(res, { ok: true, demoMode: true, settings: demoSettings(settingsState) });
       },
+      'GET /api/interface-themes': (_req, res) => json(res, demoInterfaceThemes()),
       'GET /api/settings/models': (_req, res) => json(res, demoModels()),
       'GET /api/settings/provider-auth': (_req, res) => json(res, {
         providerAuth: demoModels().providerAuth,

@@ -119,6 +119,7 @@ pg-theme-gallery-panel {
   & .tg-picture small { font-size: var(--sn-text-xs); }
   & .tg-detail { display: flex; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; overflow: auto; padding: 16px 18px; box-sizing: border-box; }
   & .tg-detail[hidden] { display: none; }
+  & .tg-body > * { flex: none; }
   & .tg-detail-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sn-space-sm); }
   & .tg-icon-button { min-inline-size: 32px; justify-content: center; font-size: 18px; line-height: 1; }
   & .tg-detail-title { margin: 0; font-size: 26px; line-height: 1.1; font-weight: var(--tg-weight-display); letter-spacing: -0.025em; }
@@ -134,6 +135,12 @@ pg-theme-gallery-panel {
   & .tg-option-values { text-align: end; }
   & .tg-concept { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; box-sizing: border-box; border: 1px dashed var(--tg-dim); font-size: var(--sn-text-sm); }
   & .tg-concept strong { font-size: var(--sn-text-md); }
+  & .tg-interface-approval { min-inline-size: 0; gap: var(--sn-space-sm); }
+  & .tg-interface-approval p { margin: 0; overflow-wrap: anywhere; }
+  & .tg-interface-digest { display: block; min-inline-size: 0; overflow-wrap: anywhere; font-size: var(--sn-text-xs); }
+  & .tg-interface-actions { min-inline-size: 0; flex-direction: column; align-items: flex-start; }
+  & .tg-interface-reason { margin: 0; flex-basis: 100%; overflow-wrap: anywhere; color: var(--sn-sys-danger); font-size: var(--sn-text-sm); }
+  & .tg-pending { display: flex; flex-direction: column; gap: var(--sn-space-sm); padding-block-end: 8px; border-block-end: 1px solid var(--tg-line); }
   & .tg-facts { display: grid; gap: var(--sn-space-xs); margin: 0; font-size: var(--sn-text-sm); }
   & .tg-fact { display: grid; grid-template-columns: minmax(96px, auto) 1fr; gap: var(--sn-space-sm); margin: 0; }
   & .tg-fact dt { color: var(--tg-dim); }

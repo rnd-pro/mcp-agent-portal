@@ -1,5 +1,5 @@
 import { canApply } from '../../common/theme-gallery-apply.js';
-import { kindLabel, label, toneWord } from './ThemeGalleryFacts.js';
+import { isConcept, isPendingInterface, kindLabel, label, toneWord } from './ThemeGalleryFacts.js';
 
 export const FILTER_KEYS = Object.freeze(['state', 'kind', 'tone']);
 
@@ -19,6 +19,7 @@ export function filterOptions(catalog) {
   let options = {
     state: [
       { value: 'ready', text: label('filterReady') },
+      { value: 'pending', text: label('filterPending') },
       { value: 'concept', text: label('filterConcepts') },
     ],
     kind: ['skin', 'interface'].map((kind) => ({ value: kind, text: kindLabel(kind) })),
@@ -47,6 +48,19 @@ function countFor(entries, families, key, value) {
 }
 
 /**
+ * The "Can I use it?" choice: ready, installed and not approved, or concept. Every entry belongs to exactly one of them.
+ * @param {Record<string, any>} entry
+ * @param {string} state
+ * @returns {boolean}
+ */
+function matchesState(entry, state) {
+  if (state === 'ready') return canApply(entry);
+  if (state === 'pending') return isPendingInterface(entry);
+  if (state === 'concept') return isConcept(entry);
+  return true;
+}
+
+/**
  * An entry has a tone when it is its own tone or when it carries a picture for that colour mode.
  * @param {Record<string, any>} entry
  * @param {string} tone
@@ -64,8 +78,7 @@ function hasTone(entry, tone) {
  */
 export function matchesFilters(entry, context) {
   let { filters, query, families } = context;
-  if (filters.state === 'ready' && !canApply(entry)) return false;
-  if (filters.state === 'concept' && canApply(entry)) return false;
+  if (!matchesState(entry, filters.state)) return false;
   if (filters.kind !== 'all' && entry.kind !== filters.kind) return false;
   if (filters.tone !== 'all' && !hasTone(entry, filters.tone)) return false;
   if (!query) return true;

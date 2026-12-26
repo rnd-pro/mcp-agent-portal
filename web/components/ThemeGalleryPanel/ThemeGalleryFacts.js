@@ -37,8 +37,55 @@ export function textOf(record) {
  * @returns {string}
  */
 export function stateWord(entry, inUse) {
+  if (entry.kind === 'interface') return label(`interface.status.${entry.state}`);
   if (!canApply(entry)) return label('stateConcept');
   return inUse ? label('stateInUse') : label('stateReady');
+}
+
+/**
+ * An installed interface theme that is not approved yet. It is neither usable nor a concept.
+ * @param {Record<string, any>} entry
+ * @returns {boolean}
+ */
+export function isPendingInterface(entry) {
+  return entry.kind === 'interface' && !canApply(entry);
+}
+
+/**
+ * A look that is only shown: a concept, never an installed interface theme.
+ * @param {Record<string, any>} entry
+ * @returns {boolean}
+ */
+export function isConcept(entry) {
+  return !canApply(entry) && entry.kind !== 'interface';
+}
+
+/**
+ * The Portal's reason for a state that is not approved, as a sentence. Null when the state needs no reason.
+ * @param {Record<string, any>} entry
+ * @returns {string|null}
+ */
+export function interfaceReasonText(entry) {
+  if (entry.kind !== 'interface' || entry.state === 'available' || entry.state === 'needs-approval') return null;
+  if (entry.state === 'changed') return label('interface.reason.changed');
+  if (entry.state === 'missing') return label('interface.reason.missing');
+  return label('interface.reason.invalid');
+}
+
+const REFUSAL_REASON_KEYS = Object.freeze({
+  'changed-since-approval': 'interface.reason.changed',
+  'folder-missing': 'interface.reason.missing',
+  'manifest-invalid': 'interface.reason.invalid',
+});
+
+/**
+ * The sentence for a refused approve or revoke. A reason code the gallery does not know gets the generic text, never
+ * the raw code.
+ * @param {string} reason
+ * @returns {string}
+ */
+export function refusalText(reason) {
+  return label(REFUSAL_REASON_KEYS[reason] ?? 'interface.reason.other');
 }
 
 /**
