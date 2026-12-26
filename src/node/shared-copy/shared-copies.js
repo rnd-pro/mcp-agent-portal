@@ -9,13 +9,12 @@ import {
 } from './copy-files.js';
 import { createCardRevisions } from './card-revisions.js';
 import { claimPaths } from './claim-paths.js';
-import { setCopyLimit } from './copy-limit.js';
 import {
   changesOfRun, claimConflicts, heldBy, waitCycle, withClaims, withGitNames, withoutClaims, withRun, withWait,
 } from './file-claims.js';
 import { baseGapText } from './follow-base.js';
 import { createIgnoredRelease } from './ignored-files.js';
-import { copyIdOf, provisionSharedCopy } from './provision-copy.js';
+import { copyIdOf, endUnusedLimit, isSharedRepository, provisionSharedCopy } from './provision-copy.js';
 import { commitSharedManifest, recoverLanded, reviewSharedCommit } from './shared-commit.js';
 
 const COPIES = 'workflowSharedCopies';
@@ -83,14 +82,6 @@ export function createSharedCopies({
     }
   }
 
-  // Several projects can have one repository. The limit ends with the last one that shares.
-  async function sharesRepository(repository) {
-    for (let project of Object.values(stateGraph.get('projects') ?? {})) {
-      if (project?.workingCopy === 'shared' && project.path && (await copyIdOf(project.path))?.repository === repository) return true;
-    }
-    return false;
-  }
-
   /**
    * The working copy of a card that has none yet or already works in the shared one.
    * @param {any} card
@@ -103,7 +94,7 @@ export function createSharedCopies({
     if (current?.path && !current.shared) return null;
     if (!current?.shared && !isSharedProject(card.projectId)) {
       let named = await copyIdOf(repoRoot);
-      if (named && recordOf(named.id) && !await sharesRepository(named.repository)) await setCopyLimit(repoRoot, false);
+      if (named && recordOf(named.id)) await endUnusedLimit(stateGraph.get('projects'), repoRoot);
       return null;
     }
     let made = await provisionSharedCopy({
@@ -117,6 +108,8 @@ export function createSharedCopies({
       },
       knownBase: id => recordOf(id)?.baseRef ?? null,
       now,
+      isLimited: async () => isSharedProject(card.projectId)
+        || isSharedRepository(stateGraph.get('projects'), (await copyIdOf(repoRoot))?.repository ?? ''),
     }).catch(error => ({ ok: /** @type {const} */ (false), reason: error.message }));
     if (!made.ok) return { error: made.reason };
     let { copy } = made;

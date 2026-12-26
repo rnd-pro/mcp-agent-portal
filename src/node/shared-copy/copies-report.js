@@ -7,7 +7,7 @@ import path from 'node:path';
 import { git, plainGit } from '../git-command.js';
 import { upstreamOf } from '../newest-base.js';
 import { changedIn } from './copy-files.js';
-import { copiesOf, MAX_COPIES, SHARED_BRANCH } from './copy-limit.js';
+import { copiesOf, isSiteCheckout, MAX_COPIES, SHARED_BRANCH } from './copy-limit.js';
 import { baseGapText } from './follow-base.js';
 
 const WARN_COMMITS = 20;
@@ -89,9 +89,9 @@ export async function copiesReport(record, { runsIn, now }) {
     limit: MAX_COPIES,
     copies: copies.map(copy => ({
       ...copy,
-      kind: copy === main ? 'main' : copy.branch === SHARED_BRANCH ? 'shared' : 'other',
+      kind: copy === main ? 'main' : copy.branch === SHARED_BRANCH ? 'shared' : isSiteCheckout(copy) ? 'publication' : 'other',
     })),
-    overLimit: copies.length > MAX_COPIES,
+    overLimit: copies.filter(copy => !isSiteCheckout(copy)).length > MAX_COPIES,
     main: { path: main.path, branch: main.branch, head: main.head, ...state, runs },
     shared: { path: record.path, branch: record.branch, baseRef: record.baseRef, commit, ...(gap ?? { ahead: null, behind: null, upstream: null, waiting: null, oldestAt: null }) },
     integration: {

@@ -67,6 +67,29 @@ export async function copySettingWarnings(projects, id) {
 }
 
 /**
+ * @param {Record<string, any>|null|undefined} projects
+ * @param {string} repository the common Git folder
+ * @returns {Promise<boolean>} whether a project works with one shared copy of the repository
+ */
+export async function isSharedRepository(projects, repository) {
+  for (let project of Object.values(projects ?? {})) {
+    if (project?.workingCopy === 'shared' && project.path && (await copyIdOf(project.path))?.repository === repository) return true;
+  }
+  return false;
+}
+
+/**
+ * Ends the limit on the copies of a repository when no project shares a copy of it any more.
+ * @param {Record<string, any>|null|undefined} projects
+ * @param {string|null|undefined} repoRoot
+ * @returns {Promise<void>}
+ */
+export async function endUnusedLimit(projects, repoRoot) {
+  let named = repoRoot ? await copyIdOf(repoRoot) : null;
+  if (named && !await isSharedRepository(projects, named.repository)) await setCopyLimit(repoRoot, false);
+}
+
+/**
  * Why the cards of a repository cannot share a copy yet, or null.
  * @param {string} dir a checkout of it
  * @returns {Promise<string|null>}
@@ -87,19 +110,20 @@ async function hookReason(dir) {
 /**
  * Makes the shared copy of a repository, or finds it.
  * @param {{ repoRoot: string, worktreeRoot: string, projectsRoot: string|null, owner: string, mayFollow: (id: string) => boolean,
- *   knownBase: (id: string) => string|null, now?: () => number }} input
+ *   knownBase: (id: string) => string|null, now?: () => number, isLimited?: () => Promise<boolean> }} input
  *   `mayFollow`: no card holds a file and no run works in the copy; `knownBase`: the base branch the copy was made with, which
- *   stays when the main checkout is on another branch later
+ *   stays when the main checkout is on another branch later; `isLimited`: a project shares the copy, so the limit is in force.
+ *   Cards that began in it finish there also after the last project went back to own copies
  * @returns {Promise<{ ok: true, copy: SharedCopy } | { ok: false, reason: string }>}
  */
-export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot, owner, mayFollow, knownBase, now }) {
+export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot, owner, mayFollow, knownBase, now, isLimited = async () => true }) {
   let named = await copyIdOf(repoRoot);
   if (!named) return { ok: false, reason: `${repoRoot} is no Git repository` };
   let startMark = path.join(named.repository, START_MARK);
   let unsupported = reason => ({ ok: false, reason: `${repoRoot} cannot have a shared copy: ${reason}. Set the project back to own copies` });
   let reason = await unsupportedReason(repoRoot);
   if (reason) return unsupported(reason);
-  await setCopyLimit(repoRoot, true);
+  await setCopyLimit(repoRoot, await isLimited());
   // Before the locks: the fetch can take seconds.
   let main = (await copiesOf(repoRoot))[0].path;
   let baseRef = knownBase(named.id) ?? await resolveBaseRef(main);

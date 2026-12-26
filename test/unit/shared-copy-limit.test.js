@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -7,8 +8,9 @@ import { promisify } from 'node:util';
 
 import { readWorktreeOwner } from '../../src/node/card-worktree-record.js';
 import { copiesReport } from '../../src/node/shared-copy/copies-report.js';
+import { createProjectRoutes } from '../../src/node/server/api-routes-projects.js';
 import { setCopyLimit } from '../../src/node/shared-copy/copy-limit.js';
-import { copySettingWarnings, provisionSharedCopy } from '../../src/node/shared-copy/provision-copy.js';
+import { copySettingWarnings, endUnusedLimit, provisionSharedCopy } from '../../src/node/shared-copy/provision-copy.js';
 import { sharedCopyHint } from '../../src/node/shared-copy/shared-prompt.js';
 import { createManagedWorktree } from '../../src/node/workspace-lifecycle/worktree.js';
 import { provisionWorktree, reapOrphanWorktrees, removeWorktree } from '../../src/node/workflow-worktree.js';
@@ -64,6 +66,43 @@ describe('limit on the copies of a repository', () => {
     fixture.stateGraph.updateProject('demo', { workingCopy: 'own' }, 'test');
     assert.equal(await fixture.copies.ensure({ id: 'new', projectId: 'demo', metadata: {} }, place.repo), null);
     assert.equal((await own('second')).ok, true);
+  });
+
+  it('stays off when an earlier shared card goes on after the switch back, unless another project shares the repository', async () => {
+    let card = await fixture.card('a');
+    fixture.stateGraph.updateProject('demo', { workingCopy: 'own' }, 'test');
+    await endUnusedLimit(fixture.stateGraph.get('projects'), place.repo);
+    assert.equal((await own('first')).ok, true, 'the switch ends the limit');
+    await fixture.copies.ensure(card, place.repo);
+    assert.equal((await own('second')).ok, true, 'the next stage of the earlier card does not bring it back');
+
+    fixture.stateGraph.commit([{ op: 'set', path: 'projects/docs', value: { id: 'docs', path: place.repo, workingCopy: 'shared' } }], 'test');
+    await fixture.copies.ensure(card, place.repo);
+    await endUnusedLimit(fixture.stateGraph.get('projects'), place.repo);
+    assert.match((await own('third')).error, /one shared copy/);
+  });
+
+  it('ends at once when the project setting changes', async () => {
+    await fixture.card('a');
+    let update = async workingCopy => {
+      let req = Object.assign(new EventEmitter(), {
+        method: 'POST',
+        url: '/api/projects/update',
+        headers: { 'content-type': 'application/json' },
+        socket: { remoteAddress: '127.0.0.1' },
+      });
+      let status;
+      let res = { writeHead: code => { status = code; }, setHeader: () => {}, end: () => {} };
+      let done = createProjectRoutes({ stateGraph: fixture.stateGraph })['POST /api/projects/update'](req, res);
+      req.emit('data', Buffer.from(JSON.stringify({ id: 'demo', workingCopy })));
+      req.emit('end');
+      await done;
+      assert.equal(status ?? res.statusCode, 200);
+    };
+    await update('shared');
+    assert.equal((await own('first')).ok, false);
+    await update('own');
+    assert.equal((await own('first')).ok, true);
   });
 
   it('holds for a copy that a person asks for in the workspace settings', async () => {
