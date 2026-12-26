@@ -368,6 +368,22 @@ export class StateGraph extends EventEmitter {
   }
 
   /**
+   * Shallow view of the state without the given root keys, with the version.
+   * The values are live objects of the store: serialize the view in the same
+   * synchronous step, never change or keep it.
+   * @param {Iterable<string>} roots
+   * @returns {{ state: object, v: number }}
+   */
+  viewWithout(roots) {
+    let excluded = new Set(roots);
+    let state = {};
+    for (let key of Object.keys(this._state)) {
+      if (!excluded.has(key)) state[key] = this._state[key];
+    }
+    return { state, v: this._version };
+  }
+
+  /**
    * Get patches since version N for delta sync.
    * Returns null if version is too old (caller should request full snapshot).
    * @param {number} sinceVersion
