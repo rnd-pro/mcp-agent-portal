@@ -78,6 +78,27 @@ export function runtimeCriticalStop(run, runtimeTasks) {
 }
 
 /**
+ * Whether Agent Pool started nothing, because it could not unpack the conversation the run goes on with.
+ * @param {object} run
+ * @param {Map<string, object>} runtimeTasks
+ * @returns {boolean}
+ */
+export function runtimeUnpackFailed(run, runtimeTasks) {
+  return runTasks(run, runtimeTasks).at(-1)?.task.unpackFailed === true;
+}
+
+/**
+ * What a person reads when the same conversation could not be unpacked twice in a row.
+ * @param {string} title
+ * @param {string|null} error
+ * @returns {string}
+ */
+export function unpackStopDetail(title, error) {
+  return `"${title}" stopped: its packed conversation could not be unpacked twice in a row. ${error ?? ''} `
+    + 'Repair the archive, or take it away to go on without it ("Damaged archive" in the README of workspace-lifecycle), then reply here.';
+}
+
+/**
  * The decision a critical stop hands to a person or the orchestrator.
  * @param {string} cardId
  * @param {{reason: string, message: string, check: object|null}} stop

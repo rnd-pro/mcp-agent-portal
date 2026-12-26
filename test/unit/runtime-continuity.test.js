@@ -119,6 +119,7 @@ describe('runtime continuity', () => {
         sessionId: 'session-finished',
         response: 'Built.',
         providerLimit: { until: 9 },
+        unpackFailed: true,
       },
       completedAt: 5,
     });
@@ -167,6 +168,7 @@ describe('runtime continuity', () => {
     assert.deepEqual(['finished', 'alive', 'parked', 'gone'].map(status), ['done', 'running', 'done', 'lost']);
     assert.equal(restarted.get('tasks/finished').sessionId, 'session-finished', 'the finished result is adopted');
     assert.deepEqual(restarted.get('tasks/finished').providerLimit, { until: 9 });
+    assert.equal(restarted.get('tasks/finished').unpackFailed, true);
     assert.equal(restarted.get('tasks/parked').suspended.sessionId, 'session-parked', 'the suspended session stays resumable');
     assert.deepEqual(restarted.loadOutcomes.map(item => item.outcome).sort(), ['adopted', 'lost', 'process_alive', 'suspended']);
   });

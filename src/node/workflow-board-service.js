@@ -173,7 +173,7 @@ import { workingContentRevision, workingRevision } from './project-graph/technic
 import { pinReadOnlyCheckout, readOnlyStageRun, settleReadOnlyChecks } from './workflow-read-only-check.js';
 import {
   runtimeBillingRoute, runtimeEffortCheck, runtimeRouteCheck,
-  runtimeCriticalStop, criticalStopDetail, runtimeSuspension,
+  runtimeCriticalStop, criticalStopDetail, runtimeSuspension, runtimeUnpackFailed, unpackStopDetail,
 } from './workflow-run-controls.js';
 import { requestTaskEnd } from './workflow-stop-call.js';
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
@@ -4887,7 +4887,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) return null;
     if (startedChanges(stateGraph, runs).pending) return null;
     if (allCardsBelow(card.id, { open: true }).some(child => progressOf(child).proof === 'works')) return null;
-    if (block.cause !== 'route_stopped') {
+    if (!['route_stopped', 'unpack_failed'].includes(block.cause)) {
       let budget = resolveColumnStaleAgeMs(cardAutomation(board, card));
       if (!(budget > 0) || now() - lastWorkAt(card, runs) < budget) return null;
     }
@@ -8374,6 +8374,19 @@ export function createWorkflowBoardService(opts = {}) {
       textOrNull(column?.automation?.action) === 'await_human')?.id ?? null;
   }
 
+  // The second start in a row that failed on unpacking the same conversation; every start that worked ends the row.
+  function repeatedUnpackStop(card, run, runtimeTasks) {
+    if (!runtimeUnpackFailed(run, runtimeTasks)) return null;
+    let chatId = run.sessionChatId ?? run.chatId;
+    let previous = storedRunsOf(card.id).findLast(item => item.id !== run.id && !isRecoveryRecord(item)
+      && item.taskIds.length && item.startedAt <= run.startedAt && (item.sessionChatId ?? item.chatId) === chatId);
+    return previous?.unpackFailed ? {
+      reason: 'unpack_failed',
+      message: unpackStopDetail(card.title, runErrorText(run, runtimeTasks)),
+      check: null,
+    } : null;
+  }
+
   // A safety stop is a durable outcome for the orchestrator. Preserve the stage, evidence and
   // counters. New input or a changed root limit resumes automatic work; an undecided card also resumes by one order.
   function blockOrchestratorMetadata(card, reason, marker, ts, notify = true) {
@@ -10608,7 +10621,8 @@ export function createWorkflowBoardService(opts = {}) {
         let resumeExhausted = resumeCount >= (runTolerances(run).lostTaskResumeLimit ?? LOST_TASK_RESUME_LIMIT);
         // Agent Pool stopped the run on an unauthorized model: no resume, rework or retry runs it again;
         // the card waits for a person's decision.
-        let routeStop = terminal && !settledByDecomposition ? runtimeCriticalStop(run, runtimeTasks) : null;
+        let routeStop = terminal && !settledByDecomposition
+          ? runtimeCriticalStop(run, runtimeTasks) ?? repeatedUnpackStop(latestCard, run, runtimeTasks) : null;
         let resumableInterruption = !settledByDecomposition && !routeStop
           && nextStatus === 'error'
           && (watchdogLost || runInterruptionResumable(run, runtimeTasks))
@@ -10641,6 +10655,7 @@ export function createWorkflowBoardService(opts = {}) {
           status: nextStatus,
           lostReason: watchdogLost ? watchdogReason : run.lostReason ?? null,
           criticalReason: routeStop?.reason ?? null,
+          unpackFailed: terminal && runtimeUnpackFailed(run, runtimeTasks),
           stopped: stoppedRunOf(run, runtimeTasks),
           liveWorkerWait: softTimeoutLiveWait(run, runtimeTasks),
           completedAt: terminal ? completedAt : run.completedAt,
@@ -10963,10 +10978,11 @@ export function createWorkflowBoardService(opts = {}) {
         }
         // Agent Pool stopped the run on an unauthorized model. A worker or auditor stage returns to the
         // orchestrator, which picks another route; a stopped orchestrator turn cannot decide for itself, so it is
-        // a safety stop until new input.
+        // a safety stop until new input. So is an archive that only a person can repair.
         if (routeStop) {
-          let detail = criticalStopDetail(latestCard.id, routeStop);
-          let patch = isOrchestrateRun
+          let isUnpackStop = routeStop.reason === 'unpack_failed';
+          let detail = isUnpackStop ? routeStop.message : criticalStopDetail(latestCard.id, routeStop);
+          let patch = isOrchestrateRun || isUnpackStop
             ? {
               blocked: true,
               returns: orchestratorReturnCount(latestCard, returnCapFor(board)),
@@ -10981,7 +10997,7 @@ export function createWorkflowBoardService(opts = {}) {
           nextColumnId = patch.blocked ? latestCard.columnId : patch.columnId;
           nextMetadata = patch.blocked
             ? blockOrchestratorMetadata({ ...latestCard, metadata: nextMetadata }, patch.reason, {
-              cause: 'route_stopped', returns: patch.returns, cap: patch.cap, runId: run.id,
+              cause: isUnpackStop ? routeStop.reason : 'route_stopped', returns: patch.returns, cap: patch.cap, runId: run.id,
             }, completedAt ?? currentNow)
             : patch.metadata;
           nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');

@@ -4,11 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { conversationFolders, listConversations, packConversation } from '../../packages/agent-pool-mcp/src/runner/conversation-archive.js';
+import { loadConfig } from '../../packages/agent-pool-mcp/src/runner/config.js';
 import { getPortalStatePath } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { createServer } from '../../packages/agent-pool-mcp/src/server.js';
-import { setNotifyCallback } from '../../packages/agent-pool-mcp/src/tools/results.js';
+import { createTask, removeTask, setNotifyCallback } from '../../packages/agent-pool-mcp/src/tools/results.js';
 import { prepareDelegateTaskCall } from '../../src/node/proxy/chat-delegate-routing.js';
+import { handleConsultationTool } from '../../src/node/proxy/consultation-tools.js';
 import { TaskRouter } from '../../src/node/proxy/task-router.js';
+import { cardReport } from '../../src/node/tracker-queue/board-progress.js';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 
 const SESSION = '5f607182-0000-4000-8000-000000000003';
@@ -27,10 +30,15 @@ describe('a start whose packed conversation cannot be unpacked', () => {
   let launches;
   let archive;
   let packed;
+  let transcript;
   let resumes;
   let settled;
 
   before(() => {
+    // The temp folder of a run can be below one that Agent Pool refuses as a workspace.
+    loadConfig().safety = {
+      badCwdList: [],
+    };
     let handler = createServer()._requestHandlers.get('tools/call');
     poolCall = payload => handler({
       method: 'tools/call',
@@ -51,7 +59,7 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     process.env.CLAUDE_CONFIG_DIR = path.join(harness.dir, 'config');
     process.env.AGENT_POOL_ADMISSION = 'off';
 
-    let transcript = path.join(harness.dir, 'config', 'projects', '-tmp-shop', `${SESSION}.jsonl`);
+    transcript = path.join(harness.dir, 'config', 'projects', '-tmp-shop', `${SESSION}.jsonl`);
     fs.mkdirSync(path.dirname(transcript), { recursive: true });
     fs.writeFileSync(transcript, '{"turn":1}\n');
     let folders = conversationFolders();
@@ -203,7 +211,58 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     assert.equal(runs('work', 'execute').at(-1).status, 'completed');
   });
 
-  it('stops the turns of an orchestrator after a few attempts, with the reason on the card', async () => {
+  function assertStopped(cardId, attempts) {
+    let { orchestratorBlock } = harness.service.getCard(cardId).metadata;
+    assert.deepEqual([orchestratorBlock?.cause, resumes.length], ['unpack_failed', attempts]);
+    let report = cardReport(harness.service, harness.service.getCard(cardId));
+    assert.deepEqual([report.state, report.kind], ['waiting', 'guard'], 'the tracker row waits for the owner');
+    assert.match(report.reason, /twice in a row.*Nothing was started.*reply here/);
+  }
+
+  it('stops a card after the second start in a row, although each plan is another one', async () => {
+    autonomous();
+    await orchestrated('work');
+    await harness.finish('work', plan('do the work'));
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    let { sessionChatId } = harness.runOf('work');
+    harness.sg.updateChatSession(sessionChatId, SESSION);
+    await harness.finish('work', 'Half done.\nWORKFLOW_RESULT: completed');
+    await tick(1);
+    async function answers(count) {
+      for (let i = 0; i < count; i += 1) {
+        let run = harness.runOf('work');
+        if (run.roleRouting.stage === 'orchestrate' && run.status === 'running') await harness.finish('work', plan(`try way ${resumes.length}.${i}`));
+        await tick(1);
+      }
+    }
+    await answers(12);
+    assertStopped('work', 2);
+    assert.deepEqual(runs('work', 'execute').map(run => run.unpackFailed), [false, true, true]);
+    let turns = runs('work', 'orchestrate').length;
+    await answers(6);
+    assert.deepEqual([resumes.length, runs('work', 'orchestrate').length], [2, turns], 'no further paid turn');
+    assertNothingLost(sessionChatId);
+
+    // A start that works ends the row: one later failure does not stop the card.
+    fs.writeFileSync(archive, packed);
+    harness.service.replyToCard({
+      cardId: 'work',
+      body: 'The archive is repaired.',
+    });
+    await tick(1);
+    await harness.finish('work', plan('go on after the repair'));
+    await tick(2);
+    assert.equal(runs('work', 'execute').at(-1).status, 'completed');
+    fs.writeFileSync(archive, 'damaged');
+    fs.rmSync(transcript);
+    await harness.finish('work', plan('do one thing more'));
+    await tick(4);
+    assert.equal(runs('work', 'execute').at(-1).unpackFailed, true);
+    assert.equal(harness.service.getCard('work').metadata.orchestratorBlock ?? null, null);
+    assert.equal(harness.runOf('work').roleRouting.stage, 'orchestrate');
+  });
+
+  it('stops a card after two turns when the conversation of its orchestrator is the damaged one', async () => {
     autonomous();
     let { sessionChatId } = await orchestrated('one');
     harness.sg.updateChatSession(sessionChatId, SESSION);
@@ -211,13 +270,7 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     await orchestrated('two');
     await settle();
     await tick(40);
-    let attempts = resumes.length;
-    let block = harness.service.getCard('two').metadata.orchestratorBlock;
-    assert.deepEqual([block.cause, attempts], ['reengagement_cap', block.attempts]);
-    assert.match(block.detail, REASON);
-    assert.match(harness.service.cardWaiting('two').message, REASON);
-    await tick(10);
-    assert.equal(resumes.length, attempts);
+    assertStopped('two', 2);
     assertNothingLost(sessionChatId);
 
     fs.writeFileSync(archive, packed);
@@ -255,5 +308,43 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     fs.writeFileSync(archive, packed);
     assert.match(await write('And now?'), /Went on/);
     assert.deepEqual(launched(), ['resumed']);
+  });
+
+  it('fails a consultation in the session and adds no message to the chat of the consultant', async () => {
+    let parent = harness.sg.createChat({
+      agent: 'orchestrator',
+    });
+    harness.sg.set('workflowRuns/asking', {
+      id: 'asking',
+      cardId: 'shop',
+      taskIds: ['asking'],
+      sessionChatId: parent.id,
+    });
+    createTask('asking', 'ask', null, 'yolo', harness.dir);
+    let manager = {
+      stateGraph: harness.sg,
+      requestFromChild: (server, method, payload) => poolCall(payload),
+    };
+    let consult = () => handleConsultationTool(manager, 'request_consultation', {
+      context: 'Shop',
+      proposal: 'Pack the orders',
+      cwd: harness.dir,
+    }, {
+      source: 'mcp-http',
+      context: {
+        verifiedTaskId: 'asking',
+      },
+    });
+    assert.equal((await consult()).structuredContent.status, 'done');
+    let { id } = harness.sg.listChats().find(chat => chat.agent === 'consultant');
+    let texts = () => harness.sg.getChat(id).messages.filter(message => ['user', 'agent'].includes(message.role)).map(message => message.text);
+    assert.equal(harness.sg.getChat(id).sessionId, SESSION);
+    let before = texts();
+    let answer = await consult();
+    removeTask('asking');
+    assert.deepEqual([answer.isError, answer.structuredContent.status], [true, 'error']);
+    assert.match(answer.structuredContent.error, REASON);
+    assert.deepEqual(texts(), before);
+    assert.deepEqual(launched(), ['fresh']);
   });
 });

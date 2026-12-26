@@ -33,5 +33,17 @@ A conversation is packed six hours after its last line, also while its card is o
   node -e "process.stdin.pipe(zlib.createZstdDecompress()).pipe(process.stdout)" < <session>.<stamp>.tar.zst | tar -xf -
   ```
 - `<session>.kept-<time>/` in a project folder holds what had to make way for the whole conversation. Nothing removes it.
+- A run starts only on a conversation with every packed turn. When the last archive or its record cannot be used, Agent Pool starts nothing, takes no older archive and packs nothing over it. A conversation in its place still goes on when the record is readable and proves that it begins with the whole packed one.
 - Switch: the Portal setting `conversationArchive`, also in `POST /api/workspaces/settings`. `null` or none is on once a root is configured.
 - Rollback: an earlier version ignores the switch and does not know the archive. A session that is packed then starts fresh, so unpack it by hand first if it is needed.
+
+### Damaged archive
+
+A card whose conversation could not be unpacked twice in a row stops and asks a person; so does a card whose orchestrator has that conversation. The reason names the session. Its files are `conversation-archive/<session>.<stamp>.tar.zst` and `.json` in the state folder; the highest stamp without `isFragment` in its record is the last archive. Move files, do not delete them.
+
+- Repair: put the last archive and its record back from a backup, both under their old names. The next start checks the size and every checksum.
+- Only the archive file is damaged and there is a copy of the conversation: put `<session>.jsonl` and the folder `<session>/` into `<projects folder of the CLI>/<project from the .json>`. It goes on when it holds every packed turn.
+- The last archive is lost, an older one is good: move the last pair out of the folder. The run goes on with the older one and lacks the later turns.
+- Everything is lost: move all files of the session out of the folder. The run goes on with what is in the project folder, or starts a fresh session.
+
+Then reply on the card. When the conversation still cannot be unpacked, the card stops again after one attempt.
