@@ -48,7 +48,7 @@ function ensureWorkspace(projectId) {
   let host = getWorkspaceHost();
   if (!host) return null;
   let workspaceId = getWorkspaceId(projectId);
-  let workspace = /** @type {HTMLElement | null} */ (host.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`));
+  let workspace = /** @type {HTMLElement & { defaultTrees?: Record<string, object> | null } | null} */ (host.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`));
   if (workspace) return workspace;
   workspace = document.createElement('pg-workspace');
   workspace.dataset.workspaceId = workspaceId;

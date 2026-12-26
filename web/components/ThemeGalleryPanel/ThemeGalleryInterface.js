@@ -2,12 +2,23 @@ import { canApply } from '../../common/theme-gallery-apply.js';
 import { barButton } from './ThemeGalleryBars.js';
 import { interfaceReasonText, label } from './ThemeGalleryFacts.js';
 
+/**
+ * @typedef {{
+ *   active: boolean,
+ *   busy: boolean,
+ *   onUse: (entry: Record<string, any>) => void,
+ *   onReturn: () => void,
+ *   onApprove: (entry: Record<string, any>) => void,
+ *   onRevoke: (entry: Record<string, any>) => void,
+ * }} InterfaceContext
+ */
+
 const APPROVABLE = ['needs-approval', 'changed'];
 
 /**
  * The trust text is shown with the approve button and names the digest the owner approves.
  * @param {Record<string, any>} entry
- * @param {{ onApprove: (entry: Record<string, any>) => void, busy: boolean }} context
+ * @param {InterfaceContext} context
  * @returns {HTMLDivElement}
  */
 function buildApproval(entry, context) {
@@ -28,7 +39,7 @@ function buildApproval(entry, context) {
  * Actions of an interface entry. Only an available pack can be switched on; the pack's state and reason are always
  * shown by the facts, so a refused pack never offers a switch.
  * @param {Record<string, any>} entry
- * @param {{ active: boolean, busy: boolean, onUse: Function, onReturn: Function, onApprove: Function, onRevoke: Function }} context
+ * @param {InterfaceContext} context
  * @returns {HTMLDivElement}
  */
 export function buildInterfaceActions(entry, context) {

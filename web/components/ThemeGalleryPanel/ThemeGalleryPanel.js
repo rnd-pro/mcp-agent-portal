@@ -38,6 +38,8 @@ import css from './ThemeGalleryPanel.css.js';
 
 const COMPARE_MIN = 2;
 
+/** @typedef {{ message?: string, kind?: string, reason?: string, held?: boolean }} InterfaceOutcome */
+
 /**
  * A return during a start is a normal outcome. When the save failed, the Portal notice already says so, so the gallery
  * shows no second text.
@@ -51,8 +53,8 @@ function returnedOutcome(result) {
 
 /**
  * A rejected interface action is shown as an error; it never reaches the page as an unhandled rejection.
- * @param {() => Promise<{ message?: string, kind?: string }>} action
- * @returns {Promise<{ message: string, kind: string }>}
+ * @param {() => Promise<InterfaceOutcome>} action
+ * @returns {Promise<InterfaceOutcome>}
  */
 async function settleOutcome(action) {
   try {
@@ -217,7 +219,7 @@ export class ThemeGalleryPanel extends Symbiote {
 
   /**
    * The notice area keeps a failed status read visible for as long as the last read failed; no action clears it.
-   * @param {Record<string, any>} catalog
+   * @param {{ notice: string|null, skipped: any[] }} catalog
    */
   #showNotice(catalog) {
     let parts = [noticeText(catalog, tPortal), this.#interfaceStatusFailed ? label('interface.statusFailed') : null];
@@ -561,13 +563,14 @@ export class ThemeGalleryPanel extends Symbiote {
    * first when text would be lost: while the question is open the gallery shows that state, "Stay" clears it, and
    * "Switch anyway" replaces it with the real outcome of the action.
    * @param {string} working
-   * @param {() => Promise<{ message?: string, kind?: 'success' | 'error' | 'info', reason?: string }>} action
+   * @param {() => Promise<InterfaceOutcome>} action
    * @param {boolean} [gated]
    */
   async #interfaceAction(working, action, gated = false) {
     this.#interfaceBusy = true;
     this.#setStatus(working, 'info');
     this.#render();
+    /** @type {InterfaceOutcome} */
     let outcome;
     try {
       outcome = gated

@@ -135,7 +135,7 @@ export function takeNewChatDraft(store, projectId, composerEmpty) {
  * @typedef {{ type: 'accepted' }
  *   | { type: 'failed', saved: false, inputVal: string, attachedContext: object[], notice: HandOverNotice }
  *   | { type: 'failed', saved: true, notice: HandOverNotice }} HandOverOutcome
- * @typedef {{ key: string, error: Error, retry: boolean }} HandOverNotice
+ * @typedef {{ key: string, error: Error, retry: boolean, reason: string }} HandOverNotice
  */
 
 /**
@@ -227,7 +227,7 @@ export function createHandOverRegister() {
       return taken;
     },
     /**
-     * @param {(event: CustomEvent<{ projectId: string|null, chatId: string|null }>) => void} listener
+     * @param {(event: CustomEvent<{ projectId: string|null, chatId: string|null, reload: boolean }>) => void} listener
      * @param {{ signal?: AbortSignal }} [options]
      */
     onSettled(listener, options) {

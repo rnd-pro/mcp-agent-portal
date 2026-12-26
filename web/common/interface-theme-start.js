@@ -7,6 +7,9 @@ import { hideInterfaceNotice, setWayBackVisible, showInterfaceNotice } from './i
 import { markReturned, newThemeRun, returnToStandardSequence, startThemeSequence } from './interface-theme-sequence.js';
 import { installTextEditTracking, unsavedTextFields } from './unsaved-text.js';
 
+/** @typedef {import('./interface-theme-sequence.js').ThemeSelection} ThemeSelection */
+/** @typedef {import('./interface-theme-sequence.js').ThemeStatus} ThemeStatus */
+
 const SAFE_START_PARAM = 'interface';
 const SAFE_START_VALUE = 'standard';
 const START_TIMEOUT_MS = 15000;
@@ -218,7 +221,8 @@ async function finishReturned(run) {
 
 /**
  * Runs one start with its own run record and shows the outcome. Shared by the page start and the live switch.
- * @param {Record<string, any>} selection
+ * @param {ThemeSelection} selection
+ * @param {ReturnType<typeof newRun>} [run]
  * @returns {Promise<Record<string, unknown>>}
  */
 async function runStart(selection, run = newRun()) {
@@ -284,7 +288,7 @@ function sequenceDeps() {
 }
 
 /**
- * @returns {Promise<{ ok: true, value: Record<string, any>, themes: Array<Record<string, any>> } | { ok: false, detail: string }>}
+ * @returns {Promise<{ ok: boolean, detail?: string, value?: ThemeSelection & { notice: { reason: string }|null }, themes?: ThemeStatus[] }>}
  */
 async function readSelection() {
   let response;

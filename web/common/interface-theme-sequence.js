@@ -6,6 +6,7 @@
  * @typedef {{ id: string, status: string, reason?: string|null, packageDigest?: string|null, files?: { entry: string, styles: string[], defaultTrees: Record<string, string> } }} ThemeStatus
  * @typedef {{ selected: { themeId: string }|null, selectedStatus: ThemeStatus|null, attempt: { themeId: string }|null }} ThemeSelection
  * @typedef {{ ok: boolean, reason?: string, attemptId?: string }} StepResult
+ * @typedef {{ state: 'standard'|'theme', reason: string|null, themeId?: string, saved?: boolean } & Record<string, unknown>} ThemeOutcome
  * @typedef {{
  *   beginAttempt: (themeId: string, packageDigest: string) => Promise<StepResult>,
  *   confirmAttempt: (attemptId: string) => Promise<StepResult>,
@@ -15,15 +16,15 @@
  *   mount: (loaded: unknown, status: ThemeStatus) => void | Promise<void>,
  *   cleanup: () => void,
  *   timeoutMs: number,
- *   schedule: (callback: () => void, ms: number) => unknown,
- *   cancel: (handle: unknown) => void,
+ *   schedule: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>,
+ *   cancel: (handle: ReturnType<typeof setTimeout>) => void,
  * }} ThemeSequenceDeps
  */
 
 /**
  * @param {string|null} reason
  * @param {Record<string, unknown>} [extra]
- * @returns {{ state: 'standard', reason: string|null } & Record<string, unknown>}
+ * @returns {ThemeOutcome}
  */
 function standard(reason, extra = {}) {
   return { state: 'standard', reason, ...extra };
@@ -71,6 +72,7 @@ async function loadWithTimeout(status, deps, run) {
  */
 export function newThemeRun() {
   let wake = () => {};
+  /** @type {Promise<void>} */
   let returnedSignal = new Promise((resolve) => {
     wake = resolve;
   });
@@ -96,7 +98,7 @@ export function markReturned(run) {
  * @param {Record<string, unknown>} extra
  * @param {ThemeSequenceDeps} deps
  * @param {ThemeRun} run
- * @returns {Promise<Record<string, unknown>>}
+ * @returns {Promise<ThemeOutcome>}
  */
 async function failStart(attemptId, reason, extra, deps, run) {
   run.abandoned = true;
@@ -112,7 +114,7 @@ async function failStart(attemptId, reason, extra, deps, run) {
  * @param {ThemeSelection} selection
  * @param {ThemeSequenceDeps} deps
  * @param {ThemeRun} [run]
- * @returns {Promise<Record<string, unknown>>}
+ * @returns {Promise<ThemeOutcome>}
  */
 export async function startThemeSequence(selection, deps, run = newThemeRun()) {
   if (!selection.selected) return standard(null);
@@ -134,7 +136,7 @@ export async function startThemeSequence(selection, deps, run = newThemeRun()) {
  * Removes the theme from the page first, so the way back does not depend on whether the server call succeeds.
  * @param {Pick<ThemeSequenceDeps, 'cleanup'|'returnToStandard'>} deps
  * @param {string|null} [reason]
- * @returns {Promise<Record<string, unknown>>}
+ * @returns {Promise<ThemeOutcome>}
  */
 export async function returnToStandardSequence(deps, reason = null) {
   deps.cleanup();

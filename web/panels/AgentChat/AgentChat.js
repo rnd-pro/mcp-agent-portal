@@ -143,7 +143,6 @@ function sameChatMessages(next = [], current = []) {
 export class AgentChat extends Symbiote {
   /** @type {Map<string, string> | null} */
   _chatEventFilters = null;
-  /** @type {Set<string> | null} */
   _audioRecorder = new VoiceRuntime();
   _voiceController = new VoiceController({
     // Share the process-wide speaking channel so chat mic capture (listening) and
@@ -199,7 +198,7 @@ export class AgentChat extends Symbiote {
   _drafts = new Map();
   // Set while the panel sits outside the host that shows it (a theme took over): nothing loads, sends or dispatches.
   _parked = false;
-  /** @type {Set<{ parked: boolean }>} */
+  /** @type {Set<{ parked: boolean, registered: boolean, accepted: boolean }>} */
   _sendStates = new Set();
   /** @type {{ inputVal: string, attachedContext: object[], projectKey: string, parked: boolean } | null} */
   _sendCapture = null;
@@ -592,7 +591,7 @@ export class AgentChat extends Symbiote {
       answered: Boolean(context?.answered),
     }));
     for (let outcome of shown) {
-      if (!outcome.saved) this._restoreSendText(chatId, outcome);
+      if (outcome.saved === false) this._restoreSendText(chatId, outcome);
       this._showChatNotice(outcome.notice.key, outcome.notice.error, { retry: outcome.notice.retry });
     }
     if (shown.length && !handOver.isActive(projectKey, chatId)) this._setSending(false, { speak: false });
@@ -2992,6 +2991,15 @@ export class AgentChat extends Symbiote {
     return tPortal('settings.voice.transcriptionNote');
   }
 
+  /**
+   * @param {string} prompt
+   * @param {{
+   *   voiceTranscribed?: boolean,
+   *   requestChatTitle?: boolean,
+   *   queuedGoalMessages?: any[],
+   *   goal?: { activeGoal: any, goalIntent: boolean, projectId: string, chatId: string|null },
+   * }} [options]
+   */
   _buildAgentPrompt(prompt, { voiceTranscribed = false, requestChatTitle = false, queuedGoalMessages = [], goal } = {}) {
     let parts = [];
     if (voiceTranscribed) parts.push(this._voiceTranscriptionPromptNote());
@@ -3548,7 +3556,6 @@ export class AgentChat extends Symbiote {
     this.$.attachedContext = attachedContext;
   }
 
-  /** @param {string | null} chatId The new-chat composer has no id until its first send. */
   // A send that created the chat it now shows: its text is no draft of the new chat, and an empty composer gets it back.
   _claimCreatedSend(inputVal, attachedContext) {
     let stored = this._drafts.get(null);
@@ -3559,6 +3566,7 @@ export class AgentChat extends Symbiote {
     }
   }
 
+  /** @param {string | null} chatId The new-chat composer has no id until its first send. */
   _switchDraft(chatId) {
     let previous = this._loadedChatId ?? null;
     if (chatId === previous || (this._creatingChat && !previous && chatId === this._shownChatId)) return;

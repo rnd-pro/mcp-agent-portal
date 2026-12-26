@@ -36,13 +36,13 @@ export function showInterfaceNotice(reason, {
 } = {}) {
   let notice = document.getElementById(NOTICE_ID) || createNotice();
   notice.querySelector('[data-notice-text]').textContent = message ?? noticeText(reason ?? 'theme-unavailable');
-  let action = notice.querySelector('[data-notice-action]');
+  let action = /** @type {HTMLButtonElement} */ (notice.querySelector('[data-notice-action]'));
   action.textContent = actionLabel ?? tPortal('interface.dismiss');
   action.onclick = () => {
     if (onAction) onAction();
     else hideInterfaceNotice();
   };
-  let secondary = notice.querySelector('[data-notice-secondary]');
+  let secondary = /** @type {HTMLButtonElement} */ (notice.querySelector('[data-notice-secondary]'));
   secondary.hidden = secondaryLabel === null;
   secondary.textContent = secondaryLabel ?? '';
   secondary.onclick = () => onSecondary?.();

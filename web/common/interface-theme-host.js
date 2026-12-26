@@ -11,7 +11,7 @@ import { clearInterfaceHost, getPresentHost, getThemeHost, getThemeScope, setInt
  * @param {{ themeId: string, trees?: Record<string, object> }} options
  * @returns {void}
  */
-export function mountInterfaceTheme(container, { themeId, trees = {} } = {}) {
+export function mountInterfaceTheme(container, { themeId, trees = {} }) {
   assertThemeScope(themeId);
   if (getThemeScope()) {
     throw new Error('An interface theme is already mounted. Unmount it before mounting another one.');
@@ -43,7 +43,9 @@ export function unmountInterfaceTheme() {
 function refreshPresentRouteWorkspace() {
   let projectId = parseQuery(getRoute().query).project || null;
   let workspaceId = projectId || 'global';
-  let workspace = getPresentHost()?.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`);
+  let workspace = /** @type {HTMLElement & { refreshCurrentLayout?: () => void } | null} */ (
+    getPresentHost()?.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`)
+  );
   workspace?.refreshCurrentLayout?.();
 }
 

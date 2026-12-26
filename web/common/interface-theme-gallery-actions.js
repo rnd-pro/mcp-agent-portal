@@ -7,7 +7,7 @@ const API = '/api/interface-themes';
 /**
  * @param {string} action approve | revoke
  * @param {Record<string, string>} body
- * @returns {Promise<{ ok: true } | { ok: false, reason: string }>}
+ * @returns {Promise<{ ok: boolean, reason?: string }>}
  */
 async function postAction(action, body) {
   try {
@@ -27,7 +27,7 @@ async function postAction(action, body) {
 /**
  * Approves the exact package the owner was shown. The Portal refuses a digest that no longer matches the folder.
  * @param {Record<string, any>} entry
- * @returns {Promise<{ ok: true } | { ok: false, reason: string }>}
+ * @returns {Promise<{ ok: boolean, reason?: string }>}
  */
 export function approveInterfaceEntry(entry) {
   return postAction('approve', { id: entry.interfaceId, packageDigest: entry.packageDigest });
@@ -35,7 +35,7 @@ export function approveInterfaceEntry(entry) {
 
 /**
  * @param {Record<string, any>} entry
- * @returns {Promise<{ ok: true } | { ok: false, reason: string }>}
+ * @returns {Promise<{ ok: boolean, reason?: string }>}
  */
 export function revokeInterfaceEntry(entry) {
   return postAction('revoke', { id: entry.interfaceId });
