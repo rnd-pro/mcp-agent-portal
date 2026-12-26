@@ -201,6 +201,8 @@ describe('technical context step (Project Graph, model-free)', () => {
     } finally {
       fs.rmSync(plain, { recursive: true, force: true });
     }
+    let unreadable = await prepareTechnicalContext({ phase: 'check', checkout: root, changed: null });
+    assert.match(formatTechnicalContext(unreadable), /not run, changed files of the card unreadable/);
     let unscoped = await prepareTechnicalContext({ phase: 'orient', checkout: root, entries: [] });
     assert.equal(unscoped.skipped, 'no_file_scope');
     assert.match(formatTechnicalContext(unscoped), /not run, no file scope/);

@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, rm, stat, utimes } from 'node:fs/promises';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -90,9 +90,17 @@ async function withTempDir(body) {
   }
 }
 
+// Git reads a file again when its time is not older than the index. A copy with a new time would hide an edit of the same
+// size made within the same second as the index.
+async function copyWithTimes(source, target) {
+  let { atime, mtime } = await stat(source);
+  await copyFile(source, target);
+  await utimes(target, atime, mtime);
+}
+
 async function copyIndex(source, target) {
   try {
-    await copyFile(source, target);
+    await copyWithTimes(source, target);
     return { ok: true };
   } catch (error) {
     return { ok: false, reason: `cannot copy the git index (${error.code ?? error.message}); the index is not used` };
@@ -145,7 +153,7 @@ export async function withIndexRollback(checkoutPath, body) {
     try {
       outcome = await body();
     } finally {
-      if (!outcome.committed) await copyFile(saved, located.file);
+      if (!outcome.committed) await copyWithTimes(saved, located.file);
     }
     return outcome;
   });

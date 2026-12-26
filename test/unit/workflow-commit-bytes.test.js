@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { committedBytesRefusal } from '../../src/node/workflow-commit-bytes.js';
-import { scratchTreeOf } from '../../src/node/workflow-commit-changes.js';
+import { scratchTreeOf, stagedPaths, withIndexRollback } from '../../src/node/workflow-commit-changes.js';
 import { commitWorktree, provisionWorktree, reviewCardCommit } from '../../src/node/workflow-worktree.js';
 
 const LIB = 'vendor/lib';
@@ -165,6 +165,26 @@ describe('commits hold the bytes the audit read (real git fixtures)', () => {
     if (savedConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
     else process.env.GIT_CONFIG_GLOBAL = savedConfig;
     fs.rmSync(configDir, { recursive: true, force: true });
+  });
+
+  it('sees an edit of the same size made within the same second as the index, also after a refused commit', async () => {
+    let second = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000);
+    let setTime = file => fs.utimesSync(file, second, second);
+    let file = path.join(repoRoot, 'a.txt');
+    let index = path.join(repoRoot, '.git/index');
+    // The change time of a file cannot be set.
+    git(['config', 'core.trustctime', 'false'], repoRoot);
+    setTime(file);
+    git(['update-index', '--refresh'], repoRoot);
+    setTime(index);
+    fs.writeFileSync(file, 'edit\n');
+    setTime(file);
+    let tree = await scratchTreeOf(repoRoot, ['a.txt']);
+    assert.equal(tree.ok, true, tree.reason);
+    assert.equal(git(['show', `${tree.tree}:a.txt`], repoRoot), 'edit');
+    await withIndexRollback(repoRoot, async () => ({ ok: false, committed: false }));
+    assert.deepEqual((await stagedPaths(repoRoot)).paths, []);
+    assert.equal(git(['diff-files', '--name-only'], repoRoot), 'a.txt');
   });
 
   for (let [where, folder, file] of [['the parent', '.', 'a.txt'], ['a submodule', LIB, 'x.js']]) {

@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -36,6 +37,7 @@ const UNVERIFIED = {
  * @typedef {object} CardPreviewDeps
  * @property {(cardId: string) => any} getCard
  * @property {(card: any) => any} cardWorktree
+ * @property {(card: any) => Promise<import('../shared-copy/preview-source.js').PreviewSource|null>} sharedSourceOf the files of a card in a shared copy
  * @property {(card: any, revision: string) => Promise<any>} auditRefusalOf the refusal of a card without a passed audit of this content revision
  * @property {(card: any, quote: unknown, repository: string) => Promise<import('../team-memory/project-rule.js').ProjectRule|import('../team-memory/project-rule.js').ProjectContextMissing|null>} projectRuleOf the quoted rule of the card's project, if it allows the repository; the missing cause when no workspace resolves
  * @property {(card: any, mutate: (metadata: any) => void) => any} persistCardMetadata
@@ -51,7 +53,7 @@ export function createCardPreview(deps, {
   site = createSiteRepository(),
   waitMs = WAIT_MS,
 } = {}) {
-  let { getCard, cardWorktree, auditRefusalOf, projectRuleOf, persistCardMetadata, now } = deps;
+  let { getCard, cardWorktree, sharedSourceOf, auditRefusalOf, projectRuleOf, persistCardMetadata, now } = deps;
   // A finished job stays until a request took its answer, so a failure between two requests is not lost.
   /** @type {Map<string, { key: string, finished: boolean, done: Promise<any> }>} */
   let jobs = new Map();
@@ -252,13 +254,20 @@ export function createCardPreview(deps, {
     }
     let worktree = cardWorktree(card);
     if (!worktree) throw new PreviewRefusal('no_worktree', 'the card has no worktree to take the preview from');
+    if (!await fs.stat(worktree.path).catch(() => null)) {
+      throw new PreviewRefusal('worktree_missing', `the working copy of this card is missing at ${worktree.path}, so its preview cannot be read; its commits stay in Git. Restore the folder, then ask again`);
+    }
+    let shared = worktree.shared ? await sharedSourceOf(card) : null;
+    if (worktree.shared && !shared) throw new PreviewRefusal('worktree_unreadable', 'the record of the shared copy is missing');
     let holder = await makeScratchFolder(COPY_PREFIX);
     let cleanup = () => removeScratchFolder(holder);
     try {
       let { contentHash, revision, folder } = await snapshotPreview({
         worktreePath: worktree.path,
-        baseSha: worktree.baseSha,
-        baseHead: await baseHead(worktree.repoRoot, worktree.baseRef),
+        ...(shared ? { shared } : {
+          baseSha: worktree.baseSha,
+          baseHead: await baseHead(worktree.repoRoot, worktree.baseRef),
+        }),
         request,
         target: holder,
       });
