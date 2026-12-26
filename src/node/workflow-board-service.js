@@ -2391,6 +2391,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
     }
 
+    card.metadata = withLinkedReturns(card.metadata, card.dependsOn);
     let ops = [{ op: 'set', path: `workflowCards/${card.id}`, value: card }];
     let checks = getChecks(card.id);
 
@@ -4511,6 +4512,15 @@ export function createWorkflowBoardService(opts = {}) {
     return ['error', 'failed', 'cancelled'].includes(textOrNull(latest.status));
   }
 
+  // A removed edge takes the failure read on it along: linked again, the same failure is news.
+  function withLinkedReturns(metadata, dependsOn) {
+    let kept = Object.entries(metadata?.dependencyReturns ?? {}).filter(([id]) => dependsOn.some(edge => edge.cardId === id));
+    return {
+      ...metadata,
+      ...(metadata?.dependencyReturns ? { dependencyReturns: Object.fromEntries(kept) } : {}),
+    };
+  }
+
   // Names one failure of an upstream: its last run, and whether the card was retired since.
   function upstreamFailureKey(board, upstream) {
     if (!upstream) return null;
@@ -5477,7 +5487,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!removeIds.size) return { ok: false, reason: 'no_dependencies', card };
     let nextDependsOn = cardDependsOn(card).filter(dep => !removeIds.has(dep.cardId));
     let ts = now();
-    let metadata = { ...(card.metadata ?? {}) };
+    let metadata = withLinkedReturns(card.metadata, nextDependsOn);
     let block = dependencyBlockState(card);
     if (block && Array.isArray(block.releasedEdges)) {
       let releasedEdges = block.releasedEdges.filter(id => !removeIds.has(id));

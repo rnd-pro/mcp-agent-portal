@@ -521,4 +521,40 @@ describe('read-only stage worktree check', () => {
     await tick(2, WAIT);
     assert.equal(returns(), 1);
   });
+
+  let unlinks = {
+    'unlink call': () => harness.service.unlinkDependency({
+      cardId: 'down',
+      dependsOnCardId: 'up',
+    }),
+    'card update': () => harness.service.updateWorkItem({
+      cardId: 'down',
+      dependsOn: [],
+    }),
+  };
+  for (let [name, unlink] of Object.entries(unlinks)) {
+    it(`returns a dependent again when its dependency was removed by a ${name} and linked again`, async () => {
+      await auditingOnTicks('up');
+      let returns = waitsForUp();
+      await changedByAudit('up');
+      let { metadata } = harness.sg.get('workflowCards/up');
+      harness.sg.merge('workflowCards/up', {
+        metadata: {
+          ...metadata,
+          orchestratorBlock: {
+            cause: 'route_stopped',
+            at: harness.clock.value,
+            detail: 'Held.',
+          },
+        },
+      }, 'test');
+      await tick(3, WAIT);
+      assert.equal(returns(), 1);
+      unlink();
+      assert.deepEqual(harness.service.getCard('down').dependsOn, []);
+      link();
+      await tick(3, WAIT);
+      assert.equal(returns(), 2);
+    });
+  }
 });
