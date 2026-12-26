@@ -106,16 +106,63 @@ describe('a run whose delegate soft timeout left a live worker', () => {
     assert.equal(run.liveWorkerWait, null);
   });
 
-  it('completes a soft-timed-out run whose worker process has already exited', async () => {
-    let id = 'soft-exited';
+  it('takes the failure that follows the exit of the process, not the provisional end', async () => {
+    let id = 'soft-failed-late';
     plantRunningCard(id);
-
-    await reconcileWith(id, {
+    let provisional = {
       status: 'done',
       softTimeout: true,
       pid: 999999,
       completedAt: 990,
+    };
+    await reconcileWith(id, provisional);
+    board.clock.now += 5_000;
+    await reconcileWith(id, provisional);
+    assert.equal(runOf(id).status, 'running', 'the late result can still arrive');
+
+    await reconcileWith(id, {
+      status: 'error',
+      error: 'exit code 1',
+      softTimeout: false,
+      pid: null,
+      completedAt: board.clock.now,
     });
+    assert.equal(runOf(id).status, 'error');
+  });
+
+  it('never completes an audit that has no final result', async () => {
+    let id = 'soft-audit';
+    plantRunningCard(id);
+    board.sg.set(`workflowRuns/run-${id}`, {
+      ...runOf(id),
+      roleRouting: {
+        stage: 'audit',
+      },
+    });
+    let provisional = {
+      status: 'done',
+      softTimeout: true,
+      pid: 999999,
+      completedAt: 990,
+    };
+    await reconcileWith(id, provisional);
+    board.clock.now += 61_000;
+    await reconcileWith(id, provisional);
+    assert.equal(runOf(id).status, 'error');
+  });
+
+  it('completes a soft-timed-out run whose worker process exited a while ago without a late result', async () => {
+    let id = 'soft-exited';
+    plantRunningCard(id);
+    let provisional = {
+      status: 'done',
+      softTimeout: true,
+      pid: 999999,
+      completedAt: 990,
+    };
+    await reconcileWith(id, provisional);
+    board.clock.now += 61_000;
+    await reconcileWith(id, provisional);
 
     let run = runOf(id);
     assert.equal(run.status, 'completed');

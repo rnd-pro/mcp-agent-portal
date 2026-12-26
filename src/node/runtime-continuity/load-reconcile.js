@@ -95,6 +95,7 @@ export function createLoadReconciler({ ledgerDir, runControlsDir, readTable = ()
           ...(result?.providerLimit ? { providerLimit: result.providerLimit } : {}),
           ...(result?.unpackFailed ? { unpackFailed: true } : {}),
           ...(result?.stopped ? { stopped: result.stopped } : {}),
+          ...(task.softTimeout ? { softTimeout: result?.softTimeout === true } : {}),
           ...(result?.suspended ? {
             suspended: {
               ...result.suspended,

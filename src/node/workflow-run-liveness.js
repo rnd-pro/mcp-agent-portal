@@ -11,6 +11,7 @@ export const RUN_LOST_REASON_EXITED = 'exited';
 export const RUN_LOST_REASON_QUIET = 'quiet';
 
 export const LIVE_WORKER_WAIT_REASON = 'waiting_live_worker';
+const LATE_RESULT_GRACE_MS = 60_000;
 
 const STALE_AUDIT_REFUSAL_PATTERN = /artifacts changed after the audit/i;
 
@@ -110,6 +111,31 @@ export function softTimeoutLiveWait(run, runtimeTasks, isAlive = isProcessAlive)
     };
   }
   return null;
+}
+
+/**
+ * Whether a task of the run ended only by its soft timeout: its final result has not arrived.
+ * @param {{taskIds?: string[]}} run
+ * @param {Map<string, object>|object} runtimeTasks
+ * @returns {boolean}
+ */
+export function hasProvisionalEnd(run, runtimeTasks) {
+  return (run?.taskIds ?? []).some(taskId => lookupTask(runtimeTasks, taskId)?.softTimeout === true);
+}
+
+/**
+ * The live-worker wait, and after the worker exited the short wait for the late result, which Agent Pool reports only
+ * once the output of the process is read.
+ * @param {{taskIds?: string[], liveWorkerWait?: {exitedAt?: number}|null}} run
+ * @param {Map<string, object>|object} runtimeTasks
+ * @param {number} now epoch milliseconds
+ * @returns {object|null}
+ */
+export function lateResultWait(run, runtimeTasks, now) {
+  let live = softTimeoutLiveWait(run, runtimeTasks);
+  if (live || !hasProvisionalEnd(run, runtimeTasks) || runWorkerState(run, runtimeTasks) !== WORKER_EXITED) return live;
+  let exitedAt = run.liveWorkerWait?.exitedAt ?? now;
+  return now - exitedAt < LATE_RESULT_GRACE_MS ? { reason: LIVE_WORKER_WAIT_REASON, exitedAt } : null;
 }
 
 /**
