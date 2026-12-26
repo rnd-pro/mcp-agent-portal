@@ -14,8 +14,9 @@ import { rangeRefusal } from './push-range.js';
 const READ_MS = 60_000;
 const PUSH_MS = 5 * 60_000;
 const SSH = 'core.sshcommand';
-// Settings that lead a push elsewhere, weaken its encryption or run a command. A card can write them into the repository.
-const WAY = '^(core\\.sshcommand|http\\.(.*\\.)?(proxy|sslverify|sslcainfo|sslcapath|curloptresolve)|credential\\.(.*\\.)?helper|remote\\..*\\.(proxy|vcs))$';
+// Settings that lead a push elsewhere, add to it, weaken its encryption or run a command. A card can write them into the
+// repository. The other keys of `push` and `remote` say nothing about a push with a commit, a branch and these options.
+const WAY = '^(core\\.sshcommand|http\\.(.*\\.)?(proxy|sslverify|sslcainfo|sslcapath|curloptresolve)|credential\\.(.*\\.)?helper|remote\\..*\\.(proxy|vcs|receivepack|uploadpack|mirror)|push\\.(gpgsign|pushoption))$';
 const GITHUB = /^(?:https:\/\/(?:[^/@]+@)?|ssh:\/\/git@|git@)github\.com[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i;
 
 /** Why a push did not happen. A final one is not tried again. */
@@ -80,7 +81,7 @@ export function createRemoteBranch({ ruleOf, isRecorded, repositoryOf = githubRe
   async function pinned(dir, url) {
     let address = ['-c', `remote.origin.pushurl=${url}`, '-c', `url.${url}.insteadOf=${url}`];
     for (let pins of [['-c', 'remote.origin.pushurl=', ...address], address]) {
-      if ((await plainGit([...pins, 'remote', 'get-url', '--push', '--all', 'origin'], dir)).stdout.trim() === url) return pins;
+      if ((await plainGit([...pins, 'remote', 'get-url', '--push', '--all', 'origin'], dir)).stdout === `${url}\n`) return pins;
     }
     throw new PushRefusal('unknown_address', 'the push address of origin cannot be fixed for the push');
   }
@@ -156,7 +157,7 @@ export function createRemoteBranch({ ruleOf, isRecorded, repositoryOf = githubRe
     }
     let refusal = await rangeRefusal({ dir, sha, heads: [...heads.values()], isRecorded, excludedPaths: allowed.excludedPaths });
     if (refusal) throw new PushRefusal(refusal.code, refusal.reason);
-    let hook = isShared ? await repositoryHook(dir, ['pre-push']) : null;
+    let hook = isShared ? await repositoryHook(dir, ['pre-push', 'reference-transaction']) : null;
     if (hook) throw new PushRefusal('repository_hook', `the repository has a hook of its own (${path.basename(hook)}) that would run among the files of others`);
     if (!isDeepStrictEqual(await permitted(dir), allowed)) {
       throw new PushRefusal('permission_changed', 'the address or the permission changed during the checks', { isFinal: false });

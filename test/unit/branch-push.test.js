@@ -465,6 +465,9 @@ describe('push of finished work to development branches', () => {
     assert.match(record.reason, /not today/);
     let shared = copy(SHARED);
     assert.equal((await deliver('two', shared, commit(shared, { 'src/b.js': 'b2\n' }), { shared: true })).code, 'repository_hook');
+    fs.rmSync(path.join(repo, '.git/hooks/pre-push'));
+    fs.writeFileSync(path.join(repo, '.git/hooks/reference-transaction'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    assert.equal((await deliver('two', shared, commit(shared, { 'src/b.js': 'b3\n' }), { shared: true })).code, 'repository_hook', 'it runs when the tracking ref moves');
     assert.deepEqual(Object.keys(heads()), ['main']);
   });
 
@@ -595,7 +598,8 @@ describe('push of finished work to development branches', () => {
     assert.deepEqual([...new Set(fs.readFileSync(used, 'utf8').trim().split('\n'))], ['of-user']);
 
     fs.rmSync(used);
-    for (let [name, value] of [['http.proxy', 'http://jsmith'], ['http.https://github.com/.sslVerify', 'false'], ['credential.helper', '!jsmith'], ['remote.origin.proxy', 'jsmith']]) {
+    for (let [name, value] of [['http.proxy', 'http://jsmith'], ['http.https://github.com/.sslVerify', 'false'], ['credential.helper', '!jsmith'], ['remote.origin.proxy', 'jsmith'],
+      ['remote.origin.receivepack', 'jsmith'], ['remote.origin.uploadpack', 'jsmith'], ['remote.origin.mirror', 'true'], ['push.gpgSign', 'true'], ['push.pushOption', 'jsmith']]) {
       git(['config', name, value], repo);
       let record = await deliver('one', dir, commit(dir, { 'src/a.js': `${name}\n` }));
       assert.deepEqual([record.state, record.code], ['stopped', 'repository_config'], name);
@@ -629,6 +633,33 @@ describe('push of finished work to development branches', () => {
       assert.equal(fs.readFileSync(seen, 'utf8').trim(), `origin ${remote}`);
       assert.equal(git(['rev-parse', 'refs/remotes/origin/agent-portal/one'], repo), sha);
     }
+  });
+
+  // Git before 2.46 took an empty pushurl for an address, printed it and pushed to it.
+  it('binds the push to its address with an older Git too', async () => {
+    let real = git(['--exec-path'], repo);
+    let bin = path.join(root, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+for arg; do
+  [ "$arg" = 'remote.origin.pushurl=' ] && old=1
+  [ "$arg" = get-url ] && asks=1
+  [ "$arg" = push ] && pushes=1
+done
+[ "$old$asks" = 11 ] && echo
+[ "$old$pushes" = 11 ] && { echo "fatal: no path specified" >&2; exit 128; }
+exec '${real}/git' "$@"
+`, { mode: 0o755 });
+    let dir = copy('agent-portal/one');
+    let sha = commit(dir, { 'src/a.js': 'a2\n' });
+    let before = process.env.PATH;
+    process.env.PATH = `${bin}:${before}`;
+    try {
+      assert.equal((await deliver('one', dir, sha)).state, 'pushed');
+    } finally {
+      process.env.PATH = before;
+    }
+    assert.equal(heads()['agent-portal/one'], sha);
   });
 
   let stopped = (cardId, more = {}) => stateGraph.commit([{ op: 'set', path: `workflowBranchPushes/${cardId}`, value: {
