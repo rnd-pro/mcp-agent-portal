@@ -120,13 +120,7 @@ function boardPassOf(card, checks) {
   let entry = checks?.audit;
   if (!checkPassed(entry) || typeof entry !== 'object') return null;
   let auditor = typeof entry.signedBy === 'string' ? entry.signedBy : null;
-  if (!auditor || auditor === 'daemon') return null;
-  let implementers = [
-    ...textArray(card?.metadata?.executedBy),
-    ...textArray(card?.metadata?.executedByAgents),
-    ...textArray(card?.metadata?.implementedByAgents),
-  ];
-  if (implementers.includes(auditor)) return null;
+  if (!independentReviewer(card, auditor)) return null;
   return {
     status: 'approved',
     artifactRevision: typeof entry.artifactRevision === 'string' ? entry.artifactRevision : null,
@@ -135,6 +129,19 @@ function boardPassOf(card, checks) {
     source: 'board',
     at: typeof entry.at === 'number' ? entry.at : 0,
   };
+}
+
+/**
+ * @param {{metadata?: object}} card
+ * @param {string|null} reviewer
+ * @returns {boolean} whether the reviewer is separate from every recorded producer
+ */
+export function independentReviewer(card, reviewer) {
+  return Boolean(reviewer && reviewer !== 'daemon') && ![
+    ...textArray(card?.metadata?.executedBy),
+    ...textArray(card?.metadata?.executedByAgents),
+    ...textArray(card?.metadata?.implementedByAgents),
+  ].includes(reviewer);
 }
 
 /**

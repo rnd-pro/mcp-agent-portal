@@ -173,7 +173,7 @@ export class TaskRouter {
         // A run that ended at its checkpoint is told apart from a finished one in the same way (runtime-continuity/drain.js).
         let result = data?.result ?? data;
         Object.assign(taskUpdate, resumeEvidence(result));
-        if (type === 'done') Object.assign(taskUpdate, recoveryFinal(result));
+        if (type === 'done') Object.assign(taskUpdate, { reviewFinal: null }, recoveryFinal(result, taskId));
         if (validSessionId(result?.sessionId)) taskUpdate.sessionId = result.sessionId;
         if (type === 'error' && typeof data?.error === 'string') taskUpdate.error = data.error.slice(0, 400);
         if (result?.suspended) taskUpdate.suspended = { ...result.suspended, sessionId: result.sessionId ?? null };

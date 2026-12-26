@@ -1,4 +1,6 @@
 import { validSessionId } from '../session-id.js';
+import { auditVerdict } from '../workflow-run-markers.js';
+import { checklistReport } from '../../iso/workflow-checklist.js';
 import { MAIN_SCOPE } from './checkpoint-fold.js';
 
 const EVIDENCE = new Set(['missing_reported', 'archive_error', 'uncertain']);
@@ -19,17 +21,24 @@ export function resumeEvidence(result) {
  * Keep the final response in the same transaction as completion. Streamed
  * messages and tool output are never authorization to start another task.
  * @param {object} result
+ * @param {string} [taskId] the task that produced the terminal result
  * @returns {object}
  */
-export function recoveryFinal(result) {
+export function recoveryFinal(result, taskId) {
   let text = result?.response;
   let outcome = result?.outcome;
-  if (typeof text !== 'string' || text.length > 18000 || !text.trim().startsWith('RECOVERY_DECISION: ')
+  if (typeof text !== 'string' || (result.taskId && result.taskId !== taskId)
     || result.softTimeout || result.stopped || result.suspended || result.errors?.length || result.resumeFailure
     || (result.exitCode !== undefined && result.exitCode !== 0)
     || (outcome && (outcome.turn?.status !== 'completed' || outcome.process?.code !== 0
       || outcome.process.signal || outcome.process.timeout))) return {};
-  return { recoveryFinal: text.trim() };
+  if (text.trim().startsWith('RECOVERY_DECISION: ')) return text.length <= 18000 ? { recoveryFinal: text.trim() } : {};
+  // Keep only the deciding signal. Never infer a signature from streaming messages or tool events.
+  if (result.signal || result.timeout || result.error) return {};
+  let verdict = taskId && auditVerdict(text);
+  if (!verdict) return {};
+  let checklistFailed = checklistReport(text).some(line => line.status === 'FAIL');
+  return { reviewFinal: { taskId, verdict, checklistFailed } };
 }
 
 /**

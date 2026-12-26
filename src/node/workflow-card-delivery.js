@@ -753,5 +753,5 @@ export function createCardDelivery(deps) {
     return { state: 'delivered', idempotent: outcome.idempotent === true };
   }
 
-  return { completeCard, commitCardForCard, reconcileDeliveredCard, executorRefusal, completionRefusal };
+  return { completeCard, commitCardForCard, reconcileDeliveredCard, executorRefusal, completionRefusal, authorizedCommit };
 }

@@ -191,13 +191,12 @@ describe('workflow board task dependencies', () => {
     assert.equal(service.getCard('down-audit').lifecycle, 'queued', 'audit_passed releases on a passed audit check');
   });
 
-  it('returns the dependent to the orchestrator when a block_and_escalate upstream terminal-fails', async () => {
+  async function reconcileUpstream(status) {
     makeCard('up-fail');
     makeCard('down-block');
     service.linkDependency({ cardId: 'down-block', dependsOn: ['up-fail'] });
 
-    // Upstream has a live (running) run whose runtime task reports failure — the runtime reconcile
-    // transitions the run to a terminal-failure and propagates to the dependent.
+    // A failed attempt can still belong to a live card while its orchestrator diagnoses it.
     sg.commit([{
       op: 'set',
       path: 'workflowRuns/run-up-fail',
@@ -215,9 +214,19 @@ describe('workflow board task dependencies', () => {
     let card = sg.get('workflowCards/up-fail');
     sg.commit([{ op: 'set', path: 'workflowCards/up-fail', value: { ...card, columnId: 'in-progress', lifecycle: 'running' } }], 'test');
 
-    // Drive the runtime reconcile with a stub runtime-tasks map reporting the task as failed.
-    let runtimeTasks = new Map([['task-up-fail', { id: 'task-up-fail', status: 'failed' }]]);
-    let reconciled = await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
+    let runtimeTasks = new Map([['task-up-fail', { id: 'task-up-fail', status }]]);
+    return service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
+  }
+
+  it('keeps a dependent waiting while the upstream orchestrator diagnoses a failed attempt', async () => {
+    let reconciled = await reconcileUpstream('failed');
+    assert.equal(service.getCard('up-fail').metadata.runRecovery.phase, 'diagnose');
+    assert.equal(service.getCard('down-block').lifecycle, 'blocked');
+    assert.equal(reconciled.propagated.length, 0);
+  });
+
+  it('returns the dependent to the orchestrator after a terminal upstream cancellation', async () => {
+    let reconciled = await reconcileUpstream('cancelled');
     assert.ok(reconciled.propagated.some(item => item.cardId === 'down-block' && item.resolution === 'block_and_escalate'));
 
     let down = service.getCard('down-block');

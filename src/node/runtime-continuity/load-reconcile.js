@@ -94,7 +94,7 @@ export function createLoadReconciler({ ledgerDir, runControlsDir, readTable = ()
           ...(stored.error ? { error: stored.error } : {}),
           ...(result?.sessionId ? { sessionId: result.sessionId } : {}),
           ...resumeEvidence(result),
-          ...(stored.status === 'done' ? recoveryFinal(result) : {}),
+          ...(stored.status === 'done' ? { reviewFinal: null, ...recoveryFinal(result, taskId) } : {}),
           ...(result?.providerLimit ? { providerLimit: result.providerLimit } : {}),
           ...(result?.suspended ? {
             suspended: {

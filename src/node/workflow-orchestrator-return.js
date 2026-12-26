@@ -110,8 +110,8 @@ function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
     let { publishColumnId, closeColumnId } = armedDelivery;
     return [
       closed,
-      '- This board is armed. A PASS requires independent gate checks. Reuse a current PASS on unchanged work.',
-      '- Read the recorded checks. Report any missing sign-off and its owner. Never sign your own checks.',
+      '- This board is armed. Reuse a current PASS on unchanged work. Read the recorded checks before requesting more work.',
+      '- Do not ask the owner to repeat a recorded review. Resolve missing evidence with the responsible role. Never sign your own checks.',
       publishColumnId && closeColumnId
         ? `- With the independent audit check, use gated \`transition\` from "${auditColumnId}" to "${publishColumnId}". `
           + `Only after authorized delivery and clean diff and hygiene checks, transition from "${publishColumnId}" `

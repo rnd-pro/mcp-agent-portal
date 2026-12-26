@@ -14,6 +14,8 @@ import {
   deriveWorkflowWaiting,
   waitsForPerson,
   evaluateWorkflowTransitionGates,
+  gateIsAudit,
+  gateIsHygiene,
   getWorkflowTransition,
   hasActiveEscalation,
   normalizeRecoveryFlags,
@@ -93,7 +95,7 @@ import {
   runCommitReviewChecks,
   verifyStoredCommitApproval,
 } from './workflow-worktree.js';
-import { probeReleaseGate } from './workflow-board-probes.js';
+import { cleanReviewedCommit, probeReleaseGate } from './workflow-board-probes.js';
 import {
   createCardDelivery, isSuccessfulClose, resultAuditCheckKey, settledDeliveryCard,
 } from './workflow-card-delivery.js';
@@ -111,7 +113,7 @@ import {
   orchestratorReturnDetail,
   orchestratorBlockReason,
 } from './workflow-orchestrator-return.js';
-import { commitAuditOf } from './workflow-commit-gate.js';
+import { commitAuditOf, independentReviewer } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/principal.js';
 import { setVerifiedRunLookup, verifiedRunLimitsOf } from './server/agent-identity-resolver.js';
 import { childLimitRefusal, childRouteRefusal, inheritedChildLimits, limitText, strictestMode } from './orchestration/card-limits.js';
@@ -2563,7 +2565,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  function requestTransition(input = {}, principal = resolvePrincipal(), { ordered = false, stageRun = null } = {}) {
+  function requestTransition(input = {}, principal = resolvePrincipal(), { ordered = false, stageRun = null, revision = null } = {}) {
     let actor = principal.label;
     let request = normalizeWorkflowTransitionRequest({ ...input, actor });
     let board = ensureBoard(request.boardId);
@@ -2582,6 +2584,28 @@ export function createWorkflowBoardService(opts = {}) {
       && (input.reworkAuthorized === true || input.rework_authorized === true);
     // The restart of an undecided card in its own column passes no column gate.
     let restart = ordered && request.toColumnId === card.columnId;
+    let edge = getWorkflowTransition(board, card.columnId, request.toColumnId);
+    let gates = textArray(edge?.gates ?? edge?.gate);
+    let proof = checks.audit;
+    let usesReview = !restart && (gates.some(gateIsAudit) || gates.some(gateIsHygiene) || isSuccessfulClose(board, request.toColumnId));
+    let recordDelivery = false;
+    if (usesReview && proof?.source === 'review_run' && checkPassed(proof)) {
+      let reviewedRun = stateGraph.get(`workflowRuns/${proof.runId}`);
+      if (!revision || proof.artifactRevision !== revision.key || proof.scopeRevision !== scopeRevision(card)
+        || revision.runId !== proof.runId || !eligibleReview(board, card, reviewedRun)
+        || auditHolds(card) || cardPauses(card).length || unfinishedPart(card)) {
+        return { status: 'blocked', reason: 'audit_revision', detail: 'The recorded review no longer covers this card. Check its scope, artifact and latest reviewer.' };
+      }
+      if (gates.some(gateIsHygiene) && revision.clean && (!checks.cleanDiff || !checks.hygiene)) {
+        recordDeliveryFacts(checks, revision.commit, now());
+        recordDelivery = true;
+      }
+    }
+    if (usesReview && gates.some(gateIsHygiene)
+      && [checks.cleanDiff, checks.hygiene].some(fact => fact?.source === 'reviewed_git'
+        && (!revision?.clean || fact.runId !== proof?.runId || fact.commit !== revision.commit))) {
+      return { status: 'blocked', reason: 'delivery_revision', detail: 'The reviewed commit, clean checkout and path hygiene must still match.' };
+    }
     let gateResult = restart ? { ok: true, checks: [], failures: [] } : evaluateRequest(board, card, checks, {
       ...request,
       reworkAuthorized,
@@ -2631,6 +2655,7 @@ export function createWorkflowBoardService(opts = {}) {
     let ops = [{ op: 'set', path: `workflowTransitions/${event.id}`, value: event }];
 
     if (status === 'accepted') {
+      if (recordDelivery) ops.push(checksSetOp(card.id, checks, ts, principal));
       ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: nextCard });
       if (stageRun) {
         let { column } = stageDecisionRevisions(nextCard);
@@ -8923,6 +8948,65 @@ export function createWorkflowBoardService(opts = {}) {
     return textArray((board.columns ?? []).find(col => col.id === auditColumnId)?.automation?.agents);
   }
 
+  // Only a routed audit, never an executor quoting a proof or an orchestrator summarising it.
+  function eligibleReview(board, card, run) {
+    let reviewer = run?.leaseOwner;
+    if (run?.status !== 'completed' || run.cardId !== card.id || run.boardId !== board.id
+      || run.roleRouting?.stage !== 'audit' || run.roleRouting.agent !== reviewer
+      || isOrchestratorRun(run) || run.readOnlyCheck?.changed || !independentReviewer(card, reviewer)
+      || !auditStageAgents(board, columnIdByAction(board, 'audit')).includes(reviewer)) return false;
+    return !storedRunsOf(card.id).some(other => other.id !== run.id && !isOrchestratorRun(other)
+      && (RUNNING_RUN_STATUSES.has(other.status) || (other.startedAt >= run.startedAt
+        && !(other.roleRouting?.stage === 'publish' && other.status === 'completed'))));
+  }
+
+  // Register the reviewer's verdict in the same transaction as its return. The orchestrator still
+  // chooses the transition. A newer independent decision and a separate owner hold always stand.
+  async function armedReview(board, card, run, tasks, checks, at) {
+    let record = stateGraph.get(`workflowChecks/${card.id}`);
+    if (!eligibleReview(board, card, run) || auditHolds(card) || unfinishedPart(card)
+      || cardPauses(card).length || card.blockers?.length || checkPassed(checks.auditWaiver)
+      || checks.audit?.runId === run.id || (Object.hasOwn(checks, 'audit')
+        && (checks.audit?.at ?? record?.updatedAt ?? Infinity) >= run.completedAt)) return null;
+    let reviewed = run.auditRevision;
+    if (run.taskIds.length !== 1) return null;
+    let [taskId] = run.taskIds;
+    let task = tasks.get(taskId);
+    if (task?.id !== taskId || task.reviewFinal?.taskId !== taskId || !['completed', 'done'].includes(task.status)
+      || (task.agentSlug && task.agentSlug !== run.leaseOwner)) return null;
+    let verdict = task.reviewFinal.verdict;
+    if (!['pass', 'fail'].includes(verdict) || !reviewed?.artifactRevision || reviewed.scopeRevision !== scopeRevision(card)) return null;
+    let current = await auditArtifactRevision(card);
+    if (!current || reviewed.artifactRevision !== current.key || (reviewed.commit ?? null) !== (current.commit ?? null)) return null;
+    if (checklistLoop.namesFailure(board, card, null, task.reviewFinal.checklistFailed)) verdict = 'fail';
+    let audit = {
+      status: verdict === 'pass' ? 'passed' : 'failed',
+      source: 'review_run', runId: run.id, signedBy: run.leaseOwner, at,
+      artifactRevision: current.key, scopeRevision: reviewed.scopeRevision, commit: current.commit,
+      reason: verdict !== task.reviewFinal.verdict
+        ? `Review ${run.id} names a failed checklist item. Resolve it before delivery.`
+        : `Independent reviewer ${run.leaseOwner} reported ${verdict.toUpperCase()} on run ${run.id}.`,
+    };
+    let recorded = { ...checks, audit };
+    for (let name of ['cleanDiff', 'hygiene']) {
+      if (recorded[name]?.source === 'reviewed_git') delete recorded[name];
+    }
+    if (verdict === 'pass' && current.commit
+      && await cleanReviewedCommit(cardWorkingDir(card), current.commit, cardWorktree(card)?.baseSha)) {
+      recordDeliveryFacts(recorded, current.commit, at);
+    }
+    return recorded;
+  }
+
+  function recordDeliveryFacts(checks, commit, at) {
+    for (let name of ['cleanDiff', 'hygiene']) {
+      checks[name] ??= {
+        status: 'passed', source: 'reviewed_git', commit, runId: checks.audit.runId, at,
+        reason: 'Verified clean checkout and allowed paths for the reviewed result.',
+      };
+    }
+  }
+
   function isAuditStageRun(run, board, auditColumnId, card = null) {
     if (isOrchestratorRun(run)) return false;
     let stage = run?.roleRouting?.stage ?? run?.routing?.stage;
@@ -9277,10 +9361,9 @@ export function createWorkflowBoardService(opts = {}) {
           // executedByAgents check, a board whose in-progress and quality-audit pools share an agent slug
           // (or an agent that ran both stages) would self-audit its own work and stamp it "independent" —
           // the one gate before an unsupervised merge would not verify the property it claims.
-          let executedByAgents = textArray(latestCard.metadata?.executedByAgents);
           let freshRunPass = runVerdict === 'pass' && !signedAfterRun;
           let auditorIndependent = freshRunPass && currentReview && !!auditor
-            && auditAgents.includes(auditor) && !executedByAgents.includes(auditor);
+            && auditAgents.includes(auditor) && independentReviewer(latestCard, auditor);
           // An INDEPENDENT audit pass (a recorded independent signer, or a configured reviewer agent's PASS
           // run) supersedes a lingering needs_audit flag — the fresh pass is authoritative. A bare daemon
           // self-sign still respects needs_audit (it may not self-pass a card flagged for rework).
@@ -10181,6 +10264,14 @@ export function createWorkflowBoardService(opts = {}) {
 
       for (let run of runs) {
         let nextStatus = workflowRunStatusFromRuntime(run, runtimeTasks);
+        // A projection can see done before the terminal notification or journal adoption. A recovered
+        // decision can also arrive in the pool's reconnect summary. An audit never comes from a list.
+        let awaitsDecision = run.recoveryFor || (board.mode === 'armed' && run.roleRouting?.stage === 'audit');
+        if (!drive && awaitsDecision && nextStatus === 'completed' && run.taskIds.some(id => {
+          let task = runtimeTasks.get(id);
+          return task?.runtimeSource === 'agent_pool' && !Object.hasOwn(task, 'reviewFinal')
+            && !(run.recoveryFor && task.recoveryFinal);
+        })) continue;
 
         // Lease heartbeat: slide the lease forward only while the linked runtime task is
         // demonstrably ALIVE — gated on activity freshness, not the status string alone. A task
@@ -10810,13 +10901,25 @@ export function createWorkflowBoardService(opts = {}) {
             && !(finishedStage === 'audit' && board.mode === 'autonomous');
         if (terminal && finishedWork && cardStays && !handoffColumnId && !auditRequested && !resumableInterruption && !revisionHold
           && !settledByDecomposition && !heldForHuman && !commitWake && !routeStop && !humanAsk && !loop?.next && mintedReturn) {
+          let reviewDetail = null;
+          if (board.mode === 'armed' && finishedStage === 'audit' && !settlement
+            && cardColumnAction(board, latestCard) === 'audit') {
+            let prior = getChecks(card.id);
+            let recorded = await armedReview(board, latestCard, nextRun, runtimeTasks, prior, currentNow);
+            if (recorded) {
+              recoveryChecks.push({ id: card.id, version: card.version, runId: run.id, status: run.status, prior });
+              ops.push(checksSetOp(card.id, recorded, currentNow, principal));
+              reviewDetail = recorded.audit.reason;
+              if (checkPassed(recorded.audit)) nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
+            }
+          }
           nextMetadata = {
             ...nextMetadata,
             returns: nextMetadata.returns.map(item => (item.eventId === mintedReturn.eventId
               ? {
                 ...item,
                 routed: true,
-                detail: item.detail
+                detail: reviewDetail ?? item.detail
                   ?? `The ${finishedStage} run ${run.id} ended: ${nextStatus}. The card stays in "${latestCard.columnId}".`,
               }
               : item)),
@@ -11072,6 +11175,8 @@ export function createWorkflowBoardService(opts = {}) {
       let current = stateGraph.get(`workflowCards/${check.id}`);
       let run = stateGraph.get(`workflowRuns/${check.runId}`);
       if (current?.version !== check.version || run?.status !== check.status) return abortOwnershipPass();
+      if (check.prior && (!isDeepStrictEqual(check.prior, getChecks(check.id))
+        || !isDeepStrictEqual(board, ensureBoard(board.id)))) return abortOwnershipPass();
     }
     for (let check of stageChecks) {
       let liveCard = stateGraph.get(`workflowCards/${check.cardId}`);
@@ -12562,7 +12667,22 @@ export function createWorkflowBoardService(opts = {}) {
     if (routeRefusal) return { ok: false, status: 'refused', reason: 'limit_refused', detail: routeRefusal, cardId };
     let { run: stageRun, refusal: stageRefusal } = stageRequestOnMove(args, cardId, context);
     if (stageRefusal) return { ok: false, status: 'refused', reason: 'stage_request_recorded', detail: stageRefusal, cardId };
-    let transition = requestTransition(args, principal, { ordered, stageRun });
+    let revision = null;
+    let prior = current && getChecks(cardId);
+    if (prior?.audit?.source === 'review_run' && checkPassed(prior.audit)) {
+      let proof = prior.audit;
+      let actual = await auditArtifactRevision(current);
+      if (actual && actual.key === proof.artifactRevision && ((actual.commit ?? null) === (proof.commit ?? null)
+        || (!proof.commit && actual.commit && actual.commit === current.metadata?.commitApproval?.committedSha
+          && await cardDelivery.authorizedCommit(current, actual.key, proof.at)))) {
+        let clean = actual.commit && await cleanReviewedCommit(cardWorkingDir(current), actual.commit, cardWorktree(current)?.baseSha);
+        revision = { ...actual, runId: proof.runId, clean };
+      }
+      if (getCard(cardId).version !== current.version || !isDeepStrictEqual(prior, getChecks(cardId))) {
+        return { ok: false, status: 'refused', reason: 'version_conflict', detail: 'The card changed during verification. Read the current card.' };
+      }
+    }
+    let transition = requestTransition(args, principal, { ordered, stageRun, revision });
     if (transition.status !== 'accepted') {
       return { ok: true, ...transition, orchestration: null, sideEffects: [] };
     }
@@ -15812,12 +15932,11 @@ export function createWorkflowBoardService(opts = {}) {
   // Agent Pool's task list and host load. `loadError` says why the reading is missing: no pool connection,
   // the pool did not answer, or its answer was not the JSON document list_tasks returns.
   async function readRuntimeState(context = {}) {
-    let tasksById = readStateGraphRuntimeTasks();
     let pm = context.proxyManager ?? proxyManager;
     if (!pm?.requestFromChild) {
       let systemLoad = resolveRuntimeSystemLoad(context);
       return {
-        tasks: tasksById,
+        tasks: readStateGraphRuntimeTasks(),
         systemLoad,
         loadError: systemLoad ? null : 'agent_pool_not_connected',
         staleProcesses: [],
@@ -15832,7 +15951,7 @@ export function createWorkflowBoardService(opts = {}) {
     } catch {
       let systemLoad = resolveRuntimeSystemLoad(context);
       return {
-        tasks: tasksById,
+        tasks: readStateGraphRuntimeTasks(),
         systemLoad,
         loadError: systemLoad ? null : 'agent_pool_unreachable',
         staleProcesses: [],
@@ -15842,27 +15961,32 @@ export function createWorkflowBoardService(opts = {}) {
     if (!parsed || typeof parsed !== 'object') {
       let systemLoad = resolveRuntimeSystemLoad(context);
       return {
-        tasks: tasksById,
+        tasks: readStateGraphRuntimeTasks(),
         systemLoad,
         loadError: systemLoad ? null : 'agent_pool_answer_unreadable',
         staleProcesses: [],
       };
     }
+    // TaskRouter may have committed the terminal response while list_tasks was in flight.
+    let tasksById = readStateGraphRuntimeTasks();
     let tasks = Array.isArray(parsed) ? parsed : (parsed.tasks || []);
     for (let task of tasks) {
       let id = task?.id || task?.taskId;
       if (!id) continue;
       // An older in-flight list cannot undo a terminal notification or erase the correlated result.
       let cached = tasksById.get(id);
-      let terminal = status => ['completed', 'done', 'error', 'failed', 'cancelled'].includes(status);
-      if (terminal(cached?.status) && !terminal(task.status)) continue;
-      let sameResult = terminal(cached?.status) && (cached.status === task.status
-        || [cached.status, task.status].every(status => ['completed', 'done'].includes(status)));
+      let settled = RUNTIME_DONE_STATUSES.has(cached?.status) || TASK_ERROR_STATUSES.has(cached?.status);
+      let sameResult = settled && (cached.status === task.status
+        || [cached.status, task.status].every(status => RUNTIME_DONE_STATUSES.has(status)));
+      if (settled && !sameResult) continue;
+      // Preserve the existing recovery contract on reconnect. Never replace a settled decision.
+      let { reviewFinal, recoveryFinal, ...summary } = task;
+      if (!sameResult && task.status === 'done' && recoveryFinal) summary.recoveryFinal = recoveryFinal;
       tasksById.set(id, {
         id,
         ...(cached?.effortCheck ? { effortCheck: cached.effortCheck } : {}),
         ...(sameResult ? cached : {}),
-        ...task,
+        ...summary,
         runtimeSource: 'agent_pool',
       });
     }

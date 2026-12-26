@@ -568,9 +568,12 @@ describe('rework continuity, findings and timeout chat', () => {
       completed: 'Adapter ready', brief: 'Verify the empty state after the 1200 s stop.',
     });
     let task = diagnosis.taskIds[0];
-    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map([[task, {
-      id: task, status: 'completed', completedAt: now++, recoveryFinal: text,
-    }]]));
+    let listed = { id: task, status: 'done', completedAt: now++ };
+    runtimeTasks.push(listed);
+    await service.getBoardProjectionWithRuntime({ boardId: board.id, reconcileRuntime: true });
+    assert.equal(service.getCard(cardId).metadata.runRecovery.phase, 'diagnose');
+    listed.recoveryFinal = text;
+    await service.getBoardProjectionWithRuntime({ boardId: board.id, reconcileRuntime: true });
     await service.drainWorkflowQueue(board.id, {});
     assert.equal(delegations[2].session_id, 'session-stopped');
     assert.match(delegations[2].prompt, /Verify the empty state after the 1200 s stop/);

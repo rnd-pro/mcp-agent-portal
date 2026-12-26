@@ -419,6 +419,23 @@ describe('TaskRouter terminal lifecycle handling', () => {
     assert.deepEqual(seen[0], { reason: 'restart', sessionId: 's1' }, 'no reader sees a finished run first');
   });
 
+  it('binds the review verdict only to the successful final task result at settlement', t => {
+    let { router, sg } = createRouter(t);
+    let response = 'COMPLETION_PROOF: PASS';
+    for (let [taskId, result] of [
+      ['review', { response }],
+      ['mismatch', { response, taskId: 'other' }],
+      ['partial', { response, softTimeout: true }],
+      ['contradiction', { response: response + '\nWORKFLOW_RESULT: failed' }],
+      ['tool-only', { toolCalls: [{ content: response }] }],
+    ]) {
+      sg.set(`tasks/${taskId}`, { status: 'running', events: [] }, 'test');
+      router.route({ params: { taskId, type: 'done', data: result } });
+      let task = sg.get(`tasks/${taskId}`);
+      assert.deepEqual(task.reviewFinal, taskId === 'review' ? { taskId, verdict: 'pass', checklistFailed: false } : null);
+    }
+  });
+
   it('sets terminal StateGraph status from notification type when meta is absent', (t) => {
     let { router, sg } = createRouter(t);
     for (let type of ['done', 'error', 'cancelled', 'lost']) {

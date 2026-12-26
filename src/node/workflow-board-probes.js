@@ -1,6 +1,7 @@
 // Release-tail probe: the clean-diff and hygiene state of a card's working directory, read with git. Tests
 // are the auditor's work, not the board's. No board state, no mutation.
 import { execFileSync } from 'node:child_process';
+import { plainGit } from './git-command.js';
 
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 
@@ -18,6 +19,28 @@ function porcelainPath(line) {
   let body = line.slice(3);
   let arrow = body.lastIndexOf(' -> ');
   return (arrow === -1 ? body : body.slice(arrow + 4)).trim();
+}
+
+/**
+ * Check the card's Git range, including changes later removed. Without a fork point inspect the
+ * reviewed tree. A clean working directory alone says nothing about the committed paths.
+ * @param {string} cwd
+ * @param {string} commit
+ * @param {string|null} base
+ * @returns {Promise<boolean>}
+ */
+export async function cleanReviewedCommit(cwd, commit, base = null) {
+  let fullSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+  if (!cwd || !fullSha.test(commit) || (base && !fullSha.test(base))) return false;
+  let git = args => plainGit(args, cwd, { timeout: 5000 });
+  if (base && !(await git(['merge-base', '--is-ancestor', base, commit])).ok) return false;
+  let paths = await git(base
+    ? ['log', '--format=', '--no-renames', '-m', '--name-only', '-z', `${base}..${commit}`, '--']
+    : ['ls-tree', '-r', '-z', '--name-only', commit]);
+  if (!paths.ok || paths.stdout.split('\0').filter(Boolean).some(isCommitForbiddenPath)) return false;
+  let status = await git(['status', '--porcelain', '-z', '--untracked-files=all', '--ignore-submodules=none']);
+  let head = await git(['rev-parse', 'HEAD']);
+  return status.ok && !status.stdout && head.ok && head.stdout.trim() === commit;
 }
 
 // A real working-tree probe for the autonomous release tail — the daemon's substitute for an
