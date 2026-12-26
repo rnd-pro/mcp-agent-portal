@@ -216,7 +216,10 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     assert.deepEqual([orchestratorBlock?.cause, resumes.length], ['unpack_failed', attempts]);
     let report = cardReport(harness.service, harness.service.getCard(cardId));
     assert.deepEqual([report.state, report.kind], ['waiting', 'guard'], 'the tracker row waits for the owner');
-    assert.match(report.reason, /twice in a row.*Nothing was started.*reply here/);
+    let [, reason] = orchestratorBlock.detail.match(/twice in a row\. (Nothing was started.*?)A busy lock.*Damaged archive.*Reply here/);
+    assert.match(reason, /could not be unpacked: .*\. $/, 'the reason ends with a whole sentence');
+    assert.doesNotMatch(reason, /Its archive(?! is kept\. $)/);
+    assert.match(report.reason, /twice in a row.*Nothing was started/);
   }
 
   it('stops a card after the second start in a row, although each plan is another one', async () => {
@@ -280,6 +283,24 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     });
     await tick(1);
     assert.deepEqual(launched(), ['resumed']);
+  });
+
+  it('stops a card although one of its stored runs has no list of tasks', async () => {
+    autonomous();
+    let { sessionChatId } = await orchestrated('one');
+    harness.sg.updateChatSession(sessionChatId, SESSION);
+    await harness.finish('one', plan('do the work'));
+    let first = await orchestrated('two');
+    let damaged = { ...harness.sg.get(`workflowRuns/${first.id}`) };
+    delete damaged.taskIds;
+    harness.sg.set('workflowRuns/run-damaged', {
+      ...damaged,
+      id: 'run-damaged',
+      status: 'error',
+    }, 'test');
+    await settle();
+    await tick(40);
+    assertStopped('two', 2);
   });
 
   it('answers a person in the chat with the reason, and goes on with the conversation after the repair', async () => {

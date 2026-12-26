@@ -8422,7 +8422,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!runtimeUnpackFailed(run, runtimeTasks)) return null;
     let chatId = run.sessionChatId ?? run.chatId;
     let previous = storedRunsOf(card.id).findLast(item => item.id !== run.id && !isRecoveryRecord(item)
-      && item.taskIds.length && item.startedAt <= run.startedAt && (item.sessionChatId ?? item.chatId) === chatId);
+      && item.taskIds?.length && item.startedAt <= run.startedAt && (item.sessionChatId ?? item.chatId) === chatId);
     return previous?.unpackFailed ? {
       reason: 'unpack_failed',
       message: unpackStopDetail(card.title, runErrorText(run, runtimeTasks)),
