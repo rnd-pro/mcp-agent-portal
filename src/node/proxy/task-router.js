@@ -11,6 +11,7 @@ import { applyRunEvent } from '../chat-events/run-events.js';
 import { persistProjectTransactions, updateDelegationLink } from './task-router-persist.js';
 import { redactText } from '../chat-events/redaction.js';
 import { guardRecord } from '../../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
+import { isCriticalError } from '../../../packages/agent-pool-mcp/src/runner/critical-errors.js';
 import { openRunWait, waitEndedEvent } from '../chat-events/run-waits.js';
 import {
   cancelledEvent,
@@ -433,7 +434,10 @@ export class TaskRouter {
         sg.merge(`tasks/${taskId}`, { effortCheck });
       } catch { /* best effort */ }
     }
-    if (routeCheck?.checked || suspended) {
+    let criticalViolation = isCriticalError(parsedResult?.routeViolation?.reason)
+      ? { reason: parsedResult.routeViolation.reason, message: redactText(String(parsedResult.routeViolation.message ?? '')) }
+      : null;
+    if (routeCheck?.checked || suspended || criticalViolation) {
       try {
         sg.merge(`tasks/${taskId}`, {
           ...(routeCheck?.checked ? { routeCheck } : {}),
@@ -443,6 +447,7 @@ export class TaskRouter {
               sessionId: parsedResult.sessionId ?? null,
             },
           } : {}),
+          ...(criticalViolation ? { routeViolation: criticalViolation } : {}),
         });
       } catch { /* best effort */ }
     }

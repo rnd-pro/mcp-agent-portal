@@ -23,6 +23,12 @@ export function makePool({ firstTask = 0 } = {}) {
       portalMcpUrl: 'http://127.0.0.1:1234/mcp',
       requestFromChild: async (server, _method, payload) => {
         if (server !== 'agent-pool') return { content: [{ type: 'text', text: JSON.stringify({ ok: true, files: [] }) }] };
+        if (['finish_task', 'cancel_task'].includes(payload?.name)) {
+          return {
+            content: [{ type: 'text', text: 'stopped' }],
+            structuredContent: { stop: { ended: true, reason: null, processes: [] } },
+          };
+        }
         if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text: 'ok' }] };
         let args = payload.arguments;
         if (args.route?.refused) {

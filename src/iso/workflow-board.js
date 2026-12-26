@@ -2134,6 +2134,12 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // An owner pause of the running stage: when the suspension was asked for and when the run reached
     // its safe checkpoint (the session to resume); null for a run that was never paused while live.
     suspension: normalizeRunSuspension(input.suspension),
+    // A stop or cancel whose end Agent Pool did not confirm: the run is not stopped, the request is kept; null otherwise.
+    stopRequest: normalizeRunStopRequest(input.stopRequest),
+    criticalReason: textOrNull(input.criticalReason),
+    // The worker processes of the run's tasks, remembered when they were first seen: a silent run is proven
+    // ended by these records even after its task record is gone.
+    workerProcesses: normalizeStopProcesses(input.workerProcesses),
     // The run limit stop Agent Pool recorded on the run's task, kept after the task is purged; null when none.
     stopped: normalizeRunStop(input.stopped),
     // The provider limit that ended a run whose card the board restarts by itself: a wait, not a failure.
@@ -2211,6 +2217,42 @@ function normalizeRunSuspension(value) {
     reachedAt: value.reachedAt ?? null,
     sessionId: textOrNull(value.sessionId),
   };
+}
+
+function normalizeRunStopRequest(value) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    action: textOrNull(value.action),
+    at: value.at ?? null,
+    state: textOrNull(value.state) ?? 'unconfirmed',
+    taskIds: textArray(value.taskIds),
+    error: textOrNull(value.error)?.slice(0, 400) ?? null,
+    processes: normalizeStopProcesses(value.processes),
+    calls: Number.isInteger(value.calls) && value.calls >= 0 ? value.calls : 0,
+    lastCallAt: value.lastCallAt ?? null,
+    // When the hold became due for a person, stamped once so that later passes do not move it.
+    personDueAt: Number.isFinite(value.personDueAt) ? value.personDueAt : null,
+    // A person's answer to the open stop question while no process was recorded: the hold counts as ended only
+    // while that stays true, and the answer records who gave it.
+    released: normalizeStopRelease(value.released),
+  };
+}
+
+function normalizeStopRelease(value) {
+  if (!value || typeof value !== 'object') return null;
+  return { at: value.at ?? null, by: textOrNull(value.by) };
+}
+
+function normalizeStopProcesses(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(item => Number.isInteger(item?.pid) && item.pid > 0)
+    .map(item => ({
+      pid: item.pid,
+      startedAt: item.startedAt ?? null,
+      name: textOrNull(item.name),
+      state: ['ended', 'alive', 'unknown'].includes(item.state) ? item.state : 'unknown',
+    }));
 }
 
 function normalizeReadOnlyCheck(value) {

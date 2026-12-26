@@ -1,6 +1,7 @@
 import { normalizeWorkflowEscalationState, waitsForPerson } from '../../iso/workflow-board.js';
 import { cardPauses } from '../orchestration/card-pause.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
+import { stopNeedsPerson } from '../workflow-run-end.js';
 import {
   answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
 } from './board-report.js';
@@ -65,7 +66,7 @@ function optionLabels(escalation) {
  */
 export function cardStatus(service, card, column) {
   let runs = service.getRunsForCard(card.id);
-  let active = runs.some(run => RUNNING_RUN_STATUSES.has(run.status));
+  let active = runs.some(run => RUNNING_RUN_STATUSES.has(run.status) && !stopNeedsPerson(run, Date.now()));
   /** @type {import('./tracker-reports.js').TrackerRunReport} */
   let report = { state: 'running' };
   if (active) return { active, report };

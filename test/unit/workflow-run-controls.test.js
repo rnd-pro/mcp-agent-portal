@@ -391,3 +391,59 @@ describe('workflow run controls', () => {
     assert.ok(preview.runLimits.every(row => row.countsFrom === 'process_start'), 'queue waits are not part of a limit');
   });
 });
+
+describe('critical run stops', () => {
+  let runControls;
+
+  before(async () => {
+    runControls = await import('../../src/node/workflow-run-controls.js');
+  });
+
+  function runWith(tasks) {
+    let run = { taskIds: tasks.map((_, index) => `task-${index}`) };
+    return { run, runtimeTasks: new Map(tasks.map((task, index) => [`task-${index}`, task])) };
+  }
+
+  it('reads each critical reason from the violation the task record keeps', () => {
+    for (let reason of ['auth_mode', 'paid_credits']) {
+      let { run, runtimeTasks } = runWith([{ routeViolation: { reason, message: 'Login stop.' } }]);
+      let stop = runControls.runtimeCriticalStop(run, runtimeTasks);
+      assert.equal(stop.reason, reason);
+      assert.equal(stop.message, 'Login stop.');
+      assert.equal(stop.check, null);
+      let detail = runControls.criticalStopDetail('card-1', stop);
+      assert.match(detail, /Agent Pool ended the process of card-1/);
+      assert.match(detail, /Login stop\./);
+      assert.match(detail, /The process was ended and the run is not retried\. Agents cannot approve this\./);
+    }
+  });
+
+  it('keeps the model stop text and reads it as a critical stop', () => {
+    let check = { checked: true, action: 'stop', requested: 'opus', unauthorized: ['haiku'] };
+    let { run, runtimeTasks } = runWith([{ routeCheck: check }]);
+    let stop = runControls.runtimeCriticalStop(run, runtimeTasks);
+    assert.equal(stop.reason, 'model_unauthorized');
+    assert.equal(runControls.criticalStopDetail('card-2', stop), runControls.routeStopDetail('card-2', check));
+  });
+
+  it('gives no critical stop to a usage limit, a missing capacity or an ordinary failure', () => {
+    let limits = [
+      { routeViolation: { reason: 'quota', message: 'Quota used up.' } },
+      { routeViolation: { reason: 'cooldown', message: 'Cooldown.' } },
+      { error: 'The run failed.', status: 'error' },
+      { routeCheck: { checked: true, action: 'continue' } },
+    ];
+    for (let task of limits) {
+      let { run, runtimeTasks } = runWith([task]);
+      assert.equal(runControls.runtimeCriticalStop(run, runtimeTasks), null);
+    }
+  });
+
+  it('reads the last critical violation of a run whose earlier attempt had only a limit', () => {
+    let { run, runtimeTasks } = runWith([
+      { routeViolation: { reason: 'quota', message: 'Quota used up.' } },
+      { routeViolation: { reason: 'paid_credits', message: 'Extra usage.' } },
+    ]);
+    assert.equal(runControls.runtimeCriticalStop(run, runtimeTasks).reason, 'paid_credits');
+  });
+});

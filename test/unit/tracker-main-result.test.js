@@ -2,6 +2,8 @@
 // which events wake MAIN meanwhile.
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
@@ -9,6 +11,13 @@ import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
 import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
 import { WORKFLOW_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import { hasActiveEscalation } from '../../src/iso/workflow-board.js';
+
+// A silent run is resumed only once its recorded process is proven ended: its task reports the pid of a child that has exited.
+const ENDED_PID = await (async () => {
+  let child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
+  await once(child, 'exit');
+  return child.pid;
+})();
 
 const AGENT = {
   principal: agentPrincipal({
@@ -88,6 +97,7 @@ function open(options = {}) {
           .flatMap(run => run.taskIds.map(id => [id, {
             id,
             status: 'running',
+            pid: ENDED_PID,
             events: [],
           }])));
         await harness.service.reconcileWorkflowRuntimeTasks({
@@ -1195,9 +1205,28 @@ describe('a MAIN card that waits for its open child cards', () => {
   }
 
   // The real board loop every ten minutes. MAIN ends each of its turns with a wait.
-  async function loop(harness, hourCount, tickMs = DAY / 144, inTurn = () => {}) {
+  // A started child reports its activity to the state graph, as a live worker does.
+  function reportLiveActivity(harness) {
+    let taskIds = Object.values(harness.sg.get('workflowRuns') ?? {})
+      .filter(run => run.status === 'running')
+      .flatMap(run => run.taskIds);
+    if (!taskIds.length) return;
+    harness.sg.commit(taskIds.map(id => ({
+      op: 'set',
+      path: `tasks/${id}`,
+      value: {
+        id,
+        status: 'running',
+        lastEventAt: harness.clock.value,
+        runtimeSource: 'state_graph',
+      },
+    })));
+  }
+
+  async function loop(harness, hourCount, tickMs = DAY / 144, inTurn = () => {}, live = false) {
     for (let pass = 0; pass < hourCount * HOUR / tickMs; pass++) {
       harness.clock.value += tickMs;
+      if (live) reportLiveActivity(harness);
       await harness.service.reconcileTick.tickOnce();
       if (harness.runOf(MAIN).status === 'running') {
         inTurn();
@@ -1277,14 +1306,14 @@ describe('a MAIN card that waits for its open child cards', () => {
           }, HUMAN);
           if (cardId === 'a') await harness.finish('a', 'WORKFLOW_RESULT: completed');
           ends = harness.clock.value + minutes * 60_000 + 30_000;
-          await loop(harness, 60_000 / HOUR, tickMs);
-          await loop(harness, (minutes - 1) / 60, 60_000);
+          await loop(harness, 60_000 / HOUR, tickMs, undefined, true);
+          await loop(harness, (minutes - 1) / 60, 60_000, undefined, true);
           assert.ok(attempts() >= 1 && attempts() <= (minutes > 60 ? minutes : 2), `${label}: ${attempts()} attempts`);
           let waiting = harness.service.cardWaiting(cardId);
           assert.deepEqual([waiting.reason, waiting.cause], ['capacity', minutes > 60 ? 'server_not_running' : 'start_failed'], label);
           assert.match(waiting.message, /Server not running/);
           assert.match(harness.row('T-1').stage, /Server not running.* Next try /, label);
-          await loop(harness, 0.5, 60_000);
+          await loop(harness, 0.5, 60_000, undefined, true);
           assert.ok(harness.turns(cardId).at(-1).taskIds.length, label);
           assert.match(harness.pool.calls.findLast(call => call.prompt.includes(`Workflow card id: ${cardId}\n`)).prompt, /Use the archive\./, label);
           assert.equal(harness.card(cardId).metadata.orchestratorBlock, undefined, label);

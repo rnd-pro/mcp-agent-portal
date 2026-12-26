@@ -10,6 +10,9 @@ import { humanPrincipal } from '../../src/node/server/principal.js';
 import { decideTurn } from './support/sim-orchestrator.js';
 import { initAuditRepository } from './support/audit-repository.js';
 
+// No process has this id on the test host, so a lost worker's recorded process is proven ended.
+const ENDED_PROCESS_PID = 2_147_483_000;
+
 // Board chain simulation: drive the REAL reconcile tick (the exact production cycle) over the
 // default autonomous board with a virtual clock and a simulated agent-pool, enumerating worker
 // outcome CHAINS (exec ok/fail/lost/blocked × audit pass/fail/silent/error × human reply/no-reply).
@@ -173,6 +176,8 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
         updatedAt: simNow,
         completedAt: simNow,
         events: outcome.text ? [{ text: outcome.text }] : [],
+        // A lost worker's process has ended: the record names it, as a worker that ran would.
+        ...(outcome.status === 'lost' ? { pid: ENDED_PROCESS_PID } : {}),
       }, 'sim');
       if (!decision) outcomesApplied.push(outcome);
     };
