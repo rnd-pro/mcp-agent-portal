@@ -309,6 +309,29 @@ describe('files of a shared copy', () => {
     assert.deepEqual(branches.filter(name => !['main', 'agent-portal-shared'].includes(name)), [parked.branch]);
   });
 
+  it('gives the newest content back when a file that cannot be put back returns to a parked one', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    let dir = a.metadata.worktree.path;
+    await copies.hold(a, ['src/a.js']);
+    fixture.paused.add('a');
+    fs.chmodSync(path.join(dir, 'src'), 0o555);
+    try {
+      for (let content of ['x\n', 'y\n', 'x\n']) {
+        fs.writeFileSync(path.join(dir, 'src/a.js'), content);
+        assert.equal((await copies.hold(b, ['src/a.js'], { adopt: true })).kind, 'wait');
+        fixture.advance(11 * 60_000);
+      }
+    } finally {
+      fs.chmodSync(path.join(dir, 'src'), 0o755);
+    }
+    assert.equal((await copies.hold(b, ['src/a.js'], { adopt: true })).granted, true);
+    copies.release(b);
+    fixture.paused.delete('a');
+    assert.equal((await copies.hold(a, ['src/a.js'])).granted, true);
+    assert.equal(read(dir, 'src/a.js'), 'x\n');
+    assert.deepEqual(copies.records()[0].parked, []);
+  });
+
   it('tries files that cannot be parked together, and again only after a change', async () => {
     let a = await fixture.card('a');
     let dir = a.metadata.worktree.path;

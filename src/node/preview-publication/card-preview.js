@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -253,6 +254,9 @@ export function createCardPreview(deps, {
     }
     let worktree = cardWorktree(card);
     if (!worktree) throw new PreviewRefusal('no_worktree', 'the card has no worktree to take the preview from');
+    if (!await fs.stat(worktree.path).catch(() => null)) {
+      throw new PreviewRefusal('worktree_missing', `the working copy of this card is missing at ${worktree.path}, so its preview cannot be read; its commits stay in Git. Restore the folder, then ask again`);
+    }
     let shared = worktree.shared ? await sharedSourceOf(card) : null;
     if (worktree.shared && !shared) throw new PreviewRefusal('worktree_unreadable', 'the record of the shared copy is missing');
     let holder = await makeScratchFolder(COPY_PREFIX);

@@ -25,7 +25,8 @@ export function technicalContextPhase(stage, files, policy) {
  * @param {object} [step]
  * @param {Record<string, object>} [step.previous] the earlier records of the work item, by phase
  * @param {string|null} [step.baseRef] what the check phase compares the checkout with
- * @param {string[]|null} [step.changed] the files the check phase reads, when the checkout also holds changes of others
+ * @param {string[]|null} [step.changed] the files the check phase reads, when the checkout also holds changes of others; null:
+ *   they cannot be read now
  * @param {import('./technical-context.js').TechnicalContextPolicy} [step.policy]
  * @param {typeof prepareTechnicalContext} [step.prepare]
  * @returns {Promise<{record: object|null, prompt: string, focusGraph: object|null}>}
@@ -33,7 +34,7 @@ export function technicalContextPhase(stage, files, policy) {
 export async function delegationTechnicalContext(args, {
   previous = {},
   baseRef = null,
-  changed = null,
+  changed,
   policy = resolveTechnicalContextPolicy(),
   prepare = prepareTechnicalContext,
 } = {}) {

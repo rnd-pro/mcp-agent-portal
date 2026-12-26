@@ -16,8 +16,9 @@ function unreadable(what) {
 
 /**
  * @typedef {object} PreviewSource
+ * @property {boolean} committed the files come from the commit of the card, so what the checkout holds does not count
  * @property {(folder: string, listed: string[], target: string) => Promise<{ files: string[], from: string }>} open the files of the
- *   preview and the folder to read them from; `listed`: the files on disk
+ *   preview and the folder to read them from; `listed`: the files on disk, none for a committed preview
  * @property {(folder: string, copied: string[], target: string) => Promise<string>} revision the revision the audit of the card
  *   records, with the copied bytes in place of those on disk
  */
@@ -57,17 +58,19 @@ export function createPreviewSource({ dir, held, commit, paths, ownCommits, othe
     let own = new Set(paths);
     for (let file of files) {
       if (own.has(file)) continue;
-      let holder = otherHolder(file);
+      // The files of a commit stay as they are, whoever holds them now.
+      let holder = commit ? null : otherHolder(file);
       if (!holder && await isFromOwnCommit(sha, file)) continue;
       throw new PreviewRefusal('foreign_file', `${file} ${holder ? `belongs to card ${holder}` : 'is no change of this card, so its audit did not cover it'}. `
         + 'A preview from the shared copy holds only files this card made or changed: put it in a folder of its own.');
     }
   }
 
-  // Other cards may have changed the files since the commit.
+  // Other cards may have changed the files since the commit, also the attributes that say how Git writes them.
   async function extract(sha, target) {
     let files = [...stored.keys()];
-    let written = await withScratchIndex(dir, async env => {
+    let written = await withScratchIndex(dir, async index => {
+      let env = { ...index, GIT_ATTR_SOURCE: sha };
       let read = await plainGit(['read-tree', sha], dir, { env });
       return read.ok ? plainGit(['checkout-index', '-z', '--stdin', `--prefix=${target}/`], dir, { env, timeout: 120_000, input: files.join('\0') }) : read;
     });
@@ -77,9 +80,13 @@ export function createPreviewSource({ dir, held, commit, paths, ownCommits, othe
   }
 
   return {
+    committed: Boolean(commit),
+
     async open(folder, listed, target) {
       let sha = commit?.sha ?? await commitAt(dir);
       await readStored(sha, folder);
+      if (commit && !stored.size) throw new PreviewRefusal('invalid_path', 'the commit of the card holds no such preview folder');
+      if (commit && stored.has(folder)) throw new PreviewRefusal('outside_preview', 'the preview folder must be a real folder in the commit of the card');
       await assertOwn(sha, new Set([...listed, ...stored.keys()]));
       return commit ? { files: await extract(sha, target), from: target } : { files: listed, from: dir };
     },

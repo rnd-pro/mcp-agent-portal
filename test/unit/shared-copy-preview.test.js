@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
+import { snapshotPreview } from '../../src/node/preview-publication/preview-content.js';
 import { createSiteRepository } from '../../src/node/preview-publication/site-repository.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { createPreviewSource } from '../../src/node/shared-copy/preview-source.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
-import { read, temporaryRepo, writeFiles } from '../setup/shared-copy-repo.js';
+import { git, read, temporaryRepo, writeFiles } from '../setup/shared-copy-repo.js';
 import { createSiteFixture } from './support/preview-site-fixture.js';
 
 const PERSON = { principal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }) };
@@ -178,6 +180,41 @@ describe('preview of a card in the shared copy', () => {
     assert.equal(shown('one.webp'), 'image one\0');
   });
 
+  it('publishes the committed files whatever the checkout holds now', async () => {
+    let first = { ...FIRST, 'preview/page.html': '<p>one</p>\n' };
+    await work('one', Object.keys(first), first);
+    await audit('one');
+    await commit('one', Object.keys(first));
+    let isPublished = async () => {
+      let answer = await publish();
+      assert.equal(answer.ok, true, answer.reason);
+      assert.deepEqual(['one.webp', 'page.html'].map(shown), [first['preview/one.webp'], first['preview/page.html']]);
+      assert.throws(() => shown('three.webp'));
+    };
+    writeFiles(copy(), { 'preview/nobody.webp': 'image\0', '.gitattributes': '*.html text eol=crlf\n' });
+    fs.appendFileSync(path.join(place.repo, '.git/info/exclude'), '*.log\n');
+    writeFiles(copy(), { 'preview/build.log': 'log\n' });
+    await isPublished();
+    await work('two', ['preview/three.webp'], { 'preview/three.webp': 'image three\0' });
+    await isPublished();
+    git(['add', '--', 'preview/three.webp'], copy());
+    git(['commit', '-q', '-m', 'feat: add the image of another card'], copy());
+    await isPublished();
+    fs.rmSync(path.join(copy(), 'preview'), { recursive: true });
+    await isPublished();
+    assert.equal((await publish('one', { ...ALBUM, path: 'other' })).error, 'invalid_path');
+    assert.equal((await publish('one', { ...ALBUM, path: '../repo/src' })).error, 'outside_preview');
+  });
+
+  it('says that the working copy is missing', async () => {
+    await work('one', undefined, FIRST);
+    await audit('one');
+    fs.renameSync(copy(), `${copy()}-away`);
+    let answer = await publish();
+    assert.equal(answer.error, 'worktree_missing', answer.reason);
+    assert.match(answer.reason, /is missing at .*Restore the folder/);
+  });
+
   it('keeps the link and the unchanged files of its earlier commit in the next revision', async () => {
     await work('one', undefined, FIRST);
     await audit('one');
@@ -200,5 +237,78 @@ describe('preview of a card in the shared copy', () => {
     await audit('one');
     let { check } = service.getCard('one').metadata.technicalContext;
     assert.deepEqual(check.scope.files, ['src/a.js']);
+  });
+
+  it('gives an independent review the files of the card only, or the reason why there are none', async () => {
+    await work('one', undefined, FIRST);
+    await start('two');
+    writeFiles(copy(), { 'src/b.js': 'b2\n' });
+    let review = async () => {
+      let asked = await service.ownerControls.apply({
+        cardId: 'one', action: 'request_audit', commandId: `review-${calls.length}`, expectedVersion: service.getCard('one').version,
+        params: {}, reason: 'Second opinion.',
+      }, PERSON);
+      assert.equal(asked.status, 'audit_requested', JSON.stringify(asked));
+      return calls.at(-1).arguments.prompt;
+    };
+    assert.match(await review(), /Checks of the touched files \(src\/a\.js\)/);
+
+    stateGraph.merge('workflowCards/one', { metadata: { ...service.getCard('one').metadata, independentAudit: null } }, 'test');
+    git(['config', 'filter.broken.clean', 'false'], place.repo);
+    git(['config', 'filter.broken.required', 'true'], place.repo);
+    fs.appendFileSync(path.join(place.repo, '.git/info/attributes'), 'preview/one.webp filter=broken\n');
+    assert.match(await review(), /not run, changed files of the card unreadable/);
+  });
+});
+
+describe('files of a preview that change while they are copied', () => {
+  let request = { slug: 'album', title: 'Album', path: 'preview' };
+  let target;
+  let dir;
+
+  // The source as the copy of the files sees it: `late` changes a file after they were listed.
+  function snapshot(input, late) {
+    let source = createPreviewSource({ dir, commit: null, ownCommits: [], otherHolder: () => null, ...input });
+    return snapshotPreview({
+      worktreePath: dir, request, target, shared: {
+        ...source,
+        async open(...args) {
+          let opened = await source.open(...args);
+          late?.();
+          return opened;
+        },
+        async revision(...args) {
+          writeFiles(dir, { 'preview/one.webp': 'one\0', 'preview/old.webp': 'old\0' });
+          return source.revision(...args);
+        },
+      },
+    });
+  }
+
+  beforeEach(() => {
+    dir = place.repo;
+    target = path.join(place.root, 'target');
+    fs.mkdirSync(target);
+    writeFiles(dir, { 'preview/old.webp': 'old\0' });
+    git(['add', '--', 'preview/old.webp'], dir);
+    git(['commit', '-q', '-m', 'feat: add an image'], dir);
+    writeFiles(dir, { 'preview/one.webp': 'one\0' });
+  });
+
+  it('counts the copied bytes in the revision, not those on disk later', async () => {
+    let input = { held: ['preview/one.webp'], paths: ['preview/one.webp'], ownCommits: [git(['rev-parse', 'HEAD'], dir)] };
+    let audited = await snapshot(input);
+    let changed = await snapshot(input, () => writeFiles(dir, { 'preview/one.webp': 'changed\0' }));
+    assert.equal(read(target, 'preview/one.webp'), 'changed\0');
+    assert.notEqual(changed.revision, audited.revision);
+  });
+
+  it('refuses an unchanged file that was copied with other bytes', async () => {
+    let input = { held: ['preview/one.webp'], paths: ['preview/one.webp'], ownCommits: [git(['rev-parse', 'HEAD'], dir)] };
+    await assert.rejects(snapshot(input, () => writeFiles(dir, { 'preview/old.webp': 'new\0' })), error => {
+      assert.equal(error.code, 'not_audited');
+      assert.match(error.message, /was not shown this version of the file: preview\/old\.webp/);
+      return true;
+    });
   });
 });

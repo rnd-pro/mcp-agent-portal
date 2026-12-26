@@ -326,14 +326,13 @@ async function stageExact(dir, files) {
   return moved.length ? { ok: false, reason: `Git does not keep the exact bytes of ${moved.join(', ')}, or they changed while they were saved` } : staged;
 }
 
-// A file that cannot be set back is tried again. Its content needs no other branch.
+// A file that cannot be set back is tried again. Its content needs no other branch while that branch is the newest one of
+// each file: the newest is what the card gets back.
 async function savedBefore(dir, files, tree, earlier) {
-  let now = await heldAt(dir, tree, files);
-  for (let entry of earlier.filter(({ paths }) => files.every(file => paths.includes(file)))) {
-    let saved = await heldAt(dir, entry.commit, files);
-    if (files.every(file => saved.get(file) === now.get(file))) return entry;
-  }
-  return null;
+  let [entry, ...others] = new Set(files.map(file => earlier.findLast(({ paths }) => paths.includes(file))));
+  if (!entry || others.length) return null;
+  let [now, saved] = [await heldAt(dir, tree, files), await heldAt(dir, entry.commit, files)];
+  return files.every(file => saved.get(file) === now.get(file)) ? entry : null;
 }
 
 /**
@@ -342,7 +341,7 @@ async function savedBefore(dir, files, tree, earlier) {
  * @param {{ dir: string, paths: string[], branch: string, message: string, failed?: Map<string, string>, earlier?: { branch: string, commit: string, paths: string[] }[],
  *   onSaved: (parked: { branch: string, commit: string, paths: string[] }) => void }} input
  *   `failed`: what the files held that could not be parked, by path; they are tried again only with other content or on
- *   another commit; `earlier`: what was parked before, used again for the same content; `onSaved` records the branch before a file changes, so an interruption loses nothing
+ *   another commit; `earlier`: what was parked before, oldest first, used again for the same content; `onSaved` records the branch before a file changes, so an interruption loses nothing
  * @returns {Promise<{ ok: true, parked: { branch: string, commit: string, paths: string[] }|null, left: string[], reason: string|null }
  *   | { ok: false, reason: string }>} `left`: the changed files that stay, `reason`: why those tried now do
  */

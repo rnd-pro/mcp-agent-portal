@@ -1346,6 +1346,16 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  // The card's earlier findings are reused while its checkout and scope are unchanged. The check phase compares the card's
+  // worktree with the commit it was cut from; a shared copy also holds the changes of other cards.
+  async function technicalContextOf(card, worktree = cardWorktree(card)) {
+    return {
+      previous: asObject(card.metadata?.technicalContext),
+      baseRef: textOrNull(worktree?.baseSha ?? cardWorktree(card)?.baseSha),
+      ...(cardWorktree(card)?.shared ? { changed: (await sharedRevision(card))?.paths ?? null } : {}),
+    };
+  }
+
   async function auditArtifactRevision(card) {
     if (cardWorktree(card)?.shared) return sharedRevision(card);
     let revision = await workingRevision(cardWorkingDir(card));
@@ -13313,13 +13323,7 @@ export function createWorkflowBoardService(opts = {}) {
           return prompt;
         },
       } : {}),
-      // The card's earlier findings are reused while its checkout and scope are unchanged; the check
-      // phase compares the card's worktree with the commit it was cut from.
-      technicalContext: {
-        previous: asObject(card.metadata?.technicalContext),
-        baseRef: textOrNull(worktree?.baseSha ?? cardWorktree(card)?.baseSha),
-        changed: cardWorktree(card)?.shared ? (await sharedRevision(card))?.paths ?? [] : null,
-      },
+      technicalContext: await technicalContextOf(card, worktree),
     });
     if (projectSession) {
       stateGraph.merge(`workflowRuns/${run.id}`, { stageProtocol }, WORKFLOW_SOURCE);
@@ -16584,6 +16588,7 @@ export function createWorkflowBoardService(opts = {}) {
             stateGraph,
             orchestration,
             sharedCopy: sharedCopies.guardScope(card),
+            technicalContext: await technicalContextOf(card),
           });
           let result = await pm.requestFromChild('agent-pool', 'tools/call', {
             name: 'delegate_task',

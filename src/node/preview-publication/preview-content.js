@@ -133,14 +133,14 @@ export function ignoredFiles(cwd, paths) {
   return listFiles(cwd, ['--others', '--ignored'], paths);
 }
 
-async function previewFolder(root, folder) {
+async function previewFolder(root, folder, { committed }) {
   let wanted = path.resolve(root, folder);
-  let real = await fs.realpath(wanted).catch(() => null);
+  let real = committed ? wanted : await fs.realpath(wanted).catch(() => null);
   if (!wanted.startsWith(root + path.sep) || (real && real !== wanted)) {
     throw new PreviewRefusal('outside_preview', 'the preview folder must be a real folder inside the card worktree');
   }
-  if (!real || !(await fs.stat(real)).isDirectory()) throw new PreviewRefusal('invalid_path', 'the preview folder does not exist');
-  return path.relative(root, real).split(path.sep).join('/');
+  if (!committed && (!real || !(await fs.stat(real)).isDirectory())) throw new PreviewRefusal('invalid_path', 'the preview folder does not exist');
+  return path.relative(root, wanted).split(path.sep).join('/');
 }
 
 // The revision an audit records, with the copied bytes in place of the worktree's. A file the audit was not shown as
@@ -187,11 +187,12 @@ export async function copiedContentHash(dir, { slug, title }) {
  */
 export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, shared = null, request, target }) {
   let root = await fs.realpath(worktreePath);
-  let folder = await previewFolder(root, request.path);
-  let [unaudited] = await ignoredFiles(root, [folder]);
+  let committed = Boolean(shared?.committed);
+  let folder = await previewFolder(root, request.path, { committed });
+  let [unaudited] = committed ? [] : await ignoredFiles(root, [folder]);
   if (unaudited) throw new PreviewRefusal('not_audited', `Git ignores this file, so the audit did not cover it: ${unaudited}`);
 
-  let present = await listFiles(root, ['--cached', '--others'], [folder]);
+  let present = committed ? [] : await listFiles(root, ['--cached', '--others'], [folder]);
   let { files, from } = shared ? await shared.open(folder, present, target) : { files: present, from: root };
   let copied = [];
   for (let listed of files.sort()) {
