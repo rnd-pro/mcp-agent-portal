@@ -11,6 +11,7 @@ import { cloudTeamMemory } from './team-memory-agents.js';
 // text means is judged by the orchestrator and the audit.
 
 /** @typedef {{ document: string, revision: string|null, quote: string }} ProjectRule */
+/** @typedef {{ document: string, revision: string|null, excludedPaths: string[]|null }} SavesRule `excludedPaths`: null when the phrase cannot be read */
 /** @typedef {{ missing: 'unknown'|'ambiguous'|'key' }} ProjectContextMissing */
 
 const SECTION = /^#{1,2} Agent Permissions$/;
@@ -20,8 +21,14 @@ const HEADING = /^(?:#{1,6}(?: |$)|(?:=+|-{2,})$)/;
 const NOT_IN_FORCE = /<!--[\s\S]*?(?:-->|$(?![\s\S]))|^[ \t]*((?:(?:[-*+]|\d+[.)])[ \t]+)*)(`{3,}(?![^\n]*`)|~{3,})[\s\S]*?(?:^(?=  |\t|\1[ \t]*[`~])[ \t]*\2[`~]*[ \t\r]*$|$(?![\s\S]))/gm;
 const ENTRY_START = /^(?:- )?Agent Permissions · /;
 const ENTRY_HEADER = /^(?:- )?Agent Permissions · [^·]* · /;
-const ALLOWED = /^Design previews\. Mode: allowed within stated scope\. (.+)$/;
-const BEYOND_SCOPE = /\b(?:Conditions|Exclusions):.*$/i;
+const PREVIEWS = 'Design previews';
+const SAVES = 'Milestone saves to development branches';
+const ALLOWED = '. Mode: allowed within stated scope. ';
+const BEYOND_SCOPE = /\b(?:Conditions|Exclusions|Excluded paths):.*$/i;
+const EXCLUDED_PATHS = /\bExcluded paths: (.+?)\.(?= |$)/gi;
+const EXCLUDED_PATHS_MENTION = /\bexcluded (?:paths?|folders?|files?)\b/gi;
+// Relative to the repository and with its closing slash; nothing in it is a pattern.
+const FOLDER = /^(?:(?!\.{1,2}\/)[^\s/:?[\]{}<>"']+\/)+$/;
 
 // Markdown exports differ in escapes, emphasis and line breaks.
 function plain(text) {
@@ -41,8 +48,9 @@ function permissionEntries(text) {
   return entries.map(entry => plain(entry).replace(ENTRY_HEADER, ''));
 }
 
-function allows(entry, repository) {
-  let scope = entry.match(ALLOWED)?.[1];
+function allows(entry, repository, title) {
+  let start = `${title}${ALLOWED}`;
+  let scope = entry.startsWith(start) ? entry.slice(start.length) : '';
   if (!scope || /\bMode:/i.test(scope)) return false;
   let name = repository.replace(/[^\w]/g, '\\$&');
   return new RegExp(`(?<![\\w./-])${name}(?![\\w/-]|\\.\\w)`, 'i').test(scope.replace(BEYOND_SCOPE, ''));
@@ -85,11 +93,38 @@ export async function quotedProjectRule(project, quote, repository, { memory = c
   let context = await projectContext(project, memory, root);
   if (context?.missing) return context;
   let wanted = typeof quote === 'string' ? plain(quote).replace(ENTRY_HEADER, '') : '';
-  if (!allows(wanted, repository)) return null;
+  if (!allows(wanted, repository, PREVIEWS)) return null;
   return context && permissionEntries(context.text).includes(wanted) ? {
     document: context.path,
     revision: context.revision,
     quote: wanted,
+  } : null;
+}
+
+// The folders an entry keeps out of every push, or null when it speaks of some in another form.
+function excludedPaths(entry) {
+  let phrases = [...entry.matchAll(EXCLUDED_PATHS)];
+  if (phrases.length !== (entry.match(EXCLUDED_PATHS_MENTION) ?? []).length) return null;
+  let folders = phrases.flatMap(([, list]) => list.split(',').map(folder => folder.trim()));
+  return folders.every(folder => FOLDER.test(folder)) ? folders : null;
+}
+
+/**
+ * The entry that lets the host push finished work of a project to its development branches in a repository. The host
+ * looks it up itself: no agent asks for such a push, so there is no quote.
+ * @param {import('./project-workspace.js').WorkspaceProject|null} project
+ * @param {string} repository `owner/name` the entry has to name
+ * @param {{ memory?: ReturnType<typeof cloudTeamMemory>, root?: string|null }} [options] default: the installation's Team Memory
+ * @returns {Promise<SavesRule|ProjectContextMissing|null>} as for quotedProjectRule
+ */
+export async function milestoneSavesRule(project, repository, { memory = cloudTeamMemory(), root = getTeamMemoryRoot() } = {}) {
+  let context = await projectContext(project, memory, root);
+  if (!context || context.missing) return context ?? null;
+  let folders = permissionEntries(context.text).filter(entry => allows(entry, repository, SAVES)).map(excludedPaths);
+  return folders.length ? {
+    document: context.path,
+    revision: context.revision,
+    excludedPaths: folders.includes(null) ? null : folders.flat(),
   } : null;
 }
 

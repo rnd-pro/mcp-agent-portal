@@ -99,6 +99,16 @@ export function contentHit(text, { binary = false } = {}) {
 }
 
 /**
+ * @param {string} file
+ * @param {string} text what the file holds, or a part of it
+ * @returns {string|null} the kind of content in the name or the text that may not be published, or null
+ */
+export function fileHit(file, text) {
+  let binary = (text.match(CONTROL_BYTES)?.length ?? 0) > text.length / 50;
+  return contentHit(file) ?? contentHit(text, { binary });
+}
+
+/**
  * @param {unknown} input
  * @returns {{ slug: string, title: string, path: string }}
  */
@@ -204,9 +214,7 @@ export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, 
     if (!stat.isFile()) throw new PreviewRefusal('outside_preview', `only regular files are published, not a link: ${file}`);
     if (isCommitForbiddenPath(file) || HIDDEN.test(file)) throw new PreviewRefusal('content_refused', `this file is never published: ${file}`);
     let body = await fs.readFile(source);
-    let text = searchableText(body);
-    let binary = (text.match(CONTROL_BYTES)?.length ?? 0) > text.length / 50;
-    let hit = contentHit(file) ?? contentHit(text, { binary });
+    let hit = fileHit(file, searchableText(body));
     if (hit) throw new PreviewRefusal('content_refused', `${file} contains: ${hit}`);
     await fs.mkdir(path.dirname(path.join(target, listed)), { recursive: true });
     await fs.writeFile(path.join(target, listed), body);

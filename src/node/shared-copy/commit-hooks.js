@@ -10,10 +10,11 @@ const OWN_SCOPES = ['local', 'worktree'];
 
 /**
  * @param {string} dir a checkout of the repository
+ * @param {string[]} [hooks]
  * @returns {Promise<{ setting: string|null, folder: string|null }>} a `hook.<name>.event` of the repository itself, or the
  *   folder its hook files are in; no folder when the user or the machine names another
  */
-async function ownHooks(dir) {
+async function ownHooks(dir, hooks = COMMIT_HOOKS) {
   // Not plainGit: it switches hooks off and would name another folder.
   let [settings, place] = await Promise.all([
     git(['config', '--show-scope', '-z', '--get-regexp', '^(core\\.hookspath|hook\\..*\\.event)$'], dir),
@@ -28,7 +29,7 @@ async function ownHooks(dir) {
     let [scope, setting] = [fields[index], fields[index + 1]];
     let [name, event] = [setting.slice(0, setting.indexOf('\n')), setting.slice(setting.indexOf('\n') + 1)];
     if (name === 'core.hookspath') folderScope = scope;
-    else if (OWN_SCOPES.includes(scope) && COMMIT_HOOKS.includes(event)) return { setting: `${name}=${event}`, folder: null };
+    else if (OWN_SCOPES.includes(scope) && hooks.includes(event)) return { setting: `${name}=${event}`, folder: null };
   }
   return { setting: null, folder: OWN_SCOPES.includes(folderScope) ? place.stdout.trim() : null };
 }
@@ -37,12 +38,13 @@ async function ownHooks(dir) {
  * A commit hook the repository itself brings, as a file or as a `hook.<name>.event` of its configuration, or null. Hooks of
  * the user or the machine are not meant.
  * @param {string} dir a checkout of the repository
+ * @param {string[]} [hooks] the names to look for instead of the commit hooks
  * @returns {Promise<string|null>}
  */
-export async function repositoryHook(dir) {
-  let { setting, folder } = await ownHooks(dir);
+export async function repositoryHook(dir, hooks = COMMIT_HOOKS) {
+  let { setting, folder } = await ownHooks(dir, hooks);
   if (!folder) return setting;
-  for (let name of COMMIT_HOOKS) {
+  for (let name of hooks) {
     let file = path.join(folder, name);
     let isHook = await fs.stat(file).then(stat => stat.isFile(), () => false) && await fs.access(file, fs.constants.X_OK).then(() => true, () => false);
     if (isHook) return name;
