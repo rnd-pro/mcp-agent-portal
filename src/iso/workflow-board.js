@@ -2106,8 +2106,6 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
       ? { ...input.verification } : null,
     auditRevision: input.auditRevision && typeof input.auditRevision === 'object'
       ? { ...input.auditRevision } : null,
-    // What an audit run that did not complete left (audit-end.js); null for other runs.
-    auditEnd: input.auditEnd && typeof input.auditEnd === 'object' ? { ...input.auditEnd } : null,
     // A read-only stage run's checkout check (workflow-read-only-check.js): the pinned working revision,
     // the revision when it ended and whether it changed; null for other runs.
     readOnlyCheck: normalizeReadOnlyCheck(input.readOnlyCheck),

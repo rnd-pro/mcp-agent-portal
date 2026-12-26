@@ -201,7 +201,7 @@ import {
   stopEndReader,
   stopNeedsPerson,
 } from './workflow-run-end.js';
-import { auditEndOf, auditReturnDetail, isRepeatableAudit } from './audit-end.js';
+import { auditEndCause, auditReturnDetail } from './audit-end.js';
 import { auditVerdict, continueRunsReason, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
 import { boundedAnswer, decidingTurn, quotedText } from './run-answer-turns.js';
 import { sanitizeToken } from './card-worktree-location.js';
@@ -3671,6 +3671,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (automation.action === 'audit' && checkPassed(getChecks(card.id).audit)) {
       return { ok: false, reason: 'audit already passed for this card', automation };
     }
+    if (auditNeedsOrder(board, card)) {
+      return { ok: false, reason: 'the last audit did not complete; a new one needs an order', automation };
+    }
     let waiting = deriveCardWaiting(board, card, { now: now() });
     let decidesOnLimit = automation.action === 'orchestrate' && rootDecisionDue(card);
     if (
@@ -4180,8 +4183,8 @@ export function createWorkflowBoardService(opts = {}) {
     delete metadata.dependencyBlock;
     // A satisfied dependency releases the card into a fresh runnable occupancy epoch. Without
     // restamping this clock, the same admission pass can release the card and then immediately treat its
-    // old pre-block column timestamp as stale before the scheduler drains it.
-    metadata.enteredColumnAt = ts;
+    // old pre-block column timestamp as stale before the scheduler drains it. It is no order of a new audit.
+    if (!auditNeedsOrder(ensureBoard(card.boardId), card)) metadata.enteredColumnAt = ts;
     if (hasDependencyFailureEscalation) delete metadata.escalation;
     let nextLifecycle = lifecycle === 'blocked' ? 'idle' : lifecycle;
     let next = dependencyLifecycleCard(card, nextLifecycle, principal, ts, metadata);
@@ -4469,7 +4472,7 @@ export function createWorkflowBoardService(opts = {}) {
   // The time an open upstream waits for its provider does not count towards the horizon of a card blocked on it.
   // Written once per limit; `blockedAt` keeps the real start of the wait.
   function excuseProviderLimit(card, upstream, principal) {
-    let run = storedRunsOf(upstream.id).at(-1);
+    let run = workRunsOf(upstream.id).at(-1);
     let until = run?.providerLimit?.until;
     let block = dependencyBlockState(card);
     let from = Math.max(Number(block?.blockedAt), run?.completedAt, block?.limitedUntil ?? 0);
@@ -4503,12 +4506,13 @@ export function createWorkflowBoardService(opts = {}) {
       let rejectId = rejectTerminalColumnId(board);
       if (rejectId && upstreamCard.columnId === rejectId) return true;
     }
-    let runs = storedRunsOf(upstreamCard.id);
+    let runs = workRunsOf(upstreamCard.id);
     if (!runs.length) return false;
     if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) return false;
     let latest = runs[runs.length - 1];
-    if (latest.providerLimit && restartsByItself(upstreamCard)) return false;
-    if (auditRepeatIsOpen(board ?? ensureBoard(upstreamCard.boardId), upstreamCard)) return false;
+    // Only its orchestrator goes on after an audit that did not complete, and only an open return wakes it.
+    let isStranded = !hasActiveEscalation(upstreamCard) && auditNeedsOrder(board ?? ensureBoard(upstreamCard.boardId), upstreamCard);
+    if (latest.providerLimit && !isStranded && restartsByItself(upstreamCard)) return false;
     return ['error', 'failed', 'cancelled'].includes(textOrNull(latest.status));
   }
 
@@ -4525,7 +4529,13 @@ export function createWorkflowBoardService(opts = {}) {
   function upstreamFailureKey(board, upstream) {
     if (!upstream) return null;
     let isRetired = upstream.columnId === rejectTerminalColumnId(board);
-    return [storedRunsOf(upstream.id).at(-1)?.id, upstream.metadata?.resolution?.status, isRetired].join('|');
+    return [workRunsOf(upstream.id).at(-1)?.id, upstream.metadata?.resolution?.status, isRetired].join('|');
+  }
+
+  // The orchestrator of the dependent has read this failure already: only another one is news.
+  function isKnownFailure(board, card, edge, upstream) {
+    return !['release', 'cancel_self'].includes(edge.onUpstreamFailure)
+      && card.metadata?.dependencyReturns?.[edge.cardId] === upstreamFailureKey(board, upstream);
   }
 
   // Apply the policy of one edge whose upstream failed or was deleted.
@@ -4624,7 +4634,7 @@ export function createWorkflowBoardService(opts = {}) {
       let edge = cardDependsOn(dependent).find(dep => dep.cardId === upstreamCard.id);
       if (!edge) continue;
       let live = clone(stateGraph.get(`workflowCards/${dependent.id}`));
-      if (!live) continue;
+      if (!live || (kind === 'terminal_failure' && isKnownFailure(board, live, edge, upstreamCard))) continue;
       let resolution = 'deferred';
       if (hasOwnerQuestion(live)) setDeferredResult(board, live, edge, 'blocked', kind);
       else resolution = resolveUpstreamEdge(board, live, edge, principal, kind);
@@ -4669,9 +4679,7 @@ export function createWorkflowBoardService(opts = {}) {
           if (upstream) live = excuseProviderLimit(live, upstream, principal);
           continue;
         }
-        // The orchestrator has read this failure and let the card wait: only another one is news.
-        if (dep.onUpstreamFailure !== 'release' && dep.onUpstreamFailure !== 'cancel_self'
-          && live.metadata?.dependencyReturns?.[dep.cardId] === upstreamFailureKey(board, upstream)) continue;
+        if (isKnownFailure(board, live, dep, upstream)) continue;
         resolveUpstreamEdge(board, live, dep, principal);
         live = clone(stateGraph.get(`workflowCards/${card.id}`));
         // Cancelled, or returned to the orchestrator: the other edges have nothing left to decide.
@@ -4692,6 +4700,7 @@ export function createWorkflowBoardService(opts = {}) {
           continue;
         }
         let idle = commitDependencyUnblock(live, principal);
+        if (auditNeedsOrder(board, idle)) continue;
         let enqueued = enqueueWorkItem(board, idle);
         if (enqueued.ok) released.push({ cardId: card.id, admissionId: enqueued.entry?.admissionId });
         continue;
@@ -5854,7 +5863,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     // All edges satisfied. If it was blocked, clear to idle; then enqueue when the column auto-admits.
     let cleared = lifecycle === 'blocked' ? commitDependencyUnblock(card, principal) : card;
-    if (columnAutoAdmits(board, cleared.columnId) || inPlaceTurnDue(board, cleared)) {
+    if (!auditNeedsOrder(board, cleared) && (columnAutoAdmits(board, cleared.columnId) || inPlaceTurnDue(board, cleared))) {
       let enqueued = enqueueWorkItem(board, cleared);
       if (enqueued.ok) {
         return { card: enqueued.card ?? getCard(cleared.id), extra: { enqueued: true, admissionId: enqueued.entry?.admissionId } };
@@ -7939,6 +7948,12 @@ export function createWorkflowBoardService(opts = {}) {
     return workerFinalAnswer(run, runtimeTasks)?.text ?? null;
   }
 
+  // What an audit that did not complete said last: its final answer, and the result of its task when that says more.
+  function endedAuditText(run, runtimeTasks) {
+    let responses = run.taskIds.map(id => textOrNull(runtimeTasks.get(id)?.result?.response));
+    return uniqueArray([workerFinalAnswerText(run, runtimeTasks), ...responses]).join('\n\n') || null;
+  }
+
   // The turn of the final answer whose control markers decide.
   function workerDecisionText(run, runtimeTasks) {
     return textOrNull(decidingTurn(workerFinalAnswerText(run, runtimeTasks)));
@@ -7997,10 +8012,12 @@ export function createWorkflowBoardService(opts = {}) {
 
     // A completed turn raises an escalation only when its final text states a blocked result; otherwise it clears one.
     let errorText = nextStatus === 'completed' ? null : runErrorText(run, runtimeTasks);
+    let fromAuditColumn = cardColumnAction(board, card) === 'audit' && !isOrchestratorRun(run);
     let escalation = parseRunEscalation(run, runtimeTasks, {
       terminalBlocked: nextStatus !== 'completed',
-      fromAuditColumn: cardColumnAction(board, card) === 'audit' && !isOrchestratorRun(run),
-      fallbackDetail: errorText,
+      fromAuditColumn,
+      fallbackDetail: fromAuditColumn && nextStatus !== 'completed'
+        ? auditReturnDetail({ ...run, status: nextStatus, error: errorText }, endedAuditText(run, runtimeTasks)) : errorText,
       now: currentNow,
     });
     if (!escalation) {
@@ -10674,8 +10691,6 @@ export function createWorkflowBoardService(opts = {}) {
           usage: runtimeTaskUsage(run, runtimeTasks) ?? run.usage ?? null,
           cost: runtimeTaskCost(run, runtimeTasks) ?? run.cost ?? null,
           chatId: run.chatId ?? runtimeTaskChatId(run, runtimeTasks),
-          auditEnd: ['failed', 'error'].includes(nextStatus) && isAuditStageRun(run, board, columnIdByAction(board, 'audit'), latestCard)
-            ? auditEndOf(run, runtimeTasks, workerFinalAnswerText(run, runtimeTasks), completedAt) : run.auditEnd,
           readOnlyCheck: readOnlyResult ? {
             ...run.readOnlyCheck,
             ...readOnlyResult,
@@ -10761,7 +10776,7 @@ export function createWorkflowBoardService(opts = {}) {
         // A resumable interruption is not an escalation episode (no human decision / rework needed) and
         // does not mint a `failed` return — it is simply re-queued for resume.
         let escalationDelta = terminal && !resumableInterruption && !settledByDecomposition && !routeStop && !revisionHold
-          ? computeTerminalEscalation(board, latestCard, run, nextStatus, runtimeTasks, currentNow)
+          ? computeTerminalEscalation(board, latestCard, nextRun, nextStatus, runtimeTasks, currentNow)
           : null;
         let nextMetadata = escalationDelta ? escalationDelta.metadata : latestCard.metadata;
         // Project orchestrator hand-off: a turn that asks for the execute stage (`NEXT_STAGE: execute`) sends the
@@ -11411,7 +11426,7 @@ export function createWorkflowBoardService(opts = {}) {
     let propagated = [];
     for (let upstreamId of failedUpstreamIds) {
       let upstream = stateGraph.get(`workflowCards/${upstreamId}`);
-      if (upstream && !auditRepeatIsOpen(board, upstream)) propagated.push(...propagateUpstreamResolution(clone(upstream), board, 'terminal_failure'));
+      if (upstream) propagated.push(...propagateUpstreamResolution(clone(upstream), board, 'terminal_failure'));
     }
     return drive
       ? { ok: true, updated: ops.length, propagated, advanced, driven, releaseTail, intake }
@@ -11427,8 +11442,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (!auditColumnId) return;
     for (let card of workCards()) {
       if (card.metadata?.orchestratorBlock || card.boardId !== board.id || card.columnId !== auditColumnId || inPlaceTurnDue(board, card)) continue;
-      let runs = storedRunsOf(card.id);
-      if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status)) || auditIsStopped(card, runs)) continue;
+      let runs = workRunsOf(card.id);
+      if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status)) || auditIsStopped(board, card)) continue;
       let requestedAt = Number(card.metadata?.auditRequestedAt) || 0;
       if (requestedAt && !hasActiveEscalation(card)
         && !runs.some(run => !isOrchestratorRun(run) && Number(run.startedAt) >= requestedAt)) {
@@ -11440,9 +11455,9 @@ export function createWorkflowBoardService(opts = {}) {
         continue;
       }
       let enteredAt = Number(card.metadata?.enteredColumnAt);
-      let ended = endedAudits(board, card, runs);
-      if (ended.length) {
-        await settleEndedAudit(board, card, ended, principal);
+      if (auditNeedsOrder(board, card)) {
+        let audit = lastAuditOf(board, card);
+        if (audit.id === runs.at(-1).id && ['failed', 'error'].includes(audit.status)) returnEndedAudit(board, card, audit, principal);
         continue;
       }
       let refusals = runs.filter(run => run.status === 'failed' && !run.taskIds?.length && Number(run.startedAt) >= enteredAt);
@@ -11471,51 +11486,42 @@ export function createWorkflowBoardService(opts = {}) {
     }
   }
 
-  // The audits of this stay, or since the last order, that started and did not complete, when the last one is the newest run.
-  function endedAudits(board, card, runs) {
-    let since = Math.max(Number(card.metadata?.enteredColumnAt) || 0, Number(card.metadata?.auditRequestedAt) || 0);
-    let ended = runs.filter(run => ['failed', 'error'].includes(run.status) && run.taskIds?.length
-      && Number(run.startedAt) >= since && isAuditStageRun(run, board, columnIdByAction(board, 'audit'), card));
-    return ended.length && ended.at(-1) === runs.filter(run => run.status !== 'recovery_detected').at(-1) ? ended : [];
+  // The runs of a card without the record of the recovery reconcile, which copies their tasks.
+  function workRunsOf(cardId) {
+    return storedRunsOf(cardId).filter(run => !isRecoveryRecord(run));
+  }
+
+  function lastAuditOf(board, card) {
+    let auditColumnId = columnIdByAction(board, 'audit');
+    return workRunsOf(card.id).findLast(run => isAuditStageRun(run, board, auditColumnId, card));
+  }
+
+  function auditOrderedAt(card) {
+    return Math.max(Number(card.metadata?.enteredColumnAt) || 0, Number(card.metadata?.auditRequestedAt) || 0);
   }
 
   // A stop or cancel holds until the audit is ordered or started again.
-  function auditIsStopped(card, runs) {
-    let { auditStoppedAt, auditRequestedAt, enteredColumnAt } = card.metadata ?? {};
-    return Number(auditStoppedAt) >= Math.max(Number(auditRequestedAt) || 0, Number(enteredColumnAt) || 0, Number(runs.at(-1)?.startedAt) || 0);
+  function auditIsStopped(board, card) {
+    return Number(card.metadata?.auditStoppedAt) >= Math.max(auditOrderedAt(card), Number(lastAuditOf(board, card)?.startedAt) || 0);
   }
 
-  // An audit the board still repeats by itself: until the repeat has ended too, it is no failure for other cards.
-  function auditRepeatIsOpen(board, card) {
-    let runs = storedRunsOf(card.id);
-    let started = runs.filter(run => run.taskIds?.length);
-    let ended = endedAudits(board, card, started);
-    return card.columnId === columnIdByAction(board, 'audit') && ended.length === 1 && isRepeatableAudit(ended[0]) && !auditIsStopped(card, runs) && !hasActiveEscalation(card)
-      && !(Number(card.metadata?.orchestratorReturns?.at) >= Number(ended[0].updatedAt)) && restartsByItself(card);
+  // Whether only an order of the orchestrator or of a person starts the audit of this card: the last one was stopped,
+  // or it started and did not complete. One that was suspended goes on, and a refused start is tried again.
+  function auditNeedsOrder(board, card) {
+    if (cardStageAction(board, card) !== 'audit') return false;
+    let run = lastAuditOf(board, card);
+    return auditIsStopped(board, card) || Boolean(run?.taskIds.length && Number(run.startedAt) >= auditOrderedAt(card)
+      && TERMINAL_RUN_STATUSES.has(run.status) && run.status !== 'completed' && !run.suspension);
   }
 
-  // The failed return of an ended audit wakes nobody. Without a verdict and on the same content it is repeated once, not
-  // before a provider limit is over; otherwise the orchestrator decides. It never counts as passed.
-  async function settleEndedAudit(board, card, ended, principal) {
+  // An audit that did not complete never counts: the orchestrator reads its cause and answer once and decides.
+  function returnEndedAudit(board, card, run, principal) {
     let { commitDecisionPending, commitDecision, orchestratorReturns } = card.metadata ?? {};
-    let run = ended.at(-1);
     if (hasActiveEscalation(card) || hasQueuedActionableReturn(card) || auditHolds(card) || card.blockers?.length || liveQueueEntryForCard(board.id, card.id)
       || commitDecisionPending || commitDecision || Number(orchestratorReturns?.at) >= Number(run.updatedAt)) return;
-    let content = (await auditArtifactRevision(card))?.key;
-    if (getCard(card.id)?.version !== card.version) return;
-    let isUnchanged = content && run.auditRevision?.artifactRevision === content && run.auditRevision.scopeRevision === scopeRevision(card);
-    if (ended.length === 1 && isUnchanged && isRepeatableAudit(run)) {
-      if (now() < run.auditEnd.limitedUntil) return;
-      try {
-        await maybeAutoOrchestrateCard(board, clone(card), {}, { principal });
-      } catch {
-        // best-effort: the next pass tries again.
-      }
-      return;
-    }
     let returned = returnToOrchestratorOps(board, clone(card), {
       cause: 'audit_failed',
-      detail: auditReturnDetail(run, card.id),
+      detail: auditReturnDetail(run, endedAuditText(run, readStateGraphRuntimeTasks())),
       runId: run.id,
     }, principal, now());
     stateGraph.commit(returned.ops, sourceForPrincipal(principal));
@@ -13381,6 +13387,7 @@ export function createWorkflowBoardService(opts = {}) {
     let tasks = readStateGraphRuntimeTasks();
     let matches = Boolean(revision && audit?.auditRevision?.artifactRevision === revision
       && audit.auditRevision.scopeRevision === scopeRevision(card));
+    let incomplete = Boolean(audit) && audit.status !== 'completed';
     let evidence = executionEvidence(card, revision);
     let answer = executor && revision && executor.verification?.artifactRevision === revision
       ? boundedAnswer(workerFinalAnswerText(executor, tasks), REPORT_LIMIT) : null;
@@ -13396,8 +13403,9 @@ export function createWorkflowBoardService(opts = {}) {
       } : null,
       latestAudit: audit ? {
         runId: audit.id, status: audit.status, matchesCurrentArtifact: matches,
-        verdict: matches ? auditRunVerdict(audit, tasks) : null,
-        findings: matches ? boundedAnswer(workerFinalAnswerText(audit, tasks), REPORT_LIMIT) : null,
+        verdict: matches && !incomplete ? auditRunVerdict(audit, tasks) : null,
+        ...(incomplete ? { notCounted: auditEndCause(audit) } : {}),
+        findings: matches || incomplete ? boundedAnswer(incomplete ? endedAuditText(audit, tasks) : workerFinalAnswerText(audit, tasks), REPORT_LIMIT) : null,
         ...fullReport(audit),
       } : null,
       executionEvidence: evidence,

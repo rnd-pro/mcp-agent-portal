@@ -55,22 +55,6 @@ export function providerLimitWait(run, runtimeTasks) {
 }
 
 /**
- * Until when a provider limit holds the next run, or null for a run that ended on anything else. A limit without a
- * known reset, reported or only named in the error text, holds it for minutes.
- * @param {{ taskIds?: string[] }} run
- * @param {Map<string, object>|null|undefined} runtimeTasks
- * @param {number} endedAt epoch milliseconds
- * @returns {number|null}
- */
-export function limitedUntil(run, runtimeTasks, endedAt) {
-  let wait = providerLimitWait(run, runtimeTasks);
-  if (wait !== null) return endedAt + wait;
-  let task = runtimeTasks instanceof Map ? runtimeTasks.get(run?.taskIds?.at(-1)) : null;
-  if (task?.providerLimit) return endedAt + QUOTA_TEXT_WAIT_MS;
-  return quotaExhaustion(runErrorText(run, runtimeTasks), endedAt)?.retryAt ?? null;
-}
-
-/**
  * Whether the run's session thread was still held by the writer of the run before it (a new turn started in the same
  * second the previous one ended), and from when a new run may take it. The holder lets go within moments, so the wait is short.
  * @param {string|null|undefined} text
