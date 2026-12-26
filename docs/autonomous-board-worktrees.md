@@ -125,9 +125,12 @@ is `own`, the worktree per card described above.
   and the edits stay held until a person removes the hook. Hooks of the user or
   the machine are allowed.
 - When a card starts and the copy is free (no held files, no runs, no changed
-  files), the copy takes the newer commits of its base, the local branch of the
-  main checkout. The Portal does not fetch, so update that branch if its remote is
-  ahead. Beside commits of cards the base comes in with a merge commit, which
+  files), the copy takes the newer commits of its base: the branch of the main
+  checkout or its upstream, whichever contains the other. The Portal fetches that
+  one branch first, waits a few seconds at most, and does not repeat the fetch at
+  once. It never moves the main checkout or its branch. If the two have diverged,
+  the copy follows the local branch. This, a failed fetch and a missing upstream
+  are named in the prompt of the run and in the copies report. Beside commits of cards the base comes in with a merge commit, which
   belongs to no card. Commits are never rewritten. If the merge conflicts, or
   changed files that no card holds are in the way, nothing changes: the card that
   starts is told, and the copies report names the files while the copy is behind.

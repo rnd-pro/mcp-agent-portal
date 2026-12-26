@@ -116,6 +116,7 @@ export function createSharedCopies({
         return !record || !record.claims.length && !record.runs.length;
       },
       knownBase: id => recordOf(id)?.baseRef ?? null,
+      now,
     }).catch(error => ({ ok: /** @type {const} */ (false), reason: error.message }));
     if (!made.ok) return { error: made.reason };
     let { copy } = made;
@@ -128,7 +129,7 @@ export function createSharedCopies({
         provisionedAt: current?.provisionedAt ?? now(),
       },
       notice: copy.baseGap && copy.baseGap.reason !== 'busy' ? {
-        text: baseGapText(copy.baseGap, copy.baseRef),
+        text: baseGapText(copy.baseGap),
         eventId: `shared-copy-base:${copy.baseGap.reason}:${copy.baseGap.base}`,
       } : null,
     };
@@ -423,7 +424,9 @@ export function createSharedCopies({
       path: record.path,
       branch: record.branch,
       baseRef: record.baseRef,
-      baseGap: record.baseGap ? baseGapText(record.baseGap, record.baseRef) : null,
+      baseName: record.baseName ?? record.baseRef,
+      baseNote: record.baseNote ?? null,
+      baseGap: record.baseGap ? baseGapText(record.baseGap) : null,
       folder: cardFolder(card.id),
       held,
       commit: (await commitOf(card, record))?.sha ?? null,
@@ -476,6 +479,8 @@ export function createSharedCopies({
  * @property {string} path
  * @property {string} branch
  * @property {string|null} baseRef
+ * @property {string|null} baseName
+ * @property {string|null} baseNote
  * @property {string|null} baseGap why the copy lacks commits of the base
  * @property {string} folder
  * @property {string[]} held
