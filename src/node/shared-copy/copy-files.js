@@ -106,11 +106,20 @@ export async function heldNow(dir, paths) {
   return held;
 }
 
+// A copy has the bytes only, so the mode is the one of the file.
+async function storedCopy(dir, file, copy, present) {
+  if (!await fs.lstat(copy).catch(() => null)) return ABSENT;
+  let hashed = await plainGit(['hash-object', `--path=${file}`, '--', copy], dir);
+  if (!hashed.ok) throw new Error(`the copy of ${file} cannot be read: ${hashed.stderr.trim()}`);
+  return `${present.startsWith('100') ? present.split(' ')[0] : '100644'} ${hashed.stdout.trim()}`;
+}
+
 // The same with the object Git would store: line endings and filters count as in the commit, so the commit of the files
-// does not change their revision.
-async function storedNow(dir, paths) {
+// does not change their revision. `copyOf` names the copy whose bytes count in place of a file.
+async function storedNow(dir, paths, copyOf = () => null) {
   let held = await heldNow(dir, paths);
-  let files = paths.filter(file => held.get(file).startsWith('100'));
+  for (let file of paths.filter(copyOf)) held.set(file, await storedCopy(dir, file, copyOf(file), held.get(file)));
+  let files = paths.filter(file => !copyOf(file) && held.get(file).startsWith('100'));
   for (let start = 0; start < files.length; start += HASHED_AT_ONCE) {
     let part = files.slice(start, start + HASHED_AT_ONCE);
     let hashed = await plainGit(['hash-object', '--', ...part], dir, { timeout: 60_000 });
@@ -171,15 +180,15 @@ export async function changedState(dir) {
  * the commit of exactly these files does not either.
  * @param {string} dir
  * @param {string[]} paths
- * @param {{ commit?: string|null, onlyChanged?: boolean }} [options] `commit`: the commit that holds the files of the card;
- *   `onlyChanged` leaves out held files without a change
+ * @param {{ commit?: string|null, onlyChanged?: boolean, copyOf?: (file: string) => string|null }} [options] `commit`: the commit that holds the files of the card;
+ *   `onlyChanged` leaves out held files without a change; `copyOf`: the copy whose bytes count in place of a file on disk
  * @returns {Promise<{ key: string, paths: string[] }>}
  */
-export async function filesRevision(dir, paths, { commit = null, onlyChanged = true } = {}) {
+export async function filesRevision(dir, paths, { commit = null, onlyChanged = true, copyOf } = {}) {
   let files = [...paths].sort();
   if (!commit && onlyChanged) files = await changedOf(dir, files);
   let before = await heldAt(dir, commit ? `${commit}^` : 'HEAD', files);
-  let after = commit ? await heldAt(dir, commit, files) : await storedNow(dir, files);
+  let after = commit ? await heldAt(dir, commit, files) : await storedNow(dir, files, copyOf);
   let lines = files.map(file => `${file}\0${before.get(file)}\0${after.get(file)}`);
   return {
     key: crypto.createHash('sha256').update(lines.join('\0\0')).digest('hex').slice(0, 12),
@@ -317,18 +326,28 @@ async function stageExact(dir, files) {
   return moved.length ? { ok: false, reason: `Git does not keep the exact bytes of ${moved.join(', ')}, or they changed while they were saved` } : staged;
 }
 
+// A file that cannot be set back is tried again. Its content needs no other branch.
+async function savedBefore(dir, files, tree, earlier) {
+  let now = await heldAt(dir, tree, files);
+  for (let entry of earlier.filter(({ paths }) => files.every(file => paths.includes(file)))) {
+    let saved = await heldAt(dir, entry.commit, files);
+    if (files.every(file => saved.get(file) === now.get(file))) return entry;
+  }
+  return null;
+}
+
 /**
  * Saves the changed files of a card as a commit on a branch of their own and sets them back in the copy. Call it under the
  * lock, when no run of the card is alive. A file whose bytes cannot be saved exactly stays as it is.
- * @param {{ dir: string, paths: string[], branch: string, message: string, failed?: Map<string, string>,
+ * @param {{ dir: string, paths: string[], branch: string, message: string, failed?: Map<string, string>, earlier?: { branch: string, commit: string, paths: string[] }[],
  *   onSaved: (parked: { branch: string, commit: string, paths: string[] }) => void }} input
  *   `failed`: what the files held that could not be parked, by path; they are tried again only with other content or on
- *   another commit; `onSaved` records the branch before a file changes, so an interruption loses nothing
+ *   another commit; `earlier`: what was parked before, used again for the same content; `onSaved` records the branch before a file changes, so an interruption loses nothing
  * @returns {Promise<{ ok: true, parked: { branch: string, commit: string, paths: string[] }|null, left: string[], reason: string|null }
  *   | { ok: false, reason: string }>} `left`: the changed files that stay, `reason`: why those tried now do
  */
 export async function parkFiles({
-  dir, paths, branch, message, failed = new Map(), onSaved,
+  dir, paths, branch, message, failed = new Map(), earlier = [], onSaved,
 }) {
   let changed = await changedOf(dir, paths);
   let [head, now] = [await commitAt(dir), await heldNow(dir, changed)];
@@ -342,17 +361,19 @@ export async function parkFiles({
   if (!files.length) return { ok: true, parked: null, left, reason };
   let staged = await stageExact(dir, files);
   if (!staged.ok) return { ok: false, reason: staged.reason };
-  let commit = await commitTree(dir, staged.tree, message);
   let base = await heldAt(dir, 'HEAD', files);
   // A staged edit would stay in the index. It goes first: until the files are written the edit is still on disk. With a
   // locked index the parking ends here, before anything is recorded.
   await refreshIndex(dir, files);
-  let created = await plainGit(['update-ref', `refs/heads/${branch}`, commit, ''], dir);
-  if (!created.ok) return { ok: false, reason: `the branch ${branch} cannot be made: ${created.stderr.trim()}` };
-  let parked = { branch, commit, paths: files };
+  let parked = await savedBefore(dir, files, staged.tree, earlier);
+  if (!parked) {
+    parked = { branch, commit: await commitTree(dir, staged.tree, message), paths: files };
+    let created = await plainGit(['update-ref', `refs/heads/${branch}`, parked.commit, ''], dir);
+    if (!created.ok) return { ok: false, reason: `the branch ${branch} cannot be made: ${created.stderr.trim()}` };
+  }
   onSaved(parked);
   let kept = await writeFiles(dir, 'HEAD', base);
-  if (kept.length) console.error(`[shared-copy] ${kept.join(', ')} in ${dir} could not be set back; the content is saved on ${branch}`);
+  if (kept.length) console.error(`[shared-copy] ${kept.join(', ')} in ${dir} could not be set back; the content is saved on ${parked.branch}`);
   kept.forEach(file => failed.set(file, state(file)));
   return { ok: true, parked, left: [...left, ...kept], reason };
 }

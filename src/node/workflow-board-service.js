@@ -13318,6 +13318,7 @@ export function createWorkflowBoardService(opts = {}) {
       technicalContext: {
         previous: asObject(card.metadata?.technicalContext),
         baseRef: textOrNull(worktree?.baseSha ?? cardWorktree(card)?.baseSha),
+        changed: cardWorktree(card)?.shared ? (await sharedRevision(card))?.paths ?? [] : null,
       },
     });
     if (projectSession) {

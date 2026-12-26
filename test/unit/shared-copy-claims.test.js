@@ -284,6 +284,31 @@ describe('files of a shared copy', () => {
     assert.deepEqual(copies.records()[0].parked, []);
   });
 
+  it('tries a file that could not be put back again after some minutes, on the branch it already has', async () => {
+    let [a, b] = [await fixture.card('a'), await fixture.card('b')];
+    let dir = a.metadata.worktree.path;
+    await copies.hold(a, ['src/a.js']);
+    writeFiles(dir, { 'src/a.js': 'a2\n' });
+    fixture.paused.add('a');
+    let take = () => copies.hold(b, ['src/a.js'], { adopt: true });
+    fs.chmodSync(path.join(dir, 'src'), 0o555);
+    try {
+      assert.equal((await take()).kind, 'wait');
+      fixture.advance(11 * 60_000);
+      assert.equal((await take()).kind, 'wait');
+    } finally {
+      fs.chmodSync(path.join(dir, 'src'), 0o755);
+    }
+    assert.equal((await take()).kind, 'wait', 'not at once');
+    fixture.advance(11 * 60_000);
+    assert.equal((await take()).granted, true);
+    assert.equal(read(dir, 'src/a.js'), 'a1\n');
+    let [parked, ...others] = copies.records()[0].parked;
+    assert.deepEqual(others, []);
+    let branches = git(['for-each-ref', '--format=%(refname:short)', 'refs/heads'], place.repo).split('\n');
+    assert.deepEqual(branches.filter(name => !['main', 'agent-portal-shared'].includes(name)), [parked.branch]);
+  });
+
   it('tries files that cannot be parked together, and again only after a change', async () => {
     let a = await fixture.card('a');
     let dir = a.metadata.worktree.path;

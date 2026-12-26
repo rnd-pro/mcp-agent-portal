@@ -259,6 +259,7 @@ function namedIdentifiers(text) {
  * @param {string} input.checkout the card's checkout or worktree
  * @param {string[]} [input.entries] orient: the card's file scope
  * @param {string|null} [input.baseRef] check: the revision the work started from
+ * @param {string[]|null} [input.changed] check: the changed files of the work, when the checkout also holds changes of others
  * @param {string} [input.taskText] title, body and acceptance of the task
  * @param {object|null} [input.previous] the card's last record of this phase
  * @param {TechnicalContextPolicy} [input.policy]
@@ -271,6 +272,7 @@ export async function prepareTechnicalContext({
   checkout,
   entries = [],
   baseRef = null,
+  changed = null,
   taskText = '',
   previous = null,
   policy = TECHNICAL_CONTEXT_DEFAULTS,
@@ -285,7 +287,7 @@ export async function prepareTechnicalContext({
   };
   let revision = await workingRevision(checkout);
   if (!revision) return { ...base, skipped: 'not_a_git_checkout' };
-  let scopeEntries = phase === 'check' ? await changedFiles(checkout, baseRef) : entries;
+  let scopeEntries = phase === 'check' ? changed ?? await changedFiles(checkout, baseRef) : entries;
   let scope = await stepScope(checkout, scopeEntries, policy.maxDirs);
   if (phase === 'check') scope.files = scope.files.filter(file => isSourceFile(file));
   if (!scope.dirs.length) {

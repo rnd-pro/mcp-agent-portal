@@ -149,7 +149,7 @@ Files instead of copies keep the cards apart:
 - Files Git does not keep byte for byte, for example with `eol=crlf`, are not
   parked. They stay in the copy, and a card that needs them waits. The other
   files of the card are parked. The Portal tries them again when their content or
-  the commit of the copy changes, or after its restart.
+  the commit of the copy changes, after ten minutes, or after its restart.
 - A new file that Git ignores now is no longer held. Its content is saved once,
   the file stays on disk, and the card is told the file and the saved commit.
 - The Portal compares the copy at the start and at the end of a run. A change no
@@ -369,6 +369,12 @@ right: the host copies the audited folder, lets the configured site command add
 it to a temporary checkout of the site repository, checks that only the declared
 paths changed, commits, pushes without force and lets the site command verify the
 live site. Implemented in `src/node/preview-publication/`.
+
+In a shared copy the audit covers only the files of the card, so the preview holds
+only these: files the card changed, and unchanged files of its own earlier commits.
+Any other file in the folder is refused by name (`foreign_file`); put the preview in
+a folder of its own. After the commit of the card its preview comes from that commit,
+so later changes of other cards to the same files do not matter.
 
 ### Permission
 

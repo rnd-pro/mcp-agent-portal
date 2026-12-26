@@ -181,18 +181,21 @@ export async function copiedContentHash(dir, { slug, title }) {
 /**
  * Copies the preview folder into `target`, under the same path, and returns the hash its publication is bound to and the
  * revision an audit has to have passed.
- * @param {{ worktreePath: string, baseSha: string, baseHead?: string|null, request: ReturnType<typeof previewRequest>, target: string }} input
+ * @param {{ worktreePath: string, baseSha?: string, baseHead?: string|null, shared?: import('../shared-copy/preview-source.js').PreviewSource|null,
+ *   request: ReturnType<typeof previewRequest>, target: string }} input `shared`: the files of the card in a shared copy, which has no `baseSha`
  * @returns {Promise<{ contentHash: string, revision: string, folder: string }>}
  */
-export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, request, target }) {
+export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, shared = null, request, target }) {
   let root = await fs.realpath(worktreePath);
   let folder = await previewFolder(root, request.path);
   let [unaudited] = await ignoredFiles(root, [folder]);
   if (unaudited) throw new PreviewRefusal('not_audited', `Git ignores this file, so the audit did not cover it: ${unaudited}`);
 
+  let present = await listFiles(root, ['--cached', '--others'], [folder]);
+  let { files, from } = shared ? await shared.open(folder, present, target) : { files: present, from: root };
   let copied = [];
-  for (let listed of (await listFiles(root, ['--cached', '--others'], [folder])).sort()) {
-    let source = path.join(root, listed);
+  for (let listed of files.sort()) {
+    let source = path.join(from, listed);
     let stat = await fs.lstat(source).catch(() => null);
     // Deleted in the worktree, but not in the index yet.
     if (!stat) continue;
@@ -211,7 +214,8 @@ export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, 
   if (!copied.length) throw new PreviewRefusal('invalid_path', 'the preview folder is empty');
   return {
     contentHash: await copiedContentHash(path.join(target, folder), request),
-    revision: await copiedRevision(root, { baseSha, baseHead }, folder, copied, target),
+    revision: shared ? await shared.revision(folder, copied, target)
+      : await copiedRevision(root, { baseSha, baseHead }, folder, copied, target),
     folder,
   };
 }

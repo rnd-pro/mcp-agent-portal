@@ -5,8 +5,9 @@ import { sanitizeToken } from '../card-worktree-location.js';
 import { writeJsonAtomic } from '../ops/file-lock.js';
 import { cardAlias } from '../workflow-commit-gate.js';
 import {
-  cardFolder, changedIn, changedOf, changedState, filesRevision, heldAt, heldNow, parkFiles, refreshUnchanged, unparkFiles, withCopyLock,
+  cardFolder, changedIn, changedOf, changedState, heldAt, heldNow, parkFiles, refreshUnchanged, unparkFiles, withCopyLock,
 } from './copy-files.js';
+import { createCardRevisions } from './card-revisions.js';
 import { claimPaths } from './claim-paths.js';
 import { setCopyLimit } from './copy-limit.js';
 import {
@@ -14,9 +15,10 @@ import {
 } from './file-claims.js';
 import { createIgnoredRelease } from './ignored-files.js';
 import { copyIdOf, provisionSharedCopy } from './provision-copy.js';
-import { commitSharedManifest, landedCommit, recoverLanded, reviewSharedCommit } from './shared-commit.js';
+import { commitSharedManifest, recoverLanded, reviewSharedCommit } from './shared-commit.js';
 
 const COPIES = 'workflowSharedCopies';
+const PARK_AGAIN_MS = 10 * 60_000;
 
 /**
  * @typedef {import('./file-claims.js').CopyRecord & import('./provision-copy.js').SharedCopy & { parked: Parked[] }} StoredCopy
@@ -126,21 +128,26 @@ export function createSharedCopies({
     };
   }
 
-  /** @type {Map<string, Map<string, string>>} the files that could not be parked, by copy */
+  let { commitOf, revisionOf, hasWork, previewSource } = createCardRevisions({ recordOfCard });
+
+  /** @type {Map<string, { at: number, files: Map<string, string> }>} the files that could not be parked, by copy */
   let failedParking = new Map();
 
   // Saves the changed files of a card that does not run and sets them back. Its claims end when the files are back: after an
   // interruption the edits on disk are still held, and the next request parks them.
   async function park(record, cardId) {
-    if (!failedParking.has(record.id)) failedParking.set(record.id, new Map());
+    // The cause can end without a change of the file, so the files are tried again after some minutes.
+    if (!(now() - failedParking.get(record.id)?.at < PARK_AGAIN_MS)) failedParking.set(record.id, { at: now(), files: new Map() });
     let result = await parkFiles({
       dir: record.path,
       paths: heldBy(record, cardId),
       branch: `agent-portal-parked/${sanitizeToken(cardAlias(cardId))}-${now()}`,
       message: `chore: park the files of a card\n\nCard: ${cardAlias(cardId)}\n`,
-      failed: failedParking.get(record.id),
+      failed: failedParking.get(record.id)?.files,
+      earlier: record.parked.filter(entry => entry.cardId === cardId && !entry.merge),
       onSaved: parked => {
         if (isRunning(cardId)) throw new Error(`a run of card ${cardId} has started`);
+        if (recordOf(record.id).parked.some(entry => entry.branch === parked.branch)) return;
         update(record.id, item => ({ ...item, parked: [...item.parked, { cardId, at: now(), ...parked }] }));
       },
     });
@@ -318,34 +325,6 @@ export function createSharedCopies({
     note('foreign', result.foreign.map(claim => `${claim.path} (held by ${claim.cardId})`), 'changed during this run while the card that holds them did not run. Check whose change it is.');
   }
 
-  // The commit that holds the files of the card once they landed, also before it is recorded. A card that holds files again
-  // has new work.
-  async function commitOf(card, record) {
-    let approval = card.metadata?.commitApproval;
-    let landed = approval && !approval.committedSha ? await landedCommit(record.path, approval, card.id) : null;
-    if (landed) return { sha: landed, paths: approval.paths };
-    let last = card.metadata?.publication?.commits?.at(-1);
-    return last && !heldBy(record, card.id).length ? { sha: last.sha, paths: last.paths } : null;
-  }
-
-  async function revisionOf(card) {
-    let record = recordOfCard(card);
-    if (!record) return null;
-    let commit = await commitOf(card, record);
-    let revision = await filesRevision(record.path, commit?.paths ?? heldBy(record, card.id), { commit: commit?.sha });
-    let isDirty = !commit && revision.paths.length > 0;
-    return { sha: commit?.sha ?? null, dirty: isDirty, digest: null, key: revision.key, commit: commit?.sha ?? null, paths: revision.paths };
-  }
-
-  /**
-   * @param {any} card
-   * @returns {Promise<boolean>} whether the card has changed files or a commit
-   */
-  async function hasWork(card) {
-    let revision = await revisionOf(card);
-    return !revision || revision.dirty || Boolean(revision.commit);
-  }
-
   /**
    * @param {any} card
    * @param {object} input the review of workflow-commit-gate.js
@@ -464,6 +443,7 @@ export function createSharedCopies({
     settleRuns,
     revisionOf,
     hasWork,
+    previewSource,
     review,
     commit,
     landed: (card, approval) => {

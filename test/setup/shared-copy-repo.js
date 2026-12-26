@@ -107,6 +107,9 @@ export function sharedFixture({ root, repo }) {
     finished,
     paused,
     notes,
+    advance(ms) {
+      clock += ms;
+    },
     /** A card that works in the shared copy. */
     async card(id, metadata = {}) {
       let card = { id, title: `Change ${id}`, projectId: 'demo', metadata };

@@ -112,6 +112,7 @@ export function createCardDelivery(deps) {
   let cardPreview = createCardPreview({
     getCard,
     cardWorktree,
+    sharedSourceOf: card => sharedCopies.previewSource(card),
     auditRefusalOf: (card, revision) => staleDecision(card, { revision }),
     projectRuleOf,
     persistCardMetadata,
