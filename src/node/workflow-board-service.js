@@ -12237,6 +12237,8 @@ export function createWorkflowBoardService(opts = {}) {
   function unfinishedPart(card, seen = new Set()) {
     for (let ref of card.metadata?.executionChildren ?? []) {
       let part = stateGraph.get(`workflowCards/${ref.id}`);
+      // A deleted or rejected part is dropped: the audit of the assembled result judges the work without it.
+      if (!part || part.createdAt === ref.createdAt && closedAs(part) === 'rejected' && !mainResults.isOpen(part)) continue;
       if (seen.has(ref.id) || part?.createdAt !== ref.createdAt || part.projectId !== ref.projectId || part.parentCardId !== card.id
         || closedAs(part) !== 'done' || auditHolds(part) || !checkPassed(getChecks(part.id).audit)) return ref.id;
       seen.add(ref.id);

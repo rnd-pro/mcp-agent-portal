@@ -165,4 +165,45 @@ describe('a card that split its execution', () => {
     assert.ok(heard.some(detail => detail.includes('"Part b" stopped')));
     assert.ok(heard.some(detail => detail.includes('"Part a" closed as done')));
   });
+
+  for (let [how, drop] of [
+    ['rejected', () => harness.closePart('b', { column: 'rejected', audit: null })],
+    ['deleted', () => harness.service.deleteWorkItem({ cardId: 'b', force: true }, HUMAN)],
+  ]) {
+    it(`goes on without a part that was ${how}`, async () => {
+      await splitTask(['a', 'b']);
+      await harness.closePart('a');
+      await drop();
+      await harness.tick();
+      await harness.tick();
+      assert.equal(harness.turns(TASK).length, 2);
+      await harness.finish(TASK, 'Assemble the parts.\nNEXT_STAGE: execute');
+      await harness.tick();
+      assert.equal(harness.runOf(TASK).roleRouting.stage, 'execute');
+    });
+  }
+
+  for (let column of ['done', 'rejected']) {
+    it(`has one turn for the end of parts it named in WAIT_FOR, the last one ${column}`, async () => {
+      await open();
+      await harness.tick();
+      await harness.split(TASK, ['a', 'b']);
+      await harness.finish(TASK, 'WAIT_FOR: a, b | the parts\nWORKFLOW_RESULT: needs_follow_up');
+      await harness.tick();
+      await harness.closePart('a');
+      await harness.tick();
+      assert.equal(harness.turns(TASK).length, 1);
+      await harness.closePart('b', {
+        column,
+        audit: column === 'done' ? 'passed' : null,
+      });
+      await harness.tick();
+      await harness.tick();
+      assert.equal(harness.turns(TASK).length, 2);
+      await harness.finish(TASK, 'Assemble the parts.\nNEXT_STAGE: execute');
+      await harness.tick();
+      await harness.tick();
+      assert.deepEqual(harness.turns(TASK).map(run => run.roleRouting.stage).sort(), ['execute', 'orchestrate', 'orchestrate']);
+    });
+  }
 });
