@@ -206,4 +206,20 @@ describe('a card that split its execution', () => {
       assert.deepEqual(harness.turns(TASK).map(run => run.roleRouting.stage).sort(), ['execute', 'orchestrate', 'orchestrate']);
     });
   }
+
+  it('is not split while its audit runs', async () => {
+    await open();
+    await harness.tick();
+    let run = harness.runOf(TASK);
+    harness.sg.set(`workflowRuns/${run.id}`, {
+      ...run,
+      roleRouting: {
+        ...run.roleRouting,
+        stage: 'audit',
+      },
+    });
+    let result = await harness.split(TASK, ['late']);
+    assert.equal(result.reason, 'audit_running');
+    assert.equal(harness.sg.get('workflowCards/late'), undefined);
+  });
 });

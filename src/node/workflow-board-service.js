@@ -12318,11 +12318,18 @@ export function createWorkflowBoardService(opts = {}) {
           run.taskIds?.includes(context.verifiedTaskId) && cardOrderingDeps.endedBySplit(run)));
       if (!continuation) return { ok: false, reason: 'terminal_card', cardId };
     }
+    // Its verdict would count for parts it never saw.
+    let liveRun = activeRunForCard(parent.id);
+    let auditing = liveRun ? (liveRun.roleRouting?.stage ?? liveRun.routing?.stage) === 'audit'
+      : Boolean(liveQueueEntryForCard(board.id, parent.id)) && cardStageAction(board, parent) === 'audit';
+    if (auditing || ['pending', 'running'].includes(parent.metadata?.independentAudit?.status)) {
+      return { ok: false, reason: 'audit_running', detail: 'The audit of the card runs. Split the card after its verdict.', cardId };
+    }
     let intake = !mainParent && !parent.metadata?.tracker && !parent.metadata?.executionChildren
       && (terminal || ['classify', 'scope'].includes(cardColumnAction(board, parent)))
       && !(parent.parentCardId && stateGraph.get(`workflowCards/${parent.parentCardId}`)?.metadata?.executionChildren);
     // An unbound planning call cannot implicitly dispatch a worker.
-    let dispatch = !intake && Boolean(context.verifiedTaskId || parent.metadata?.tracker || mainParent || activeRunForCard(parent.id));
+    let dispatch = !intake && Boolean(context.verifiedTaskId || parent.metadata?.tracker || mainParent || liveRun);
     let childColumnId = textOrNull(args.childColumnId ?? args.child_column_id ?? args.columnId ?? args.column_id)
       ?? (dispatch ? executionEntry(board) : columnIdByAction(board, 'scope') ?? entryPointColumnId(board));
     let ts = now();
