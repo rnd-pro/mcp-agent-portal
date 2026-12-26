@@ -2294,7 +2294,11 @@ export function getStateGraph() {
     process.on('beforeExit', () => _instance.flush());
     // Synchronous and independent of other listeners: a handler that calls process.exit() first still flushes here.
     // First of all, as an isolated run removes its state folder at exit.
-    process.prependListener('exit', () => _instance.flush());
+    process.prependListener('exit', () => {
+      // A lost ownership found here ends nothing: the process exits already, and the other handlers still run.
+      _instance.removeAllListeners('ownership-lost');
+      _instance.flush();
+    });
     process.on('SIGINT', () => process.exit(0));
     process.on('SIGTERM', () => process.exit(0));
   }
