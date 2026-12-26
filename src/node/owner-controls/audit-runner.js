@@ -224,7 +224,8 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
     let task = runtimeTasks.get(audit.taskId);
     // The record exists before the audit names it, and it is removed only some time after the end of its task.
     if (!task) return markFailed(card, audit, 'the record of the review task is gone, and its verdict was not read', context);
-    if (!ENDED_TASK_STATUSES.has(String(task?.status ?? ''))) return null;
+    // After a soft timeout the reviewer still works: only the late result carries its verdict.
+    if (!ENDED_TASK_STATUSES.has(String(task?.status ?? '')) || task.softTimeout === true) return null;
     let findings = deps.finalAnswerText([audit.taskId], runtimeTasks) ?? '';
     // The end is reported before the final answer is stored in the chat: wait for the answer.
     if (!findings && ['completed', 'done'].includes(String(task.status))) return null;

@@ -274,6 +274,21 @@ describe('owner controls', () => {
     });
   }
 
+  it('reads no verdict from a review that only passed its soft timeout', async () => {
+    harness.readyCard('a3');
+    await harness.service.orchestrateWorkItem({ cardId: 'a3', force: true });
+    await harness.finish('a3', 'Plan: write the page.');
+    await command('a3', 'request_audit');
+    let audit = () => harness.service.getCard('a3').metadata.independentAudit;
+    let task = `tasks/${audit().taskId}`;
+    harness.sg.merge(task, { status: 'done', softTimeout: true, pid: process.pid, events: [{ text: 'So far good.\nCOMPLETION_PROOF: PASS' }] });
+    await controls().reconcile({}, {});
+    assert.equal(audit().status, 'running');
+    harness.sg.merge(task, { status: 'done', softTimeout: false, pid: null });
+    await controls().reconcile({}, {});
+    assert.equal(audit().status, 'approved');
+  });
+
   it('holds acceptance for an independent audit and never closes on a stale approval', async () => {
     let repo = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-audit-repo-'));
     let git = args => execFileSync('git', args, { cwd: repo, encoding: 'utf-8' });
