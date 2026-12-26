@@ -8,6 +8,7 @@ import path from 'node:path';
 import { plainGit } from '../git-command.js';
 import { createTurns } from '../preview-publication/site-repository.js';
 import { SHARED_BRANCH } from '../shared-copy/copy-limit.js';
+import { cappedLines } from './capped-lines.js';
 import { createRemoteBranch, PushRefusal } from './remote-branch.js';
 
 const PUSHES = 'workflowBranchPushes';
@@ -18,7 +19,6 @@ const RETRY_MS = [
   30 * 60_000,
 ];
 const CARD_BRANCH = /^agent-portal\/[\w.-]+$/;
-const LINES = 10;
 // The owner decided these, or there is nowhere to push to: the orchestrator is not woken.
 const QUIET = new Set(['no_remote', 'not_permitted', 'permission_malformed', 'excluded_path', 'content_refused']);
 
@@ -201,13 +201,10 @@ export function createBranchPush({ stateGraph, now, source, ruleOf, restOf, noti
         ...open.filter(record => !unpermitted.includes(record)).map(record => `- ${record.cardId}, commit ${record.sha.slice(0, 12)} of ${new Date(record.at).toISOString()}`
           + `${record.state === 'due' ? ', tried again soon' : ''}: ${record.reason}`),
       ];
-      if (!lines.length) return '';
-      let rest = lines.length - LINES;
-      return [
+      return lines.length ? [
         '\n\nCommits that are on this machine only. The results of these cards stay valid; do not ask the owner about each card:',
-        ...lines.slice(0, rest > 0 ? LINES - 1 : LINES),
-        ...(rest > 0 ? [`- and ${rest + 1} more`] : []),
-      ].join('\n');
+        ...cappedLines(lines),
+      ].join('\n') : '';
     },
   };
 }

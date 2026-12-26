@@ -334,6 +334,12 @@ repository itself brings does not run in a shared copy: the push stops there. Th
 turn of the project orchestrator lists what did not arrive, at most ten lines. For a
 technical failure an open card also gets one return.
 
+The same turn lists uncommitted work of the project: files of cards that do not run,
+files in the shared copy no card holds, and a count for the main checkout. The host only
+reads: at most five own copies per turn, five seconds each, the longest unseen first.
+Ignored files and anything a run in progress may be writing are not named. A copy that
+could not be read counts as not checked.
+
 ## Output files outside Git
 
 Git carries no file it ignores, so the board copies a result file of that kind only

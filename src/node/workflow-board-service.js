@@ -242,6 +242,7 @@ import { createImprovementProposals } from './improvement-proposals/improvement-
 import { createSharedCopies } from './shared-copy/shared-copies.js';
 import { copiesReport } from './shared-copy/copies-report.js';
 import { createBranchPush } from './branch-push/branch-push.js';
+import { createUncommittedWork } from './uncommitted-work.js';
 import { savedSessionOf } from './session-id.js';
 import { createRunClaims } from './shared-copy/run-claims.js';
 import { SHARED_PLAN_RULE, sharedAuditLines, sharedCopyHint, sharedCopyRules } from './shared-copy/shared-prompt.js';
@@ -1250,11 +1251,29 @@ export function createWorkflowBoardService(opts = {}) {
     notify: addBoardReturn,
   });
 
+  function runsIn(dir) {
+    return Object.values(collectionView(stateGraph, 'workflowRuns')).filter(run => RUNNING_RUN_STATUSES.has(run.status) && !isOrchestratorRun(run)
+      && (run.workingDir === dir || run.workingDir?.startsWith(`${dir}${path.sep}`))).map(run => run.id);
+  }
+
+  let uncommittedWork = createUncommittedWork({
+    now,
+    cardsOf: projectId => workCards().filter(card => card.projectId === projectId).map(card => {
+      let worktree = cardWorktree(card);
+      return { id: card.id, columnId: card.columnId, ownCopy: worktree && !worktree.shared ? worktree.path : null };
+    }),
+    folderOf: projectId => stateGraph.get(`projects/${projectId}`)?.path ?? null,
+    sharedOf: projectId => {
+      let used = new Set(workCards().filter(card => card.projectId === projectId).map(card => cardWorktree(card)?.shared));
+      return sharedCopies.records().filter(record => used.has(record.id));
+    },
+    isRunning: cardId => !runsAreOver(storedRunsOf(cardId)),
+    hasRun: dir => runsIn(dir).length > 0,
+    lastRunAt: cardId => storedRunsOf(cardId).reduce((last, run) => Math.max(last, Number(run.completedAt ?? run.updatedAt) || 0), 0) || null,
+  });
+
   // The checkouts of every repository that works with a shared copy (shared-copy/copies-report.js).
   async function getCopiesReport() {
-    let active = Object.values(collectionView(stateGraph, 'workflowRuns'))
-      .filter(run => RUNNING_RUN_STATUSES.has(run.status) && run.workingDir && !isOrchestratorRun(run));
-    let runsIn = dir => active.filter(run => run.workingDir === dir || run.workingDir.startsWith(`${dir}${path.sep}`)).map(run => run.id);
     let copies = await Promise.all(sharedCopies.records().map(record => copiesReport(record, { runsIn, now: now() })
       .catch(error => ({ id: record.id, repoRoot: record.repoRoot, error: error.message }))));
     return { ok: true, copies };
@@ -13390,6 +13409,7 @@ export function createWorkflowBoardService(opts = {}) {
           }) : '',
       args.projectSession ? undecidedCardsBlock({ cardId: card.id, projectOrchestrator: args.projectSession.key }) : '',
       args.projectSession ? branchPush.promptBlock(card.projectId) : '',
+      args.uncommitted ?? '',
       isOrchestrate ? waitingBelowBlock(card) : '',
       ...stageInstructions(ensureBoard(card.boardId), card),
       isOrchestrate && inPlaceTurnDue(ensureBoard(card.boardId), card)
@@ -13839,6 +13859,7 @@ export function createWorkflowBoardService(opts = {}) {
       ownerGuidance,
       sharedBrief,
       reports: routedStage === 'orchestrate' && projectSession?.record.key !== MAIN_SCOPE ? await storeReportsFor(card) : null,
+      uncommitted: projectSession && routedStage === 'orchestrate' ? await uncommittedWork(card.projectId) : '',
     };
     let plan = card.metadata?.plan?.structured
       ? card.metadata.plan.text : boundedPlanText(card.metadata?.plan?.text);
