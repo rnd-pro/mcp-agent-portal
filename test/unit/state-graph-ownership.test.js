@@ -182,6 +182,83 @@ describe('state-graph single-writer ownership guard', () => {
     }
   });
 
+  it('a takeover right after the snapshot rename keeps the log file and the new owner\'s commit', async (t) => {
+    let walPath = path.join(dir, 'state.wal');
+    let snapshotPath = path.join(dir, 'state.json');
+    let a = makeSG('A', { pid: 1001 });
+    a.load();
+    a.commit([{ op: 'set', path: 'ui/a', value: 1 }], 'test');
+    await a._flushWal();
+    a.commit([{ op: 'set', path: 'ui/a', value: 2 }], 'test');
+    let inode = fs.statSync(walPath).ino;
+    let b = makeSG('B', { pid: 1002 });
+    let bFd = null;
+    let aLost = false;
+    a.on('ownership-lost', () => { aLost = true; });
+    let realRename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      realRename(from, to);
+      if (bFd !== null || String(to) !== snapshotPath) return;
+      b.load();
+      bFd = fs.openSync(walPath, 'a');
+    });
+    await a._writeSnapshot();
+    t.mock.restoreAll();
+
+    assert.equal(aLost, true, 'A detected the takeover before replacing the log');
+    assert.equal(fs.statSync(walPath).ino, inode, 'the log is still the same file');
+    fs.writeSync(bFd, JSON.stringify({ v: b.version + 1, ts: 3, source: 'takeover', ops: [{ op: 'set', path: 'ui/b', value: 'B' }], writer: 'B', fence: 1 }) + '\n');
+    fs.fsyncSync(bFd);
+    fs.closeSync(bFd);
+    let reloaded = makeSG('C', { pid: 1003 });
+    reloaded.load();
+    assert.equal(reloaded._state.ui?.b, 'B', 'the new owner\'s commit is in the reloaded state');
+  });
+
+  it('a takeover while the log is rewritten leaves the log unchanged and keeps the new owner\'s commit', async (t) => {
+    let walPath = path.join(dir, 'state.wal');
+    let tmpLog = walPath + '.compact.tmp';
+    let a = makeSG('A', { pid: 1001 });
+    a.load();
+    for (let i = 0; i < 3; i++) a.commit([{ op: 'set', path: `ui/k${i}`, value: i }], 'test');
+    await a._flushWal();
+    a.commit([{ op: 'set', path: 'ui/late', value: 'A' }], 'test');
+    let inode = fs.statSync(walPath).ino;
+    let b = makeSG('B', { pid: 1002 });
+    let fdPaths = new Map();
+    let injected = false;
+    let bFd = null;
+    let aLost = false;
+    a.on('ownership-lost', () => { aLost = true; });
+    let realOpen = fs.openSync;
+    let realFsync = fs.fsyncSync;
+    t.mock.method(fs, 'openSync', (file, ...rest) => {
+      let fd = realOpen(file, ...rest);
+      fdPaths.set(fd, String(file));
+      return fd;
+    });
+    t.mock.method(fs, 'fsyncSync', (fd) => {
+      if (!injected && fdPaths.get(fd) === tmpLog) {
+        injected = true;
+        b.load();
+        bFd = realOpen(walPath, 'a');
+      }
+      return realFsync(fd);
+    });
+    await a._writeSnapshot();
+    t.mock.restoreAll();
+
+    assert.equal(aLost, true, 'A detected the takeover before replacing the log');
+    assert.equal(fs.statSync(walPath).ino, inode, 'the log is still the same file');
+    assert.equal(fs.existsSync(tmpLog), false, 'no temporary log remains');
+    fs.writeSync(bFd, JSON.stringify({ v: b.version + 1, ts: 3, source: 'takeover', ops: [{ op: 'set', path: 'ui/b', value: 'B' }], writer: 'B', fence: 1 }) + '\n');
+    fs.fsyncSync(bFd);
+    fs.closeSync(bFd);
+    let reloaded = makeSG('C', { pid: 1003 });
+    reloaded.load();
+    assert.equal(reloaded._state.ui?.b, 'B', 'the new owner\'s commit is in the reloaded state');
+  });
+
   it('with the guard OFF (default) writes always proceed and no owner file is created', () => {
     let a = makeSG('A', { guard: false });
     a.load();
