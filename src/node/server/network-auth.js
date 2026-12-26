@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { renderNetworkApprovalPage } from 'symbiote-ui/display/network-approval-page';
 import { json, parseBody } from './routes/http.js';
+import { isLoopbackAddress } from './loopback-address.js';
 import { createRequestGuard } from './request-origin.js';
 
 const COOKIE_NAME = 'ap_lan_session';
@@ -11,11 +12,7 @@ function now() {
 }
 
 export function isLocalRequest(req) {
-  let address = req.socket?.remoteAddress || '';
-  return address === '127.0.0.1'
-    || address === '::1'
-    || address === '::ffff:127.0.0.1'
-    || address === 'localhost';
+  return isLoopbackAddress(req.socket?.remoteAddress);
 }
 
 let pageGuard = null;
