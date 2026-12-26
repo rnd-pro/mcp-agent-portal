@@ -210,12 +210,12 @@ describe('agent chat input state', () => {
     assert.match(agentChat, /this\._pendingAgentTitleChatId = chatId;/);
     assert.match(agentChat, /if \(changedParams\) \{[\s\S]*sendParams = this\._getChatSendParams\(\);[\s\S]*persistedParams = this\._getPersistedChatParams\(sendParams\);[\s\S]*\}/);
     assert.match(agentChat, /if \(chatId\) \{[\s\S]*\/api\/chats\/update[\s\S]*this\._getPersistedChatParams\(currentParams\)/);
-    assert.match(agentChat, /let agentPrompt = this\._buildAgentPrompt\(prompt, \{ voiceTranscribed, requestChatTitle, queuedGoalMessages \}\);/);
+    assert.match(agentChat, /let agentPrompt = this\._buildAgentPrompt\(prompt, \{ voiceTranscribed, requestChatTitle, queuedGoalMessages, goal: \{ \.\.\.goal, chatId \} \}\);/);
     assert.match(agentChat, /buildChatTitleRequestNote\(getLocalization\(\)\.locale\)/);
     assert.match(agentChat, /extractChatTitleFromAgentText\(messages\[index\]\.text\)/);
     assert.match(agentChat, /this\._saveAgentGeneratedChatTitle\(chatId, parsed\.title, nextMessages\);/);
     assert.match(agentChat, /let payload = \{\s+\.\.\.sendParams,\s+type: adapter,\s+prompt: agentPrompt,\s+chatId,\s+\};/);
-    assert.match(agentChat, /this\._wsClient\.send\(chatId, agentPrompt, sendParams, this\._sessionId\)/);
+    assert.match(agentChat, /this\._wsClient\.send\(chatId, agentPrompt, sendParams, sessionId, \{\s*onAccepted/);
     assert.match(agentChat, /const DEFAULT_POOL_AGENT = 'orchestrator';/);
     assert.match(agentChat, /meta\.pool\.parameters\.filter\(p => p\.id !== 'agent'\)/);
     assert.match(agentChat, /_getResourceGroupDefaultApprovalMode\(groupName\)/);
@@ -282,7 +282,7 @@ describe('agent chat input state', () => {
     assert.match(agentChat, /\/api\/goals\/queue\/apply/);
     assert.match(agentChat, /promptOverride/);
     assert.match(agentChat, /restartTaskId/);
-    assert.match(agentChat, /this\._wsClient\.restart\(chatId, agentPrompt, sendParams, this\._sessionId, restartTaskId\)/);
+    assert.match(agentChat, /this\._wsClient\.restart\(chatId, agentPrompt, sendParams, sessionId, restartTaskId, onAccepted\)/);
     assert.match(agentChat, /delete params\.goalQueueMode;/);
     assert.match(agentChat, /'goalQueueMode'/);
     assert.match(agentChat, /pause: '\/api\/goals\/pause'/);
@@ -339,7 +339,7 @@ describe('agent chat input state', () => {
     assert.match(chatContext, /const GOAL_TYPE_HANDLER/);
     assert.match(chatContext, /'goal': GOAL_TYPE_HANDLER/);
 
-    assert.match(wsClient, /restart\(chatId, prompt, chatParams, sessionId, taskId\)/);
+    assert.match(wsClient, /restart\(chatId, prompt, chatParams, sessionId, taskId, onAccepted\)/);
     assert.match(wsClient, /method: 'chat\.restart'/);
     assert.match(wsServer, /msg\.method === 'chat\.restart'/);
     assert.match(wsServer, /async _handleChatRestart\(ws, params, context = null\)/);
@@ -443,7 +443,7 @@ describe('agent chat input state', () => {
     assert.match(source, /this\._sendMessage\(\{ voiceTranscribed: true \}\);/);
     assert.match(source, /_voiceTranscriptionPromptNote\(\)/);
     assert.match(source, /return tPortal\('settings\.voice\.transcriptionNote'\);/);
-    assert.match(source, /_buildAgentPrompt\(prompt, \{ voiceTranscribed = false, requestChatTitle = false, queuedGoalMessages = \[\] \} = \{\}\)/);
+    assert.match(source, /_buildAgentPrompt\(prompt, \{ voiceTranscribed = false, requestChatTitle = false, queuedGoalMessages = \[\], goal \} = \{\}\)/);
     assert.match(source, /if \(voiceTranscribed\) parts\.push\(this\._voiceTranscriptionPromptNote\(\)\);/);
     assert.match(source, /if \(requestChatTitle\) \{/);
     assert.match(source, /_extractVoiceCommandText\(text = ''\)/);
@@ -533,7 +533,7 @@ describe('agent chat input state', () => {
     assert.match(source, /command\.action === 'off'/);
     assert.match(source, /this\._stopWakeListening\(\{ disableMode: true \}\);/);
     assert.match(source, /await this\._stopRecording\(\{ autoSend: true, textOverride: command\.text \}\)/);
-    assert.match(source, /async _sendMessage\(\{ voiceTranscribed = false, restartTaskId = '', queuedGoalMessages = \[\], promptOverride = '' \} = \{\}\) \{[\s\S]*if \(this\._isSending && !restartTaskId\) \{[\s\S]*await this\._handleInFlightGoalMessage\(\{ voiceTranscribed \}\);/);
+    assert.match(source, /async _sendTurn\(\{ voiceTranscribed = false, restartTaskId = '', queuedGoalMessages = \[\], promptOverride = '' \} = \{\}, state\) \{[\s\S]*if \(this\._isSending && !restartTaskId\) \{[\s\S]*await this\._handleInFlightGoalMessage\(\{ voiceTranscribed \}\);/);
     assert.equal(source.includes('composer.parentElement.insertBefore(preview, composer)'), false);
     assert.match(source, /_showVoiceError\(message\)/);
     assert.match(source, /_isMicrophonePermissionPrompt\(\)/);

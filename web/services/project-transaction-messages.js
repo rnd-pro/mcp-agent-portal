@@ -26,6 +26,8 @@ export function createProjectTransactionEvent(projectId, transaction) {
   return { type: 'agent-portal-project-transaction', detail };
 }
 
+const pageAppliedTransactions = new Set();
+
 /**
  * @param {{
  *   transactions?: Array<Record<string, any>>,
@@ -37,7 +39,7 @@ export function createProjectTransactionEvent(projectId, transaction) {
 export function applyProjectTransactions({
   transactions,
   projectId = null,
-  applied = new Set(),
+  applied = pageAppliedTransactions,
   dispatch = (event) => document.dispatchEvent(event),
 } = {}) {
   const appliedTransactions = [];

@@ -162,9 +162,10 @@ describe('chat socket callbacks follow the open chat', () => {
     ];
 
     socket.dispatchEvent(new Event('close'));
-    await sent;
+    let outcome = await sent.then(() => null, (error) => error);
     await new Promise((resolve) => setImmediate(resolve));
 
+    assert.equal(outcome?.reason, 'connection');
     assert.deepEqual(view.messages.map((message) => message.text), ['Hello from chat two']);
   });
 

@@ -1,0 +1,23 @@
+{
+  "id": "sample-agent-chat",
+  "type": "split",
+  "direction": "vertical",
+  "ratio": 0.35,
+  "first": {
+    "id": "sample-agent-process",
+    "type": "panel",
+    "panelType": "agent-process-graph",
+    "panelState": {},
+    "collapsed": false,
+    "behavior": { "importance": 60, "minInlineSize": 320, "minBlockSize": 160, "collapse": "manual", "overflow": "scroll", "responsiveMode": "stack", "responsiveBreakpoint": 760, "mobileDock": "auto", "swipeControl": "edge", "drawerHoverOpen": false, "drawerGroup": false }
+  },
+  "second": {
+    "id": "sample-agent-chat-panel",
+    "type": "panel",
+    "panelType": "agent-chat",
+    "panelState": {},
+    "collapsed": false,
+    "behavior": { "importance": 90, "minInlineSize": 320, "minBlockSize": 240, "collapse": "never", "overflow": "scroll-block", "responsiveMode": "stack", "responsiveBreakpoint": 760, "mobileDock": "auto", "swipeControl": "edge", "drawerHoverOpen": false, "drawerGroup": false }
+  },
+  "behavior": { "importance": 90, "minInlineSize": 320, "minBlockSize": 400, "collapse": "never", "overflow": "scroll-block", "responsiveMode": "stack", "responsiveBreakpoint": 760, "mobileDock": "auto", "swipeControl": "edge", "drawerHoverOpen": false, "drawerGroup": false }
+}

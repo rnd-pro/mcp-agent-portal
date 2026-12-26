@@ -31,9 +31,17 @@ function hasResponsiveBehavior(behavior) {
     && ['preserve', 'stack', 'scroll-inline'].includes(behavior.responsiveMode);
 }
 
+function isUiInvokedPanel(node) {
+  return Boolean(node) && node.type !== 'split' && Boolean(node.panelState?.uiInvoked);
+}
+
 export function layoutHasBehaviorMetadata(layoutTree) {
-  if (!layoutTree || !hasResponsiveBehavior(layoutTree.behavior)) return false;
-  if (layoutTree.type !== 'split') return true;
+  if (!layoutTree) return false;
+  if (layoutTree.type !== 'split') {
+    return isUiInvokedPanel(layoutTree) || hasResponsiveBehavior(layoutTree.behavior);
+  }
+  let holdsUiPanel = isUiInvokedPanel(layoutTree.first) || isUiInvokedPanel(layoutTree.second);
+  if (!holdsUiPanel && !hasResponsiveBehavior(layoutTree.behavior)) return false;
   return layoutHasBehaviorMetadata(layoutTree.first) && layoutHasBehaviorMetadata(layoutTree.second);
 }
 

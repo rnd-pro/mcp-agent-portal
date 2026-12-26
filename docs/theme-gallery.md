@@ -10,6 +10,26 @@ The Portal ships three usable looks: Default, Modern and Classic, each in dark a
 
 "Go back" restores the complete state from before the last switch, including adjusted colours. That state is kept in memory on the page, so it is gone after a reload; the applied look itself stays.
 
+## Interface themes
+
+Interface themes (whole-page layouts, see `docs/interface-themes.md`) appear in the "Interface themes" family. Their
+entries come from the Portal's own status of the packs in the gallery folder (`GET /api/interface-themes`), not from
+the text of the folder records. An entry can be used only while its pack is "available": approved, valid and unchanged
+since approval. Any other state (not approved, changed, missing, damaged) shows that state and its reason, with no
+use action. Such an installed entry that is not approved appears in its own section, "Installed interface themes",
+with a note that it needs review and approval. It is counted under the "Installed, not approved yet" option of "Can
+I use it?" and never among the concepts. Its card shows the state word; the detail view shows the Portal's reason
+for a changed, missing or damaged pack as a sentence. A pack id never replaces or takes over a built-in or folder entry, because the entry id carries the
+`interface:` prefix.
+
+An invalid pack is listed with its state (for example "Package damaged or invalid") and no use action; its id is shown in the entry.
+
+Switching to an interface theme is asynchronous and does not use the cascade theme widget, so the look "Go back" and
+the remembered look are not affected by it. "Return to standard interface" is shown in the entry while that theme is on.
+If text typed in the interface being left has not been saved or sent, "Use", "Return to standard interface", "Revoke
+approval" of the theme on the page and the way-back control ask first. "Switch anyway" carries on and the whole action
+runs (a revoke also returns and revokes); "Stay" keeps the text and the interface and changes nothing. The emergency shortcut Ctrl+Alt+Shift+0 never asks. See `interface-themes.md`, "Warning before a switch".
+
 ## Optional looks folder
 
 A local folder can add entries and related ideas without a code change:
