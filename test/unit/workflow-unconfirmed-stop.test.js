@@ -2,8 +2,11 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import { createBoardHarness } from './fixtures/orchestration-board.js';
+import { createLoadReconciler } from '../../src/node/runtime-continuity/load-reconcile.js';
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -104,6 +107,43 @@ describe('unconfirmed workflow stop', () => {
     assert.equal(kept.error ?? null, null);
     assert.equal(harness.sg.get(`workflowRuns/${run.id}`).status, kept.status);
     assert.equal(runsOf('u-live'), runsBefore, 'no new run is started');
+  });
+
+  it('holds a run that a restart found cancelled without proof, until its process ended', async () => {
+    harness = createBoardHarness();
+    let run = await runningCard('u-restart');
+    let { child, identity } = await spawnChild();
+    stopAnswers({ ended: false, reason: 'process_alive_or_unknown', processes: [identity] });
+    let ledgerDir = path.join(harness.dir, 'ledger');
+    fs.mkdirSync(path.join(ledgerDir, 'results'), { recursive: true });
+    let adopted = new Map(run.taskIds.map(taskId => {
+      fs.writeFileSync(path.join(ledgerDir, 'results', `${taskId}.json`), JSON.stringify({
+        taskId,
+        status: 'cancelled',
+        error: 'The task was stopped on request (finish_task).',
+        completedAt: 5,
+        result: {
+          exitCode: null,
+          stop: {
+            ended: false,
+            reason: 'not_confirmed',
+            processes: [],
+          },
+        },
+      }));
+      let { task } = createLoadReconciler({
+        ledgerDir,
+        runControlsDir: harness.dir,
+      })(taskId, { id: taskId, status: 'running', pid: child.pid });
+      assert.equal(task.status, 'cancelled');
+      return [taskId, task];
+    }));
+    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, adopted);
+    assert.equal(harness.runOf('u-restart').stopRequest?.state, 'unconfirmed');
+    child.kill('SIGKILL');
+    await once(child, 'exit');
+    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, adopted);
+    assert.equal(harness.sg.get(`workflowRuns/${run.id}`).status, 'cancelled');
   });
 
   it('settles the run as stopped and clears the blocker and lease once the recorded process ended', async () => {

@@ -8446,6 +8446,11 @@ export function createWorkflowBoardService(opts = {}) {
     return linked.length ? { ...run, taskIds: uniqueArray(linked) } : run;
   }
 
+  // A backend restart cut the stop of a task before Agent Pool proved the end of its processes (load-reconcile.js).
+  function stopUnproven(run, runtimeTasks) {
+    return uniqueArray(run.taskIds).some(taskId => runtimeTasks.get(taskId)?.stopUnproven);
+  }
+
   // A run whose underlying task(s) ended `lost` or `stale` is a RESUMABLE interruption — a heartbeat
   // timeout or a worker orphaned by a backend restart — NOT a genuine failure. `workflowRunStatusFromRuntime`
   // collapses lost/stale into the run status `error` (they share TASK_ERROR_STATUSES), so the reconcile
@@ -10339,7 +10344,8 @@ export function createWorkflowBoardService(opts = {}) {
     let ending = run => TERMINAL_RUN_STATUSES.has(workflowRunStatusFromRuntime(run, runtimeTasks));
     // This pass keeps the run or holds it as interrupted, because nothing proves that its processes have ended.
     let staysHeld = run => {
-      let isInterrupted = workflowRunStatusFromRuntime(run, runtimeTasks) === 'error' && runInterruptionResumable(run, runtimeTasks);
+      let isInterrupted = stopUnproven(run, runtimeTasks)
+        || workflowRunStatusFromRuntime(run, runtimeTasks) === 'error' && runInterruptionResumable(run, runtimeTasks);
       return Boolean(run.stopRequest?.state === 'unconfirmed' || isInterrupted && uniqueArray(run.taskIds).length)
         && stopEnd(run.stopRequest ?? null, runTaskRecords(run, runtimeTasks), run.workerProcesses) !== 'ended';
     };
@@ -10720,7 +10726,8 @@ export function createWorkflowBoardService(opts = {}) {
         // until its processes are proven ended. A run with no linked task has no process to prove and is not held.
         let closedDecomposition = latestCard.columnId === releaseTailColumns(board).closeColumnId
           && decompositionCloseColumnIdForParent(board, latestCard);
-        let interrupted = nextStatus === 'error' && (watchdogLost || runInterruptionResumable(run, runtimeTasks));
+        let interrupted = nextStatus === 'error' && (watchdogLost || runInterruptionResumable(run, runtimeTasks))
+          || nextStatus === 'cancelled' && stopUnproven(run, runtimeTasks);
         if (!delivered && !endProven && interrupted && uniqueArray(run.taskIds).length && !closedDecomposition
           && !runtimeCriticalStop(run, runtimeTasks)
           && stopEnd(null, runTaskRecords(run, runtimeTasks), run.workerProcesses) !== 'ended') {
