@@ -25,6 +25,12 @@ export default html`
         <span class="material-symbols-outlined">hub</span>
       </sn-button>
       <select ref="mainReturns" class="wb-setting-control wb-main-returns" hidden></select>
+      <select class="wb-setting-control" ref="visibilitySelect">
+        <option value="active"></option>
+        <option value="day"></option>
+        <option value="week"></option>
+        <option value="all"></option>
+      </select>
       <div class="wb-view-toggle" role="group">
         <sn-button
           ref="kanbanViewBtn"

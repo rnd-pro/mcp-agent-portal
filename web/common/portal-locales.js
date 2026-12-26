@@ -633,6 +633,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.workflow.controls.label': 'Workflow board controls',
     'portal.workflow.view.group': 'Board view',
     'portal.workflow.view.kanban': 'Kanban view',
+    'portal.workflow.visibility.label': 'Card visibility',
+    'portal.workflow.visibility.active': 'Active',
+    'portal.workflow.visibility.day': 'Last 24 hours',
+    'portal.workflow.visibility.week': 'Last 7 days',
+    'portal.workflow.visibility.all': 'All',
     'portal.workflow.view.graph': 'Graph view',
     'portal.workflow.toolbar.pause': 'Pause board automation',
     'portal.workflow.toolbar.resume': 'Resume board automation',
@@ -1555,7 +1560,7 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.settings.discoveredCodex': '{count} Codex',
     'portal.settings.discoveryNone': 'None of the enabled providers lists its models through its CLI',
     // Workflow board filtered by a goal or a chat.
-    'portal.workflow.empty.filtered': 'No cards of this scope match the goal or chat filter.',
+    'portal.workflow.empty.filtered': 'No cards match the current filters. Change card visibility or the goal or chat scope.',
   },
   ru: {
     'portal.themeGallery.title': 'Галерея тем',
@@ -2190,6 +2195,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.workflow.controls.label': 'Управление доской workflow',
     'portal.workflow.view.group': 'Вид доски',
     'portal.workflow.view.kanban': 'Канбан-вид',
+    'portal.workflow.visibility.label': 'Видимость карточек',
+    'portal.workflow.visibility.active': 'Активные',
+    'portal.workflow.visibility.day': 'Последние 24 часа',
+    'portal.workflow.visibility.week': 'Последние 7 дней',
+    'portal.workflow.visibility.all': 'Все',
     'portal.workflow.view.graph': 'Граф-вид',
     'portal.workflow.toolbar.pause': 'Приостановить автоматизацию доски',
     'portal.workflow.toolbar.resume': 'Возобновить автоматизацию доски',
@@ -3112,7 +3122,7 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.settings.discoveredCodex': '{count} Codex',
     'portal.settings.discoveryNone': 'Ни один из включённых провайдеров не перечисляет свои модели через CLI',
     // Workflow board filtered by a goal or a chat.
-    'portal.workflow.empty.filtered': 'Ни одна карточка этой области не подходит под фильтр цели или чата.',
+    'portal.workflow.empty.filtered': 'Нет карточек по текущим фильтрам. Измените видимость карточек или область цели или чата.',
   },
   es: {
     'portal.themeGallery.title': 'Galería de temas',
@@ -3747,6 +3757,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.workflow.controls.label': 'Controles del tablero de workflow',
     'portal.workflow.view.group': 'Vista del tablero',
     'portal.workflow.view.kanban': 'Vista kanban',
+    'portal.workflow.visibility.label': 'Visibilidad de tarjetas',
+    'portal.workflow.visibility.active': 'Activas',
+    'portal.workflow.visibility.day': 'Últimas 24 horas',
+    'portal.workflow.visibility.week': 'Últimos 7 días',
+    'portal.workflow.visibility.all': 'Todas',
     'portal.workflow.view.graph': 'Vista de grafo',
     'portal.workflow.toolbar.pause': 'Pausar la automatización del tablero',
     'portal.workflow.toolbar.resume': 'Reanudar la automatización del tablero',
@@ -4669,6 +4684,6 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.settings.discoveredCodex': '{count} Codex',
     'portal.settings.discoveryNone': 'Ninguno de los proveedores activos lista sus modelos con su CLI',
     // Workflow board filtered by a goal or a chat.
-    'portal.workflow.empty.filtered': 'Ninguna tarjeta de este ámbito coincide con el filtro de objetivo o chat.',
+    'portal.workflow.empty.filtered': 'Ninguna tarjeta coincide con los filtros actuales. Cambia la visibilidad o el ámbito de objetivo o chat.',
   },
 });

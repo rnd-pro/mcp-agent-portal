@@ -1,5 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import {
+  archivedBoardProjects,
+  nextBoardVisibilityChange,
+} from '../../web/panels/WorkflowBoard/workflow-board-visibility.js';
+import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
 
 import {
   buildWorkflowBoardProjectionFromContext,
@@ -152,5 +157,228 @@ describe('workflow board render context', () => {
       workflowBoardGraphTopologySignature(createWorkflowBoardRenderContext(transitionChanged, { goalId: 'goal-a', chatId: 'chat-a' })),
       baseSignature,
     );
+  });
+});
+
+
+describe('workflow board visibility', () => {
+  let now = Date.parse('2026-12-26T12:00:00Z');
+  let day = 24 * 60 * 60 * 1000;
+
+  function visibilityBoard() {
+    let cards = [
+      {
+        id: 'old',
+        terminal: true,
+        settledAt: now - 8 * day,
+      },
+      {
+        id: 'week',
+        terminal: true,
+        settledAt: now - 7 * day,
+      },
+      {
+        id: 'day',
+        terminal: true,
+        settledAt: now - day,
+      },
+      {
+        id: 'active',
+        terminal: false,
+        settledAt: now - 20 * day,
+      },
+      {
+        id: 'paused',
+        terminal: true,
+        lifecycle: 'paused',
+        settledAt: now - 20 * day,
+      },
+      {
+        id: 'blocked',
+        terminal: false,
+        lifecycle: 'blocked',
+      },
+      {
+        id: 'waiting',
+        terminal: true,
+        waiting: {
+          kind: 'human',
+        },
+        settledAt: now - 20 * day,
+      },
+      {
+        id: 'archived',
+        terminal: true,
+        settledAt: now - 1000,
+        projectId: 'q',
+      },
+      {
+        id: 'control',
+        terminal: true,
+        settledAt: now - 1000,
+      },
+      {
+        id: 'reopened',
+        terminal: false,
+        projectId: 'q',
+        settledAt: null,
+      },
+      {
+        id: 'unknown',
+        terminal: true,
+      },
+    ].map(card => ({
+      columnId: 'work',
+      projectId: 'p',
+      entityRefs: {
+        goalId: 'a',
+        chatId: 'chat',
+      },
+      ...card,
+    }));
+    return normalizeWorkflowBoardPayload({
+      projection: {
+        board: {
+          id: 'board',
+        },
+        columns: [
+          {
+            id: 'work',
+            title: 'Work',
+            cards,
+          },
+        ],
+      },
+    });
+  }
+
+  it('filters inclusive boundaries while retaining unfinished and unknown work', () => {
+    let board = visibilityBoard();
+    let visible = visibility => createWorkflowBoardRenderContext(board, {}, {
+      visibility,
+      now,
+    });
+    let ids = context => context.visibleCards.map(card => card.id);
+    let current = [
+      'active',
+      'paused',
+      'blocked',
+      'waiting',
+    ];
+    assert.deepEqual(ids(visible('active')), [
+      'day',
+      ...current,
+      'archived',
+      'control',
+      'reopened',
+      'unknown',
+    ]);
+    assert.deepEqual(ids(visible('day')), ids(visible('active')));
+    assert.deepEqual(ids(visible('week')), [
+      'week',
+      'day',
+      ...current,
+      'archived',
+      'control',
+      'reopened',
+      'unknown',
+    ]);
+    assert.equal(visible('all').visibleCards.length, 11);
+    for (let view of [
+      'active',
+      'day',
+      'week',
+      'all',
+    ]) {
+      let context = visible(view);
+      assert.equal(context.columns[0].count, context.visibleCards.length);
+      assert.deepEqual(context.columns[0].cards.map(card => card.id), ids(context));
+      assert.deepEqual(buildWorkflowBoardProjectionFromContext(context).cards.map(card => card.id), ids(context));
+    }
+  });
+
+  it('uses project archive state and responds to restore and reopening', () => {
+    let board = visibilityBoard();
+    let projects = [
+      {
+        id: 'p',
+      },
+      {
+        id: 'q',
+        archivedAt: now,
+      },
+    ];
+    let visible = () => createWorkflowBoardRenderContext(board, {}, {
+      visibility: 'active',
+      now,
+      archivedProjects: archivedBoardProjects(projects),
+    }).visibleCards.map(card => card.id);
+    assert.ok(!visible().includes('archived'));
+    assert.ok(visible().includes('control'));
+    assert.ok(visible().includes('reopened'));
+    projects[1].archivedAt = null;
+    assert.ok(visible().includes('archived'));
+    projects[1].archivedAt = now;
+    board.cards.find(card => card.id === 'archived').terminal = false;
+    assert.ok(visible().includes('archived'));
+    assert.deepEqual(createWorkflowBoardRenderContext(board, {
+      projectId: 'q',
+      goalId: 'a',
+      chatId: 'chat',
+    }, {
+      visibility: 'all',
+      now,
+    }).visibleCards.map(card => card.id), [
+      'archived',
+      'reopened',
+    ]);
+  });
+
+  it('keeps uncertain archived work visible using its referenced project', () => {
+    let board = visibilityBoard();
+    let card = board.cards.find(item => item.id === 'archived');
+    card.projectId = '';
+    card.entityRefs.projectId = 'q';
+    card.terminal = true;
+    let archivedProjects = archivedBoardProjects([
+      {
+        id: 'q',
+        archivedAt: now,
+      },
+    ]);
+    let context = () => createWorkflowBoardRenderContext(board, {
+      projectId: 'q',
+    }, {
+      visibility: 'active',
+      now,
+      archivedProjects,
+    });
+    assert.ok(!context().visibleCardById.has('archived'));
+    card.settledAt = null;
+    card.raw.settledAt = null;
+    assert.ok(context().visibleCardById.has('archived'));
+  });
+
+  it('expires unchanged snapshots after inclusive boundaries when switching views', () => {
+    let board = visibilityBoard();
+    assert.equal(nextBoardVisibilityChange(board.cards, 'active', now), now + 1);
+    assert.equal(nextBoardVisibilityChange(board.cards, 'day', now), now + 1);
+    assert.equal(nextBoardVisibilityChange(board.cards, 'week', now), now + 1);
+    assert.equal(nextBoardVisibilityChange(board.cards, 'all', now), null);
+    for (let view of [
+      'active',
+      'day',
+      'week',
+    ]) {
+      let context = createWorkflowBoardRenderContext(board, {}, {
+        visibility: view,
+        now: now + 1,
+      });
+      assert.ok(!context.visibleCardById.has(view === 'week' ? 'week' : 'day'));
+    }
+    assert.ok(createWorkflowBoardRenderContext(board, {}, {
+      visibility: 'all',
+      now,
+    }).visibleCardById.has('old'));
   });
 });
