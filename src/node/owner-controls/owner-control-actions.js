@@ -3,8 +3,14 @@
 // sources. Reason codes are stable keys; the views translate them.
 import { auditOpen, independentAuditOf } from './independent-audit.js';
 import { createAuditRunner } from './audit-runner.js';
-import { createHandoff, currentWorker } from './handoff.js';
-import { OWNER_PAUSE_REASON } from '../orchestration/card-pause.js';
+import { createHandoff, currentWorker, HANDOFF_PAUSE_REASON } from './handoff.js';
+import {
+  cardPauses,
+  OWNER_PAUSE_REASON,
+  ownerPauses,
+  treePause,
+  WORKFLOW_PAUSE_REASON,
+} from '../orchestration/card-pause.js';
 import { amendmentFor } from '../tracker-queue/amendments.js';
 import { createRuntimeActivationAction } from './runtime-activation-action.js';
 
@@ -79,7 +85,23 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
     ...state.descendants,
   ].filter(card => open(state, card));
   let pausable = state => branch(state).filter(card => !(card.blockers ?? []).includes(OWNER_PAUSE_REASON));
-  let paused = state => branch(state).filter(card => (card.blockers ?? []).includes(OWNER_PAUSE_REASON));
+  // A custom pause belongs to the selected card. Never pass the board's wildcard resume reason.
+  function resumePlan(state) {
+    let { card } = state;
+    let [reason] = cardPauses(card);
+    let custom = typeof reason === 'string' && reason && reason === reason.trim()
+      && !ownerPauses(card).length && reason !== WORKFLOW_PAUSE_REASON && reason !== HANDOFF_PAUSE_REASON;
+    if (custom && !state.terminal && card.blockers.length === 1) {
+      // An ancestor can pause after preview without changing this card's version. Never retarget its children.
+      let inherited = treePause({ ...card, blockers: [] }, id => stateGraph.get(`workflowCards/${id}`));
+      return { targets: inherited ? [] : [card], reason };
+    }
+    return {
+      targets: branch(state).filter(item => cardPauses(item).includes(OWNER_PAUSE_REASON)),
+      reason: OWNER_PAUSE_REASON,
+    };
+  }
+
   let openDescendants = state => state.descendants.filter(card => open(state, card));
   let eligibleWorkers = state => deps.stageAgents(state.board, state.card)
     .filter(agent => agent !== currentWorker(state));
@@ -105,7 +127,13 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
   // Availability: null when available, else {reason, detail}.
   let checks = {
     pause_branch: state => (pausable(state).length ? null : { reason: state.terminal ? 'terminal' : 'nothing_to_pause' }),
-    resume_branch: state => (paused(state).length ? null : { reason: 'not_paused' }),
+    resume_branch: (state, params, context) => {
+      let { targets, reason } = resumePlan(state);
+      if (reason !== OWNER_PAUSE_REASON && deps.principalOf(context).kind !== 'human') {
+        return { reason: 'not_permitted' };
+      }
+      return targets.length ? null : { reason: 'not_paused' };
+    },
     cancel_descendants: (state, params) => {
       if (!openDescendants(state).length) return { reason: 'no_open_descendants' };
       if (Array.isArray(params.cardIds) && selectedDescendants(state, params).length !== params.cardIds.length) {
@@ -154,8 +182,8 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
     activate_runtime: (state, params) => activateRuntime.check(state, params),
   };
 
-  function unavailable(action, state, params = {}) {
-    let blocked = checks[action](state, params);
+  function unavailable(action, state, params = {}, context = {}) {
+    let blocked = checks[action](state, params, context);
     return blocked ? {
       reason: blocked.reason,
       detail: blocked.detail ?? null,
@@ -232,11 +260,15 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
       effect: pausable(state).some(isRunning) ? 'suspend_checkpoint' : 'now',
       extraRuns: 0,
     }),
-    resume_branch: state => ({
-      affected: paused(state).map(card => cardRow(card, { current: 'paused', proposed: 'active' })),
-      effect: 'now',
-      extraRuns: paused(state).length,
-    }),
+    resume_branch: state => {
+      let { targets, reason } = resumePlan(state);
+      return {
+        affected: targets.map(card => cardRow(card, { current: 'paused', proposed: 'active' })),
+        ...(reason === OWNER_PAUSE_REASON ? {} : { current: reason, proposed: 'active' }),
+        effect: 'now',
+        extraRuns: targets.length,
+      };
+    },
     cancel_descendants: (state, params) => ({
       affected: selectedDescendants(state, params).map(card => cardRow(card, {
         running: isRunning(card),
@@ -339,8 +371,11 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
       return { outcome: 'paused', affected: targets.map(card => card.id) };
     },
     async resume_branch(state, params, context) {
-      let targets = paused(state);
-      for (let card of targets) service.resumeWorkItem({ cardId: card.id, reason: OWNER_PAUSE_REASON }, context);
+      let { targets, reason } = resumePlan(state);
+      for (let card of targets) {
+        let result = service.resumeWorkItem({ cardId: card.id, reason }, context);
+        if (result.ok === false) return { ok: false, outcome: 'refused', detail: result.reason };
+      }
       return { outcome: 'resumed', affected: targets.map(card => card.id) };
     },
     async cancel_descendants(state, params, context) {
