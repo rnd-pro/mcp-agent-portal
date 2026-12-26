@@ -536,7 +536,9 @@ export class TaskRouter {
 
 export default TaskRouter;
 
+// A late report of an earlier task never replaces the session of the task that runs now. A session can be reported
+// before the chat names its task.
 function ownsSession(sg, chatId, taskId) {
-  let chat = sg.readWorkingChat?.(chatId);
-  return !chat || chat.pendingTaskId === taskId;
+  let pendingTaskId = sg.readWorkingChat?.(chatId)?.pendingTaskId;
+  return !pendingTaskId || pendingTaskId === taskId;
 }
