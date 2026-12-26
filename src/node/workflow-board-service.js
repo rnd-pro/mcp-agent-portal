@@ -4831,7 +4831,8 @@ export function createWorkflowBoardService(opts = {}) {
           continue;
         }
       }
-      if (isMainCard(card) && (liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card))) continue;
+      if ((isMainCard(card) || card.metadata?.executionChildren)
+        && (liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card))) continue;
       if (isMainCard(card)) {
         let hold = ownerHold(board, card);
         if (hold) {
@@ -8777,14 +8778,26 @@ export function createWorkflowBoardService(opts = {}) {
     }
   }
 
+  // The outcome of a child its parent has to hear now. While another part of a split goes on, a success waits for the
+  // last one; a failure or a question never does.
+  function dueOutcome(board, child) {
+    let outcome = childOutcomes.unreportedOutcome(child);
+    if (outcome?.kind !== 'completed' || !stateGraph.get(`workflowCards/${child.parentCardId}`)?.metadata?.executionChildren) return outcome;
+    let stands = card => !mainResults.isOpen(card) || !closedAs(card) && Boolean(childOutcomes.outcomeOf(card));
+    let held = new Set();
+    let goesOn = card => !stands(card) && !held.has(card.id) && Boolean(held.add(card.id))
+      && openUpstreamOf(board, card).every(item => !item.id || goesOn(item));
+    return childCardsForParent(child.parentCardId).some(card => {
+      held.clear();
+      return goesOn(card);
+    }) ? null : outcome;
+  }
+
   // The one return a parent gets for each closing, stop or question of a child, whatever path the child took there.
   function reportChildOutcomes(board, principal, ts) {
     for (let child of workCards()) {
       if (child.boardId !== board.id) continue;
-      let outcome = childOutcomes.unreportedOutcome(child);
-      // The next sibling owns progress. Coalesce successes into the last return, never a failure or question.
-      if (outcome?.kind === 'completed' && stateGraph.get(`workflowCards/${child.parentCardId}`)?.metadata?.executionChildren
-        && childCardsForParent(child.parentCardId).some(mainResults.isOpen)) continue;
+      let outcome = dueOutcome(board, child);
       let routed = outcome && routeReturnToParent(child.parentCardId, {
         eventId: `outcome-${child.id}:${outcome.key}`,
         kind: outcome.kind,
@@ -11618,6 +11631,8 @@ export function createWorkflowBoardService(opts = {}) {
           // The re-engagement driver owns returns, including their backoff, even in the ready column.
           if (hasActiveEscalation(card) || hasQueuedActionableReturn(card) || card.metadata?.orchestratorBlock) continue;
           if (mainResults.childRest(card) || mainResults.pendingResult(card)) continue;
+          // The return of a child wakes its parent, so that the turn names the outcome.
+          if (childCardsForParent(card.id).some(child => dueOutcome(board, child))) continue;
           // The release tick starts a card that waits for a dependency.
           if (card.lifecycle === 'blocked' && !card.metadata?.dependencyDecision) continue;
           // The release tail closes a card whose commit decision still holds; only new input asks for a turn.

@@ -123,6 +123,7 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
 
   return {
     isStageReturn,
+    outcomeOf,
     readableBy,
     unreportedOutcome,
   };
