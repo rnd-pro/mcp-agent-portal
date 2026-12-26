@@ -160,6 +160,7 @@ import { createStopLadder } from './orchestration/stop-ladder.js';
 import {
   openOperation, openOperationBlock, operationHolds, withInterruptedOperation, withoutCardWait,
 } from './orchestration/operation-wait.js';
+import { createSplitDelivery, withParts } from './orchestration/split-delivery.js';
 import { choosesNewMain, choosesToWait, missingMainQuestion, newMainBrief } from './orchestration/missing-main.js';
 import { isPersonReply, ownerGuidanceText, repliesBlock, unreadReplies, withRepliesRead } from './orchestration/card-replies.js';
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
@@ -1169,6 +1170,12 @@ export function createWorkflowBoardService(opts = {}) {
     closedAs,
     childRest: mainResults.childRest,
   });
+  let { splitRefusal, staleAudit, unfinishedPart } = createSplitDelivery({
+    cardOf: id => stateGraph.get(`workflowCards/${id}`),
+    closedAs,
+    isOpen: mainResults.isOpen,
+    auditOf,
+  });
   let childOutcomes = createChildOutcomes({
     cardOf: id => stateGraph.get(`workflowCards/${id}`),
     runsOf: storedRunsOf,
@@ -2087,6 +2094,18 @@ export function createWorkflowBoardService(opts = {}) {
     return clone(record?.checks ?? {});
   }
 
+  // Whether the audit of a card passed, and up to when it saw the work: the start of the run that signed it.
+  function auditOf(cardId) {
+    let { audit } = getChecks(cardId);
+    let at = Number(audit?.at ?? stateGraph.get(`workflowChecks/${cardId}`)?.updatedAt);
+    let signing = storedRunsOf(cardId).filter(run => run.roleRouting?.stage === 'audit' && run.status === 'completed'
+      && run.leaseOwner === audit?.signedBy && run.completedAt <= at).at(-1);
+    return {
+      passed: checkPassed(audit),
+      at: signing?.startedAt ?? at,
+    };
+  }
+
   // The audit that decides about a commit of the card's given revision.
   function commitAuditFor(card, revision) {
     let checkedAt = stateGraph.get(`workflowChecks/${card.id}`)?.updatedAt ?? null;
@@ -2468,7 +2487,7 @@ export function createWorkflowBoardService(opts = {}) {
       record = withHostVerification(record, principal);
       checks = record.checks;
       if (checkPassed(record.checks.audit) && unfinishedPart(card)) {
-        return { ok: false, status: 'blocked', failures: [{ gate: 'execution_delivery', reason: 'Await audited child delivery.' }] };
+        return { ok: false, status: 'blocked', failures: [{ gate: 'execution_delivery', reason: unfinishedPart(card).reason }] };
       }
       ops.push({ op: 'set', path: `workflowChecks/${card.id}`, value: record });
     }
@@ -2592,9 +2611,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (board.mode === 'paused') {
       failures.push(createFailure('board_mode', 'Board is paused.'));
     }
-    if (['audit', 'publish'].includes(cardColumnAction(board, { columnId: request.toColumnId })) && unfinishedPart(card)) {
-      failures.push(createFailure('execution_delivery', 'Await audited child delivery before reviewing the assembled result.'));
-    }
+    let part = ['audit', 'publish'].includes(cardColumnAction(board, { columnId: request.toColumnId })) ? unfinishedPart(card) : null;
+    if (part) failures.push(createFailure('execution_delivery', `The assembled result cannot be reviewed yet. ${part.reason}`));
     if (isSuccessfulClose(board, request.toColumnId)) {
       let reason = splitRefusal(card);
       if (reason) failures.push(createFailure('execution_delivery', reason));
@@ -4232,8 +4250,9 @@ export function createWorkflowBoardService(opts = {}) {
     metadata = withoutCardWait(metadata);
     // A satisfied dependency releases the card into a fresh runnable occupancy epoch. Without
     // restamping this clock, the same admission pass can release the card and then immediately treat its
-    // old pre-block column timestamp as stale before the scheduler drains it. It is no order of a new audit.
-    if (!auditNeedsOrder(ensureBoard(card.boardId), card)) metadata.enteredColumnAt = ts;
+    // old pre-block column timestamp as stale before the scheduler drains it. It is no order of a new audit, and a closed
+    // card keeps the time of its closing.
+    if (!closedAs(card) && !auditNeedsOrder(ensureBoard(card.boardId), card)) metadata.enteredColumnAt = ts;
     if (hasDependencyFailureEscalation) delete metadata.escalation;
     let nextLifecycle = lifecycle === 'blocked' ? 'idle' : lifecycle;
     let next = dependencyLifecycleCard(card, nextLifecycle, principal, ts, metadata);
@@ -5994,6 +6013,8 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function waitOperation(card, run, id, tasks) {
+    let open = openOperation(card.metadata)?.operation;
+    if (open?.id === id) return open;
     let upstream = collectionView(stateGraph, 'workflowRuns')[id];
     if (upstream && RUNNING_RUN_STATUSES.has(upstream.status) && upstream.cardId !== card.id
       && waitCardTarget(card, run, upstream.cardId)?.ok) {
@@ -6016,8 +6037,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (op.kind === 'run') {
       let run = collectionView(stateGraph, 'workflowRuns')[op.id];
       if (!run || run.cardId !== op.cardId) return { problem: 'Run identity unavailable' };
-    let open = openOperation(card.metadata)?.operation;
-    if (open?.id === id) return open;
+      if (!stateGraph.get(`workflowCards/${op.cardId}`)) return { problem: 'The card of that run was deleted' };
       if (stopNeedsPerson(run, ts)) return { status: 'held', answer: unconfirmedRunReason(run) };
       if (RUNNING_RUN_STATUSES.has(run.status) || run.status === 'paused') return null;
       return TERMINAL_RUN_STATUSES.has(run.status) ? { status: run.status }
@@ -6040,7 +6060,6 @@ export function createWorkflowBoardService(opts = {}) {
       return limit && taskRecordProof(record, ts, limit) === 'quiet'
         ? { problem: 'No recent activity or confirmed result' } : null;
     }
-      if (!stateGraph.get(`workflowCards/${op.cardId}`)) return { problem: 'The card of that run was deleted' };
     if (!RUNTIME_DONE_STATUSES.has(status) && !TASK_ERROR_STATUSES.has(status)) {
       return { problem: 'Unconfirmed task outcome' };
     }
@@ -6049,6 +6068,16 @@ export function createWorkflowBoardService(opts = {}) {
     let answer = final?.text ? boundedAnswer(final.text, 2000)
       : `Check get_task_result for ${op.id} before deciding. No final answer in this chat.`;
     return { status, answer };
+  }
+
+  // An audit of assembled parts ends with the first later change of a part. The outcome of that part wakes the card.
+  function settleStaleAudits(board, principal, ts) {
+    for (let card of boardWorkCards(board.id)) {
+      let stale = closedAs(card) ? null : staleAudit(card);
+      if (!stale) continue;
+      let checks = withStaleAudit(getChecks(card.id), stale.reason, stale.at);
+      stateGraph.commit([checksSetOp(card.id, checks, ts, principal)], sourceForPrincipal(principal));
+    }
   }
 
   // Replacing the wait and routing the result share one durable frame. Only the existing
@@ -6084,6 +6113,7 @@ export function createWorkflowBoardService(opts = {}) {
           eventId: `operation-${wait.runId}-${op.id}`, routed: true,
         });
         metadata.returns = coalesceReturnEvents(metadata.returns, event);
+        metadata = recoveries.wokenByNews({ ...card, metadata }, ts);
       }
       let next = cardWithMetadata(card, { metadata }, ts, principal);
       stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: next }],
@@ -6116,7 +6146,6 @@ export function createWorkflowBoardService(opts = {}) {
     let { orchestratorBlock, ...metadata } = card.metadata;
     let at = now();
     metadata.orchestratorReturns = {
-        metadata = recoveries.wokenByNews({ ...card, metadata }, ts);
       count: (Number(metadata.orchestratorReturns?.count) || 0) + 1,
       cause: 'ordered_restart',
       at,
@@ -8635,7 +8664,6 @@ export function createWorkflowBoardService(opts = {}) {
   function blockOrchestratorMetadata(card, reason, marker, ts, notify = true) {
     let metadata = withoutCardWait({ ...asObject(card.metadata), orchestratorBlock: { ...marker, detail: reason, at: ts } });
     delete metadata.orchestratorTurn;
-    if (!openOperation(metadata)) delete metadata.orchestratorWait;
     delete metadata.runRecovery;
     if (notify) {
       let event = normalizeWorkflowReturnEvent(
@@ -8670,6 +8698,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function releaseOrchestratorBlock(metadata) {
+    if (!openOperation(metadata)) delete metadata.orchestratorWait;
     if (metadata.orchestratorReturns?.restartedAt) {
       metadata.orchestratorReturns = { ...metadata.orchestratorReturns };
       delete metadata.orchestratorReturns.restartedAt;
@@ -9309,9 +9338,9 @@ export function createWorkflowBoardService(opts = {}) {
       cause = 'stage_request_outdated';
     }
     let undelivered = mainResults.undeliveredChild(card);
-    if (undelivered && cause === 'undecided' && !waiting) {
-      detail = `Child card ${undelivered.id} closed without a delivered result. ${detail}`;
-    }
+    let gap = unfinishedPart(card)?.reason
+      ?? (undelivered ? `Child card ${undelivered.id} closed without a delivered result.` : null);
+    if (gap && cause === 'undecided' && !waiting) detail = `${gap} ${detail}`;
     if (cause === 'undecided' && restartSpent(card)) {
       // The tracker row shows this text to the owner.
       detail = `"${card.title}" stopped twice without a next step. Answer what to change, or that it can be dropped.`
@@ -9643,7 +9672,8 @@ export function createWorkflowBoardService(opts = {}) {
       if (latestCard.columnId === auditColumnId && publishColumnId) {
         let finished = cardRuns
           .filter(run => TERMINAL_RUN_STATUSES.has(run.status))
-          .filter(run => isAuditStageRun(run, board, auditColumnId, latestCard) && !precedesAuditOrder(latestCard, run));
+          .filter(run => isAuditStageRun(run, board, auditColumnId, latestCard) && !precedesAuditOrder(latestCard, run)
+            && !(latestCard.metadata?.executionChildren && checks.audit?.status === 'stale' && run.startedAt <= checks.audit.at));
         let latestFinished = finished.sort(
           (a, b) => (Number(a.completedAt ?? a.updatedAt ?? 0) - Number(b.completedAt ?? b.updatedAt ?? 0)),
         ).at(-1);
@@ -10375,6 +10405,7 @@ export function createWorkflowBoardService(opts = {}) {
     let chatId = textOrNull(filter.chatId ?? filter.chat_id);
     let currentNow = now();
     if (drive) settleOperations(board, principal, currentNow);
+    settleStaleAudits(board, principal, currentNow);
     let ops = [];
     let ownershipChecks = [];
     let abortOwnershipPass = () => {
@@ -12383,36 +12414,6 @@ export function createWorkflowBoardService(opts = {}) {
       && lane.trigger === 'on_enter' && lane.enabled !== false && lane.autoAdvance !== false)?.id;
   }
 
-  // Bind the required work to its original identities. Reusing an id or moving a child cannot deliver it.
-  function executionChildren(parent, children) {
-    return [
-      ...(parent.metadata?.executionChildren ?? []),
-      ...children.map(({ id, createdAt, projectId }) => ({ id, createdAt, projectId })),
-    ];
-  }
-
-  function unfinishedPart(card, seen = new Set()) {
-    for (let ref of card.metadata?.executionChildren ?? []) {
-      let part = stateGraph.get(`workflowCards/${ref.id}`);
-      // A deleted or rejected part is dropped: the audit of the assembled result judges the work without it.
-      if (!part || part.createdAt === ref.createdAt && closedAs(part) === 'rejected' && !mainResults.isOpen(part)) continue;
-      if (seen.has(ref.id) || part?.createdAt !== ref.createdAt || part.projectId !== ref.projectId || part.parentCardId !== card.id
-        || closedAs(part) !== 'done' || auditHolds(part) || !checkPassed(getChecks(part.id).audit)) return ref.id;
-      seen.add(ref.id);
-      let below = unfinishedPart(part, seen);
-      if (below) return below;
-    }
-    return null;
-  }
-
-  function splitRefusal(card) {
-    if (!card.metadata?.executionChildren) return null;
-    let part = unfinishedPart(card);
-    if (part) return `Required child ${part} has no audited delivery.`;
-    if (auditHolds(card) || !checkPassed(getChecks(card.id).audit)) return 'The assembled result requires a passing audit.';
-    return null;
-  }
-
   // Persist dependency waits with the wave. A sibling that is about to be created is still unsatisfied.
   function prepareSplitEntry(board, parent, child, ts) {
     if (cardColumnAction(board, child) === 'orchestrate') {
@@ -12631,7 +12632,7 @@ export function createWorkflowBoardService(opts = {}) {
     let parentMetadata = { ...asObject(parent.metadata), decomposeWaveSeq: currentWaveSeq };
     if (intake && (parentCloses || terminal)) parentMetadata.processedIdeaVersion = parent.version + 1;
     if (!intake && !mainParent) {
-      parentMetadata.executionChildren = executionChildren(parent, children);
+      parentMetadata.executionChildren = withParts(parent, children);
       let checks = getChecks(parent.id);
       if (checkPassed(checks.audit)) {
         parentOps.push(checksSetOp(parent.id, withStaleAudit(checks, 'New child work requires a fresh audit.', ts), ts, principal));
@@ -12822,7 +12823,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let restored = cardWithMetadata(parent, {
       columnId: entry,
-      metadata: { ...parent.metadata, executionChildren: executionChildren(parent, children) },
+      metadata: { ...parent.metadata, executionChildren: withParts(parent, children) },
     }, ts, principal);
     let event = normalizeWorkflowTransitionEvent({
       eventType: 'decomposition_recovered',
@@ -13286,7 +13287,12 @@ export function createWorkflowBoardService(opts = {}) {
       doneAt: !children.length && isSuccessfulClose(ensureBoard(card.boardId), card.columnId) ? card.metadata?.enteredColumnAt : null,
     };
     let ts = now();
+    let parent = card.parentCardId ? stateGraph.get(`workflowCards/${card.parentCardId}`) : null;
+    let judged = parent && !closedAs(parent) && parent.metadata?.executionChildren?.some(ref => ref.id === cardId)
+      && checkPassed(getChecks(parent.id).audit);
     stateGraph.commit([
+      ...(judged ? [checksSetOp(parent.id, withStaleAudit(getChecks(parent.id),
+        `Child ${cardId} was deleted after the audit of the assembled result. Audit the result again.`, ts), ts, principal)] : []),
       ...storedRuns().filter(run => run.cardId === cardId).map(run => ({
         op: 'set',
         path: `workflowRuns/${run.id}`,
@@ -13951,6 +13957,7 @@ export function createWorkflowBoardService(opts = {}) {
           }) : '',
       args.projectSession ? undecidedCardsBlock({ cardId: card.id, projectOrchestrator: args.projectSession.key }) : '',
       isOrchestrate ? waitingBelowBlock(card) : '',
+      isOrchestrate ? openOperationBlock(card) : '',
       ...stageInstructions(ensureBoard(card.boardId), card),
       isOrchestrate && inPlaceTurnDue(ensureBoard(card.boardId), card)
         ? orchestratorPositionBlock(card, {
@@ -13960,7 +13967,6 @@ export function createWorkflowBoardService(opts = {}) {
           stageProtocol: args.stageProtocol,
           runId: args.runId,
           isMain: args.projectSession?.key === MAIN_SCOPE,
-      isOrchestrate ? openOperationBlock(card) : '',
         })
         : isOrchestrate && card.metadata?.orchestratorTurn?.outcome ? `\n\nOutcome to decide on:\n${card.metadata.orchestratorTurn.outcome}` : '',
       args.stage === 'execute' ? `\n${executorRules(card)}\n` : '',
@@ -14941,7 +14947,7 @@ export function createWorkflowBoardService(opts = {}) {
       ?? stageAuthorityFailure(run, card) ?? stageTurnFailure(run);
     if (denied) return rejectWith('stage_authority_mismatch', [denied]);
     let part = unfinishedPart(card);
-    if (part) return rejectWith('child_delivery_pending', [createFailure('execution_delivery', `Await child ${part}.`)]);
+    if (part) return rejectWith('child_delivery_pending', [createFailure('execution_delivery', part.reason)]);
     let intent = {
       runId: run.id, leaseOwner: run.leaseOwner, revisions: stageDecisionRevisions(card),
       agent: principal.id, taskId: context.verifiedTaskId, stage: args.stage, plan: args.plan,
