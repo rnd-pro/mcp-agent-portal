@@ -4979,9 +4979,10 @@ export function createWorkflowBoardService(opts = {}) {
     let currentNow = now();
     let escalated = [];
     stampHoldsDue(board, principal, currentNow);
+    clearClosedCards(board, principal);
     // MAIN last: a child that this pass sends back to its orchestrator is no stop.
     for (let card of boardWorkCards(board.id).sort((a, b) => Number(isMainCard(a)) - Number(isMainCard(b)))) {
-      if (classifier.isTerminal(card.columnId)) continue;
+      if (classifier.isTerminal(card.columnId) || stopLadder.isTaskOver(card)) continue;
       // A queued turn of MAIN reads the state itself.
       let ownerDecides = !stopLadder.levelAbove(card);
       if (ownerDecides) {
@@ -16658,11 +16659,25 @@ export function createWorkflowBoardService(opts = {}) {
       detail: reason,
       cancelledRun: running,
     });
+    let below = principal.kind === 'agent' ? [] : await cancelBelow(cardId, context);
     return {
       ok: true,
       card: retired,
-      sideEffects: control?.sideEffects ?? [],
+      sideEffects: [...control?.sideEffects ?? [], ...below],
     };
+  }
+
+  // The open work below a cancelled task ends with it, on the same path. Files and commits stay.
+  async function cancelBelow(cardId, context) {
+    let sideEffects = [];
+    for (let card of allCardsBelow(cardId, { open: true })) {
+      let result = await retireWorkItem({
+        cardId: card.id,
+        reason: 'The task above was cancelled.',
+      }, context);
+      sideEffects.push(...result.sideEffects ?? []);
+    }
+    return sideEffects;
   }
 
   // Ask Agent Pool to suspend live tasks at their next safe checkpoint: the running tool call finishes, the next
