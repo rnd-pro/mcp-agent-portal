@@ -4,7 +4,7 @@ import {
   processExists as defaultProcessExists,
   readProcessTable,
 } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
-import { taskWorkerPids } from './workflow-run-liveness.js';
+import { RUNNING_RUN_STATUSES, taskWorkerPids } from './workflow-run-liveness.js';
 
 /**
  * Answers whether the processes of a run that was asked to stop have ended.
@@ -136,4 +136,14 @@ export function stopNeedsPerson(run, now) {
       && (request.lastCallAt === null || now - Number(request.lastCallAt) >= LOST_RUN_END_INTERVAL_MS);
   }
   return now - Number(request.at) >= UNCONFIRMED_STOP_PERSON_MS;
+}
+
+/**
+ * Whether a run works. One that is held for a person does not, though its status stays live until its end is proven.
+ * @param {{status: string, stopRequest?: object|null}} run
+ * @param {number} now
+ * @returns {boolean}
+ */
+export function isRunWorking(run, now) {
+  return RUNNING_RUN_STATUSES.has(run.status) && !stopNeedsPerson(run, now);
 }

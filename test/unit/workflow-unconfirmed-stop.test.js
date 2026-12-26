@@ -125,6 +125,22 @@ describe('unconfirmed workflow stop', () => {
     assert.equal(JSON.stringify(harness.sg.get('workflowRuns')), writesBefore, 'a second pass changes nothing');
   });
 
+  it('removes the stop blocker only when no unconfirmed stop is left', async () => {
+    harness = createBoardHarness();
+    let run = await runningCard('u-left');
+    let { identity } = await spawnChild();
+    await stopUnconfirmed('u-left', [identity]);
+    harness.sg.merge('workflowCards/u-left', { blockers: [...harness.sg.get('workflowCards/u-left').blockers, 'Waits for a key.'] }, 'test');
+    let pass = () => harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, silentTasks(run));
+    let blockers = () => harness.sg.get('workflowCards/u-left').blockers;
+    await pass();
+    assert.equal(blockers().length, 2, 'the stop is still unconfirmed');
+    // Another version of the Portal settled the run and did not know the blocker.
+    harness.sg.merge(`workflowRuns/${run.id}`, { status: 'stopped', stopRequest: null, completedAt: harness.clock.value }, 'test');
+    await pass();
+    assert.deepEqual(blockers(), ['Waits for a key.']);
+  });
+
   it('refuses a forced orchestration beside an unconfirmed stop and starts no run', async () => {
     harness = createBoardHarness();
     await runningCard('u-force');
