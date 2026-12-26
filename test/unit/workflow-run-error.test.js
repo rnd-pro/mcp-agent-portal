@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { providerLimitWait, quotaExhaustion, runErrorText, threadBusy } from '../../src/node/workflow-run-error.js';
+import { providerLimitWait, runErrorText, threadBusy } from '../../src/node/workflow-run-error.js';
 
 test('runErrorText takes the first task error and shortens it', () => {
   let tasks = new Map([['a', { status: 'error' }], ['b', { error: `  limit\n${'x'.repeat(600)} ` }]]);
@@ -8,17 +8,6 @@ test('runErrorText takes the first task error and shortens it', () => {
   assert.ok(text.startsWith('limit x'));
   assert.equal(text.length, 400);
   assert.equal(runErrorText({ taskIds: ['a'] }, tasks), null);
-});
-
-test('quotaExhaustion holds a card for minutes only, whatever time the text names', () => {
-  let now = new Date(2026, 11, 17, 12, 30).getTime();
-  for (let text of [
-    "You've hit your usage limit. Try again at 2:44 PM.",
-    'rate limit',
-    'Individual quota reached. Resets in 2h43m43s.',
-    'provider antigravity cooling down after a rate limit until 2026-12-21T15:19:00.000Z',
-  ]) assert.equal(quotaExhaustion(text, now).retryAt, now + 15 * 60000, text);
-  assert.equal(quotaExhaustion('thread-store conflict', now), null);
 });
 
 test('providerLimitWait believes the marker of the newest task, never its text', () => {

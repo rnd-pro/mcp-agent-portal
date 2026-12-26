@@ -1,8 +1,6 @@
 import { normalizeProviderLimit } from '../iso/workflow-board.js';
 
 const MAX_DETAIL_LENGTH = 400;
-const QUOTA_PATTERN = /usage limit|rate limit|quota (?:exceeded|exhausted|reached)|out of credits/i;
-const QUOTA_TEXT_WAIT_MS = 15 * 60 * 1000;
 const THREAD_BUSY_PATTERN = /already has an active writer/i;
 const THREAD_BUSY_WAIT_MS = 30 * 1000;
 
@@ -27,17 +25,6 @@ export function runErrorText(run, runtimeTasks) {
     if (text) return text.slice(0, MAX_DETAIL_LENGTH);
   }
   return null;
-}
-
-/**
- * Whether the error text of a run speaks of a spent usage allowance, and when a new run may try. Text can quote
- * anything, so it holds a card for minutes only; a reset hours away comes from Agent Pool's admission.
- * @param {string|null|undefined} text
- * @param {number} now epoch milliseconds
- * @returns {{ retryAt: number }|null}
- */
-export function quotaExhaustion(text, now) {
-  return QUOTA_PATTERN.test(String(text ?? '')) ? { retryAt: now + QUOTA_TEXT_WAIT_MS } : null;
 }
 
 /**

@@ -210,7 +210,7 @@ import { resultsFolder, resultsFolderName } from './workspace-lifecycle/stored-r
 import { orchestratorReports, REPORT_LIMIT } from './orchestration/stored-reports.js';
 import { normalizeChatGoalInput } from '../iso/chat-goals.js';
 import { projectReviewFacts } from './workflow-review-facts.js';
-import { providerLimitWait, quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
+import { providerLimitWait, runErrorText, threadBusy } from './workflow-run-error.js';
 import {
   activeGroup, agentExecutionOptions, checkedModelChoice, executeBinding, executionOptions,
 } from './resource-policy/execution-groups.js';
@@ -8198,16 +8198,14 @@ export function createWorkflowBoardService(opts = {}) {
 
     // A run that ended on an error of its environment (the provider's spent allowance, a refused sandbox call, a
     // thread another process holds) is not a failed attempt of the card: it gives the attempt back, so the cap counts
-    // only turns that ran. Such a retry waits (minutes for a text about a spent allowance, else a backoff that
-    // doubles with every earlier failure) and is bounded by INFRASTRUCTURE_FAILURE_LIMIT earlier failures, after which
-    // the attempts count again. A limit with a distant reset never counts: Agent Pool holds the next run until then.
+    // only turns that ran. Such a retry waits (a backoff that doubles with every earlier failure) and is bounded by
+    // INFRASTRUCTURE_FAILURE_LIMIT earlier failures, after which the attempts count again. A limit with a distant reset never counts: Agent Pool holds the next run until then.
     let tolerances = groupTolerances(isOrchestratorRun(run) ? 'orchestrate' : cardColumnAction(board, card));
     let earlierFailures = existing?.history?.length ?? 0;
     let limitWait = providerLimitWait(run, runtimeTasks);
     let limited = limitWait !== null;
     let environmentFailure = limitWait >= DISTANT_RESET_MS || (limited || Boolean(errorText) && !run.stopped) && earlierFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
-    let waitUntil = (limited ? null : quotaExhaustion(errorText, currentNow)?.retryAt)
-      ?? (environmentFailure ? threadBusy(errorText, currentNow)?.retryAt : null)
+    let waitUntil = (environmentFailure ? threadBusy(errorText, currentNow)?.retryAt : null)
       ?? (limited || environmentFailure
         ? currentNow + Math.min((tolerances.backoffMs ?? DEFAULT_ESCALATION_BACKOFF_MS) * 2 ** earlierFailures, tolerances.maxBackoffMs ?? MAX_ESCALATION_BACKOFF_MS)
         : null);

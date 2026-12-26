@@ -3124,7 +3124,7 @@ title: Good
     for (let text of ['AssertionError: rate limit middleware should answer 429', 'expected usage limit banner, resets in 9h', 'npm ERR! HTTP 429']) {
       let quoted = settle(`quoted-${text.length}`, text);
       assert.equal(quoted.attemptCount, 5, text);
-      assert.ok(minutes(quoted) <= 15, text);
+      assert.equal(minutes(quoted), minutes(settle(`plain-${text.length}`, 'thread-store conflict')), text);
     }
   });
 
