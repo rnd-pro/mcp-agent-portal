@@ -44,8 +44,10 @@ export function declaredWait(answer, run, { cardTarget, operationTarget, at }) {
       wait.waitingFor.push(id);
       continue;
     }
-    let operation = !target && names.length === 1 && operationTarget(id);
-    if (operation?.kind) {
+    let operation = !target && operationTarget(id);
+    if (operation?.kind && names.length > 1) {
+      wait.rejected.push(`This turn cannot wait for ${id} together with other targets. Name one task or run alone in WAIT_FOR.`);
+    } else if (operation?.kind) {
       wait.operation = operation;
       wait.waitingFor.push(id);
     } else {

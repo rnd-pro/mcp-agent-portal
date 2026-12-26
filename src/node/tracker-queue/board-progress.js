@@ -29,9 +29,11 @@ function dependencyReason(service, card) {
     .find(column => column.id === item.columnId)?.automation?.action !== 'close');
   let limited = false;
   let names = (open.length ? open : upstream).map(item => {
-    let limit = limitReason(service.cardWaiting(item.id));
+    let waiting = service.cardWaiting(item.id);
+    let limit = limitReason(waiting);
     limited ||= Boolean(limit);
-    return limit ? `${upstreamName(item)} (${limit})` : upstreamName(item);
+    let state = limit ?? (waiting?.reason === 'paused' ? 'paused' : null);
+    return state ? `${upstreamName(item)} (${state})` : upstreamName(item);
   });
   return {
     target: names.length ? `dependency on ${names.join(', ')}` : 'dependency',
@@ -234,9 +236,11 @@ function parentReport({ active, report }, children, closed) {
   let stopped = !active && report.kind === 'dependency' && !children.some(child => child.active || child.state === 'able')
     && children.find(child => child.atLimit);
   if (stopped) return stopped.guard;
-  if (!active && report.kind === 'cli_missing') return questionsWithNotice(report, children);
-  if (active || (report.state === 'waiting' && report.kind !== 'guard')) return report;
   let rollup = waitingRollupReport(children);
+  // The question of a part comes before the wait of the card above: only the owner answers it.
+  let asked = report.kind === 'dependency' && rollup?.kind === 'decision';
+  if (!active && (report.kind === 'cli_missing' || asked)) return questionsWithNotice(report, children);
+  if (active || (report.state === 'waiting' && report.kind !== 'guard')) return report;
   if (!rollup) {
     let stopped = !children.some(child => child.active) && children.find(child => child.missingCli);
     if (stopped) return questionsWithNotice(stopped.missingCli, children);

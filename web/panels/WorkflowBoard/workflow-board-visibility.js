@@ -42,7 +42,7 @@ const UNFINISHED = new Set([
  * @returns {string}
  */
 export function normalizeBoardVisibility(value) {
-  return Object.hasOwn(WINDOWS, value) ? value : 'active';
+  return typeof value === 'string' && Object.hasOwn(WINDOWS, value) ? value : 'active';
 }
 
 function settlementTime(card) {
