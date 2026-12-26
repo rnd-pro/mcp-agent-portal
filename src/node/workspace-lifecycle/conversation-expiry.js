@@ -9,10 +9,11 @@ import { listArchives } from '../../../packages/agent-pool-mcp/src/runner/conver
 import { chatAccess } from '../orchestration/chat-access.js';
 import { taskHistory } from '../orchestration/task-history.js';
 import { isOrchestratorAgent } from '../project-orchestrators.js';
+import { createCardJournal, isFromPerson, timeOf } from './card-journal.js';
 import { packingRefusal } from './conversation-host.js';
 import { finishRemovals, removeArchives } from './conversation-removals.js';
 import { findMentions, followState, namesInText, orchestratorChatsOf } from './conversations.js';
-import { readDeletedCards, readFinishTimes, readTrees } from './finished-cards.js';
+import { readFinishTimes, readTrees } from './finished-cards.js';
 import { PACKING } from './settings.js';
 import { createPacer } from './sliced.js';
 
@@ -29,6 +30,8 @@ const UNKNOWN = {
   row: 'the end of its tracker row is not known here',
   chat: 'a chat of it cannot be read',
   tree: 'the tree of its cards is damaged',
+  deleted: 'a card of the work was deleted',
+  event: 'a record about a card of the work is damaged',
 };
 
 /**
@@ -93,46 +96,18 @@ function roleProblem(stateGraph, { byTask }, id, places, chatIds, inChats) {
   return runs.length && runs.every(run => HELPER_STAGES.has(run?.roleRouting?.stage)) ? null : UNKNOWN.role;
 }
 
-const isFromPerson = ({ kind, authorRole }) => authorRole === 'human' || kind === 'reply' && authorRole !== 'agent';
-
-// When a person last wrote on each card. The board journal has every comment, also of a deleted card; a card has its last 50.
-// It also names the parent of a card a decomposition made: a deleted one without a run gets its place in `deleted` from there.
-async function readPersonTimes(stateGraph, deleted) {
-  let times = new Map();
-  let parents = new Map();
-  let pace = createPacer();
-  for (let { eventType, cardId, createdAt, sideEffects } of Object.values(stateGraph.get('workflowTransitions') ?? {})) {
-    let isComment = eventType === 'comment' && sideEffects?.some(effect => effect.type === 'comment' && isFromPerson(effect));
-    if (isComment) times.set(cardId, Math.max(createdAt ?? Infinity, times.get(cardId) ?? 0));
-    for (let effect of sideEffects ?? []) if (effect.type === 'child_card_created') parents.set(effect.cardId, effect.parentCardId);
-    await pace();
-  }
-  let cards = stateGraph.get('workflowCards') ?? {};
-  for (let id of times.keys()) {
-    if (!cards[id] && !deleted.has(id) && parents.has(id)) deleted.set(id, {
-      above: [parents.get(id)],
-    });
-  }
-  return times;
-}
-
 // What a person wrote after the end of the work makes it a personal chat, which stays. The task record that says so too is
 // soon deleted. A chat from before `personAt` only has its messages; those of the host are older than the end.
-function personProblem(stateGraph, chatIds, cards, tree, { finishedAt, deleted, personTimes }) {
+function personProblem(stateGraph, chatIds, cards, tree, finishedAt, personTimes) {
   let ofPerson = 'a person wrote in its chat or on its card';
   // A reply can stamp the end of a card anew, with its own time.
-  let isLater = (at, end) => !(at < end);
+  let isLater = (at, end) => timeOf(at) >= end;
   for (let id of tree) {
     let card = stateGraph.get('workflowCards')?.[id];
-    // Without the time a deleted card was done, everything a person wrote there counts.
-    let end = card ? finishedAt(id) : deleted.get(id)?.doneAt ?? 0;
-    let times = [
-      personTimes.get(id),
-      card?.metadata?.humanAnswer?.at,
-      deleted.get(id)?.ownerInputAt,
-      ...(card?.metadata?.comments ?? []).filter(isFromPerson).map(comment => comment.at ?? Infinity),
-    ];
-    if (times.some(at => at && isLater(at, end))) return ofPerson;
+    let times = (card.metadata?.comments ?? []).filter(isFromPerson).map(comment => comment.at);
+    if (personTimes.has(id)) times.push(personTimes.get(id));
+    if (card.metadata?.humanAnswer) times.push(card.metadata.humanAnswer.at);
+    if (times.some(at => isLater(at, finishedAt(id)))) return ofPerson;
   }
   let end = Math.min(...cards.map(finishedAt));
   for (let chatId of chatIds) {
@@ -173,8 +148,9 @@ async function sessionsInPlace(folders) {
 
 /**
  * @param {RemovalOptions} options
- * @returns {Promise<{removed: number, packedBytes: number, kept: Record<string, number>, keptUnknown: number, failed: {sessionId: string, error: string}[]}>}
- *   conversations; `kept` by reason, `keptUnknown` those of them that stay for good because something is not known
+ * @returns {Promise<{removed: number, packedBytes: number, kept: Record<string, number>, keptUnknown: number, damagedEvents: number, failed: {sessionId: string, error: string}[]}>}
+ *   conversations; `kept` by reason, `keptUnknown` those of them that stay for good because something is not known;
+ *   `damagedEvents`: events of the board journal that name no card, so nothing is kept for them
  */
 export async function removeOldConversations({
   stateGraph, hours, readRowEnd, isDryRun = false, isClockEven = () => true, folders = conversationFolders(), now = Date.now,
@@ -185,6 +161,7 @@ export async function removeOldConversations({
     packedBytes: 0,
     kept: {},
     keptUnknown: 0,
+    damagedEvents: 0,
     failed: [],
   };
   let archives = hours === null ? [] : await listArchives(folders.archive);
@@ -195,33 +172,31 @@ export async function removeOldConversations({
   let bySession = new Map();
   for (let archive of archives) bySession.set(archive.sessionId, [...(bySession.get(archive.sessionId) ?? []), archive]);
   let pace = createPacer();
-  let follower = followState(stateGraph);
+  let journal = createCardJournal(stateGraph);
+  let follower = followState(stateGraph, journal.add);
   let view = null;
   let readView = async () => {
     if (view?.version === follower.version()) return;
     let version = follower.version();
-    let deleted = readDeletedCards(stateGraph);
-    let personTimes = await readPersonTimes(stateGraph, deleted);
     view = {
       version,
       finishedAt: await readFinishTimes(stateGraph, now),
       history: taskHistory(stateGraph),
-      deleted,
-      treeOf: readTrees(stateGraph.get('workflowCards') ?? {}, deleted),
-      personTimes,
+      treeOf: readTrees(stateGraph.get('workflowCards') ?? {}, journal.links),
     };
   };
 
-  function cardProblem(tree, worked, before) {
+  function cardProblem(tree, before) {
     let cards = stateGraph.get('workflowCards') ?? {};
+    if (tree.some(id => !cards[id] || journal.deleted.has(id))) return UNKNOWN.deleted;
+    if (tree.some(id => journal.damaged.has(id))) return UNKNOWN.event;
     for (let id of tree) {
       let card = cards[id];
-      if (!card && (worked.includes(id) || !view.deleted.get(id)?.deletedAt)) return 'a card of the work was deleted';
-      if (card?.blockers?.length || card?.metadata?.orchestratorBlock) return 'a card of the work is blocked';
+      if (card.blockers?.length || card.metadata?.orchestratorBlock) return 'a card of the work is blocked';
       let finishedAt = view.finishedAt(id);
       if (finishedAt === null) return 'a card of the work is open, held or still needed';
       if (finishedAt > before) return 'the work was finished a short time ago';
-      let row = card?.metadata?.tracker ? readRowEnd(card.metadata.tracker) : 'over';
+      let row = card.metadata?.tracker ? readRowEnd(card.metadata.tracker) : 'over';
       if (row !== 'over') return row === 'open' ? 'the owner may still review the task' : UNKNOWN.row;
     }
     return null;
@@ -246,8 +221,8 @@ export async function removeOldConversations({
     let worked = [...cards, ...inChats.map(run => run.cardId), ...session.flatMap(({ manifest }) => manifest.packedFor.cards.map(card => card.id))];
     let trees = worked.map(view.treeOf);
     if (trees.some(({ hasRoot }) => !hasRoot)) return UNKNOWN.tree;
-    let tree = new Set(trees.flatMap(({ ids }) => [...ids]));
-    return cardProblem(tree, worked, before) ?? personProblem(stateGraph, chatIds, worked, tree, view);
+    let tree = [...new Set(trees.flatMap(({ ids }) => [...ids]))];
+    return cardProblem(tree, before) ?? personProblem(stateGraph, chatIds, worked, tree, view.finishedAt, journal.personTimes);
   }
 
   async function removeUnderLock(session, known) {
@@ -270,6 +245,7 @@ export async function removeOldConversations({
   }
 
   try {
+    await journal.read();
     let mentions = await findMentions(stateGraph, new Set([...bySession.keys()].map(id => id.toLowerCase())));
     let inPlace = await sessionsInPlace(folders);
     for (let [sessionId, session] of bySession) {
@@ -303,5 +279,6 @@ export async function removeOldConversations({
   } finally {
     follower.stop();
   }
+  result.damagedEvents = journal.nameless.size;
   return result;
 }

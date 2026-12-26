@@ -44,11 +44,18 @@ After packing, the same pass removes all archives of a conversation together, 24
 
 - Each archive is whole and packed 24 hours ago, and its record names the cards. A fragment, a damaged pair or a link in place of a file or the folder keeps all of them.
 - Only runs of the stages `execute`, `audit` and `publish` used it: no orchestrator, MAIN or direct chat. Every run in a chat that names it counts, also when no record says any more which session that run used.
-- The whole tree of its cards, the root and everything below it, was closed 24 hours ago, and none is blocked or held. A deleted card counts as closed when it was deleted, by the place its runs keep; the conversation of a deleted card itself stays. The last status the tracker queue saw on the row accepts or cancels the task, on the task tab or in the history; the sheet is not read for this. A row put back to any other status keeps the conversation.
-- No person wrote to it: `personAt` of its chat (`chatAccess`), set by a send on the page or by `resume_chat` from anything but an agent run, keeps it for good. So does a user message in the chat from the end of the card on, and a reply or comment on any card of the tree from the end of that card on, by the board journal, which keeps all of them, also of deleted cards. **A deleted card that never had a run does not hold its tree back.** Only the event of the decomposition that made it still names its parent: then a comment of a person on it keeps the tree for good. When a person or another call made the card, nothing records its place, and a comment on it protects no other conversation.
+- The whole tree of its cards, the root and everything below it, was closed 24 hours ago, and none is blocked or held. No card of it was ever deleted. The last status the tracker queue saw on the row accepts or cancels the task, on the task tab or in the history; the sheet is not read for this. A row put back to any other status keeps the conversation.
+- No person wrote to it: `personAt` of its chat (`chatAccess`), set by a send on the page or by `resume_chat` from anything but an agent run, keeps it for good. So does a user message in the chat from the end of the card on, and a reply or comment on any card of the tree from the end of that card on, by the board journal, which keeps all of them. One without an author role or a valid time counts as a person's and as later.
 - Nothing can go on with it by the rules of packing, no text of a record names it, and no file or folder of it is in a project folder, `.kept-*` included.
 
-These stay for good, because nobody can find out later: archives without `packedFor`, conversations no record names any more or with a run of an unknown role such as consultations, conversations with a chat that cannot be read or with a tree in which every card names another one above it, and tasks whose row the queue has not seen since they ended. The dry run counts them: `conversations.wouldKeep` by reason, `wouldKeepUnknown` together.
+These stay for good, because nobody can find out later. The dry run counts them together in `conversations.wouldKeepUnknown`, and by reason in `wouldKeep`:
+
+- archives without `packedFor`, and conversations no record names any more, with a run of an unknown role such as consultations, or with a chat that cannot be read;
+- trees with a deleted card, known from its runs, a card below it or the journal. Only a card deleted before the journal kept deletions can have left no trace; it does not hold its tree back;
+- trees with a card that a damaged journal event names, or in which every card names another one above it. `damagedEvents` counts the damaged ones that name no card and keep nothing;
+- tasks whose row the queue has not seen since they ended.
+
+How it runs:
 
 - Switch: the Portal setting `conversationArchiveHours`, also in `POST /api/workspaces/settings`: a number of one or more, `null` for never, none for 24. Nothing is removed while packing is off.
 - Clock: nothing is removed until the clock has run evenly for an hour, after a start of the Portal and after each jump. Memory pressure holds removal back, a full disk does not.

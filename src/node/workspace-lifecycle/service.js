@@ -29,7 +29,7 @@ function validateEntry(entry) {
  *   verifyDurableOutcome: (entry: object) => Promise<boolean> | boolean,
  *   ownerId: string,
  *   getConversationTotals?: () => Promise<{ count: number, bytes: number, packedBytes: number }>,
- *   getConversationRemovals?: () => Promise<{ removed: number, packedBytes: number, kept: Record<string, number>, keptUnknown: number }>,
+ *   getConversationRemovals?: () => Promise<{ removed: number, packedBytes: number, kept: Record<string, number>, keptUnknown: number, damagedEvents: number }>,
  *   now?: () => number
  * }} deps
  */
@@ -164,6 +164,7 @@ export function createWorkspaceLifecycle(deps) {
           packedBytes: conversations.packedBytes,
           wouldKeep: conversations.kept,
           wouldKeepUnknown: conversations.keptUnknown,
+          damagedEvents: conversations.damagedEvents,
         },
       } : {}),
     };

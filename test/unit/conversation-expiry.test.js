@@ -297,15 +297,6 @@ describe('removing packed conversations of finished work', () => {
     });
 
     for (let way of ['reply', 'comment']) {
-      it(`keeps it after a ${way} of a person on a leaf that was deleted later`, async () => {
-        closeCards(TREE);
-        at += HOUR_MS;
-        assert.equal(write[way]('leaf').ok, true);
-        at += HOUR_MS;
-        assert.equal(harness.service.deleteWorkItem({ cardId: 'leaf' }).ok, true);
-        await assertKept(/person wrote/);
-      });
-
       for (let cardId of ['root', 'middle']) {
         it(`keeps it after a ${way} of a person on the ${cardId} card and 60 comments of agents`, async () => {
           closeCards(TREE);
@@ -317,40 +308,134 @@ describe('removing packed conversations of finished work', () => {
       }
     }
 
-    it('keeps it after a comment of a person on a deleted card without a run, when the journal names its parent', async () => {
+    let assertStays = async (reason) => {
+      later = 1000 * HOUR_MS;
+      assert.equal((await assertKept(reason, {
+        readRowEnd: () => 'over',
+      })).keptUnknown, 1);
+    };
+    let putEvent = (event, id = 'odd') => harness.sg.commit([{
+      op: 'set',
+      path: `workflowTransitions/${id}`,
+      value: event,
+    }], 'test');
+
+    for (let [who, context] of [['a person', undefined], ['an agent', ofAgent]]) {
+      for (let cardId of ['root', 'leaf']) {
+        it(`keeps it for good after ${who} deleted the ${cardId} card of a tracker task`, async () => {
+          closeCards(TREE);
+          harness.sg.merge(`workflowCards/${cardId}/metadata`, {
+            tracker: {
+              sourceId: 'sheet',
+              taskId: 'T-1',
+            },
+          }, 'test');
+          assert.equal(harness.service.deleteWorkItem({ cardId }, context).ok, true);
+          await assertStays(/card of the work was deleted/);
+        });
+      }
+    }
+
+    for (let hasRun of [true, false]) {
+      for (let isAsked of [true, false]) {
+        it(`keeps it for good after a leaf ${hasRun ? 'with' : 'without'} a run and ${isAsked ? 'with' : 'without'} a comment of a person was deleted`, async () => {
+          closeCards(TREE);
+          if (!hasRun) harness.sg.commit([{ op: 'delete', path: 'workflowRuns/run-leaf' }], 'test');
+          at += HOUR_MS;
+          if (isAsked) assert.equal(write.comment('leaf').ok, true);
+          assert.equal(harness.service.deleteWorkItem({ cardId: 'leaf' }).ok, true);
+          await assertStays(/card of the work was deleted/);
+        });
+      }
+    }
+
+    it('keeps it for good when only the decomposition still names a deleted card', async () => {
       closeCards(TREE);
-      let split = id => harness.sg.commit([{ op: 'set', path: `workflowTransitions/split-${id}`, value: {
-        id: `split-${id}`,
+      putEvent({
         eventType: 'decomposition',
         cardId: 'root',
         createdAt: at,
         sideEffects: [{
           type: 'child_card_created',
-          cardId: id,
+          cardId: 'lost',
           parentCardId: 'root',
         }],
-      } }], 'test');
-      split('quiet');
-      assert.equal((await remove({ isDryRun: true })).removed, 1, 'nobody wrote on it');
-      harness.readyCard('asked', {
-        parentCardId: 'root',
       });
-      split('asked');
-      assert.equal(write.comment('asked').ok, true);
-      harness.service.deleteWorkItem({ cardId: 'asked' });
-      await assertKept(/deleted/);
+      await assertStays(/card of the work was deleted/);
     });
 
-    it('keeps it for a day after a leaf was deleted', async () => {
+    it('takes a comment without a role for one of a person', async () => {
       closeCards(TREE);
-      at = Date.now() + 2 * HOUR_MS;
-      harness.service.deleteWorkItem({ cardId: 'leaf' });
-      await assertKept(/finished a short time ago/);
-      later += 2 * HOUR_MS;
-      await assertRemoved();
+      at += HOUR_MS;
+      putEvent({
+        eventType: 'comment',
+        cardId: 'root',
+        createdAt: at,
+        sideEffects: [{
+          type: 'comment',
+          kind: 'comment',
+        }],
+      });
+      writeMuch('root');
+      await assertKept(/person wrote/);
     });
 
-    it('removes it when a person wrote during the work only, also with a deleted leaf', async () => {
+    for (let createdAt of [NaN, 'yesterday', -1, 0]) {
+      it(`keeps it when the time of a comment of a person is ${createdAt}`, async () => {
+        closeCards(TREE);
+        for (let [id, time] of [['early', at - HOUR_MS], ['odd', createdAt], ['late', at - HOUR_MS]]) putEvent({
+          eventType: 'comment',
+          cardId: 'root',
+          createdAt: time,
+          sideEffects: [{
+            type: 'comment',
+            kind: 'comment',
+            authorRole: 'human',
+          }],
+        }, id);
+        await assertKept(/person wrote/);
+      });
+    }
+
+    let damaged = {
+      'an effect is empty': {
+        eventType: 'comment',
+        cardId: 'leaf',
+        sideEffects: [null],
+      },
+      'the effects are no list': {
+        eventType: 'decomposition',
+        sideEffects: {
+          type: 'child_card_created',
+          parentCardId: 'leaf',
+        },
+      },
+      'a place is no card': {
+        eventType: 'card_deleted',
+        sideEffects: [{
+          type: 'card_deleted',
+          cardId: 'lost',
+          rootCardId: null,
+          above: ['leaf'],
+        }],
+      },
+    };
+    for (let [reason, event] of Object.entries(damaged)) {
+      it(`keeps the tree a damaged event names when ${reason}`, async () => {
+        closeCards(TREE);
+        putEvent(event);
+        await assertStays(/record about a card of the work is damaged/);
+      });
+    }
+
+    it('counts damaged events that name no card, and keeps nothing for them', async () => {
+      closeCards(TREE);
+      for (let [index, event] of [null, 'x', { eventType: 'comment', sideEffects: [null] }].entries()) putEvent(event, `odd-${index}`);
+      let result = await remove();
+      assert.deepEqual([result.removed, result.failed, result.damagedEvents], [1, [], 3]);
+    });
+
+    it('removes a finished tree in which a person wrote during the work only', async () => {
       at -= HOUR_MS;
       harness.readyCard('leaf');
       assert.equal(write.reply('leaf').ok && write.comment('leaf').ok, true);
@@ -358,8 +443,62 @@ describe('removing packed conversations of finished work', () => {
       closeCards(TREE);
       at += HOUR_MS;
       writeMuch('leaf');
-      harness.service.deleteWorkItem({ cardId: 'leaf' });
       await assertRemoved();
+    });
+
+    it('sees a comment that a person writes between the check and the removal', async () => {
+      closeCards(TREE);
+      at += HOUR_MS;
+      await assertKept(/person wrote/, {
+        refusal: async () => {
+          assert.equal(write.comment('root').ok, true);
+          writeMuch('root');
+          return null;
+        },
+      });
+    });
+
+    it('walks a long journal once while the board changes all the time', async () => {
+      closeCards(TREE);
+      let events = harness.sg.get('workflowTransitions');
+      for (let index = 0; index < 100_000; index += 1) events[`old-${index}`] = {
+        eventType: 'transition',
+        cardId: 'leaf',
+        createdAt: at,
+        sideEffects: [],
+      };
+      let reads = 0;
+      Object.defineProperty(events['old-0'], 'eventType', {
+        enumerable: true,
+        get() {
+          reads += 1;
+          return 'transition';
+        },
+      });
+      let quiet = await remove({ isDryRun: true });
+      assert.equal(quiet.removed, 1);
+      let once = reads;
+      reads = 0;
+      let changes = 0;
+      let timer = setInterval(() => {
+        changes += 1;
+        harness.sg.merge('workflowCards/leaf', {
+          title: `Leaf ${changes}`,
+        }, 'test');
+      }, 50);
+      try {
+        let result = await remove({
+          refusal: async () => {
+            let before = changes;
+            while (changes < before + 3) await new Promise(resolve => setTimeout(resolve, 10));
+            return null;
+          },
+        });
+        assert.deepEqual([result.removed, result.failed], [1, []]);
+      } finally {
+        clearInterval(timer);
+      }
+      assert.equal(reads, once);
     });
   });
 

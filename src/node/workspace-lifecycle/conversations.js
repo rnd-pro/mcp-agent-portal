@@ -219,8 +219,9 @@ function createOwners(stateGraph) {
  * since the pass began, which can name a session the first look did not find there.
  *
  * @param {any} stateGraph
+ * @param {(collection: string, id: string|undefined) => void} [onWrite] told of each write
  */
-export function followState(stateGraph) {
+export function followState(stateGraph, onWrite = () => {}) {
   let changes = 0;
   let view = null;
   /** @type {Map<string, Set<string>|null>} the written records of a collection; null means all of them */
@@ -229,6 +230,7 @@ export function followState(stateGraph) {
     for (let { path } of ops) {
       if (BOARD_PATH.test(path)) changes += 1;
       let [collection, id] = path.split('/');
+      onWrite(collection, id);
       if (id === undefined) written.set(collection, null);
       else if (!written.has(collection)) written.set(collection, new Set([id]));
       else written.get(collection)?.add(id);
