@@ -10282,6 +10282,7 @@ export function createWorkflowBoardService(opts = {}) {
           endProven = true;
           let lostEnded = run.stopRequest.action === 'lost';
           if (lostEnded) {
+            let isReleased = Boolean(run.stopRequest.released);
             run = { ...run, stopRequest: null };
             ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput(run, {
               id: run.id,
@@ -10292,7 +10293,10 @@ export function createWorkflowBoardService(opts = {}) {
               let blockers = (latestCard.blockers ?? []).filter(blocker => !isStopBlocker(blocker));
               let flags = normalizeRecoveryFlags(latestCard.recoveryFlags);
               // The recovery pass does not read the decision column: there the flag would keep the answered card from its turn.
-              let isFree = !blockers.length && !isMainCard(latestCard) && !hasPausedRun(latestCard.id) && !pauseOver(latestCard);
+              // MAIN gets its turn from this only after a person's reply, and when nothing but this run held it.
+              let isAnswered = !isMainCard(latestCard) || isReleased && latestCard.blockers?.some(isStopBlocker)
+                && !latestCard.metadata?.orchestratorBlock && !hasOwnerQuestion(latestCard);
+              let isFree = !blockers.length && isAnswered && !hasPausedRun(latestCard.id) && !pauseOver(latestCard);
               latestCard = normalizeWorkflowCardInput({
                 ...latestCard,
                 blockers,
