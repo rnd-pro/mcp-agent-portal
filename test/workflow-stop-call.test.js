@@ -35,7 +35,7 @@ describe('unconfirmed stop request on a run', () => {
       stopRequest: { action: 'stop', at: 5, state: 'unconfirmed', taskIds: ['t1'], error: 'boom' },
     }, { now: 1 });
     assert.equal(run.status, 'running');
-    // `released` is the field a person's answer to the stop question sets; it is null until one does (new in #110 round 6).
+    // `released` is the field a person's answer to the stop question sets; it is null until one does.
     // `personDueAt` is the time the hold became due for a person, stamped once; null until then (round 15).
     assert.deepEqual(run.stopRequest, { action: 'stop', at: 5, state: 'unconfirmed', taskIds: ['t1'], error: 'boom', processes: [], calls: 0, lastCallAt: null, personDueAt: null, released: null });
   });

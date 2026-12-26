@@ -60,7 +60,7 @@ describe('workflow run ownership dispatch', () => {
       assert.equal(fx.runOf('run-alive').lostReason ?? null, null);
     });
 
-    it('records a live worker as lost with reason quiet only past its route ceiling', async () => {
+    it('holds a live worker past its route ceiling as a lost run until its process has ended', async () => {
       let silentSince = fx.now - 31 * MINUTE;
       fx.plantRun('exec-card', 'run-quiet', {
         taskIds: ['task-quiet'],
@@ -80,8 +80,10 @@ describe('workflow run ownership dispatch', () => {
         lastEventAt: silentSince,
       }]));
 
-      assert.equal(fx.runOf('run-quiet').status, 'error');
-      assert.equal(fx.runOf('run-quiet').lostReason, 'quiet');
+      let run = fx.runOf('run-quiet');
+      assert.equal(run.status, 'running');
+      assert.deepEqual([run.stopRequest.action, run.stopRequest.state], ['lost', 'unconfirmed']);
+      assert.deepEqual(run.workerProcesses.map(item => item.pid), [process.pid]);
     });
 
     it('keeps a live worker whose route records no hard limit: Agent Pool ends it, not the board', async () => {
