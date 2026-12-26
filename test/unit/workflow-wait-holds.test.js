@@ -3,6 +3,7 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
+import { agentPrincipal } from '../../src/node/server/principal.js';
 import { OWNER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 
 const MAIN = 'tracker-t-1';
@@ -118,6 +119,45 @@ describe('a wait for work whose stop is not confirmed', () => {
       assert.deepEqual(main().dependsOn.map(edge => edge.cardId), ['upstream']);
     });
   }
+
+  it('wakes MAIN for a lost check while a child card is open, instead of a stop that hides the news of the child', async () => {
+    await open();
+    await harness.service.decomposeWorkItem({
+      cardId: MAIN,
+      childColumnId: 'ready',
+      childItems: [
+        {
+          id: 'part',
+          title: 'Part',
+          projectId: 'shop',
+          owner: 'orchestrator',
+          acceptanceCriteria: ['Done'],
+        },
+      ],
+    }, {
+      principal: agentPrincipal({
+        slug: 'orchestrator',
+      }),
+    });
+    let [delegatedBy] = harness.runOf(MAIN).taskIds;
+    harness.sg.set('tasks/check', {
+      delegatedBy,
+      status: 'running',
+    });
+    await harness.finish(MAIN, `WAIT_FOR: check | Measure the page\n${DONE}`);
+    assert.equal(main().metadata.orchestratorWait.operation.id, 'check');
+    harness.sg.merge('tasks/check', {
+      status: 'done',
+      suspended: {
+        at: 1,
+      },
+    }, 'test');
+    await tick(3);
+    assert.equal(main().metadata.orchestratorBlock, undefined);
+    assert.equal(turns(), 2);
+    let [prompt] = harness.pool.calls.map(call => call.prompt).filter(text => text.includes('Worker suspended'));
+    assert.match(prompt, /Worker suspended at its checkpoint\. Measure the page\. Reconcile task check/);
+  });
 
   it('refuses a wait for a card a person paused beside the open stop, and names the pause', async () => {
     let run = await open();

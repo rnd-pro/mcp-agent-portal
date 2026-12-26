@@ -6007,17 +6007,19 @@ export function createWorkflowBoardService(opts = {}) {
       if (!outcome) continue;
       let metadata = { ...card.metadata };
       delete metadata.orchestratorWait;
-      if (outcome.problem) {
+      let { problem, status = 'unconfirmed', answer } = outcome;
+      let nextAction = `Reconcile ${op.kind} ${op.id} before requesting more work.`;
+      // Beside open child cards or a queued return a block would keep their news from the orchestrator.
+      if (problem && turnLeftUndecided(board, { ...card, metadata })) {
         let actor = isMainCard(card) ? 'MAIN' : 'Project orchestrator';
-        let nextAction = `Reconcile ${op.kind} ${op.id} before requesting more work.`;
-        let reason = `${actor}: ${outcome.problem}. ${sentence(wait.reason)} ${nextAction}`;
+        let reason = `${actor}: ${problem}. ${sentence(wait.reason)} ${nextAction}`;
         metadata = blockOrchestratorMetadata({ ...card, metadata }, reason, {
           cause: 'undecided', code: 'operation_lost', runId: wait.runId, actor, nextAction,
         }, ts);
       } else {
-        let { status, answer } = outcome;
-        let detail = `${op.actor} ${op.kind} ${op.id} ${status === 'held' ? 'is held' : `ended: ${status}`}. ${wait.reason}`
+        let ended = `${op.actor} ${op.kind} ${op.id} ${status === 'held' ? 'is held' : `ended: ${status}`}. ${wait.reason}`
           + (answer ? `\n${answer}` : ` Review the run of card ${op.cardId}.`);
+        let detail = problem ? `${problem}. ${sentence(wait.reason)} ${nextAction}` : ended;
         let event = normalizeWorkflowReturnEvent({
           kind: 'discovered', detail, payload: { operation: op, status },
         }, {
