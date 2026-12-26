@@ -14,6 +14,7 @@ import {
 } from './file-claims.js';
 import { baseGapText } from './follow-base.js';
 import { createIgnoredRelease } from './ignored-files.js';
+import { interruptedMove } from './interrupted-move.js';
 import { copyIdOf, endUnusedLimit, isSharedRepository, provisionSharedCopy } from './provision-copy.js';
 import { commitSharedManifest, recoverLanded, reviewSharedCommit } from './shared-commit.js';
 
@@ -230,18 +231,26 @@ export function createSharedCopies({
         let [saved, present] = [await heldAt(dir, entry.commit, entry.paths), await heldNow(dir, entry.paths)];
         for (let file of entry.paths) if (saved.get(file) === present.get(file)) changed.delete(file);
       }
-      let answer = decide(card.id, id, paths, adopt ? new Set() : changed);
+      let answer = decide(card.id, id, paths, adopt ? new Set() : changed, (await interruptedMove(dir))?.files);
       if (answer.granted) await unpark(recordOf(id), card.id);
       return answer;
     });
   }
 
-  function decide(cardId, id, paths, changed) {
+  function decide(cardId, id, paths, changed, unfinished = []) {
     let record = recordOf(id);
     let conflicts = claimConflicts(record, cardId, paths);
     if (!conflicts.length) {
       let own = new Set(heldBy(record, cardId));
       let unowned = paths.filter(file => changed.has(file) && !own.has(file));
+      let ofMove = unowned.filter(file => unfinished.includes(file));
+      if (ofMove.length) {
+        return {
+          granted: false, kind: 'refused',
+          reason: `${ofMove.join(', ')} changed in an interrupted move of the shared copy to its base. This is no work of a card, so no card claims it. `
+            + 'A free copy sets back what it can at the next start of a card, and a person the rest.',
+        };
+      }
       if (unowned.length) {
         return {
           granted: false, kind: 'refused',

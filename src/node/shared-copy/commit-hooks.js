@@ -3,18 +3,17 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { git } from '../git-command.js';
-import { heldNow } from './copy-files.js';
+import { ABSENT, heldAt, heldNow } from './copy-files.js';
 
 const COMMIT_HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-merge-commit'];
 const OWN_SCOPES = ['local', 'worktree'];
 
 /**
- * A commit hook the repository itself brings, as a file or as a `hook.<name>.event` of its configuration, or null. Hooks of
- * the user or the machine are not meant.
  * @param {string} dir a checkout of the repository
- * @returns {Promise<string|null>}
+ * @returns {Promise<{ setting: string|null, folder: string|null }>} a `hook.<name>.event` of the repository itself, or the
+ *   folder its hook files are in; no folder when the user or the machine names another
  */
-export async function repositoryHook(dir) {
+async function ownHooks(dir) {
   // Not plainGit: it switches hooks off and would name another folder.
   let [settings, place] = await Promise.all([
     git(['config', '--show-scope', '-z', '--get-regexp', '^(core\\.hookspath|hook\\..*\\.event)$'], dir),
@@ -29,15 +28,41 @@ export async function repositoryHook(dir) {
     let [scope, setting] = [fields[index], fields[index + 1]];
     let [name, event] = [setting.slice(0, setting.indexOf('\n')), setting.slice(setting.indexOf('\n') + 1)];
     if (name === 'core.hookspath') folderScope = scope;
-    else if (OWN_SCOPES.includes(scope) && COMMIT_HOOKS.includes(event)) return `${name}=${event}`;
+    else if (OWN_SCOPES.includes(scope) && COMMIT_HOOKS.includes(event)) return { setting: `${name}=${event}`, folder: null };
   }
-  if (!OWN_SCOPES.includes(folderScope)) return null;
+  return { setting: null, folder: OWN_SCOPES.includes(folderScope) ? place.stdout.trim() : null };
+}
+
+/**
+ * A commit hook the repository itself brings, as a file or as a `hook.<name>.event` of its configuration, or null. Hooks of
+ * the user or the machine are not meant.
+ * @param {string} dir a checkout of the repository
+ * @returns {Promise<string|null>}
+ */
+export async function repositoryHook(dir) {
+  let { setting, folder } = await ownHooks(dir);
+  if (!folder) return setting;
   for (let name of COMMIT_HOOKS) {
-    let file = path.join(place.stdout.trim(), name);
+    let file = path.join(folder, name);
     let isHook = await fs.stat(file).then(stat => stat.isFile(), () => false) && await fs.access(file, fs.constants.X_OK).then(() => true, () => false);
     if (isHook) return name;
   }
   return null;
+}
+
+/**
+ * The commit hook a commit would bring into a checkout, or null.
+ * @param {string} dir
+ * @param {string} commit
+ * @returns {Promise<string|null>}
+ */
+export async function hookOfCommit(dir, commit) {
+  let { setting, folder } = await ownHooks(dir);
+  let inside = folder && path.relative(await fs.realpath(dir), folder);
+  if (!inside || inside.startsWith('..')) return setting;
+  let held = await heldAt(dir, commit, COMMIT_HOOKS.map(name => path.join(inside, name)));
+  let file = [...held.keys()].find(name => held.get(name) !== ABSENT && !held.get(name).startsWith('100644'));
+  return file ? path.basename(file) : null;
 }
 
 /**

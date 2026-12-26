@@ -107,10 +107,10 @@ export async function withinCopyLimit(repoRoot, create, { isShared = false } = {
  * @template T
  * @param {string} repoRoot
  * @param {() => Promise<T>} publish
- * @param {() => Error} busy the refusal when another process publishes
+ * @param {(problem: Error|null) => Error} refusal when another process publishes, or with the problem that keeps the lock from being written
  * @returns {Promise<T>}
  */
-export async function inPublicationTurn(repoRoot, publish, busy) {
+export async function inPublicationTurn(repoRoot, publish, refusal) {
   let common = await commonGitDir(repoRoot);
   if (!common || !await isLimited(common)) return publish();
   let turn = (publications.get(common) ?? Promise.resolve()).then(async () => {
@@ -119,7 +119,8 @@ export async function inPublicationTurn(repoRoot, publish, busy) {
       isStarted = true;
       return publish();
     }, { timeoutMs: SITE_WAIT_MS, staleMs: SITE_STALE_MS }).catch(error => {
-      throw isStarted ? error : busy();
+      // The wait for another process ends without a code; a problem of the file system has one.
+      throw isStarted ? error : refusal(error.code ? error : null);
     });
   });
   publications.set(common, turn.catch(() => {}));

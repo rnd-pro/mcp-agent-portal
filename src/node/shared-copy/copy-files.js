@@ -402,6 +402,17 @@ async function writeFiles(dir, source, held) {
 }
 
 /**
+ * Gives the paths what the present commit holds, on disk and in the index. Their content has to be kept elsewhere.
+ * @param {string} dir
+ * @param {string[]} paths
+ * @returns {Promise<string[]>} the files that could not be written
+ */
+export async function setBack(dir, paths) {
+  await refreshIndex(dir, paths);
+  return writeFiles(dir, 'HEAD', await heldAt(dir, 'HEAD', paths));
+}
+
+/**
  * Writes the parked files of a card back. A file that has another base now, or that cannot be written as it was, is left to
  * the card: it has to merge the parked content. Call it under the lock, when the card holds the paths and they have no change.
  * @param {{ dir: string, parked: { commit: string, paths: string[] } }} input

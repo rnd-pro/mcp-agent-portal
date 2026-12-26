@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { readWorktreeOwner } from '../../src/node/card-worktree-record.js';
 import { copiesReport } from '../../src/node/shared-copy/copies-report.js';
 import { createProjectRoutes } from '../../src/node/server/api-routes-projects.js';
-import { setCopyLimit } from '../../src/node/shared-copy/copy-limit.js';
+import { inPublicationTurn, setCopyLimit } from '../../src/node/shared-copy/copy-limit.js';
 import { copySettingWarnings, endUnusedLimit, provisionSharedCopy } from '../../src/node/shared-copy/provision-copy.js';
 import { sharedCopyHint } from '../../src/node/shared-copy/shared-prompt.js';
 import { createManagedWorktree } from '../../src/node/workspace-lifecycle/worktree.js';
@@ -55,6 +55,18 @@ describe('limit on the copies of a repository', () => {
     assert.deepEqual(results.map(result => result.ok), [true, false, true, false, true, false, true, false], JSON.stringify(results));
     assert.equal(new Set(results.filter(result => result.ok).map(result => result.copy.path)).size, 1);
     assert.match(results[1].error, /one shared copy/);
+  });
+
+  it('tells a lock it cannot write from a publication that runs', async () => {
+    await setCopyLimit(place.repo, true);
+    let common = path.join(place.repo, '.git');
+    let refusal = problem => new Error(problem ? `lock: ${problem.message}` : 'another publication');
+    fs.chmodSync(common, 0o555);
+    try {
+      await assert.rejects(inPublicationTurn(place.repo, async () => {}, refusal), /lock: EACCES/);
+    } finally {
+      fs.chmodSync(common, 0o755);
+    }
   });
 
   it('is off for a project with own copies, and ends when the last project is set back', async () => {
@@ -221,6 +233,58 @@ describe('limit on the copies of a repository', () => {
     writeFiles(dir, { 'notes.txt': 'only here\n' });
     assert.match(await stays('failed'), /notes\.txt/);
     assert.equal(read(dir, 'notes.txt'), 'only here\n');
+  });
+
+  it('names the files Git refuses to overwrite, without advice before them', async () => {
+    let names = [1, 2, 3, 4, 5].map(number => `notes-of-the-team-${number}.txt`);
+    let { dir } = await ownCommitBesideBase(Object.fromEntries(names.map(name => [name, 'of the base\n'])));
+    fs.appendFileSync(path.join(place.repo, '.git/info/exclude'), 'notes-of-the-team-*\n');
+    writeFiles(dir, Object.fromEntries(names.map(name => [name, name.includes('1') ? 'of the base\n' : 'only here\n'])));
+    await fixture.card('b');
+    let { reason, detail } = fixture.copies.records()[0].baseGap;
+    assert.equal(reason, 'failed');
+    assert.match(detail, /^error: /);
+    assert.doesNotMatch(detail, /hint:/);
+    for (let name of names) assert.ok(detail.includes(name), name);
+    assert.equal(read(dir, names[0]), 'of the base\n', 'an ignored file with the content of the base stays too');
+  });
+
+  it('stays on the old state when the base brings submodules, and cards go on', async () => {
+    let { dir, own } = await ownCommitBesideBase({ 'src/b.js': 'newer\n' });
+    git(['update-index', '--add', '--cacheinfo', `160000,${git(['rev-parse', 'HEAD'], place.repo)},module`], place.repo);
+    git(['commit', '-qm', 'feat: add a module'], place.repo);
+    let b = await fixture.card('b');
+    assert.deepEqual([git(['rev-parse', 'HEAD'], dir), git(['status', '--porcelain'], dir)], [own, '']);
+    assert.match(sharedCopyHint(await fixture.copies.brief(b)), /2 commits behind main, because main cannot be shared: it has submodules/);
+    assert.match((await report()).warnings.join('\n'), /it has submodules/);
+    assert.equal((await fixture.copies.hold(b, ['src/a.js'])).granted, true);
+    fixture.copies.release(b);
+
+    git(['rm', '-q', '--cached', 'module'], place.repo);
+    git(['commit', '-qm', 'fix: remove the module'], place.repo);
+    await fixture.card('c');
+    assert.equal(read(dir, 'src/b.js'), 'newer\n');
+    assert.deepEqual((await report()).warnings, []);
+  });
+
+  it('stays on the old state when the base brings a commit hook, and cards go on', async () => {
+    let dir = (await fixture.card('a')).metadata.worktree.path;
+    let old = git(['rev-parse', 'HEAD'], dir);
+    git(['config', 'core.hooksPath', '.husky'], place.repo);
+    writeFiles(place.repo, { '.husky/pre-commit': '#!/bin/sh\n', '.husky/pre-push': '#!/bin/sh\n' });
+    fs.chmodSync(path.join(place.repo, '.husky/pre-push'), 0o755);
+    git(['add', '.husky'], place.repo);
+    git(['commit', '-qm', 'chore: add files that are no commit hook'], place.repo);
+    let harmless = git(['rev-parse', 'HEAD'], place.repo);
+    await fixture.card('b');
+    assert.equal(git(['rev-parse', 'HEAD'], dir), harmless);
+    assert.notEqual(harmless, old);
+
+    git(['update-index', '--chmod=+x', '.husky/pre-commit'], place.repo);
+    git(['commit', '-qm', 'chore: add a commit hook'], place.repo);
+    let made = await fixture.copies.ensure({ id: 'c', projectId: 'demo', metadata: {} }, place.repo);
+    assert.match(made.notice.text, /main cannot be shared: it has a commit hook of its own \(pre-commit\)/);
+    assert.equal(git(['rev-parse', 'HEAD'], dir), harmless);
   });
 
   it('refuses submodules', async () => {

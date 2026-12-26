@@ -325,7 +325,8 @@ export function createSiteRepository({ git = runGit } = {}) {
   }
 
   let inTurn = ({ checkout }, publish) => inPublicationTurn(checkout, publish,
-    () => new PreviewRefusal('site_unavailable', 'another process publishes to this site now; ask again'));
+    problem => new PreviewRefusal('site_unavailable', problem ? `the lock for publications to this site cannot be written: ${problem.message}`
+      : 'another process publishes to this site now; ask again'));
 
   return {
     repositoryName,

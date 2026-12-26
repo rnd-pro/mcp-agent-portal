@@ -11,10 +11,10 @@ import { writeJsonAtomic } from '../ops/file-lock.js';
 import { excludeInWorktree, excludeLocalArtifacts } from '../workflow-worktree-excludes.js';
 import { excludeWorktreeRoot, linkNodeModules, resolveBaseRef } from '../workflow-worktree.js';
 import { prepareWorktreePath } from '../workspace-lifecycle/worktree.js';
-import { repositoryHook } from './commit-hooks.js';
 import { CARD_FOLDERS, changedIn, saveState, withCopyLock } from './copy-files.js';
 import { copiesOf, setCopyLimit, SHARED_BRANCH, withinCopyLimit } from './copy-limit.js';
 import { followBase } from './follow-base.js';
+import { unsupportedReason } from './supported-state.js';
 
 const COPY_NAME = 'shared';
 const CLAIMS_FILE = 'agent-portal-claims.json';
@@ -90,24 +90,6 @@ export async function endUnusedLimit(projects, repoRoot) {
 }
 
 /**
- * Why the cards of a repository cannot share a copy yet, or null.
- * @param {string} dir a checkout of it
- * @returns {Promise<string|null>}
- */
-async function unsupportedReason(dir) {
-  let modules = await plainGit(['ls-files', '--stage', '-z'], dir, { timeout: 30_000 });
-  if (!modules.ok) return `its files cannot be listed: ${modules.stderr.trim()}`;
-  if (modules.stdout.split('\0').some(line => line.startsWith('160000 '))) return 'it has submodules, whose files cannot be held one by one yet';
-  return hookReason(dir);
-}
-
-// A hook of the repository can stash, reset or rewrite the uncommitted files of other cards.
-async function hookReason(dir) {
-  let hook = await repositoryHook(dir);
-  return hook && `it has a commit hook of its own (${hook}), which could change the files of all cards`;
-}
-
-/**
  * Makes the shared copy of a repository, or finds it.
  * @param {{ repoRoot: string, worktreeRoot: string, projectsRoot: string|null, owner: string, mayFollow: (id: string) => boolean,
  *   knownBase: (id: string) => string|null, now?: () => number, isLimited?: () => Promise<boolean> }} input
@@ -121,11 +103,13 @@ export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot
   if (!named) return { ok: false, reason: `${repoRoot} is no Git repository` };
   let startMark = path.join(named.repository, START_MARK);
   let unsupported = reason => ({ ok: false, reason: `${repoRoot} cannot have a shared copy: ${reason}. Set the project back to own copies` });
-  let reason = await unsupportedReason(repoRoot);
+  let checkouts = await copiesOf(repoRoot);
+  // A copy that is there goes on with its own state, whatever the main checkout has by now.
+  let reason = checkouts.some(copy => copy.branch === SHARED_BRANCH) ? null : await unsupportedReason(repoRoot);
   if (reason) return unsupported(reason);
   await setCopyLimit(repoRoot, await isLimited());
   // Before the locks: the fetch can take seconds.
-  let main = (await copiesOf(repoRoot))[0].path;
+  let main = checkouts[0].path;
   let baseRef = knownBase(named.id) ?? await resolveBaseRef(main);
   if (!baseRef) return { ok: false, reason: `${main} has no commit to start from` };
   let newest = await newestBase(main, baseRef, { now });
@@ -153,9 +137,14 @@ export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot
     let isFree = () => mayFollow(named.id);
     // Without the lock it only reads why the copy stays behind.
     let baseGap = isFree() ? await withCopyLock(copyPath, () => followBase(copyPath, newest, isFree)) : await followBase(copyPath, newest, () => false);
-    // The copy can have newer work than the main checkout, with submodules or other hook files.
     let problem = await unsupportedReason(copyPath);
-    if (problem) return unsupported(problem);
+    if (problem) {
+      return {
+        ok: false,
+        reason: `no card can work in the shared copy ${copyPath}: ${problem}. After the project is set back to own copies, new cards get their own; `
+          + 'a card that began in the shared copy goes on when this is gone from it',
+      };
+    }
     let adminDir = await worktreeAdminDir(copyPath);
     if (!adminDir) return { ok: false, reason: `the Git record of ${copyPath} cannot be read` };
     return {
