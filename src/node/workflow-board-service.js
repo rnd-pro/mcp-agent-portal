@@ -3599,6 +3599,7 @@ export function createWorkflowBoardService(opts = {}) {
       : startFailures(runs).length ? `Its last start failed: ${startFailures(runs)[0].error ?? 'unknown error'}` : null;
     return {
       proof: null,
+      stopped: Boolean(stopped),
       upstream: stopped ? [] : openUpstreamOf(board, card),
       anyUpstream: Boolean(card.metadata?.joinPolicy),
       reason: stopped || (review ? 'Its independent audit gives no sign of life.' : null) || undecided || failed
@@ -3620,7 +3621,7 @@ export function createWorkflowBoardService(opts = {}) {
   function lastWorkAt(card, runs) {
     let { enteredColumnAt, orchestratorBlock, independentAudit } = card.metadata ?? {};
     let worked = runs.filter(run => run.taskIds.length && !RECOVERY_RECORD_STATUSES.has(run.status))
-      .map(run => run.completedAt ?? run.startedAt);
+      .map(run => run.providerLimit?.until ?? run.completedAt ?? run.startedAt);
     let failing = startFailures(runs).at(-1)?.startedAt;
     return Math.max(...[card.createdAt, enteredColumnAt, orchestratorBlock?.at, independentAudit?.completedAt, failing, ...worked]
       .map(at => Number(at) || 0));
@@ -3695,9 +3696,12 @@ export function createWorkflowBoardService(opts = {}) {
   // Whether a prerequisite, or one of its own, stopped. The stop has its own actor, who is asked for it.
   function waitsForStop(board, card, seen = new Set([card.id])) {
     return openUpstreamOf(board, card).some(item => {
-      if (!item.id || seen.has(item.id) || !parentDecides(card, item)) return false;
+      // A card above waits for this one in turn: that circle is a stop itself.
+      if (item.circle) return true;
+      if (!item.id || seen.has(item.id) || !sharesLevel(card, item)) return false;
       seen.add(item.id);
-      return Boolean(item.metadata?.orchestratorBlock || heldRunOf(item) || stopLadder.stopOf(item)) || waitsForStop(board, item, seen);
+      return Boolean(item.metadata?.orchestratorBlock || heldRunOf(item) || heldSessionRunOf(board, item) || stopLadder.stopOf(item))
+        || waitsForStop(board, item, seen);
     });
   }
 
@@ -4693,15 +4697,14 @@ export function createWorkflowBoardService(opts = {}) {
   // The orchestrator of the dependent has read this failure already: only another one is news.
   function isKnownFailure(board, card, edge, upstream) {
     return !['release', 'cancel_self'].includes(edge.onUpstreamFailure)
-      && (card.metadata?.dependencyReturns?.[edge.cardId] === upstreamFailureKey(board, upstream) || parentDecides(card, upstream));
+      && (card.metadata?.dependencyReturns?.[edge.cardId] === upstreamFailureKey(board, upstream) || sharesLevel(card, upstream));
   }
 
-  // An open part of a split goes on by itself or stops at the card above it, whose session decides for the parts that wait
-  // for it as well.
-  function parentDecides(card, upstream) {
-    let parent = upstream?.parentCardId === card.parentCardId ? stateGraph.get(`workflowCards/${card.parentCardId}`) : null;
-    let parts = parent?.metadata?.executionChildren?.map(part => part.id) ?? [];
-    return Boolean(parent) && !closedAs(parent) && !closedAs(upstream) && parts.includes(card.id) && parts.includes(upstream.id);
+  // An open card goes on by itself or stops at the next open card above it, which decides for every card at that level.
+  function sharesLevel(card, upstream) {
+    let level = stopLadder.levelAbove(card);
+    if (!level || !upstream || closedAs(upstream)) return false;
+    return upstream.id === level.id || stopLadder.levelAbove(upstream)?.id === level.id;
   }
 
   // Apply the policy of one edge whose upstream failed or was deleted.
@@ -5229,9 +5232,13 @@ export function createWorkflowBoardService(opts = {}) {
     return run.stopRequest.processes?.map(item => item.pid).join(', ') || 'unknown';
   }
 
-  // An unproven run of a card below that holds the conversation of this card's own orchestrator: its turn, which would
-  // read about that run, cannot start.
+  // An unproven run of a card below that holds the conversation of the orchestrator of this card, or of a card between
+  // them: the turn which would read about that run cannot start.
   function heldSessionRunOf(board, card) {
+    return [card, ...allCardsBelow(card.id, { open: true })].map(item => sessionHolderBelow(board, item)).find(Boolean) ?? null;
+  }
+
+  function sessionHolderBelow(board, card) {
     if (liveQueueEntryForCard(board.id, card.id)?.capacityWait?.reason !== 'orchestrator_busy') return null;
     let key = turnSessionKeyOf(card);
     return allCardsBelow(card.id, { open: true }).flatMap(below => storedRunsOf(below.id))
@@ -5249,9 +5256,10 @@ export function createWorkflowBoardService(opts = {}) {
     if (hasActiveEscalation(card) && card.metadata?.escalation?.kind === 'needs_human') return null;
     if (hasPausedRun(card.id, runs) || pauseOver(card)) return null;
     if (runs.some(item => item.id !== run.id && RUNNING_RUN_STATUSES.has(item.status) && !stopNeedsPerson(item, now()))) return null;
+    let name = run.cardId === card.id ? 'this task' : `"${getCard(run.cardId).title}"`;
     let detail = hasRecordedProcess(run.stopRequest, [], run.workerProcesses ?? [])
-      ? `Run ${run.id} of this task was asked to stop and its end is not confirmed (process ${stopPidList(run)}). No second process is started; work goes on by itself once the process has ended. The number can belong to another program by now: end the process on the computer only if it is still the program of this run, then reply here. Or cancel the task.`
-      : `Run ${run.id} of this task was interrupted and no process was recorded for it, so its end cannot be checked. No second process is started. If no process of this run is running on the computer any more, reply here: your reply confirms this and the work goes on. Or cancel the task.`;
+      ? `Run ${run.id} of ${name} was asked to stop and its end is not confirmed (process ${stopPidList(run)}). No second process is started; work goes on by itself once the process has ended. The number can belong to another program by now: end the process on the computer only if it is still the program of this run, then reply here. Or cancel the task.`
+      : `Run ${run.id} of ${name} was interrupted and no process was recorded for it, so its end cannot be checked. No second process is started. If no process of this run is running on the computer any more, reply here: your reply confirms this and the work goes on. Or cancel the task.`;
     return { key, at: run.stopRequest.at, detail, runId: run.id };
   }
 

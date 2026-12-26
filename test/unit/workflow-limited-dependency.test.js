@@ -66,6 +66,13 @@ function assertWaits(board) {
   assert.equal(board.turns('c').length, 0);
 }
 
+// Both cards are below the open task, whose session decides about `b` for `c` as well: `c` starts no turn of its own.
+async function assertTaskDecides(board) {
+  await board.pass(2 * HOUR);
+  assert.equal(board.turns('task').length, 2, 'the task reads the stop');
+  assertWaits(board);
+}
+
 describe('a card its provider limited', () => {
   it('keeps its dependent waiting until it is done, and names the limit', async () => {
     let board = await limitedBoard();
@@ -108,7 +115,7 @@ describe('a card its provider limited', () => {
     await board.pass(due - board.clock.value - MINUTE, 2 * HOUR);
     assertWaits(board);
     await board.pass(2 * MINUTE);
-    assert.match(board.card('c').metadata.escalation.detail, /blocked on an unsatisfied dependency for over 24h/);
+    assertWaits(board);
   });
 
   it('keeps its dependent waiting while the board is paused before the restart is queued', async () => {
@@ -157,7 +164,7 @@ describe('a card its provider limited', () => {
     assertWaits(board);
   });
 
-  it('keeps its dependent waiting during the diagnosis of another failure, and fails it when nothing restarts the card', async () => {
+  it('keeps its dependent waiting during the diagnosis of another failure, and leaves a stop to the task above both', async () => {
     let stopped = await limitedBoard();
     await stopped.fail({ error: 'claude reported extra usage: usage limit' });
     await stopped.tick();
@@ -178,16 +185,16 @@ describe('a card its provider limited', () => {
     assertWaits(held);
     held.patchCard('b', {}, { orchestratorBlock: { cause: 'return_cap', detail: 'Stopped', at: held.clock.value } });
     await held.tick();
-    assert.match(held.card('c').metadata.escalation.detail, /Upstream dependency b reached a terminal failure/);
+    await assertTaskDecides(held);
 
     let manual = await limitedBoard();
     manual.service.updateWorkflowBoard({ patch: { automation: { recovery: 'manual' } }, actor: 'test', reason: 'test' });
     await manual.limit(HOUR);
     await manual.tick();
-    assert.match(manual.card('c').metadata.escalation.detail, /Upstream dependency b reached a terminal failure/);
+    await assertTaskDecides(manual);
   });
 
-  it('fails its dependent when a person takes over its restart after the limit', async () => {
+  it('leaves its dependent waiting when a person takes over its restart after the limit', async () => {
     let takeovers = {
       recovery: board => board.service.updateWorkflowBoard({ patch: { automation: { recovery: 'manual' } }, actor: 'test', reason: 'test' }),
       lane: board => board.patchCard('b', { columnId: 'needs-decision' }),
@@ -198,8 +205,9 @@ describe('a card its provider limited', () => {
       await board.pass(MINUTE);
       assertWaits(board);
       takeOver(board);
-      await board.pass(MINUTE);
-      assert.match(board.card('c').metadata.escalation?.detail ?? '', /Upstream dependency b reached a terminal failure/, name);
+      await board.pass(4 * HOUR);
+      assertWaits(board);
+      assert.ok(board.card('task').metadata.escalation || board.turns('task').length > 1, name);
     }
   });
 
