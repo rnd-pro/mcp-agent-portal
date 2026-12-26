@@ -2,216 +2,20 @@
 // which events wake MAIN meanwhile.
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { once } from 'node:events';
-import path from 'node:path';
 
 import { createGroup } from '../../packages/agent-pool-mcp/src/tools/groups.js';
 import { TaskRouter } from '../../src/node/proxy/task-router.js';
-import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
-import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
-import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import {
+  AGENT, DAY, ENDED_PID, HOUR, HUMAN, LAYOUT, MAIN, REPORT, THEME,
+  closeTasks, decide, endTurn, failedAttempt, harnesses, open, projectSplit, recoveringProject, started,
+} from './fixtures/tracker-task-board.js';
 import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
 import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
 import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
 import { pauseTree, resumeTree, WORKFLOW_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import { hasActiveEscalation } from '../../src/iso/workflow-board.js';
 
-// A silent run is resumed only once its recorded process is proven ended: its task reports the pid of a child that has exited.
-const ENDED_PID = await (async () => {
-  let child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
-  await once(child, 'exit');
-  return child.pid;
-})();
-
-const AGENT = {
-  principal: agentPrincipal({
-    slug: 'orchestrator',
-  }),
-};
-const HUMAN = {
-  principal: humanPrincipal({
-    transport: {
-      channel: 'loopback',
-    },
-    label: 'local-human',
-  }),
-};
-const MAIN = 'tracker-t-1';
-const REPORT = 'Both parts are in place.\nWORKFLOW_RESULT: completed';
-const DAY = 86_400_000;
-const HOUR = 3_600_000;
-const QUEUE = {
-  eligibleStatuses: ['New'],
-  donePatch: {
-    status: 'Ready for Review',
-  },
-};
-
-const LAYOUT = {
-  'id': 'T-1',
-  'title': 'Layout',
-  'status': 'New',
-  'Task #': '1',
-};
-const THEME = {
-  'id': 'T-2',
-  'title': 'Theme',
-  'status': 'New',
-  'Task #': '2',
-};
-
-let harnesses = [];
-
-afterEach(async () => {
-  let open = harnesses;
-  harnesses = [];
-  for (let harness of open) {
-    await harness.close();
-    harness.remove();
-  }
-});
-
-function open(options = {}) {
-  let harness = createTrackerHarness({
-    rows: [LAYOUT],
-    autoStatuses: ['new'],
-    stageField: 'stage',
-    queueOptions: QUEUE,
-    ...options,
-  });
-  harnesses.push(harness);
-  useMainCoordinator(harness, 'shop');
-  if (options.projectBoard) {
-    harness.service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { coordinator: null } } });
-  }
-  harness.service.updateWorkflowBoard({
-    patch: {
-      mode: options.mode ?? 'autonomous',
-      ...(options.projectBoard && !options.dir ? { automation: { publishMode: 'after_audit' } } : {}),
-    },
-    actor: 'test',
-    reason: 'test',
-  });
-  let turns = (cardId = MAIN) => harness.service.getRunsForCard(cardId);
-  return {
-    ...harness,
-    turns,
-    card: (id = MAIN) => harness.service.getCard(id),
-    // One pass of the board loop, repeated until nothing new starts.
-    async tick() {
-      for (let pass = 0; pass < 3; pass++) {
-        let runtimeTasks = new Map(Object.values(harness.sg.get('workflowRuns') ?? {})
-          .filter(run => run.status === 'running')
-          .flatMap(run => run.taskIds.map(id => [id, {
-            id,
-            status: 'running',
-            pid: ENDED_PID,
-            events: [],
-          }])));
-        await harness.service.reconcileWorkflowRuntimeTasks({
-          boardId: harness.board.id,
-        }, runtimeTasks, {
-          drive: true,
-        });
-        await harness.service.reconcileWorkflowEscalations({ boardId: harness.board.id });
-        await harness.service.drainWorkflowQueue(harness.board.id, {});
-      }
-    },
-    async split(ids, owner = MAIN) {
-      await harness.service.decomposeWorkItem({
-        cardId: owner,
-        childColumnId: 'backlog',
-        childItems: ids.map(id => ({
-          id,
-          title: `Part ${id}`,
-          projectId: 'shop',
-          owner: 'orchestrator',
-          acceptanceCriteria: ['Done'],
-        })),
-      }, AGENT);
-    },
-    // A child whose audit passed and whose card closed, unless the options say otherwise.
-    closeChild(id, { column = 'done', audit = 'passed' } = {}) {
-      let card = harness.service.getCard(id);
-      let at = harness.clock.value++;
-      harness.sg.commit([
-        {
-          op: 'set',
-          path: `workflowCards/${id}`,
-          value: {
-            ...card,
-            columnId: column,
-            lifecycle: 'idle',
-            metadata: {
-              ...card.metadata,
-              enteredColumn: column,
-              enteredColumnAt: at,
-            },
-            version: card.version + 1,
-          },
-        },
-        ...(audit ? [
-          {
-            op: 'set',
-            path: `workflowChecks/${id}`,
-            value: {
-              cardId: id,
-              checks: {
-                audit: {
-                  status: audit,
-                },
-              },
-            },
-          },
-        ] : []),
-      ], 'test');
-    },
-    patchCard(id, metadata, extra = {}) {
-      let card = harness.service.getCard(id);
-      harness.sg.commit([
-        {
-          op: 'set',
-          path: `workflowCards/${id}`,
-          value: {
-            ...card,
-            ...extra,
-            metadata: {
-              ...card.metadata,
-              ...metadata,
-            },
-            version: card.version + 1,
-          },
-        },
-      ], 'test');
-    },
-  };
-}
-
-async function failedAttempt(item, error = 'no rollout for original', signal = true) {
-  let run = item.runOf(MAIN);
-  let sessionId = 'original-session';
-  let tasks = new Map(run.taskIds.map(id => [id, {
-    id, sessionId, status: 'error', error, completedAt: item.clock.value, events: [],
-    ...(signal ? { resumeFailure: { provider: run.routing?.provider ?? 'codex', sessionId, evidence: 'missing_reported' } } : {}),
-  }]));
-  await item.service.reconcileWorkflowRuntimeTasks({ boardId: item.board.id }, tasks, { drive: true });
-  return tasks;
-}
-
-function decide(run, action = 'new_session') {
-  return 'RECOVERY_DECISION: ' + JSON.stringify({
-    runId: run.id, action, cause: 'Transcript was removed', evidence: 'Checked original transcript and change abc123',
-    completed: 'Installer already built', brief: 'Verify the existing build without repeating setup.',
-  });
-}
-
-async function recoveringProject() {
-  let h = open({ rows: [{ ...LAYOUT, project: 'shop' }], projectBoard: true });
-  await h.poll();
-  await h.tick();
-  return h;
-}
+afterEach(closeTasks);
 
 it('recovery decision follows the failed worker across restart and never repeats the fresh session', async () => {
   let h = await recoveringProject();
@@ -517,16 +321,6 @@ it('restores an existing project diagnostic session through a rotating resource 
   assert.match(call.prompt, /RECOVERY_DECISION/);
 });
 
-// The end of the running turn of MAIN's card, as Agent Pool reports it.
-async function endTurn(h, end) {
-  let run = h.runOf(MAIN);
-  let [id] = run.taskIds;
-  await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id }, new Map([[id, {
-    id, status: 'error', completedAt: h.clock.value, events: [], ...end,
-  }]]), { drive: true });
-  return run;
-}
-
 it('waits with the same diagnosis while the provider is at its limit and asks nobody else', async () => {
   let h = await recoveringProject();
   await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
@@ -621,39 +415,6 @@ for (let known of [true, false]) it(`holds a recovery whose stop is not proven, 
   assert.equal(h.card().metadata.runRecovery, undefined);
   assert.equal(h.turns().length, turns, 'a cancelled recovery does not start again');
 });
-
-async function projectSplit() {
-  let h = open({ rows: [{ ...LAYOUT, project: 'shop' }], projectBoard: true });
-  let cwd = path.join(h.dir, 'shop');
-  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd });
-  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'base'], { cwd });
-  await h.poll();
-  await h.tick();
-  let run = h.runOf(MAIN);
-  assert.equal(h.card().projectId, 'shop');
-  let ids = ['provision', 'routing', 'acceptance'];
-  let response = await handleWorkflowBoardTool(
-    { ...h.pool.proxy, workflowBoardService: h.service },
-    'workflow_board',
-    {
-      action: 'decompose',
-      cardId: MAIN,
-      childItems: ids.map((id, index) => ({
-        id,
-        title: 'Step ' + id,
-        body: 'Work on ' + id,
-        owner: ['tooling-engineer', 'backend-engineer', 'qa-engineer'][index],
-        acceptanceCriteria: ['Verified'],
-        dependsOn: index ? [ids[index - 1]] : [],
-      })),
-    },
-    'mcp',
-    { context: { verifiedSlug: run.roleRouting.agent, verifiedTaskId: run.taskIds[0] } },
-  );
-  let result = JSON.parse(response.content[0].text).result;
-  assert.ok(result?.ok, response.content[0].text.slice(0, 400));
-  return { h, result, ids };
-}
 
 function displayedParent(harness, expected) {
   let projection = harness.service.getWorkspaceBoard({ boardId: harness.board.id, projectId: 'shop' });
@@ -835,17 +596,6 @@ it('refuses the entire retired split if even one child has been edited', async (
   assert.equal(h.records('children_resumed').length, 0);
 });
 
-// The task is claimed, split into child cards, and MAIN waits for them.
-async function started(ids = ['a', 'b'], options = {}, prepare = () => {}) {
-  let harness = open(options);
-  await harness.poll();
-  await harness.split(ids);
-  prepare(harness);
-  await harness.finish(MAIN, `WAIT_FOR: ${ids.join(', ')} | the parts\nWORKFLOW_RESULT: completed`);
-  await harness.tick();
-  return harness;
-}
-
 async function delivered(options = {}) {
   let harness = await started(['a'], options);
   harness.closeChild('a');
@@ -887,7 +637,7 @@ describe('the result of a MAIN task on its row', () => {
       'Waiting: dependency on #1 — the layout. Board resumes Tasks on upstream release.');
     let waited = harness.turns('tracker-t-2').length;
     await harness.close();
-    harnesses = [];
+    harnesses.length = 0;
 
     let restarted = open({
       rows: [],
@@ -1211,7 +961,7 @@ describe('a delivered MAIN card that waits for the owner', () => {
     await assertRests(harness, turns, ACCEPTANCE);
     assert.deepEqual([harness.row('T-1').status, harness.row('T-1').notification], [status, notification]);
     await harness.close();
-    harnesses = [];
+    harnesses.length = 0;
 
     let restarted = open({
       rows: [],
@@ -1458,7 +1208,7 @@ describe('a MAIN card that waits for its open child cards', () => {
       assert.equal(harness.turns().length, turns + 1, cause);
       assertAsked(harness, new RegExp(`"Part a": ${detail}`));
       await harness.close();
-      harnesses = harnesses.filter(item => item.dir !== harness.dir);
+      harnesses.splice(harnesses.findIndex(item => item.dir === harness.dir), 1);
 
       let restarted = open({
         rows: [],
@@ -1764,7 +1514,7 @@ describe('a MAIN card that waits for its open child cards', () => {
     let turns = harness.turns().length;
     await assertRests(harness, turns, CHILDREN);
     await harness.close();
-    harnesses = [];
+    harnesses.length = 0;
 
     let restarted = open({
       rows: [],
@@ -2567,7 +2317,7 @@ describe('what wakes MAIN while its child cards work', () => {
       assert.ok(harness.alerts.some(alert => alert.reason === 'write_unconfirmed'));
       if (restart) {
         await harness.close();
-        harnesses = [];
+        harnesses.length = 0;
         harness = open({
           dir: harness.dir,
         });
