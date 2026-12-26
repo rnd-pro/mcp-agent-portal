@@ -66,25 +66,55 @@ export function recoveryRequest(run, task, card, scope) {
   };
 }
 
-const LIMITED_ATTEMPTS = 12;
+// How often the same recovery turn starts again after an end that says nothing about its work.
+const REPEATS = {
+  limitedRuns: 12,
+  lostRuns: 2,
+};
 
 /**
- * A provider limit ended a recovery turn: the same turn waits for the provider, no other level is asked. Agent Pool
- * holds its start until the reset. A conversation the turn has opened goes on, so a fresh start is not spent twice.
+ * A provider limit, or a restart of the server that ended the worker, cut a recovery turn off: the same turn starts
+ * again and no other level is asked. Agent Pool holds the start until a limit ends. A conversation the turn has opened
+ * goes on, so a fresh start is not spent twice.
  * @param {object|null|undefined} recovery
  * @param {object} task
  * @param {object} run
+ * @param {'limitedRuns'|'lostRuns'} counter
  * @returns {object|null} null once the attempts are used up
  */
-export function limitedRecovery(recovery, task, run) {
-  let limitedRuns = (recovery?.limitedRuns ?? 0) + 1;
-  if (!recovery || limitedRuns > LIMITED_ATTEMPTS) return null;
+export function repeatedRecovery(recovery, task, run, counter) {
+  let count = (recovery?.[counter] ?? 0) + 1;
+  if (!recovery || count > REPEATS[counter]) return null;
   let sessionId = validSessionId(task?.sessionId);
   return {
     ...recovery,
-    limitedRuns,
+    [counter]: count,
     ...(sessionId ? { checkpointSessionId: sessionId, checkpointRoute: task.routing ?? run.routing } : {}),
   };
+}
+
+/**
+ * Whether a new reply or child result on the card replaces the open recovery. The turn that reads it decides. A diagnosis
+ * by MAIN goes on: the card's own orchestrator, which has to read the news, is what failed. Its approved attempt is
+ * itself the turn that reads them.
+ * @param {object|null|undefined} recovery
+ * @returns {boolean}
+ */
+export function yieldsToNews(recovery) {
+  if (!recovery || recovery.interrupted) return false;
+  return recovery.phase === 'diagnose' ? recovery.owner !== MAIN_SCOPE : recovery.stage !== 'orchestrate';
+}
+
+/**
+ * What the deciding turn reads about a recovery it replaces.
+ * @param {object} recovery
+ * @param {string} why
+ * @returns {string}
+ */
+export function recoveryFacts({ runId, stage, evidence, error, decision }, why) {
+  return `${why} Your decision replaces the recovery of ${runId}; nothing else starts that work again.\n${JSON.stringify({
+    runId, stage, evidence, error, ...(decision ? { diagnosis: decision } : {}),
+  })}`;
 }
 
 /**

@@ -1313,7 +1313,7 @@ describe('a MAIN card that waits for its open child cards', () => {
       }, { columnId: 'quality-audit' }),
     },
     'depends on MAIN': {
-      text: 'MAIN failed on run-\\S+: Its worker process ended without a result\\.',
+      text: 'It waits for "Layout" in a circle of cards that wait for each other\\.',
       prepare: harness => dependOn(harness, 'a', MAIN),
     },
     'was created in a column no intake starts': {

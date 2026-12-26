@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { lowDiskWatch } from './low-disk.js';
 import { validSessionId } from './session-id.js';
-import { continuationBrief, diagnosticPrompt, limitedRecovery, pinRecoveryRoute, recoveryDecision, recoveryRequest } from './orchestration/run-recovery.js';
+import { createRecoverySettlement } from './orchestration/recovery-settlement.js';
+import { continuationBrief, diagnosticPrompt, pinRecoveryRoute } from './orchestration/run-recovery.js';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -176,7 +177,7 @@ import { workingContentRevision, workingRevision } from './project-graph/technic
 import { pinReadOnlyCheckout, readOnlyStageRun, settleReadOnlyChecks } from './workflow-read-only-check.js';
 import {
   runtimeBillingRoute, runtimeEffortCheck, runtimeRouteCheck,
-  runtimeCriticalStop, criticalStopDetail, runtimeSuspension, runtimeUnpackFailed, unpackStopDetail,
+  runtimeCriticalStop, criticalStopDetail, runtimeSuspension, runtimeUnpackFailed,
 } from './workflow-run-controls.js';
 import { requestTaskEnd } from './workflow-stop-call.js';
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
@@ -1164,6 +1165,14 @@ export function createWorkflowBoardService(opts = {}) {
     workBelow: mainResults.workBelow,
     childrenOf: childCardsForParent,
     heldRunOf,
+  });
+  let recoveries = createRecoverySettlement({
+    readChat: id => stateGraph.readWorkingChat(id),
+    isMain: isMainCard,
+    scopeOf: stageScopeRevision,
+    returnCapOf: card => returnCapFor(ensureBoard(card.boardId)),
+    finalAnswerOf: workerFinalAnswer,
+    blockMetadata: blockOrchestratorMetadata,
   });
   let projectOrchestrators = createProjectOrchestrators({ stateGraph, now, source: WORKFLOW_SOURCE });
   let initialBoard;
@@ -2652,7 +2661,7 @@ export function createWorkflowBoardService(opts = {}) {
 
     if (status === 'accepted') {
       // A stage marker belongs to the column that set it: a move out of that column clears it.
-      let movedFrom = request.toColumnId !== card.columnId ? clearColumnMarkers(card) : card;
+      let movedFrom = request.toColumnId !== card.columnId ? clearColumnMarkers(board, card, request.toColumnId) : card;
       if (isSuccessfulClose(board, request.toColumnId)) {
         movedFrom = settledDeliveryCard(movedFrom, ts, { closing: true });
       }
@@ -6149,10 +6158,12 @@ export function createWorkflowBoardService(opts = {}) {
   // / blocker) and is idempotent (markAwaitingHuman skips a card already marked at this stage). Commits
   // under the daemon bookkeeping gate, exactly like the advance it stands in for. Returns the held ids.
   // The markers that hold only while the card rests in its column.
-  function clearColumnMarkers(card) {
+  function clearColumnMarkers(board, card, toColumnId) {
     let cleared = clearAwaitingHuman(card);
-    if (!cleared.metadata?.orchestratorTurn && !cleared.metadata?.orchestratorWait) return cleared;
+    let ended = classifyWorkflowGraph(board).isTerminal(toColumnId);
+    if (!cleared.metadata?.orchestratorTurn && !cleared.metadata?.orchestratorWait && !(ended && cleared.metadata?.runRecovery)) return cleared;
     let metadata = { ...cleared.metadata };
+    if (ended) delete metadata.runRecovery;
     delete metadata.orchestratorTurn;
     delete metadata.orchestratorWait;
     return { ...cleared, metadata };
@@ -8614,14 +8625,23 @@ export function createWorkflowBoardService(opts = {}) {
     return metadata;
   }
 
+  // The card with a normal turn due when its open recovery may no longer start.
+  function withoutReplacedRecovery(card) {
+    let metadata = recoveries.replacedRecovery(card, now());
+    if (!metadata) return card;
+    let principal = daemonPrincipal();
+    let next = cardWithMetadata(card, { metadata }, now(), principal);
+    stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: next }], sourceForPrincipal(principal));
+    return next;
+  }
+
   // What a proven stop takes back from a card: its next checklist round and a recovery that would start again.
   function withdrawnByControl(card, ts) {
     let withdrawn = checklistLoop.withdraw(card);
     let { runRecovery } = card.metadata ?? {};
     if (!runRecovery) return withdrawn;
-    return blockOrchestratorMetadata({ ...card, metadata: withdrawn ?? card.metadata },
-      'Recovery was stopped by workflow control. Review the last attempt before resuming.',
-      { cause: 'run_recovery', sourceRunId: runRecovery.runId }, ts);
+    return recoveries.stoppedMetadata({ ...card, metadata: withdrawn ?? card.metadata },
+      'Recovery was stopped by workflow control. Review the last attempt before resuming.', ts, { byControl: true });
   }
 
   function releaseOrchestratorBlock(metadata) {
@@ -9043,7 +9063,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (isSuccessfulClose(board, toColumnId) && splitRefusal(card)) return null;
     if (classifyWorkflowGraph(board).isTerminal(toColumnId) && hasRuntimeAdvanceOwner(card)) return null;
     // A card that is actually advancing is no longer parked for a human at its prior stage.
-    let advancing = clearColumnMarkers(card);
+    let advancing = clearColumnMarkers(board, card, toColumnId);
     if (isSuccessfulClose(board, toColumnId)) {
       advancing = settledDeliveryCard(advancing, at, { closing: true });
     }
@@ -10304,101 +10324,6 @@ export function createWorkflowBoardService(opts = {}) {
     return { ops, complete: true, valid, preserveAcknowledgments };
   }
 
-  // Reuse the card's turn, return and stop. No worker can issue its own replay.
-  function settleRecovery(card, run, tasks, ts, unavailable = false) {
-    let recovery = card.metadata?.runRecovery;
-    let diagnosing = recovery?.phase === 'diagnose';
-    let retry = recovery?.phase === 'approved';
-    let metadata = { ...card.metadata };
-    let scope = stageScopeRevision(card);
-    let task = tasks.get(run.taskIds[0]);
-    if (!task?.sessionId && run.sessionChatId) {
-      let chat = stateGraph.readWorkingChat(run.sessionChatId);
-      if (chat?.pendingTaskId && run.taskIds.includes(chat.pendingTaskId)) task = { ...task, sessionId: chat.sessionId };
-    }
-    let failed = ['error', 'failed'].includes(run.status) || unavailable;
-    // An explicit blocked result without an error is an answer: its question goes the usual way.
-    if (!recovery && failed && !run.error && !run.stopped && !task?.resumeFailure
-      && !run.lostReason) {
-      let answer = workerFinalAnswer(run, tasks);
-      if (answer && lastWorkflowResult(answer.text) === 'blocked') return null;
-    }
-    let error = run.error;
-    let limited = !unavailable && providerLimitWait(run, tasks) !== null;
-    let deterministic = limited || (!unavailable && !task?.resumeFailure && threadBusy(error, ts));
-    // A run that its time limit or a stop request ended needs no diagnosis: its stage has ended.
-    if (!recovery && (run.stopped || run.stopRequest)) return null;
-    // An audit that did not complete has its own return to the orchestrator (returnEndedAudit).
-    if (!recovery && !unavailable && run.roleRouting?.stage === 'audit') return null;
-    // A stale heartbeat without a provider result stays on the bounded transport path.
-    if (!recovery && failed && (deterministic || (run.lostReason === RUN_LOST_REASON_QUIET
-      && !task?.resumeFailure && !run.error))) return null;
-    if (!failed && !diagnosing && !retry) return null;
-    if (!recovery && (run.status === 'cancelled' || run.status === 'stopped')) return null;
-
-    delete metadata.orchestratorTurn;
-    delete metadata.orchestratorWait;
-    delete metadata.escalation;
-    let stop = detail => {
-      delete metadata.runRecovery;
-      return {
-        detail,
-        metadata: blockOrchestratorMetadata({ ...card, metadata }, detail, {
-          cause: 'run_recovery', code: 'run_recovery', runId: run.id, sourceRunId: recovery?.runId ?? run.id,
-          actor: run.projectOrchestrator === MAIN_SCOPE ? 'Portal operator'
-            : recovery?.owner === MAIN_SCOPE ? 'MAIN' : 'Project orchestrator',
-          nextAction: detail, wakeOn: 'new evidence on the original card',
-        }, ts),
-      };
-    };
-    if (run.status === 'cancelled' || run.status === 'stopped') {
-      return stop('Recovery was cancelled. Confirm the current task and evidence before continuing.');
-    }
-    if (recovery && (scope !== recovery.scope || card.columnId !== recovery.columnId
-      || run.recoveryFor !== recovery.runId || run.recoveryDecision !== (recovery.decision?.decisionRunId ?? null))) {
-      return stop('The recovery target changed. Inspect the latest card revision and failed run before continuing.');
-    }
-    if (limited) {
-      let waiting = limitedRecovery(recovery, task, run);
-      if (waiting) return { detail: error, metadata: { ...card.metadata, runRecovery: waiting }, wake: true };
-    }
-    let worked = retry && (!failed || (run.stopped && !recovery.interrupted));
-    if (worked) {
-      delete metadata.runRecovery;
-      if (!recovery.interrupted) {
-        if (recovery.inPlace) metadata.orchestratorTurn = card.metadata.orchestratorTurn;
-        return { cleared: true, metadata };
-      }
-      // MAIN restored a project diagnostic turn. Its only authority is the original diagnosis.
-      recovery = recovery.interrupted;
-      run = { ...run, recoveryFor: recovery.runId };
-    }
-    if (failed && !worked) {
-      let request = recoveryRequest(run, task, card, scope);
-      if (!request.owner || isMainCard(card)) {
-        return stop(`MAIN failed on ${run.id}: ${request.error} Inspect its context and repair access before replying on this card.`);
-      }
-      if (retry || (diagnosing && recovery.owner === MAIN_SCOPE)) {
-        return stop(run.unpackFailed ? unpackStopDetail(card.title, request.error)
-          : `Recovery of ${recovery.runId} failed on ${run.id}: ${request.error} Repair the cause and supply new evidence before resuming.`);
-      }
-      if (diagnosing) request.interrupted = recovery;
-      metadata.runRecovery = request;
-      let owner = request.owner === MAIN_SCOPE ? 'MAIN' : 'Project orchestrator';
-      let detail = `${owner} must diagnose ${run.id} (${request.evidence}): ${request.error}`;
-      return { detail, metadata: withOrchestratorTurn(metadata, detail, ts), wake: true };
-    }
-    let decision = task?.id === run.taskIds[0] && ['done', 'completed'].includes(task.status)
-      ? recoveryDecision(recovery, run, task.recoveryFinal) : null;
-    if (!decision) {
-      return stop(`No valid recovery decision for ${recovery.runId} from ${run.id}. Review its evidence and supply a corrected recovery brief.`);
-    }
-    if (decision.action === 'blocked') return stop(`${decision.cause} ${decision.brief}`);
-    metadata.runRecovery = { ...recovery, phase: 'approved', decision };
-    if (recovery.inPlace) metadata = withOrchestratorTurn(metadata, decision.brief, ts);
-    return { metadata, wake: true, detail: decision.brief };
-  }
-
   async function reconcileWorkflowRuntimeTasks(filter = {}, runtimeTasks = readStateGraphRuntimeTasks(), { drive = false } = {}) {
     // Schedule/projection-driven board self-reconciliation: the board's own automation
     // commits these runtime transitions, so the committing identity is the daemon.
@@ -10953,10 +10878,9 @@ export function createWorkflowBoardService(opts = {}) {
                 checkpointRoute: runtimeTasks.get(reachedCheckpoint.taskId)?.routing ?? run.routing,
               };
             } else {
-              delete metadata.runRecovery;
-              metadata = blockOrchestratorMetadata({ ...latestCard, metadata },
+              metadata = recoveries.stoppedMetadata(latestCard,
                 'Recovery checkpoint has no matching conversation. Verify the suspended task before continuing.',
-                { cause: 'run_recovery', runId: run.id }, currentNow);
+                currentNow, { runId: run.id });
             }
             latestCard = { ...latestCard, metadata };
           }
@@ -11008,11 +10932,12 @@ export function createWorkflowBoardService(opts = {}) {
         // the card waits for a person's decision.
         let routeStop = terminal && !settledByDecomposition
           ? runtimeCriticalStop(run, runtimeTasks) : null;
-        let resumableInterruption = !settledByDecomposition && !routeStop
+        let lostWorker = !settledByDecomposition && !routeStop
           && nextStatus === 'error'
-          && !run.recoveryFor && !run.taskIds.some(id => runtimeTasks.get(id)?.resumeFailure)
-          && (watchdogLost || runInterruptionResumable(run, runtimeTasks))
-          && !resumeExhausted;
+          && !run.taskIds.some(id => runtimeTasks.get(id)?.resumeFailure)
+          && (watchdogLost || runInterruptionResumable(run, runtimeTasks));
+        // A lost recovery turn repeats its own phase (recoveries.settle).
+        let resumableInterruption = lostWorker && !run.recoveryFor && !resumeExhausted;
         // The record keeps the error of a run its limit stopped; for the card its stage has ended.
         let recordedStatus = nextStatus;
         if (nextStatus === 'error' && !watchdogLost && !routeStop && endedAtItsLimit(run, runtimeTasks)) nextStatus = 'completed';
@@ -11070,7 +10995,7 @@ export function createWorkflowBoardService(opts = {}) {
 
         let settlement = terminal && !settledByDecomposition && !routeStop && !revisionHold && !resumableInterruption
           && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
-          ? settleRecovery(latestCard, nextRun, runtimeTasks, completedAt ?? currentNow) : null;
+          ? recoveries.settle(latestCard, nextRun, runtimeTasks, completedAt ?? currentNow, { interrupted: lostWorker }) : null;
         // Its parent and the cards that depend on it hear of a failure only when nothing restarts the card.
         let unattended = false;
         if (settlement) {
@@ -11845,13 +11770,17 @@ export function createWorkflowBoardService(opts = {}) {
     // The durable decision may have committed before pause, shutdown or queue admission.
     if (drive && ['armed', 'autonomous'].includes(board.mode)) {
       for (let card of workCards()) {
-        let request = card.metadata?.runRecovery;
-        if (card.boardId !== board.id || !['diagnose', 'approved'].includes(request?.phase)
-          || card.lifecycle !== 'idle' || heldByPause(card.id) || card.blockers?.length
+        if (card.boardId !== board.id || !card.metadata?.runRecovery) continue;
+        if (closedAs(card)) {
+          persistCardMetadata(card, metadata => {
+            delete metadata.runRecovery;
+          });
+          continue;
+        }
+        if (card.lifecycle !== 'idle' || heldByPause(card.id) || card.blockers?.length
           || card.metadata.orchestratorBlock || hasActiveEscalation(card)
-          || activeRunForCard(card.id) || liveQueueEntryForCard(board.id, card.id)
-          || request.columnId !== card.columnId || request.scope !== stageScopeRevision(card)) continue;
-        enqueueWorkItem(board, clone(card));
+          || activeRunForCard(card.id) || liveQueueEntryForCard(board.id, card.id)) continue;
+        enqueueWorkItem(board, clone(withoutReplacedRecovery(card)));
       }
     }
     if (drive) wakeMainForHandover(board);
@@ -13993,7 +13922,7 @@ export function createWorkflowBoardService(opts = {}) {
           runId: args.runId,
           isMain: args.projectSession?.key === MAIN_SCOPE,
         })
-        : '',
+        : isOrchestrate && card.metadata?.orchestratorTurn?.outcome ? `\n\nOutcome to decide on:\n${card.metadata.orchestratorTurn.outcome}` : '',
       args.stage === 'execute' ? `\n${executorRules(card)}\n` : '',
       keptOutputsBlock(cardsWithOutputs(card)),
       args.stage === 'execute' ? executionPlanBlock(card) : '',
@@ -14208,7 +14137,7 @@ export function createWorkflowBoardService(opts = {}) {
     let recovery = card.metadata?.runRecovery;
     let diagnose = recovery?.phase === 'diagnose' || Boolean(recovery?.interrupted);
     let approved = recovery?.phase === 'approved' ? recovery : null;
-    let mainTurn = isMainCard(card) || (recovery?.phase === 'diagnose' && recovery.owner === MAIN_SCOPE);
+    let mainTurn = isMainTurn(card);
     let groupColumn = mainTurn ? 'main' : stageColumnId(board, card);
     let refuseRecovery = message => ({
       ok: false, taskIds: [], chatId: recovery?.chatId,
@@ -15106,9 +15035,15 @@ export function createWorkflowBoardService(opts = {}) {
     return isOrchestratorAgent(agent) && PROJECT_ORCHESTRATOR_STAGES.has(stage);
   }
 
+  // MAIN also diagnoses the failed orchestrator of a project card.
+  function isMainTurn(card) {
+    let recovery = card.metadata?.runRecovery;
+    return isMainCard(card) || (recovery?.phase === 'diagnose' && recovery.owner === MAIN_SCOPE);
+  }
+
   // The session a turn of this card runs in: MAIN has one fixed session, a project card its project's session.
   function turnSessionKeyOf(card) {
-    return isMainCard(card) ? MAIN_SCOPE : projectOrchestrators.keyOf({ projectId: card.projectId, cwd: cardBaseRepo(card) });
+    return isMainTurn(card) ? MAIN_SCOPE : projectOrchestrators.keyOf({ projectId: card.projectId, cwd: cardBaseRepo(card) });
   }
 
   // The one decision that a session is busy with another turn: the refusal the card gets, or null.
@@ -15471,6 +15406,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (admissionHold()) {
       throw transientAdmissionError(`Workflow board ${board.id} is not accepting orchestration during a runtime drain.`);
     }
+    if (!activeRunForCard(card.id)) card = withoutReplacedRecovery(card);
     let automation = cardStageAutomation(board, card);
     let requestedMode = textOrNull(args.approval_mode) ?? textOrNull(args.approvalMode);
     let requestedGroup = textOrNull(args.resource_group) ?? textOrNull(args.resourceGroup);
@@ -15783,7 +15719,7 @@ export function createWorkflowBoardService(opts = {}) {
         ...asObject(card.metadata),
         ...(delegated.ok && isDecidingTurn(nextRun) ? {
           orchestratorWait: undefined,
-          returns: withRepliesRead(card, unread, run.id, ts),
+          returns: withRepliesRead({ metadata: consumeActionableReturns(card.metadata, ts, promptedReturns(card)) }, unread, run.id, ts),
           startOrderedByAgent: undefined,
         } : {}),
         ...(delegationFailed && !parkForRoute && !card.recoveryFlags?.includes('needs_audit') ? { startFailureFlag: true } : {}),
@@ -15827,7 +15763,7 @@ export function createWorkflowBoardService(opts = {}) {
     // except when delivery was ambiguous or an existing recovery would be replayed.
     if (delegationFailed && !advancedRun && (card.metadata?.runRecovery || delegated.deliveryUnknown)) {
       nextRun.error ??= delegated.sideEffects[0]?.reason ?? 'The task could not start.';
-      let failure = settleRecovery(nextCard, nextRun, new Map(), now(), true);
+      let failure = recoveries.settle(nextCard, nextRun, new Map(), now(), { unavailable: true });
       if (failure) {
         nextCard.metadata = failure.metadata;
         nextCard.recoveryFlags = card.recoveryFlags;
@@ -16629,7 +16565,7 @@ export function createWorkflowBoardService(opts = {}) {
           ...(isAudit ? { auditStoppedAt: ts } : {}),
         },
       } : {}),
-      ...(isAudit && queuedStart ? { lifecycle: 'idle' } : {}),
+      ...(queuedStart ? { lifecycle: 'idle' } : {}),
       blockers: [...blockers],
       ...(action === 'pause' ? {
         metadata: {
@@ -16966,6 +16902,11 @@ export function createWorkflowBoardService(opts = {}) {
     return { cardId: card.id, kind: 'live_wake_delivered', eventIds: [...deliveredIds] };
   }
 
+  // The returns whose text a turn starting now gets in its prompt.
+  function promptedReturns(card) {
+    return (card.metadata?.returns ?? []).filter(item => !isRevisionReturn(item));
+  }
+
   // Stamp `consumedAt` on every wake-DRIVING return so it wakes the orchestrator ONCE, not every tick
   // (S9b) — `consumedAt` then precisely means "this return drove a delivery". A bare self-completion
   // terminal return is not wake-driving (it never re-engages its own card), so it is left untouched as a
@@ -17196,6 +17137,9 @@ export function createWorkflowBoardService(opts = {}) {
       }
       let orchestrateStageId = columnIdByAction(board, 'orchestrate');
       if (!orchestrateStageId) continue;
+      card = withoutReplacedRecovery(card);
+      // The diagnosis ends first: its decision reads the news (recovery-settlement.js).
+      if (card.metadata.runRecovery?.phase === 'diagnose' || card.metadata.runRecovery?.interrupted) continue;
       // A person's reply takes a card out of the decision lane; every other wake leaves it where it rests.
       let repliedInLane = humanReplyWake && Boolean(laneId) && card.columnId === laneId;
       let inPlace = card.columnId !== orchestrateStageId && !repliedInLane;

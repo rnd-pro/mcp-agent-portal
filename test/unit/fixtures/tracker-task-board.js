@@ -177,14 +177,14 @@ export function open(options = {}) {
   };
 }
 
-export async function failedAttempt(item, error = 'no rollout for original', signal = true) {
+export async function failedAttempt(item, error = 'no rollout for original', signal = true, drive = true) {
   let run = item.runOf(MAIN);
   let sessionId = 'original-session';
   let tasks = new Map(run.taskIds.map(id => [id, {
     id, sessionId, status: 'error', error, completedAt: item.clock.value, events: [],
     ...(signal ? { resumeFailure: { provider: run.routing?.provider ?? 'codex', sessionId, evidence: 'missing_reported' } } : {}),
   }]));
-  await item.service.reconcileWorkflowRuntimeTasks({ boardId: item.board.id }, tasks, { drive: true });
+  await item.service.reconcileWorkflowRuntimeTasks({ boardId: item.board.id }, tasks, { drive });
   return tasks;
 }
 
