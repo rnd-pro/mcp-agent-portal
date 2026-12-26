@@ -12439,6 +12439,16 @@ export function createWorkflowBoardService(opts = {}) {
     return buildWorkItemPrompt(card, { ...args, auditRevision: revision });
   }
 
+  // Armed boards require independent floor checks. Only name a route that the board actually offers.
+  function armedDelivery(board) {
+    if (board.mode !== 'armed') return null;
+    let { auditColumnId, publishColumnId, closeColumnId } = releaseTailColumns(board);
+    if (!auditColumnId || !publishColumnId || !closeColumnId || !isSuccessfulClose(board, closeColumnId)
+      || !getWorkflowTransition(board, auditColumnId, publishColumnId)
+      || !getWorkflowTransition(board, publishColumnId, closeColumnId)) return {};
+    return { publishColumnId, closeColumnId };
+  }
+
   function stageInstructions(board, card) {
     let policy = columnAutomation(board, stageColumnId(board, card));
     return [
@@ -12847,6 +12857,7 @@ export function createWorkflowBoardService(opts = {}) {
         ? orchestratorPositionBlock(card, {
           columnId: card.columnId,
           auditColumnId: columnIdByAction(ensureBoard(card.boardId), 'audit'),
+          armedDelivery: armedDelivery(ensureBoard(card.boardId)),
           stageProtocol: args.stageProtocol,
           runId: args.runId,
           isMain: args.projectSession?.key === MAIN_SCOPE,
