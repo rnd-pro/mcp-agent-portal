@@ -446,7 +446,7 @@ describe('output files of a card', () => {
     assertWorktreeKept('a', root, /outside\.md is not a plain path/);
   });
 
-  it('delivers what the passed audit saw, also after a later audit that ended without a verdict', async () => {
+  it('delivers nothing after a later audit that ended without a verdict', async () => {
     let root = await execute('a', DECLARED, {
       [REPORT]: 'good\n',
     });
@@ -455,8 +455,15 @@ describe('output files of a card', () => {
     write(root, REPORT, 'BAD\n');
     await startAudit('a');
     let drive = await endAudit('a', 'I looked around.');
-    await close('a', drive);
-    assertWorktreeKept('a', root, /not the version that passed the audit/);
+    let decided = await harness.service.commitCardForCard({
+      cardId: 'a',
+      decision: 'no_commit',
+      reason: 'The result is a report.',
+    }, HUMAN);
+    assert.equal(decided.error, 'audit_required');
+    await drive();
+    assert.notEqual(harness.card('a').columnId, 'done');
+    assert.equal(fs.readFileSync(path.join(root, REPORT), 'utf8'), 'BAD\n');
     assert.equal(fs.existsSync(path.join(repo, '.agent-portal-worktrees/evidence/a')), false);
   });
 

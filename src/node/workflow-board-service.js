@@ -8819,6 +8819,27 @@ export function createWorkflowBoardService(opts = {}) {
     return { ...checks, audit: { status: 'stale', reason, at } };
   }
 
+  // An audit ordered after a PASS replaces it from the order on: the card closes only on an audit that completes after
+  // that. The time of the order lets the sweep start an audit whose start got lost.
+  function replacePassedAudit(card, principal) {
+    let checks = getChecks(card.id);
+    if (!checkPassed(checks.audit)) return;
+    let at = now();
+    stateGraph.commit([
+      checksSetOp(card.id, withStaleAudit(checks, 'A new audit was ordered after this one passed.', at), at, principal),
+      {
+        op: 'set',
+        path: `workflowCards/${card.id}`,
+        value: cardWithMetadata(card, {
+          metadata: {
+            ...card.metadata,
+            auditRequestedAt: at,
+          },
+        }, at, principal),
+      },
+    ], sourceForPrincipal(principal));
+  }
+
   function hasRuntimeAdvanceOwner(card) {
     return card.lifecycle === 'admitting' || Boolean(stateGraph.get(`workflowLeases/${card.id}`))
       || Object.values(collectionView(stateGraph, 'workflowAdmissions')).some(item => item.cardId === card.id)
@@ -9474,7 +9495,7 @@ export function createWorkflowBoardService(opts = {}) {
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
             }
-            // A later audit that ends without a verdict leaves this pass in force, and these are the files it saw.
+            // These are the files this pass saw.
             if (freshRunPass && currentReview && reviewed.outputs && latestCard.metadata.outputs?.paths) {
               latestCard = {
                 ...latestCard,
@@ -14803,7 +14824,10 @@ export function createWorkflowBoardService(opts = {}) {
     let capacity = stageCapacityAvailable(board, card, automation);
     let boardCapacity = boardCapacityAvailable(board, card);
     let limitRefusal = args.force ? null : explicitLimitRefusal(capacity, boardCapacity);
-    if (limitRefusal && !activeRunForCard(card.id)) return waitForExplicitLimit(board, card, limitRefusal, args);
+    if (limitRefusal && !activeRunForCard(card.id)) {
+      if (stageAction === 'audit') replacePassedAudit(card, principal);
+      return waitForExplicitLimit(board, getCard(card.id), limitRefusal, args);
+    }
     let occupancy = columnOccupancyAvailable(board, card, automation);
     if (!occupancy.ok && !args.force) {
       throw transientAdmissionError(occupancy.reason);
@@ -14854,6 +14878,10 @@ export function createWorkflowBoardService(opts = {}) {
     existingRun = activeRunForCard(card.id);
     if (existingRun && !args.force) {
       return { ok: true, card, run: existingRun, idempotent: true, sideEffects: [] };
+    }
+    if (stageAction === 'audit') {
+      replacePassedAudit(getCard(card.id), principal);
+      card = getCard(card.id);
     }
     // The replies are read as late as possible: the escalation pass may have consumed one since the card was loaded.
     let { returns } = stateGraph.get(`workflowCards/${card.id}`).metadata ?? {};

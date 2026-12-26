@@ -822,6 +822,137 @@ describe('read-only stage worktree check', () => {
     });
   }
 
+  let columnOf = cardId => harness.service.getCard(cardId).columnId;
+
+  // The audit passed, and the turn that reads it ends with or without the decision that closes the card.
+  async function passed(cardId, { isDecided = false } = {}) {
+    await auditingOnTicks(cardId);
+    await ends(cardId, PASS, {
+      status: 'completed',
+    });
+    await harness.service.reconcileTick.tickOnce();
+    assert.equal(auditStatus(cardId), 'passed');
+    assert.ok(harness.service.getCard(cardId).metadata.commitDecisionPending);
+    await tick(1);
+    assert.equal(harness.runOf(cardId).roleRouting.stage, 'orchestrate');
+    if (isDecided) await decide(cardId);
+    await harness.finish(cardId, 'Read.\nWORKFLOW_RESULT: completed');
+  }
+
+  async function decide(cardId) {
+    let result = await harness.service.completeCard({
+      cardId,
+      reason: 'Nothing to commit.',
+    });
+    assert.equal(result.ok, true);
+  }
+
+  let order = (cardId, args = {}) => harness.service.orchestrateWorkItem({
+    cardId,
+    force: true,
+    ...args,
+  });
+
+  let moments = {
+    before: false,
+    after: true,
+  };
+  let supersedings = {
+    'ends as error with a FAIL': cardId => ends(cardId, FAIL),
+    'completes with a FAIL': cardId => ends(cardId, FAIL, {
+      status: 'completed',
+    }),
+    'completes without a verdict': cardId => ends(cardId, NO_VERDICT, {
+      status: 'completed',
+    }),
+    'is cancelled': cardId => ends(cardId, NO_VERDICT, {
+      status: 'cancelled',
+    }),
+  };
+  for (let [moment, isDecided] of Object.entries(moments)) {
+    let arrange = async cardId => {
+      await passed(cardId, { isDecided });
+      await order(cardId);
+    };
+
+    for (let [name, end] of Object.entries(supersedings)) {
+      it(`keeps a passed card open when an audit ordered ${moment} its decision ${name}`, async () => {
+        await arrange('ps');
+        let turns = runsOf('ps', 'orchestrate').length;
+        assert.equal(harness.runOf('ps').roleRouting.stage, 'audit');
+        await end('ps');
+        let result = await harness.service.completeCard({
+          cardId: 'ps',
+          reason: 'Nothing to commit.',
+        });
+        assert.equal(result.ok, false);
+        await tick(6, {
+          ps: 'Nothing to do now.\nWORKFLOW_RESULT: completed',
+        });
+        assert.equal(columnOf('ps'), 'quality-audit');
+        assert.equal(runsOf('ps', 'orchestrate').length, turns + 1);
+      });
+    }
+
+    for (let action of ['stop', 'cancel']) {
+      it(`keeps a passed card open and quiet after a ${action} of an audit ordered ${moment} its decision`, async () => {
+        await arrange('ps');
+        let turns = runsOf('ps', 'orchestrate').length;
+        await control('ps', action);
+        await tick(6);
+        assert.deepEqual([columnOf('ps'), runsOf('ps', 'orchestrate').length], ['quality-audit', turns]);
+      });
+    }
+
+    it(`closes a passed card when an audit ordered ${moment} its decision passes too`, async () => {
+      await arrange('ps');
+      await ends('ps', PASS, {
+        status: 'completed',
+      });
+      await harness.service.reconcileTick.tickOnce();
+      if (!isDecided) {
+        await tick(1);
+        await decide('ps');
+        await harness.finish('ps', 'Read.\nWORKFLOW_RESULT: completed');
+      }
+      await tick(2);
+      assert.equal(columnOf('ps'), 'done');
+    });
+
+    it(`starts an audit ordered ${moment} the decision again when its start failed`, async () => {
+      await passed('ps', { isDecided });
+      let request = harness.pool.proxy.requestFromChild;
+      harness.pool.proxy.requestFromChild = async (server, method, params, timeout) => {
+        if (params?.name === 'delegate_task') throw new Error('The pool did not answer.');
+        return request(server, method, params, timeout);
+      };
+      await order('ps');
+      assert.deepEqual([harness.runOf('ps').status, harness.runOf('ps').taskIds], ['failed', []]);
+      harness.pool.proxy.requestFromChild = request;
+      await tick(4);
+      assert.equal(columnOf('ps'), 'quality-audit');
+      assert.deepEqual(runsOf('ps', 'audit').map(run => run.status), ['completed', 'failed', 'running']);
+    });
+
+    it(`keeps a passed card open while an audit ordered ${moment} its decision waits in the queue`, async () => {
+      await passed('ps', { isDecided });
+      let free = fillPool();
+      await order('ps');
+      assert.equal(queued('ps'), 1);
+      await tick(3);
+      assert.equal(columnOf('ps'), 'quality-audit');
+      free();
+      await tick(2);
+      assert.deepEqual([harness.runOf('ps').roleRouting.stage, harness.runOf('ps').status], ['audit', 'running']);
+    });
+  }
+
+  it('closes a passed card on its decision when nothing else was ordered', async () => {
+    await passed('ps', { isDecided: true });
+    await tick(1);
+    assert.equal(columnOf('ps'), 'done');
+  });
+
   it('goes on with the board when a stored audit run has no list of tasks', async () => {
     let run = await auditingOnTicks('bad');
     await ends('bad', NO_VERDICT);
