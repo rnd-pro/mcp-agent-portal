@@ -95,8 +95,12 @@ failed recovery or a stale decision prevents automatic replay.
 
 - A reply or a child's result that is open when a recovery is decided or stops
   replaces it by one normal deciding turn, which reads both.
-- A turn of the recovery that was lost with a restart of the server, or that a
-  provider limit ended, is repeated at most twice at the same level.
+- A turn of the recovery that was lost with a restart of the server is repeated
+  at most twice at the same level. A provider limit with an end says nothing about
+  the work and costs no decision, so a turn it ended is repeated up to 12 times.
+- A turn waits only for a limit of the provider it would use.
+- A failed turn is diagnosed although a prerequisite of its card is open. News that
+  arrives during a recovery counts as read only once a turn started with it.
 - A provider without credits ends by no wait. The card stops without a diagnosis
   and names what to add or change. Agent Pool has tried the other profiles of the
   group before; the Portal starts no other one.
@@ -732,12 +736,26 @@ Every stop has a next actor, whatever its cause:
 - It goes once to the level that ordered the work, the next open card above.
 - When the turn there ends without a restart, a replacement or a close, the stop
   goes one level up.
-- Where no card is above, or after MAIN, the owner is asked once who has to act
-  and on what.
-- A part that waits for a stopped part of the same split gets no turn of its own
-  for it. The card above decides for both.
+- A project card without a card above it goes to MAIN on an armed or autonomous
+  board: one deciding turn for each stop. MAIN gets none for missing credits, a stop
+  it decided or caused itself, or a run whose end only a person can check.
+- After MAIN the owner is asked once who has to act and on what. The question names
+  the card that stopped, however deep it is.
+- An owner question the project orchestrator asks itself goes to the owner directly.
+- A card that waits for a stopped card under the same open card gets no turn of its
+  own for it. The card above decides for both.
+- A lost operation (a silent task, or a deleted card or run) returns once to the
+  orchestrator that waited for it. Naming it again is a stop.
 - When a run cannot be proven to have ended and holds the orchestrator's session,
-  the owner is asked at once, on the first card whose turn waits for that session.
+  the owner is asked at once, on the top card of the task.
+
+A stop, cancel or pause by a person is no such stop. It holds until a person
+replies on the card, moves it or starts it; no agent releases it. The card above a
+stopped or cancelled card reads that once as a fact and can go on without it or ask
+the owner. A stop or cancel by an agent stays a technical stop.
+
+When a person cancels a task, the open cards below it are cancelled on the same
+path: running work ends, files and commits stay, and nobody is asked about them.
 
 The audit of a split result covers its parts as they were. A part that is
 reopened, delivered again or deleted afterwards makes it stale, and the result
