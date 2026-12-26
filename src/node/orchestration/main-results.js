@@ -6,6 +6,7 @@ import { auditHolds } from '../owner-controls/independent-audit.js';
 import { boundedAnswer, decidingTurn } from '../run-answer-turns.js';
 import { isDecidingTurn } from '../workflow-orchestrator-return.js';
 import { lastWorkflowResult } from '../workflow-run-markers.js';
+import { isStoppedByPerson } from './next-actor.js';
 
 const SUMMARY_LIMIT = 3_500;
 const WAIT_LINE = /^[ \t]*WAIT_FOR[ \t]*:/m;
@@ -19,6 +20,7 @@ const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
  * @property {object[]} [upstream] the cards it waits for, or the `Progress` with a title of one that proves nothing
  * @property {boolean} [anyUpstream] one of them is enough
  * @property {string} [reason] the best known reason of its rest
+ * @property {boolean} [stopped] that reason is a stop of the card itself
  */
 
 /**
@@ -31,8 +33,9 @@ const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
  * @param {(cardId: string) => boolean} board.auditPassed
  * @param {(card: object) => number|null} board.revisionOf the input revision the card's work must match
  * @param {(card: object) => Progress} board.progressOf
+ * @param {(card: object) => boolean} board.waitsForStop a card it depends on stopped, so a turn on it changes nothing
  */
-export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf, progressOf, holdDueAt }) {
+export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf, progressOf, holdDueAt, waitsForStop }) {
   function lastTurn(card) {
     return runsOf(card.id).filter(isDecidingTurn).at(-1) ?? null;
   }
@@ -69,8 +72,9 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return otherAt === null ? heldAt : Math.max(heldAt, otherAt);
   }
 
+  // A part the owner stopped counts like a rejected one: the work goes on without it.
   function isRejected(child) {
-    return closedAs(child) === 'rejected' && !isOpen(child);
+    return isStoppedByPerson(child) || (closedAs(child) === 'rejected' && !isOpen(child));
   }
 
   // A child outcome that no turn of MAIN has read. The work below a rejected child does not show when the child itself
@@ -99,8 +103,10 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   }
 
   function rejectedNote(children) {
-    let titles = children.filter(isRejected).map(child => `"${child.title}"`);
-    return titles.length ? `Closed as rejected, not delivered: ${titles.join(', ')}.\n\n` : '';
+    let note = (name, cards) => (cards.length ? `${name}, not delivered: ${cards.map(child => `"${child.title}"`).join(', ')}.\n\n` : '');
+    let dropped = children.filter(isRejected);
+    return note('Closed as rejected', dropped.filter(child => !isStoppedByPerson(child)))
+      + note('Stopped by the owner', dropped.filter(isStoppedByPerson));
   }
 
   // The progress of a card or of the work below it. A card reached again while it is judged proves nothing.
@@ -126,8 +132,11 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     }
     if (closedAs(card)) return Object.assign(result, below[0]);
     let root = held && !held.circle ? held.root ?? held : null;
+    // A card that only waits for the cards below it names the stop there.
+    let stop = held || own.stopped ? null : below.find(item => item.reason);
     return Object.assign(result, {
-      reason: root ? `It waits for "${root.title}", which cannot go on: ${root.reason}`
+      reason: stop ? `"${stop.title}" below it stopped: ${stop.reason}`
+        : root ? `It waits for "${root.title}", which cannot go on: ${root.reason}`
         : held ? `It waits for "${held.title}" in a circle of cards that wait for each other.` : own.reason,
       circle: Boolean(held?.circle),
       root,
@@ -139,7 +148,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     if ((!isMain(card) && !card.metadata?.executionChildren) || card.metadata?.orchestratorTurn || card.recoveryFlags?.includes('needs_resume')) return [];
     let turn = lastTurn(card);
     if (turn?.status !== 'completed' || (turn.inputRevision ?? null) !== revisionOf(card)) return [];
-    let open = childrenOf(card.id).filter(isOpen);
+    let open = childrenOf(card.id).filter(child => isOpen(child) && !isStoppedByPerson(child));
     return open.length && !hasUnreadOutcome(card) ? open : [];
   }
 
@@ -159,7 +168,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
       circle: true,
     }]]);
     let progress = open.map(child => progressWithBelow(child, seen));
-    let goesOn = progress.some(item => item.proof === 'works') || progress.every(item => item.proof === 'person');
+    let goesOn = open.some((child, index) => progress[index].proof === 'works' && !waitsForStop(child)) || progress.every(item => item.proof === 'person');
     return {
       at: lastTurn(card).completedAt,
       titles: open.map(child => child.title),
@@ -214,7 +223,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
    */
   function undeliveredChild(card) {
     if (!isMain(card)) return null;
-    return blockingChildren(card).find(child => !isOpen(child)) ?? null;
+    return blockingChildren(card).find(child => !isOpen(child) || isStoppedByPerson(child)) ?? null;
   }
 
   return {

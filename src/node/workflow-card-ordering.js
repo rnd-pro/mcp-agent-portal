@@ -1,6 +1,7 @@
 import { RUNNING_RUN_STATUSES } from './workflow-run-liveness.js';
 import { isOrchestratorRun } from './workflow-orchestrator-return.js';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
+import { isStoppedByPerson } from './orchestration/next-actor.js';
 
 const NOT_ORDERING = {
   refusal: null,
@@ -125,6 +126,7 @@ export function orderingRefusal({
   if (cardId !== run.cardId) {
     let unavailable = scopeOf(run, deps).unavailable(cardId);
     if (unavailable) return unavailable;
+    if (isStoppedByPerson(card)) return `The owner stopped card ${cardId}. Only a person starts it again. Go on without it, or ask the owner.`;
     let cause = card.metadata?.orchestratorBlock?.cause;
     if (cause === RESTART_CAP || (cause === 'run_recovery' && !isUndecided(card))) return restartCapAdvice(cardId);
     let action = deps.columnAction(card, card.columnId);

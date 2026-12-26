@@ -407,7 +407,7 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
         return { ok: false, outcome: stale ? 'stale_revision' : 'refused', detail: amended.reason ?? null };
       }
       if (state.running) {
-        await service.controlWorkItem({ cardId: state.card.id, action: 'stop', reason: 'The owner amended the scope.' }, context);
+        await service.controlWorkItem({ cardId: state.card.id, action: 'stop', reason: 'The owner amended the scope.', continues: true }, context);
       }
       let current = service.getCard(state.card.id);
       let result = service.updateWorkItem({

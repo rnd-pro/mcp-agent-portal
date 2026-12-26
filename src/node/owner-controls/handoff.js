@@ -132,6 +132,7 @@ export function createHandoff({ service, deps, now }) {
       cardId: state.card.id,
       action: 'stop',
       reason: `Handoff to ${to}.`,
+      continues: true,
     }, context);
     let failed = (stop.sideEffects ?? []).filter(effect => effect.status === 'failed');
     let continued = await advance(state, deps.runtimeTasks(), context);

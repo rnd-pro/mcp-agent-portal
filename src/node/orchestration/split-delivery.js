@@ -1,6 +1,7 @@
 // A card that split its execution delivers the assembled parts. Every required part needs its own passed audit, and the
 // audit of the whole counts only for the parts it saw.
 import { auditHolds } from '../owner-controls/independent-audit.js';
+import { isStoppedByPerson } from './next-actor.js';
 
 /**
  * @typedef {object} UnfinishedPart
@@ -52,8 +53,8 @@ export function createSplitDelivery({ cardOf, closedAs, isOpen, auditOf }) {
   function unfinishedPart(card, seen = new Set()) {
     for (let ref of card.metadata?.executionChildren ?? []) {
       let part = cardOf(ref.id);
-      // A deleted or rejected part is dropped: the audit of the assembled result judges the work without it.
-      if (!part || part.createdAt === ref.createdAt && closedAs(part) === 'rejected' && !isOpen(part)) continue;
+      // A deleted or rejected part, or one the owner stopped, is dropped: the audit of the assembled result judges the work without it.
+      if (!part || isStoppedByPerson(part) || part.createdAt === ref.createdAt && closedAs(part) === 'rejected' && !isOpen(part)) continue;
       let reason = seen.has(ref.id) ? `Required child ${ref.id} is part of itself.` : gapOf(part, ref, card);
       if (reason) return { id: ref.id, reason };
       seen.add(ref.id);

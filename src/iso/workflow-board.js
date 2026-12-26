@@ -310,6 +310,9 @@ export function waitsForPerson(waiting, card) {
   return waiting.reason === 'human' || waiting.reason === 'hold' && !waiting.blockers && !card.metadata?.commitDecision;
 }
 
+/** The hold of a card that a person stopped or cancelled. It asks nobody, wherever the card rests. */
+export const PERSON_STOP = 'stopped_by_person';
+
 export function deriveWorkflowWaiting(card = {}, opts = {}) {
   let waiting = deriveWaitingRecord(card, opts);
   return waiting ? {
@@ -357,11 +360,11 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   //    await_human lane (the column archetype itself declares the human turn, escalation or not), or
   //    it carries a needs_human episode (live or already humanEscalated — a capped episode is still a
   //    person's to resolve). Never auto-clears; waits for a reply.
-  if (opts.inHumanLane === true || (hasEpisode && escalation.kind === 'needs_human')) {
+  let guard = metadata.orchestratorBlock;
+  if ((opts.inHumanLane === true && guard?.cause !== PERSON_STOP) || (hasEpisode && escalation.kind === 'needs_human')) {
     return waitingRecord('human', escalation?.lastAt ?? escalation?.firstAt, null, 'human', 'human_reply', wake);
   }
 
-  let guard = metadata.orchestratorBlock;
   if (guard) {
     return {
       ...waitingRecord('guard', guard.at, null, 'orchestrator', 'resume', wake),

@@ -110,7 +110,8 @@ export function cardStatus(service, card, column) {
   // The row reports the child cards themselves.
   if (waiting?.cause === 'child_cards') return { active, report };
   let needsDecision = waiting?.reason === 'run_error' && waiting.owner !== 'daemon';
-  if (column?.automation?.action === 'await_human' || waitsForPerson(waiting, card) || needsDecision) {
+  let inDecisionLane = column?.automation?.action === 'await_human' && waiting?.reason !== 'guard';
+  if (inDecisionLane || waitsForPerson(waiting, card) || needsDecision) {
     let escalation = card.metadata?.escalation;
     let question = needsDecision ? waiting.detail ?? waiting.message
       : waiting?.reason === 'hold' ? `Approve the finished work in "${columnTitle(column)}", or say what to change.` : null;

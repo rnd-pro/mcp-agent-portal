@@ -145,7 +145,9 @@ describe('MAIN tracker intake and input revisions', () => {
     let liveRun = harness.runOf(cardId);
     assert.equal(harness.sg.get(`workflowRuns/${liveRun.id}`).status, 'running');
 
-    let stop = await service.controlWorkItem({ cardId, action: 'stop', reason: 'The orchestrator replans on revision 2.' }, {});
+    let stop = await service.controlWorkItem({ cardId, action: 'stop', reason: 'The orchestrator replans on revision 2.' }, {
+      principal: agentPrincipal({ slug: 'orchestrator' }),
+    });
     assert.equal(stop.ok !== false, true, stop.reason);
     assert.equal(harness.sg.get(`workflowRuns/${liveRun.id}`).status, 'stopped');
 

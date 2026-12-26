@@ -4,10 +4,11 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
+import { unreadReplies } from '../../src/node/orchestration/card-replies.js';
 import { choosesNewMain } from '../../src/node/orchestration/missing-main.js';
 import { NEW_LINES } from '../../src/node/orchestration/owner-answers.js';
 import {
-  AGENT, ENDED_PID, HUMAN, LAYOUT, MAIN, THEME, closeTasks, decide, failedAttempt, projectSplit, recoveringProject, started,
+  AGENT, DAY, ENDED_PID, HOUR, HUMAN, LAYOUT, MAIN, THEME, closeTasks, decide, failedAttempt, projectSplit, recoveringProject, started,
 } from './fixtures/tracker-task-board.js';
 
 afterEach(closeTasks);
@@ -261,6 +262,44 @@ it('opens the rework gate only for the turn that replaces a recovery', async () 
   assert.equal((await move({ ...AGENT, verifiedTaskId: h.runOf(MAIN).taskIds[0] })).status, 'accepted');
 });
 
+it('opens the way back to the orchestrator only, not to the rejected column', async () => {
+  let { h, worker } = await diagnosing();
+  h.moveCard(MAIN, 'quality-audit');
+  reply(h, HUMAN);
+  await h.finish(MAIN, decide(worker));
+  await h.tick();
+  let turn = h.runOf(MAIN);
+  assert.deepEqual([turn.status, turn.recoveryFor], ['running', null]);
+  h.moveCard(MAIN, 'needs-decision');
+  let move = toColumnId => h.service.requestWorkflowTransition({ cardId: MAIN, toColumnId, reason: 'Decided.' }, {
+    ...AGENT, verifiedTaskId: turn.taskIds[0],
+  });
+  assert.notEqual((await move('rejected')).status, 'accepted');
+  assert.equal((await move('ready')).status, 'accepted');
+});
+
+it('diagnoses a failed decision although its prerequisite is open for more than a day, and reads the reply', async () => {
+  let h = await recoveringProject();
+  h.readyCard('upstream', { projectId: 'shop', columnId: 'needs-decision' });
+  await h.finish(MAIN, 'WAIT_FOR: upstream | its result\nWORKFLOW_RESULT: completed');
+  await h.tick();
+  assert.equal(h.turns().length, 1);
+  for (let ms of [DAY, HOUR / 4]) {
+    h.clock.value += ms;
+    await h.tick();
+  }
+  assert.match(h.pool.calls.at(-1).prompt, /blocked on an unsatisfied dependency/);
+  let failed = h.runOf(MAIN);
+  await failedAttempt(h, 'Connection reset', false);
+  reply(h, HUMAN);
+  await h.tick();
+  assert.equal(h.runOf(MAIN).recoveryFor, failed.id);
+  await h.finish(MAIN, decide(failed));
+  await h.tick();
+  assert.deepEqual([h.turns().length, h.runOf(MAIN).status], [4, 'running']);
+  assert.deepEqual(unreadReplies(h.card(), h.turns()), []);
+});
+
 describe('a card that changes while its recovery is open', () => {
   async function approved() {
     let { h, worker } = await diagnosing();
@@ -302,9 +341,9 @@ describe('a card that changes while its recovery is open', () => {
     await h.service.controlWorkItem({ cardId: MAIN, action: 'cancel', reason: 'Owner control' }, HUMAN);
     let { lifecycle, metadata } = h.card();
     assert.equal(lifecycle, 'idle');
-    assert.equal(metadata.orchestratorBlock.actor, 'Project orchestrator');
+    assert.equal(metadata.orchestratorBlock.actor, 'Owner');
     assert.ok(metadata.orchestratorBlock.nextAction);
-    assert.equal(h.service.cardWaiting(MAIN).actor, 'Project orchestrator');
+    assert.equal(h.service.cardWaiting(MAIN).actor, 'Owner');
   });
 });
 

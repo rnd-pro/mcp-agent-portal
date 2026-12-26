@@ -59,7 +59,24 @@ export function createStopLadder({ cardOf, closedAs, childRest }) {
     return parent && !closedAs(parent) && !seen.has(parent.id) ? parent : null;
   }
 
+  /**
+   * Whether the task a card belongs to is closed, or a card above it was cancelled: nobody asks or works for it any more.
+   * @param {object} card
+   * @returns {boolean}
+   */
+  function isTaskOver(card) {
+    let seen = new Set([card.id]);
+    let parent = card.parentCardId ? cardOf(card.parentCardId) : null;
+    while (parent && !seen.has(parent.id)) {
+      if (closedAs(parent) && (parent.metadata?.tracker || parent.metadata?.resolution?.status === 'cancelled')) return true;
+      seen.add(parent.id);
+      parent = parent.parentCardId ? cardOf(parent.parentCardId) : null;
+    }
+    return false;
+  }
+
   return {
+    isTaskOver,
     levelAbove,
     stopOf,
   };
