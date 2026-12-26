@@ -2,9 +2,12 @@
 // or a cancel. News is read in one normal turn with the facts of the recovery, and its decision replaces the pending one.
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
+import { choosesNewMain } from '../../src/node/orchestration/missing-main.js';
+import { NEW_LINES } from '../../src/node/orchestration/owner-answers.js';
 import {
-  AGENT, ENDED_PID, HUMAN, MAIN, closeTasks, decide, failedAttempt, projectSplit, recoveringProject, started,
+  AGENT, ENDED_PID, HUMAN, LAYOUT, MAIN, THEME, closeTasks, decide, failedAttempt, projectSplit, recoveringProject, started,
 } from './fixtures/tracker-task-board.js';
 
 afterEach(closeTasks);
@@ -181,6 +184,83 @@ describe('a recovery turn that a restart of the server ended', () => {
   });
 });
 
+describe('a recovery that was repeated in its own conversation', () => {
+  // The diagnosis reported its session before the end that repeats it.
+  async function repeat(h, end) {
+    let [id] = h.runOf(MAIN).taskIds;
+    let turns = h.turns().length;
+    await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id }, new Map([[id, {
+      id, sessionId: 'diagnosis-session', events: [], ...end(h),
+    }]]), { drive: true });
+    h.clock.value += 90_000;
+    await h.tick();
+    assert.equal(h.turns().length, turns + 1, JSON.stringify(h.card().metadata.orchestratorBlock));
+    assert.equal(h.pool.calls.at(-1).session_id, 'diagnosis-session');
+  }
+
+  let ends = {
+    'a restart': () => ({ status: 'lost', pid: ENDED_PID }),
+    'a provider limit': h => ({ status: 'error', error: 'Usage limit', completedAt: h.clock.value, providerLimit: { until: h.clock.value + 60_000 } }),
+  };
+  for (let [name, end] of Object.entries(ends)) {
+    for (let action of ['retry_same', 'new_session']) {
+      it(`starts the approved attempt (${action}) after ${name}`, async () => {
+        let { h, worker } = await diagnosing();
+        await repeat(h, end);
+        await h.finish(MAIN, decide(worker, action));
+        await h.tick();
+        let attempt = h.runOf(MAIN);
+        assert.equal(h.card().metadata.orchestratorBlock, undefined);
+        assert.deepEqual([attempt.status, attempt.roleRouting.stage, Boolean(attempt.recoveryDecision)], ['running', 'execute', true]);
+        assert.equal(h.pool.calls.at(-1).session_id, action === 'retry_same' ? 'original-session' : undefined);
+      });
+    }
+  }
+
+  it('keeps a reply for the turn that starts when MAIN approved the turn of the project', async () => {
+    let h = await recoveringProject();
+    let turn = h.runOf(MAIN);
+    await failedAttempt(h);
+    await h.tick();
+    assert.equal(h.runOf(MAIN).projectOrchestrator, 'main');
+    reply(h, HUMAN);
+    await h.finish(MAIN, decide(turn, 'retry_same'));
+    let item = () => h.card().metadata.returns.find(event => event.detail === REPLY);
+    await h.service.reconcileWorkflowEscalations({ boardId: h.board.id });
+    assert.equal(item().consumedAt, undefined, 'only an accepted start takes it');
+    await h.tick();
+    assert.equal(item().readBy, h.runOf(MAIN).id);
+    assert.match(h.pool.calls.at(-1).prompt, new RegExp(REPLY));
+  });
+});
+
+it('reads the reply of a person at the return limit', async () => {
+  let { h, worker } = await diagnosing();
+  h.patchCard(MAIN, { orchestratorReturns: { count: 8 } });
+  let turns = h.turns().length;
+  reply(h, HUMAN);
+  await h.finish(MAIN, decide(worker, 'blocked'));
+  await assertOneTurn(h, turns, /Transcript was removed/);
+});
+
+it('opens the rework gate only for the turn that replaces a recovery', async () => {
+  let { h, worker } = await diagnosing();
+  h.moveCard(MAIN, 'quality-audit');
+  let turns = h.turns().length;
+  reply(h, HUMAN);
+  await h.finish(MAIN, decide(worker));
+  await h.service.reconcileWorkflowEscalations({ boardId: h.board.id });
+  let move = context => h.service.requestWorkflowTransition({ cardId: MAIN, toColumnId: 'ready', reason: 'Work on it again.' }, context);
+  assert.equal(h.card().metadata.orchestratorReturns.cause, 'recovery_replaced');
+  for (let context of [AGENT, HUMAN, { ...AGENT, verifiedTaskId: worker.taskIds[0] }]) {
+    assert.notEqual((await move(context)).status, 'accepted');
+  }
+  await h.tick();
+  assert.equal(h.turns().length, turns + 1);
+  assert.notEqual((await move(AGENT)).status, 'accepted');
+  assert.equal((await move({ ...AGENT, verifiedTaskId: h.runOf(MAIN).taskIds[0] })).status, 'accepted');
+});
+
 describe('a card that changes while its recovery is open', () => {
   async function approved() {
     let { h, worker } = await diagnosing();
@@ -228,30 +308,56 @@ describe('a card that changes while its recovery is open', () => {
   });
 });
 
-it('waits for a provider limit that is reported after the run was judged, without a turn', async () => {
-  let h = await recoveringProject();
-  await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
-  await h.tick();
-  let worker = h.runOf(MAIN);
-  await failedAttempt(h, 'Stream closed', false, false);
-  assert.equal(h.card().metadata.runRecovery.phase, 'diagnose');
-  let until = h.clock.value + 3 * 3_600_000;
-  h.sg.set(`tasks/${worker.taskIds[0]}`, { id: worker.taskIds[0], status: 'error', providerLimit: { until } });
-  let turns = h.turns().length;
-  for (let hour = 0; hour < 2; hour++) {
+describe('a provider limit that is reported after the run was judged', () => {
+  const COOLDOWN = 3 * 3_600_000;
+
+  async function judged() {
+    let h = await recoveringProject();
+    await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
     await h.tick();
-    h.clock.value += 3_600_000;
+    let worker = h.runOf(MAIN);
+    await failedAttempt(h, 'Stream closed', false, false);
+    assert.equal(h.card().metadata.runRecovery.phase, 'diagnose');
+    let until = h.clock.value + COOLDOWN;
+    h.sg.set(`tasks/${worker.taskIds[0]}`, { id: worker.taskIds[0], status: 'error', providerLimit: { until } });
+    return { h, until, turns: h.turns().length };
   }
-  await h.tick();
-  await h.poll();
-  assert.equal(h.turns().length, turns);
-  assert.match(h.row('T-1').notification, /limit/i);
-  assert.equal(h.card().metadata.orchestratorBlock, undefined);
-  h.clock.value = until + 60_000;
-  await h.tick();
-  assert.equal(h.turns().length, turns + 1);
-  assert.deepEqual([h.runOf(MAIN).diagnostic, h.runOf(MAIN).recoveryFor], [false, null]);
-  assert.match(h.pool.calls.at(-1).prompt, /A provider limit ended the run/);
+
+  function assertDecides(h) {
+    assert.deepEqual([h.runOf(MAIN).diagnostic, h.runOf(MAIN).recoveryFor], [false, null]);
+    assert.match(h.pool.calls.at(-1).prompt, /A provider limit ended the run/);
+  }
+
+  it('does not hold the deciding turn of an orchestrator on another provider', async () => {
+    let { h, turns } = await judged();
+    await h.tick();
+    assert.equal(h.turns().length, turns + 1);
+    assertDecides(h);
+  });
+
+  it('holds the turn while Agent Pool refuses its own provider', async () => {
+    let { h, until, turns } = await judged();
+    let request = h.pool.proxy.requestFromChild;
+    h.pool.proxy.requestFromChild = async (server, method, payload, timeout) => (
+      payload?.name === 'delegate_task' && h.clock.value < until ? {
+        isError: true,
+        content: [{ type: 'text', text: `Provider "codex" cooldown active until ${new Date(until).toISOString()} after a 429/rate-limit response. Task not started.` }],
+      } : request(server, method, payload, timeout));
+    let { length } = h.pool.calls;
+    for (let hour = 0; hour < 2; hour++) {
+      await h.tick();
+      h.clock.value += 3_600_000;
+    }
+    await h.poll();
+    assert.equal(h.pool.calls.length, length, 'no turn is spent');
+    assert.match(h.row('T-1').notification, /limit|cooldown/i);
+    assert.equal(h.card().metadata.orchestratorBlock, undefined);
+    h.clock.value = until + 60_000;
+    await h.tick();
+    assert.equal(h.pool.calls.length, length + 1);
+    assert.equal(h.turns().filter(run => run.taskIds.length).length, turns + 1);
+    assertDecides(h);
+  });
 });
 
 describe('a provider without credits', () => {
@@ -321,8 +427,8 @@ it('continues the session that answered and tells the deciding turn what may be 
 describe('a missing conversation of MAIN', () => {
   let questions = h => h.alerts.filter(alert => alert.reason === 'task_needs_decision').length;
 
-  async function lostMain() {
-    let h = await started(['a']);
+  async function lostMain(options = {}) {
+    let h = await started(['a'], options);
     h.sg.updateChatSession(h.runOf(MAIN).sessionChatId, 'original-session');
     h.closeChild('a');
     await h.tick();
@@ -362,16 +468,74 @@ describe('a missing conversation of MAIN', () => {
     assert.equal(h.sg.get('orchestrationMain').session.reason, 'missing_conversation');
   });
 
-  it('understands the answer the tracker relays', async () => {
-    let h = await lostMain();
-    let turns = h.turns().length;
-    h.service.replyToCard({
-      cardId: MAIN,
-      body: 'Tracker owner response on row 2 (revision 2): the row holds an answer.\ncontext: Do nothing yet\nStart a new MAIN conversation with the present state\n\nNew since the question was shown:\n- Start a new MAIN conversation with the present state',
-    }, HUMAN);
+  const LABEL = 'Start a new MAIN conversation with the present state';
+
+  async function writeOnRow(h, context) {
+    h.editRow('T-1', { context });
+    await h.settle();
     await h.tick();
+    await h.settle();
+  }
+
+  it('takes from the tracker row only a line written after the question', async () => {
+    let old = `${LABEL}\nDo nothing yet`;
+    let h = await lostMain({ rows: [{ ...LAYOUT, context: old }], contextFields: ['context'] });
+    let turns = h.turns().length;
+    await writeOnRow(h, `${old}\nPlease look again.`);
+    assert.equal(h.turns().length, turns, 'the old lines answer nothing');
+    assert.ok(h.card().metadata.returns.some(item => item.detail?.includes('Please look again.')), 'the text is kept');
+    await writeOnRow(h, `${old}\nPlease look again.\n${LABEL}`);
     assert.equal(h.turns().length, turns + 1);
     assert.equal(h.pool.calls.at(-1).session_id, undefined);
+  });
+
+  for (let [name, body, starts] of [
+    ['the label alone', LABEL, true],
+    ['the label in quotes with other words', `"${LABEL}".\nUse the other folder.`, true],
+    ['a prefix that forbids it', `Do not do this: ${LABEL}`, false],
+    ['a line that forbids it', `${LABEL}\nNo, do not start it.`, false],
+    ['both labels', `${LABEL}\nDo nothing yet`, false],
+  ]) {
+    it(`${starts ? 'starts' : 'does not start'} on ${name}`, () => {
+      assert.equal(choosesNewMain({ body }), starts);
+      let relayed = `Tracker owner response on row 2 (revision 2): the row holds an answer.\ncontext: ${body}`;
+      assert.equal(choosesNewMain({ relayed: true, body: relayed }), false, 'the row without new lines');
+      let lines = body.split('\n').map(line => `- ${line}`).join('\n');
+      assert.equal(choosesNewMain({ relayed: true, body: `${relayed}\n\n${NEW_LINES}${lines}\n\nThese cards wait.` }), starts);
+    });
+  }
+
+  it('keeps a reply beside a finished answer, and one choice frees every task', async () => {
+    let h = await lostMain();
+    let other = 'tracker-t-2';
+    fs.writeFileSync(h.file, JSON.stringify({
+      rows: [...h.readRows(), { ...h.row('T-1'), ...THEME, claim: '', session: '', notification: '' }],
+    }));
+    await h.poll();
+    await h.tick();
+    h.service.replyToCard({ cardId: other, body: 'An earlier answer.', resolve: true }, HUMAN);
+    await h.tick();
+    let { orchestratorBlock } = h.card().metadata;
+    let run = h.turns(other).at(-1);
+    if (run.status === 'running') await h.finish(other, 'WAIT_FOR: a | its result\nWORKFLOW_RESULT: completed');
+    h.patchCard(other, { orchestratorBlock });
+    h.service.replyToCard({ cardId: other, body: REPLY }, HUMAN);
+    assert.ok(h.card(other).metadata.returns.some(item => item.detail === REPLY), 'the reply is kept');
+    await h.tick();
+    await h.poll();
+    let turns = h.turns(other).length;
+
+    h.service.replyToCard({ cardId: MAIN, optionId: 'new_main_conversation' }, HUMAN);
+    await h.tick();
+    await h.finish(MAIN, 'Nothing more.\nWORKFLOW_RESULT: completed');
+    for (let pass = 0; pass < 3; pass++) {
+      await h.service.reconcileWorkflowRecovery({ boardId: h.board.id });
+      await h.tick();
+    }
+    assert.equal(h.card(other).metadata.orchestratorBlock, undefined);
+    assert.equal(h.turns(other).length, turns + 1);
+    assert.match(h.pool.calls.at(-1).prompt, new RegExp(REPLY));
+    assert.match(h.pool.calls.at(-1).prompt, /earlier one is missing/);
   });
 
   it('rests on "Do nothing yet"', async () => {

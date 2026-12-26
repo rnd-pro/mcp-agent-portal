@@ -163,7 +163,7 @@ import {
 } from './orchestration/operation-wait.js';
 import { createSplitDelivery, withParts } from './orchestration/split-delivery.js';
 import { choosesNewMain, choosesToWait, missingMainQuestion, newMainBrief } from './orchestration/missing-main.js';
-import { isPersonReply, ownerGuidanceText, repliesBlock, unreadReplies, withRepliesRead } from './orchestration/card-replies.js';
+import { isKeptReply, isPersonReply, ownerGuidanceText, repliesBlock, unreadReplies, withRepliesRead } from './orchestration/card-replies.js';
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
 import { createOrchestrationState } from './orchestration/orchestration-state.js';
 import { taskHistory } from './orchestration/task-history.js';
@@ -5076,7 +5076,8 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // MAIN is one conversation for all tasks. The chat keeps its history, and the new session starts with the checkpoint.
-  function startNewMain(sessionId) {
+  function startNewMain(sessionId, answeredCardId, ts) {
+    releaseMissingMain(sessionId, answeredCardId, ts);
     let { chatId } = orchestration.ensureMain();
     let chat = stateGraph.readWorkingChat(chatId);
     // The answer on another task has replaced it already.
@@ -5087,6 +5088,38 @@ export function createWorkflowBoardService(opts = {}) {
       reason: 'missing_conversation',
     });
     stateGraph.updateChatSession(chatId, null);
+  }
+
+  // One answer is for all tasks: every other card that stopped on the same conversation goes on with one turn, which
+  // reads the replies kept for MAIN. Its question is void with the block.
+  function releaseMissingMain(sessionId, answeredCardId, ts) {
+    for (let card of workCards()) {
+      if (card.id === answeredCardId || card.metadata?.orchestratorBlock?.missingSession !== sessionId) continue;
+      persistCardMetadata(card, metadata => {
+        delete metadata.orchestratorBlock;
+        metadata.returns = coalesceReturnEvents(metadata.returns?.map(item => (isKeptReply(item) ? {
+          ...item,
+          actionable: true,
+        } : item)), normalizeWorkflowReturnEvent({
+          kind: 'discovered',
+          detail: 'The owner ordered a new conversation of MAIN.',
+        }, {
+          now: ts,
+          correlationId: card.id,
+          raisedBy: 'board',
+          eventId: `new-main-${card.id}-${ts}`,
+        }));
+        // The brief stays with the turn, however long that waits for the one session of MAIN.
+        metadata.orchestratorTurn = withOrchestratorTurn(metadata, newMainBriefOf(card), ts).orchestratorTurn;
+      });
+    }
+  }
+
+  function newMainBriefOf(card) {
+    return newMainBrief(childCardsForParent(card.id).map(child => ({
+      ...child,
+      closedAs: closedAs(child),
+    })));
   }
 
   // The question is void once the orchestrator can act again: only the question this block raised counts as answered.
@@ -10257,12 +10290,17 @@ export function createWorkflowBoardService(opts = {}) {
     );
     let metadata = card.metadata && typeof card.metadata === 'object' ? { ...card.metadata } : {};
     let block = metadata.orchestratorBlock;
-    let renewsMain = Boolean(block?.missingSession) && !byAgent && choosesNewMain(comment);
+    let answer = {
+      ...comment,
+      relayed: Boolean(source),
+      title: card.title,
+    };
+    let renewsMain = Boolean(block?.missingSession) && !byAgent && choosesNewMain(answer);
     let kept = Boolean(block?.missingSession) && !renewsMain;
     metadata.returns = coalesceReturnEvents(metadata.returns, {
       ...returnEvent,
       ...(kept ? { actionable: false } : {}),
-      ...(renewsMain ? { detail: `${returnEvent.detail}\n${newMainBrief(childCardsForParent(card.id).map(child => ({ ...child, closedAs: closedAs(child) })))}` } : {}),
+      ...(renewsMain ? { detail: `${returnEvent.detail}\n${newMainBriefOf(card)}` } : {}),
     });
     if (!byAgent) {
       metadata.humanAnswer = {
@@ -10273,7 +10311,7 @@ export function createWorkflowBoardService(opts = {}) {
     // An agent orders a card that cannot start once more. After that the cause is the owner's.
     let failed = byAgent && metadata.orchestratorBlock?.cause === 'run_recovery';
     // A missing conversation of MAIN reads nothing: only the owner's choice starts another one. The text is kept for it.
-    if (renewsMain) startNewMain(block.missingSession);
+    if (renewsMain) startNewMain(block.missingSession, card.id, ts);
     let held = kept || (failed ? isMainCard(card) || !isUndecided(card)
       : byAgent && stoppedAtStart(metadata) && metadata.startOrderedByAgent);
     if (failed && !held) metadata = withOrderedRestart({ ...card, metadata }).metadata;
@@ -10284,7 +10322,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     // The person closes the decision: clear the live escalation episode (the routed return remains in the
     // inbox as the durable answer + wakes the orchestrator). The auto-rework budget resets with it.
-    if (kept && !byAgent && !block.repeated && !choosesToWait(comment)) {
+    if (kept && !byAgent && !block.repeated && !choosesToWait(answer)) {
       metadata.orchestratorBlock = { ...block, repeated: true };
       metadata.ownerHoldQuestion = { ...metadata.ownerHoldQuestion, key: '' };
       delete metadata.escalation;
@@ -13306,6 +13344,12 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // Whether the call comes from the running orchestrator turn of this card.
+  function isInDecidingTurn(cardId, { verifiedTaskId }) {
+    let run = verifiedTaskId ? activeRunForCard(cardId) : null;
+    return isDecidingTurn(run) && run.taskIds.includes(verifiedTaskId);
+  }
+
   async function requestWorkflowTransition(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = textOrNull(args.cardId ?? args.card_id);
@@ -13348,12 +13392,6 @@ export function createWorkflowBoardService(opts = {}) {
       orchestration,
       sideEffects: orchestration.sideEffects || [],
     };
-  // Whether the call comes from the running orchestrator turn of this card.
-  function isInDecidingTurn(cardId, { verifiedTaskId }) {
-    let run = verifiedTaskId ? activeRunForCard(cardId) : null;
-    return isDecidingTurn(run) && run.taskIds.includes(verifiedTaskId);
-  }
-
   }
 
   function deleteWorkItem(args = {}, context = {}) {

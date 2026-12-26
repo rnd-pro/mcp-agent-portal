@@ -34,6 +34,15 @@ export function unreadReplies(card, runs) {
 }
 
 /**
+ * Whether a reply is kept on a card whose orchestrator cannot read it yet: it wakes nobody until then.
+ * @param {object} item
+ * @returns {boolean}
+ */
+export function isKeptReply(item) {
+  return isCardReply(item) && item.actionable === false && !item.consumedAt;
+}
+
+/**
  * Whether a reply is a person's own words, not an instruction of an agent or a note of the host.
  * @param {object} reply
  * @returns {boolean}

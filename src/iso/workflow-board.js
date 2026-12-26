@@ -612,6 +612,7 @@ export function returnEventSupersedes(incoming, prior) {
   if (!incoming || !prior) return false;
   if (incoming.correlationId !== prior.correlationId) return false;
   if (incoming.supersedes && incoming.supersedes === prior.eventId) return true;
+  if (isCardReply(prior)) return false;      // what someone wrote is read by a turn
   if (prior.needsResponse) return false;     // an unanswered question never auto-vanishes
   if (prior.terminal) return false;          // a late non-terminal cannot un-finish a run
   if (incoming.seq !== null && prior.seq !== null && incoming.seq < prior.seq) return false;
@@ -648,7 +649,7 @@ export function coalesceReturnEvents(events, incoming, limit = 12) {
     return capReturnInbox(list, limit);
   }
   // A coalesce-only incoming is dropped when a terminal for its correlationId already landed.
-  if (!incoming.actionable && !incoming.terminal
+  if (!incoming.actionable && !incoming.terminal && !isCardReply(incoming)
     && list.some(prior => prior.correlationId === incoming.correlationId && prior.terminal)) {
     return capReturnInbox(list, limit);
   }

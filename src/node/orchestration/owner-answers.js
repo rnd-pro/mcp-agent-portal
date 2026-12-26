@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 
 import { treePause } from './card-pause.js';
+import { isKeptReply } from './card-replies.js';
 import { eventRecords, journalEventId, journalEvents } from './orchestration-journal.js';
 import { boardProgress, cardStatus } from '../tracker-queue/board-progress.js';
 import { rollupTitle } from '../tracker-queue/tracker-reports.js';
@@ -10,6 +11,8 @@ import { isRunWorking } from '../workflow-run-end.js';
 
 const QUESTION = 'owner_question';
 const DECISION = 'owner_answer';
+// Starts the lines of a relayed row that the owner wrote since the question.
+export const NEW_LINES = 'New since the question was shown:\n';
 
 function hash(text) {
   return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
@@ -55,7 +58,7 @@ export function createOwnerAnswers({
   }
 
   function unreadReplies(card) {
-    return (card.metadata?.returns ?? []).filter(item => item.payload?.commentId && !item.consumedAt);
+    return (card.metadata?.returns ?? []).filter(item => item.payload?.commentId && !item.consumedAt && !isKeptReply(item));
   }
 
   // No run of the card is live, and no reply is already on its way to the orchestrator.
@@ -292,10 +295,9 @@ export function createOwnerAnswers({
     return `Tracker owner response on row ${task.rowKey} (revision ${revision}): ${what}.${text}`;
   }
 
-  // For the reader only.
   function newLines(before, input) {
     let added = before ? addedLines(before, input) : [];
-    return added.length ? `\n\nNew since the question was shown:\n${added.map(line => `- ${line}`).join('\n')}` : '';
+    return added.length ? `\n\n${NEW_LINES}${added.map(line => `- ${line}`).join('\n')}` : '';
   }
 
   /**
