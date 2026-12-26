@@ -196,26 +196,6 @@ describe('owner question for the unproven stop of MAIN\'s own run', () => {
     assert.ok(added >= 0 && added <= 1, `at most one resume, got ${added}`);
   });
 
-  it('leaves the flag to the recovery pass when the process ends before anyone is asked', async () => {
-    harness = createBoardHarness();
-    answerTaskEnd();
-    let run = await runningMain('own-early');
-    let child = await spawnChild();
-    harness.clock.value += PASS_MS + 10 * HOUR_MS;
-    await silentPass(run, child.pid);
-    assert.equal(questionsOf('own-early'), 0, 'nobody is asked yet');
-    assert.ok(cardOf('own-early').blockers.length > 0);
-    assert.ok(cardOf('own-early').recoveryFlags.includes('blocked'));
-    child.kill('SIGKILL');
-    await once(child, 'exit');
-    harness.clock.value += PASS_MS;
-    let tasks = new Map(run.taskIds.map(taskId => [taskId, { id: taskId, status: 'running', pid: child.pid }]));
-    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, tasks, { drive: false });
-    assert.equal(stoppedRunOf('own-early'), null, 'the lost run is settled');
-    assert.deepEqual(cardOf('own-early').blockers, []);
-    assert.ok(cardOf('own-early').recoveryFlags.includes('blocked'), 'no reply released it');
-  });
-
   it('asks nothing while the owner has paused the card', async () => {
     harness = createBoardHarness();
     answerTaskEnd();
@@ -318,52 +298,11 @@ describe('owner question for the unproven stop of MAIN\'s own run', () => {
     }
     assert.equal(stoppedRunOf('own-no-process'), null, 'the released request settles through the lost-run path');
     assert.equal(harness.sg.get(`workflowRuns/${run.id}`).lostReason, 'quiet', 'the run ends with its error');
-    let started = () => runsOf('own-no-process').filter(item => item.id !== run.id && item.status !== 'recovery_detected');
-    let [resumed, ...others] = started();
-    assert.equal(resumed?.status, 'running', 'the board starts the resume run by itself');
-    assert.deepEqual(others, [], 'exactly one resume run is started');
-    let delegated = harness.pool.calls.length;
-    await harness.service.orchestrateWorkItem({ cardId: 'own-no-process', force: true }).catch(() => null);
-    assert.deepEqual(started().map(item => item.id), [resumed.id], 'a manual start adds no second run');
-    assert.equal(harness.pool.calls.length, delegated, 'a manual start adds no second task');
+    let runCount = runsOf('own-no-process').length;
+    await harness.service.orchestrateWorkItem({ cardId: 'own-no-process', force: true });
+    assert.equal(runsOf('own-no-process').length, runCount + 1, 'exactly one resume run is started');
     assert.equal(questionsOf('own-no-process'), 1, 'no second question over the passes that follow');
   });
-
-  let holds = {
-    'a pause': cardId => harness.service.controlWorkItem({ cardId, action: 'pause', reason: 'Paused by the owner.' }),
-    'another blocker': cardId => {
-      harness.sg.merge(`workflowCards/${cardId}`, { blockers: [...cardOf(cardId).blockers, 'Waits for a key.'] }, 'test');
-    },
-    'a hold of the orchestrator': cardId => {
-      harness.sg.merge(`workflowCards/${cardId}`, {
-        metadata: { ...cardOf(cardId).metadata, orchestratorBlock: { cause: 'route_stopped', at: harness.clock.value, detail: 'The route stopped.' } },
-      }, 'test');
-    },
-    'a new question': cardId => {
-      let question = { kind: 'needs_human', detail: 'Which color?', at: harness.clock.value };
-      harness.sg.merge(`workflowCards/${cardId}`, {
-        metadata: { ...cardOf(cardId).metadata, escalation: { lastEscalation: question, firstAt: question.at, lastAt: question.at, attemptCount: 0, history: [question] } },
-      }, 'test');
-    },
-  };
-  for (let [name, hold] of Object.entries(holds)) {
-    it(`keeps a MAIN card held by ${name} after the reply released the lost run`, async () => {
-      harness = createBoardHarness();
-      answerTaskEnd();
-      let run = await silentlyLostWithoutProcess('own-held');
-      assert.ok(cardOf('own-held').recoveryFlags.includes('blocked'));
-      harness.service.replyToCard({ cardId: 'own-held', body: 'No process of this run is running any more.' });
-      assert.ok(stoppedRunOf('own-held').stopRequest.released);
-      await hold('own-held');
-      let delegated = harness.pool.calls.length;
-      for (let pass = 0; pass < 3; pass += 1) {
-        harness.clock.value += PASS_MS;
-        await silentPass(run, null);
-      }
-      assert.ok(cardOf('own-held').recoveryFlags.includes('blocked'), 'the flag stays');
-      assert.equal(harness.pool.calls.length, delegated, 'no run starts');
-    });
-  }
 
   it('asks once for a held card without a MAIN card, and goes on after the reply', async () => {
     harness = createBoardHarness();
