@@ -8,7 +8,7 @@ import path from 'node:path';
 import { plainGit } from '../git-command.js';
 import { createTurns } from '../preview-publication/site-repository.js';
 import { SHARED_BRANCH } from '../shared-copy/copy-limit.js';
-import { cappedLines } from './capped-lines.js';
+import { cappedLines, quotedName } from './capped-lines.js';
 import { createRemoteBranch, PushRefusal } from './remote-branch.js';
 
 const PUSHES = 'workflowBranchPushes';
@@ -18,9 +18,10 @@ const RETRY_MS = [
   5 * 60_000,
   30 * 60_000,
 ];
+const CLOSED_KEPT_MS = 7 * 24 * 60 * 60_000;
 const CARD_BRANCH = /^agent-portal\/[\w.-]+$/;
 // The owner decided these, or there is nowhere to push to: the orchestrator is not woken.
-const QUIET = new Set(['no_remote', 'not_permitted', 'permission_malformed', 'excluded_path', 'content_refused']);
+const QUIET = new Set(['no_remote', 'not_permitted', 'permission_malformed', 'excluded_path', 'content_refused', 'too_large']);
 
 /**
  * @typedef {object} BranchPush
@@ -49,11 +50,12 @@ const QUIET = new Set(['no_remote', 'not_permitted', 'permission_malformed', 'ex
  * @param {() => number} deps.now
  * @param {string} deps.source
  * @param {(projectId: string|null, repository: string) => Promise<any>} deps.ruleOf see milestoneSavesRule
- * @param {(cardId: string) => 'open'|'busy'|'over'} deps.restOf `busy`: a run or a commit decision is open
+ * @param {(cardId: string) => 'open'|'closed'|'gone'} deps.placeOf
+ * @param {(cardId: string) => boolean} deps.isBusy a run or a commit decision is open
  * @param {(cardId: string, kind: string, detail: string, eventId: string) => void} deps.notify adds a return to the card
  * @param {{ repositoryOf?: (url: string) => string|null, pushMs?: number }} [options] test seams
  */
-export function createBranchPush({ stateGraph, now, source, ruleOf, restOf, notify }, options = {}) {
+export function createBranchPush({ stateGraph, now, source, ruleOf, placeOf, isBusy, notify }, options = {}) {
   /** @type {Map<string, ReturnType<typeof createTurns>>} */
   let turns = new Map();
   /** @type {Map<string, Promise<void>>} */
@@ -93,7 +95,7 @@ export function createBranchPush({ stateGraph, now, source, ruleOf, restOf, noti
         dir: path.join(record.path, sub.path), sha: sub.sha, branch: remoteName(sub.branch), baseRef: null, isShared: record.isShared,
       }).catch(error => {
         if (!(error instanceof PushRefusal) || error.code === 'not_permitted') throw error;
-        throw new PushRefusal(error.code === 'no_remote' ? 'submodule_missing' : error.code, `submodule ${sub.path}: ${error.message}`, error);
+        throw new PushRefusal(error.code === 'no_remote' ? 'submodule_missing' : error.code, `submodule ${quotedName(sub.path)}: ${error.message}`, error);
       });
     }
     await push({
@@ -117,7 +119,6 @@ export function createBranchPush({ stateGraph, now, source, ruleOf, restOf, noti
     if (record?.state !== 'due') return;
     try {
       await deliver(record);
-      await settleEarlier(record);
     } catch (error) {
       let known = error instanceof PushRefusal ? error : new PushRefusal('push_failed', error.message, { isFinal: false });
       let wait = known.isFinal ? undefined : RETRY_MS[record.attempts];
@@ -125,7 +126,10 @@ export function createBranchPush({ stateGraph, now, source, ruleOf, restOf, noti
         code: known.code, reason: known.message, attempts: record.attempts + 1, ...(error.repository ? { repository: error.repository } : {}),
         ...(wait ? { nextAt: now() + wait } : { state: 'stopped', isUntold: !QUIET.has(known.code) }),
       });
+      return;
     }
+    settle(record, { state: 'pushed', isUntold: false });
+    await settleEarlier(record);
   }
 
   function start({ cardId, repoRoot }) {
@@ -137,13 +141,25 @@ export function createBranchPush({ stateGraph, now, source, ruleOf, restOf, noti
     jobs.set(cardId, job);
   }
 
-  function tell(record) {
-    let rest = restOf(record.cardId);
-    if (rest === 'busy') return;
-    settle(record, { isUntold: false });
-    if (rest === 'open') {
+  // The ID of the return keeps a second one from appearing when the record could not be written after it.
+  function tell(record, place) {
+    if (place === 'open') {
+      if (isBusy(record.cardId)) return;
       notify(record.cardId, 'discovered', `The commit of this card stays valid, but it was not pushed to its development branch: ${record.reason}`, `branch-push:${record.sha}`);
     }
+    settle(record, { isUntold: false });
+  }
+
+  function isOver({ state, at }, place) {
+    return place === 'gone' || place === 'closed' && (state === 'pushed' || state === 'stopped' && now() - at > CLOSED_KEPT_MS);
+  }
+
+  function step(record) {
+    if (jobs.has(record.cardId)) return;
+    let place = placeOf(record.cardId);
+    if (isOver(record, place)) stateGraph.commit([{ op: 'delete', path: `${PUSHES}/${record.cardId}` }], source);
+    else if (record.state === 'due' && record.nextAt <= now()) start(record);
+    else if (record.isUntold) tell(record, place);
   }
 
   return {
@@ -174,11 +190,14 @@ export function createBranchPush({ stateGraph, now, source, ruleOf, restOf, noti
       queueMicrotask(() => start(stateGraph.get(`${PUSHES}/${card.id}`)));
     },
 
-    /** Starts what is due and hands over what stopped. Returns at once. */
+    /** Starts what is due, hands over what stopped and forgets what is over. Returns at once and never throws. */
     tick() {
       for (let record of records()) {
-        if (record.state === 'due' && record.nextAt <= now()) start(record);
-        else if (record.isUntold) tell(record);
+        try {
+          step(record);
+        } catch (error) {
+          console.error(`[branch-push] the push of card ${record.cardId} waits for the next round: ${error.message}`);
+        }
       }
     },
 

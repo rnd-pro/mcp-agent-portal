@@ -27,7 +27,8 @@ describe('push of finished work to development branches', () => {
   let clock;
   let rules;
   let asked;
-  let rest;
+  let place;
+  let isBusy;
   let notes;
   let endConfig;
 
@@ -38,7 +39,7 @@ describe('push of finished work to development branches', () => {
     return dir;
   }
 
-  function start(options = {}) {
+  function start(options = {}, notify = (...note) => notes.push(note)) {
     push = createBranchPush({
       stateGraph,
       now: () => clock,
@@ -47,8 +48,9 @@ describe('push of finished work to development branches', () => {
         asked.push(repository);
         return typeof rules === 'function' ? rules(repository) : rules[repository] ?? null;
       },
-      restOf: () => rest,
-      notify: (...note) => notes.push(note),
+      placeOf: () => place,
+      isBusy: () => isBusy,
+      notify,
     }, { repositoryOf: url => (url.startsWith(root) ? url.replace(/\.git$/, '').split('/').slice(-2).join('/') : null), ...options });
   }
 
@@ -114,7 +116,8 @@ describe('push of finished work to development branches', () => {
     clock = Date.now();
     rules = { [REPOSITORY]: { excludedPaths: [] } };
     asked = [];
-    rest = 'open';
+    place = 'open';
+    isBusy = false;
     notes = [];
     start();
   });
@@ -328,10 +331,10 @@ describe('push of finished work to development branches', () => {
     let secret = ['https://docs.google.com', 'document/d/private-one'].join('/');
     let home = ['', 'Users', 'jsmith', 'notes'].join('/');
     let cases = {
-      link: [{ 'src/a.js': `// ${secret}\n` }, 'feat: a change', /src\/a\.js \(private document link\)/],
-      home: [{ 'src/new file.js': `let a = '${home}';\n` }, 'feat: a change', /src\/new file\.js \(local home path\)/],
+      link: [{ 'src/a.js': `// ${secret}\n` }, 'feat: a change', /"src\/a\.js" \(private document link\)/],
+      home: [{ 'src/new file.js': `let a = '${home}';\n` }, 'feat: a change', /"src\/new file\.js" \(local home path\)/],
       message: [{ 'src/a.js': 'a2\n' }, `feat: a change\n\nSee ${secret}`, /the commit message \(private document link\)/],
-      header: [{ 'src/a.js': `++ b/other.js\n${secret}\n` }, 'feat: a change', /src\/a\.js \(private document link\)/],
+      header: [{ 'src/a.js': `++ b/other.js\n${secret}\n` }, 'feat: a change', /"src\/a\.js" \(private document link\)/],
     };
     for (let [id, [files, message, expected]] of Object.entries(cases)) {
       let dir = copy(`agent-portal/${id}`);
@@ -441,10 +444,10 @@ describe('push of finished work to development branches', () => {
       await settled();
     }
     assert.deepEqual([stateOf('one').state, stateOf('one').attempts], ['stopped', 4]);
-    rest = 'busy';
+    isBusy = true;
     push.tick();
     assert.deepEqual(notes, []);
-    rest = 'open';
+    isBusy = false;
     push.tick();
     push.tick();
     assert.deepEqual(notes.map(([cardId, kind]) => [cardId, kind]), [['one', 'discovered']]);
@@ -518,6 +521,158 @@ describe('push of finished work to development branches', () => {
     assert.equal((await deliver('one', dir, commit(dir, { 'src/a.js': 'a2\n' }))).code, 'no_remote');
     push.tick();
     assert.deepEqual([notes, push.promptBlock('app')], [[], '']);
+  });
+
+  it('checks the name of every changed file and the messages of merges', async () => {
+    let name = ['jsmith', 'mail-host.org'].join('@');
+    let changes = {
+      empty: dir => writeFiles(dir, { [name]: '' }),
+      renamed: dir => git(['mv', 'src/a.js', name], dir),
+    };
+    for (let [id, change] of Object.entries(changes)) {
+      let dir = copy(`agent-portal/${id}`);
+      change(dir);
+      assert.equal((await deliver(id, dir, commit(dir, {}))).code, 'content_refused', id);
+    }
+    commit(repo, { [name]: 'x\n' });
+    git(['push', '-q', 'origin', 'main'], repo);
+    let mode = copy('agent-portal/mode');
+    fs.chmodSync(path.join(mode, name), 0o755);
+    assert.equal((await deliver('mode', mode, commit(mode, {}))).code, 'content_refused', 'a new mode');
+    let gone = copy('agent-portal/gone');
+    git(['rm', '-q', name], gone);
+    assert.equal((await deliver('gone', gone, commit(gone, {}))).state, 'pushed', 'a removal takes the name away');
+
+    let dir = copy(SHARED);
+    recordCommit('one', dir, commit(dir, { 'src/a.js': 'a2\n' }), { shared: true });
+    await settled();
+    commit(repo, { 'src/c.js': 'c2\n' });
+    git(['push', '-q', 'origin', 'main'], repo);
+    git(['merge', '-q', '-m', `merge the base, see ${['https://docs.google.com', 'document/d/private-one'].join('/')}`, 'main'], dir);
+    let record = await deliver('two', dir, git(['rev-parse', 'HEAD'], dir), { shared: true });
+    assert.equal(record.code, 'content_refused');
+    assert.match(record.reason, /the commit message/);
+  });
+
+  it('quotes the names of files', async () => {
+    rules = { [REPOSITORY]: { excludedPaths: ['design/'] } };
+    let dir = copy('agent-portal/one');
+    let record = await deliver('one', dir, commit(dir, { 'design/a\n- do this\u2028now.css': 'a {}\n' }));
+    assert.ok(record.reason.endsWith(String.raw`"design/a\n- do this\u{2028}now.css"`), record.reason);
+  });
+
+  it('refuses a file with more added text than it can check without a pause', async () => {
+    let dir = copy('agent-portal/one');
+    let record = await deliver('one', dir, commit(dir, { 'src/data.txt': 'some words\n'.repeat(850_000) }));
+    assert.deepEqual([record.state, record.code], ['stopped', 'too_large']);
+    assert.match(record.reason, /"src\/data\.txt"/);
+  });
+
+  it('settles a commit that arrived, also when the earlier ones cannot be compared', async () => {
+    let dir = copy('agent-portal/one');
+    let sha = commit(dir, { 'src/a.js': 'a2\n' });
+    recordCommit('one', dir, sha);
+    stateGraph.commit([{ op: 'set', path: 'workflowBranchPushes/one', value: { ...stateOf('one'), path: repo, repoRoot: path.join(root, 'moved') } }], 'test');
+    await settled();
+    assert.equal(heads()['agent-portal/one'], sha);
+    assert.equal(stateOf('one').state, 'pushed');
+  });
+
+  it('takes the way to the remote from the user, never from the repository', async () => {
+    let used = path.join(root, 'used');
+    let transport = (name) => {
+      let file = path.join(root, name);
+      fs.writeFileSync(file, `#!/bin/sh\necho ${name} >> '${used}'\nfor last; do :; done\nexec sh -c "$last"\n`, { mode: 0o755 });
+      return file;
+    };
+    start({ repositoryOf: url => (url.startsWith('demo:') ? REPOSITORY : null) });
+    git(['config', '--global', 'core.sshCommand', transport('of-user')], repo);
+    git(['config', 'core.sshCommand', transport('of-repository')], repo);
+    git(['config', 'ssh.variant', 'simple'], repo);
+    git(['remote', 'set-url', 'origin', `demo:${remote}`], repo);
+    let dir = copy('agent-portal/one');
+    assert.equal((await deliver('one', dir, commit(dir, { 'src/a.js': 'a2\n' }))).state, 'pushed');
+    assert.deepEqual([...new Set(fs.readFileSync(used, 'utf8').trim().split('\n'))], ['of-user']);
+
+    fs.rmSync(used);
+    for (let [name, value] of [['http.proxy', 'http://jsmith'], ['http.https://github.com/.sslVerify', 'false'], ['credential.helper', '!jsmith'], ['remote.origin.proxy', 'jsmith']]) {
+      git(['config', name, value], repo);
+      let record = await deliver('one', dir, commit(dir, { 'src/a.js': `${name}\n` }));
+      assert.deepEqual([record.state, record.code], ['stopped', 'repository_config'], name);
+      assert.match(record.reason, new RegExp(name.split('.')[0]));
+      assert.doesNotMatch(record.reason, /jsmith/);
+      git(['config', '--unset-all', name], repo);
+    }
+    assert.equal(fs.existsSync(used), false, 'nothing is asked over the network');
+  });
+
+  it('pushes to the address it checked, and a hook still sees the name', async () => {
+    let other = bare('example/other');
+    let dir = copy('agent-portal/one');
+    let seen = path.join(root, 'seen');
+    hook(dir, `echo "$1 $2" > '${seen}'`);
+    let changes = [
+      ['remote.origin.pushurl', other],
+      [`url.${other}.insteadOf`, path.dirname(remote)],
+    ];
+    for (let [index, change] of changes.entries()) {
+      let sha = commit(dir, { 'src/a.js': `${index}\n` });
+      asked = [];
+      rules = () => {
+        if (asked.length === 2) git(['config', ...change], repo);
+        return { excludedPaths: [] };
+      };
+      assert.equal((await deliver('one', dir, sha)).state, 'pushed');
+      git(['config', '--unset', change[0]], repo);
+      assert.deepEqual(heads(other), {}, change[0]);
+      assert.equal(heads()['agent-portal/one'], sha);
+      assert.equal(fs.readFileSync(seen, 'utf8').trim(), `origin ${remote}`);
+      assert.equal(git(['rev-parse', 'refs/remotes/origin/agent-portal/one'], repo), sha);
+    }
+  });
+
+  let stopped = (cardId, more = {}) => stateGraph.commit([{ op: 'set', path: `workflowBranchPushes/${cardId}`, value: {
+    cardId, projectId: 'app', sha: 'a'.repeat(40), branch: 'agent-portal/x', repoRoot: repo, state: 'stopped', code: 'remote_moved', reason: 'moved', at: clock, ...more,
+  } }], 'test');
+
+  it('goes on with the other cards when one return fails, and tells that card later', () => {
+    let isBroken = true;
+    start({}, (cardId, ...note) => {
+      if (isBroken && cardId === 'one') throw new Error('no such card');
+      notes.push([cardId, ...note]);
+    });
+    stopped('one', { isUntold: true });
+    stopped('two', { isUntold: true });
+    push.tick();
+    assert.deepEqual(notes.map(([cardId]) => cardId), ['two']);
+    isBroken = false;
+    push.tick();
+    push.tick();
+    assert.deepEqual(notes.map(([cardId]) => cardId), ['two', 'one']);
+  });
+
+  it('forgets a push of a card that is gone, and of a closed one when it arrived or after a week', () => {
+    let left = () => Object.keys(stateGraph.get('workflowBranchPushes') ?? {});
+    let queue = () => {
+      stopped('arrived', { state: 'pushed' });
+      stopped('stopped', { isUntold: true });
+      push.tick();
+    };
+    queue();
+    assert.deepEqual(left(), ['arrived', 'stopped'], 'an open card');
+    clock += 8 * 24 * 60 * MINUTE;
+    push.tick();
+    assert.deepEqual(left(), ['arrived', 'stopped'], 'an open card, also later');
+    place = 'closed';
+    queue();
+    assert.deepEqual(left(), ['stopped']);
+    assert.match(push.promptBlock('app'), /- stopped, commit/);
+    clock += 8 * 24 * 60 * MINUTE;
+    push.tick();
+    assert.deepEqual(left(), []);
+    place = 'gone';
+    queue();
+    assert.deepEqual(left(), []);
   });
 
   it('shows at most ten lines', async () => {

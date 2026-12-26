@@ -3,15 +3,19 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { compactRedacted } from '../chat-events/redaction.js';
-import { plainGit } from '../git-command.js';
+import { git, plainGit } from '../git-command.js';
 import { QUIET_ENV } from '../newest-base.js';
 import { runProcessWithWatchdog } from '../ops/process.js';
 import { withoutLinks } from '../preview-publication/preview-refusal.js';
-import { repositoryHook } from '../shared-copy/commit-hooks.js';
+import { OWN_SCOPES, repositoryHook } from '../shared-copy/commit-hooks.js';
+import { quotedName } from './capped-lines.js';
 import { rangeRefusal } from './push-range.js';
 
 const READ_MS = 60_000;
 const PUSH_MS = 5 * 60_000;
+const SSH = 'core.sshcommand';
+// Settings that lead a push elsewhere, weaken its encryption or run a command. A card can write them into the repository.
+const WAY = '^(core\\.sshcommand|http\\.(.*\\.)?(proxy|sslverify|sslcainfo|sslcapath|curloptresolve)|credential\\.(.*\\.)?helper|remote\\..*\\.(proxy|vcs))$';
 const GITHUB = /^(?:https:\/\/(?:[^/@]+@)?|ssh:\/\/git@|git@)github\.com[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i;
 
 /** Why a push did not happen. A final one is not tried again. */
@@ -54,10 +58,35 @@ export function githubRepository(url) {
  * @returns {(target: PushTarget) => Promise<void>} throws a PushRefusal
  */
 export function createRemoteBranch({ ruleOf, isRecorded, repositoryOf = githubRepository, pushMs = PUSH_MS }) {
-  async function network(args, dir, timeoutMs) {
-    let isOwnSsh = process.env.GIT_SSH || (await plainGit(['config', '--get', 'core.sshCommand'], dir)).ok;
-    let ssh = isOwnSsh ? [] : ['-c', 'core.sshCommand=ssh -o BatchMode=yes'];
-    return runProcessWithWatchdog('git', ['-c', 'core.askPass=', ...ssh, ...args], {
+  // The ssh command of the user or the machine; the one of the repository has no say.
+  async function sshCommand(dir) {
+    let read = await git(['config', '--show-scope', '-z', '--get-regexp', WAY], dir);
+    if (!read.ok && read.code !== 1) throw new Error(`the Git settings cannot be read: ${read.stderr.trim()}`);
+    let fields = read.stdout.split('\0');
+    let own = [];
+    let ssh;
+    for (let index = 0; index + 1 < fields.length; index += 2) {
+      let [name, ...value] = fields[index + 1].split('\n');
+      if (!OWN_SCOPES.includes(fields[index])) ssh = name === SSH ? value.join('\n') : ssh;
+      else if (name !== SSH) own.push(quotedName(name));
+    }
+    if (own.length) throw new PushRefusal('repository_config', `the way to the remote is set by the repository instead of the user: ${own.join(', ')}`);
+    let program = process.env.GIT_SSH;
+    return ssh ?? (program ? `'${program.replaceAll('\'', '\'\\\'\'')}'` : 'ssh -o BatchMode=yes');
+  }
+
+  // Keeps the name `origin`, which hooks, tracking refs and the submodule check need, and binds it to the checked address.
+  // An empty value takes the other addresses away; before Git 2.46 it is an address itself.
+  async function pinned(dir, url) {
+    let address = ['-c', `remote.origin.pushurl=${url}`, '-c', `url.${url}.insteadOf=${url}`];
+    for (let pins of [['-c', 'remote.origin.pushurl=', ...address], address]) {
+      if ((await plainGit([...pins, 'remote', 'get-url', '--push', '--all', 'origin'], dir)).stdout.trim() === url) return pins;
+    }
+    throw new PushRefusal('unknown_address', 'the push address of origin cannot be fixed for the push');
+  }
+
+  async function network(args, dir, { ssh, pins }, timeoutMs) {
+    return runProcessWithWatchdog('git', ['-c', 'core.askPass=', '-c', `core.sshCommand=${ssh}`, ...pins, ...args], {
       cwd: dir, env: { ...process.env, ...QUIET_ENV, LC_ALL: 'C' }, silent: true, collect: true, timeoutMs, inactivityMs: timeoutMs, label: `git ${args[0]}`,
     });
   }
@@ -82,11 +111,11 @@ export function createRemoteBranch({ ruleOf, isRecorded, repositoryOf = githubRe
       throw Object.assign(error, { repository });
     }
     if (!rule.excludedPaths) throw new PushRefusal('permission_malformed', `"Excluded paths" in the permission for ${repository} cannot be read; it needs the form "Excluded paths: folder/, other/folder/."`);
-    return { url, repository, excludedPaths: rule.excludedPaths };
+    return { url, repository, excludedPaths: rule.excludedPaths, ssh: await sshCommand(dir), pins: await pinned(dir, url) };
   }
 
-  async function branchesOf(dir, url) {
-    let { stdout } = await network(['ls-remote', '--symref', url, 'HEAD', 'refs/heads/*'], dir, READ_MS).catch(unanswered);
+  async function branchesOf(dir, way) {
+    let { stdout } = await network(['ls-remote', '--symref', way.url, 'HEAD', 'refs/heads/*'], dir, way, READ_MS).catch(unanswered);
     let heads = new Map([...stdout.matchAll(/^([0-9a-f]{40,64})\trefs\/heads\/(.+)$/gm)].map(([, sha, name]) => [name, sha]));
     return { heads, main: stdout.match(/^ref: refs\/heads\/(.+)\tHEAD$/m)?.[1] ?? null };
   }
@@ -95,15 +124,15 @@ export function createRemoteBranch({ ruleOf, isRecorded, repositoryOf = githubRe
   let contains = async (dir, sha, part) => (await plainGit(['merge-base', '--is-ancestor', part, sha], dir, { keepShallow: true })).ok;
 
   // The commits behind the names that matter here. No branch moves: they are only read.
-  async function fetchUnknown(dir, url, heads, names) {
+  async function fetchUnknown(dir, way, heads, names) {
     let missing = [];
     for (let name of new Set(names)) {
       if (heads.has(name) && !await isKnown(dir, heads.get(name))) missing.push(`refs/heads/${name}`);
     }
     if (!missing.length) return;
     await network([
-      '-c', 'core.hooksPath=/dev/null', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--no-auto-maintenance', url, ...missing,
-    ], dir, READ_MS).catch(unanswered);
+      '-c', 'core.hooksPath=/dev/null', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--no-auto-maintenance', way.url, ...missing,
+    ], dir, way, READ_MS).catch(unanswered);
   }
 
   function pushFailure(error) {
@@ -117,23 +146,22 @@ export function createRemoteBranch({ ruleOf, isRecorded, repositoryOf = githubRe
 
   return async ({ dir, sha, branch, baseRef, isShared }) => {
     let allowed = await permitted(dir);
-    let { url, excludedPaths } = allowed;
-    let { heads, main } = await branchesOf(dir, url);
+    let { heads, main } = await branchesOf(dir, allowed);
     if ([main, baseRef].includes(branch)) throw new PushRefusal('branch_refused', `${branch} is the base or the default branch`);
-    await fetchUnknown(dir, url, heads, [main, baseRef, branch].filter(Boolean));
+    await fetchUnknown(dir, allowed, heads, [main, baseRef, branch].filter(Boolean));
     let head = heads.get(branch);
     if (head && await contains(dir, head, sha)) return;
     if (head && !await contains(dir, sha, head)) {
       throw new PushRefusal('remote_moved', `${branch} on the remote has commits this machine does not have; nothing was forced or merged`);
     }
-    let refusal = await rangeRefusal({ dir, sha, heads: [...heads.values()], isRecorded, excludedPaths });
+    let refusal = await rangeRefusal({ dir, sha, heads: [...heads.values()], isRecorded, excludedPaths: allowed.excludedPaths });
     if (refusal) throw new PushRefusal(refusal.code, refusal.reason);
     let hook = isShared ? await repositoryHook(dir, ['pre-push']) : null;
     if (hook) throw new PushRefusal('repository_hook', `the repository has a hook of its own (${path.basename(hook)}) that would run among the files of others`);
     if (!isDeepStrictEqual(await permitted(dir), allowed)) {
       throw new PushRefusal('permission_changed', 'the address or the permission changed during the checks', { isFinal: false });
     }
-    await network(['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=check', 'origin', `${sha}:refs/heads/${branch}`], dir, pushMs)
+    await network(['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=check', 'origin', `${sha}:refs/heads/${branch}`], dir, allowed, pushMs)
       .catch(error => { throw pushFailure(error); });
   };
 }

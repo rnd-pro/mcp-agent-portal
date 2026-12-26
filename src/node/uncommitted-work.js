@@ -3,7 +3,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { cappedLines } from './branch-push/capped-lines.js';
+import { cappedLines, quotedName } from './branch-push/capped-lines.js';
 import { changedPaths } from './workflow-commit-changes.js';
 
 const TIMEOUT_MS = 5000;
@@ -43,7 +43,7 @@ export function createUncommittedWork({ cardsOf, folderOf, sharedOf, isRunning, 
   }
 
   function text(files, since) {
-    let names = files.slice(0, SHOWN_FILES).join(', ') + (files.length > SHOWN_FILES ? ', ...' : '');
+    let names = files.slice(0, SHOWN_FILES).map(quotedName).join(', ') + (files.length > SHOWN_FILES ? ', ...' : '');
     return `${files.length} changed files${since ? ` since ${new Date(since).toISOString()}` : ''}: ${names}`;
   }
 

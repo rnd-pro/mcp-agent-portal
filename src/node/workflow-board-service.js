@@ -1228,11 +1228,13 @@ export function createWorkflowBoardService(opts = {}) {
     now,
     source: WORKFLOW_SOURCE,
     ruleOf: async (projectId, repository) => milestoneSavesRule(projectId ? stateGraph.get(`projects/${projectId}`) : null, repository),
-    restOf: cardId => {
+    placeOf: cardId => {
       let card = stateGraph.get(`workflowCards/${cardId}`);
-      if (!card || closedAs(card)) return 'over';
-      let { commitDecisionPending, commitDecision } = asObject(card.metadata);
-      return commitDecisionPending || commitDecision || !runsAreOver(getRunsForCard(cardId)) ? 'busy' : 'open';
+      return !card ? 'gone' : closedAs(card) ? 'closed' : 'open';
+    },
+    isBusy: cardId => {
+      let { commitDecisionPending, commitDecision } = asObject(stateGraph.get(`workflowCards/${cardId}`)?.metadata);
+      return Boolean(commitDecisionPending || commitDecision) || !runsAreOver(getRunsForCard(cardId));
     },
     notify: addBoardReturn,
   }, branchPushOptions);

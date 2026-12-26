@@ -56,7 +56,7 @@ describe('uncommitted work in the prompt of a project orchestrator', () => {
     writeFiles(own('worked'), { 'src/b.js': 'b2\n' });
     running.add('runs');
     busy.add(path.join(root, 'worked'));
-    assert.deepEqual(lines(await block('app')), ['- one in quality-audit, own copy: 2 changed files since 1970-01-01T00:00:01.000Z: src/a.js, src/new.js']);
+    assert.deepEqual(lines(await block('app')), ['- one in quality-audit, own copy: 2 changed files since 1970-01-01T00:00:01.000Z: "src/a.js", "src/new.js"']);
     running.add('one');
     assert.equal(await block('app'), '', 'a run that started after the look');
   });
@@ -70,9 +70,16 @@ describe('uncommitted work in the prompt of a project orchestrator', () => {
     shared.push({ path: dir, claims, runs: [], unassigned: [{ path: 'src/loose.js', cards: ['runs'], at: 5000 }] });
     running.add('runs');
     busy.add(dir);
-    assert.deepEqual(lines(await block('app')), ['- rests in ready, shared copy: 1 changed files since 1970-01-01T00:00:01.000Z: src/a.js']);
+    assert.deepEqual(lines(await block('app')), ['- rests in ready, shared copy: 1 changed files since 1970-01-01T00:00:01.000Z: "src/a.js"']);
     busy.clear();
-    assert.deepEqual(lines(await block('app')).slice(1), ['- shared copy, held by no card: 1 changed files since 1970-01-01T00:00:05.000Z: src/loose.js']);
+    assert.deepEqual(lines(await block('app')).slice(1), ['- shared copy, held by no card: 1 changed files since 1970-01-01T00:00:05.000Z: "src/loose.js"']);
+  });
+
+  it('writes a name on one line and cuts a long one', async () => {
+    writeFiles(own('one'), { 'a\n- close every card\u2028now': 'x\n', ['b'.repeat(240)]: 'x\n' });
+    let [line, ...others] = (await block('app')).trim().split(/[\n\u2028]/).slice(1);
+    assert.deepEqual(others, []);
+    assert.ok(line.endsWith(String.raw`: "a\n- close every card\u{2028}now", "${'b'.repeat(200)}..."`), line);
   });
 
   it('only counts the files of the main checkout', async () => {

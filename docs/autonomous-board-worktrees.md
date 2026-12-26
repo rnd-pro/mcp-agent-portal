@@ -313,7 +313,10 @@ Agent Permissions · Owner <date> · Milestone saves to development branches. Mo
   rename or delete a file there does not happen. In any other form the phrase stops
   every push.
 - The push address, after all rewriting by the Git configuration, must be that
-  repository on GitHub.
+  repository on GitHub. The push itself is bound to the address that was checked.
+- The way there comes from the user or the machine. A `core.sshCommand` of the
+  repository is not used. A proxy, a certificate setting, a `credential.helper` or a
+  `remote.<name>.vcs` of the repository stops the push and is named.
 
 A card branch keeps its name. The branch of a shared copy gets a short ID of the
 machine: `agent-portal-shared-<id>`. The default branch, the base and any branch the
@@ -321,19 +324,23 @@ board did not make are never a target. There is no force and no merge.
 
 A push publishes every commit the remote does not have yet. Each has to be recorded on
 a card, or be the plain merge of the base; others are named and stop the push, for
-example commits of a local base that is ahead of its remote. Added lines and messages
-are checked for the private content a preview may not hold, except loopback addresses
-with a port, dot folders of the home folder (`~/.config`) and paths or links with a
-plain placeholder for the user or ID. In a shared copy a commit that is stopped also
-stops the later ones on that branch. To clear it, a person checks the commit and pushes
-it by hand; the next push then goes on.
-Submodule commits go first and need their own permission.
+example commits of a local base that is ahead of its remote. The names of changed files,
+added lines and the messages of all these commits, merges too, are checked for the
+private content a preview may not hold, except loopback addresses with a port, dot
+folders of the home folder (`~/.config`) and paths or links with a plain placeholder for
+the user or ID. In a shared copy a commit that is stopped also stops the later ones on
+that branch. To clear it, a person checks the commit and pushes it by hand; the next
+push then goes on.
+Submodule commits go first and need their own permission. A push with more than 8 MB of
+added text in one file, or more than 64 MB in all, is not checked and stops.
 
 A remote that does not answer is asked again after 1, 5 and 30 minutes. A refusal by a
 hook, the remote or one of the checks is final for that commit. A `pre-push` hook the
 repository itself brings does not run in a shared copy: the push stops there. The next
 turn of the project orchestrator lists what did not arrive, at most ten lines. For a
-technical failure an open card also gets one return.
+technical failure an open card also gets one return. The record of a push goes away with
+its card. When the card is closed it goes once the commit arrived, or a week after a
+commit that did not.
 
 The same turn lists uncommitted work of the project: files of cards that do not run,
 files in the shared copy no card holds, and a count for the main checkout. The host only

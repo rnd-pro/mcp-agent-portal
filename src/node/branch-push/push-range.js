@@ -1,15 +1,19 @@
 // What a push would publish: every commit the remote does not have, not only the one that is pushed.
 import { plainGit } from '../git-command.js';
 import { fileHit, searchableText } from '../preview-publication/preview-content.js';
+import { createPacer } from '../workspace-lifecycle/sliced.js';
+import { quotedName } from './capped-lines.js';
 import { harmlessLength } from './harmless-values.js';
 
 const SHOWN = 5;
 const TIMEOUT_MS = 60_000;
+// One file is checked without a pause: this much takes about 150 ms.
+const FILE_LENGTH = 8_000_000;
 const DIFF_TREE = ['-c', 'core.quotePath=false', 'diff-tree', '--stdin', '-r', '--root', '--no-commit-id', '--no-renames', '--no-ext-diff', '--no-textconv'];
 
 async function read(args, dir, input) {
   let result = await plainGit(args, dir, { timeout: TIMEOUT_MS, keepShallow: true, input });
-  if (!result.ok) throw new Error(`the outgoing commits cannot be read: ${(result.stderr || result.error?.message || '').trim()}`);
+  if (!result.ok) throw new Error(`the outgoing commits cannot be read: ${(result.stderr || result.error?.message || '').trim()}`, { cause: result.error });
   return result.stdout;
 }
 
@@ -30,11 +34,15 @@ function isIn(folder, file) {
 }
 
 // The added lines by file. Inside a hunk no line starts with `diff`.
-function addedText(patch) {
+async function addedText(patch, pace) {
   let added = new Map();
   let file = '';
   let isHunk = false;
-  for (let line of patch.split('\n')) {
+  for (let start = 0, end; start < patch.length; start = end + 1) {
+    await pace();
+    end = patch.indexOf('\n', start);
+    if (end < 0) end = patch.length;
+    let line = patch.slice(start, end);
     if (line.startsWith('diff --git ')) isHunk = false;
     else if (line.startsWith('@@ ')) isHunk = true;
     else if (!isHunk && line.startsWith('+++ ')) file = line.slice(4).replace(/^"?b\/|"?\t?$/g, '');
@@ -66,14 +74,30 @@ export async function rangeRefusal({ dir, sha, heads, isRecorded, excludedPaths 
       reason: `the push would also publish commits no card made and the remote does not have: ${shown(foreign)}`,
     };
   }
-  let own = commits.filter(([, ...parents]) => parents.length < 2).map(([commit]) => commit);
-  if (!own.length) return null;
-  let input = `${own.join('\n')}\n`;
-  let files = [...new Set((await read([...DIFF_TREE, '--name-only', '-z'], dir, input)).split('\0').filter(Boolean))];
-  let excluded = files.filter(file => excludedPaths.some(folder => isIn(folder, file)));
-  if (excluded.length) return { code: 'excluded_path', reason: `the permission keeps these files out of a push: ${shown(excluded)}` };
-  let added = addedText(await read([...DIFF_TREE, '-p', '-U0', '--text', '--src-prefix=a/', '--dst-prefix=b/'], dir, input));
-  added.set('the commit message', await read(['log', '--no-walk', '--format=%B', '--stdin'], dir, input));
-  let hits = [...added].map(([file, text]) => [file, fileHit(file, searchableText(Buffer.from(text)), harmlessLength)]).filter(([, hit]) => hit);
-  return hits.length ? { code: 'content_refused', reason: `outgoing changes hold content that may not be published: ${shown(hits.map(([file, hit]) => `${file} (${hit})`))}` } : null;
+  if (!commits.length) return null;
+  let own = commits.filter(([, ...parents]) => parents.length < 2).map(([commit]) => `${commit}\n`).join('');
+  let fields = (await read([...DIFF_TREE, '--name-status', '-z'], dir, own)).split('\0');
+  let files = new Set(fields.filter((_, index) => index % 2));
+  let excluded = [...files].filter(file => excludedPaths.some(folder => isIn(folder, file)));
+  if (excluded.length) return { code: 'excluded_path', reason: `the permission keeps these files out of a push: ${shown(excluded.map(quotedName))}` };
+  let patch = await read([...DIFF_TREE, '-p', '-U0', '--text', '--src-prefix=a/', '--dst-prefix=b/'], dir, own).catch(error => {
+    if (error.cause?.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw error;
+    return null;
+  });
+  if (patch === null) return { code: 'too_large', reason: 'the outgoing changes are too large to be checked' };
+  let pace = createPacer();
+  let added = await addedText(patch, pace);
+  let large = [...added].filter(([, text]) => text.length > FILE_LENGTH).map(([file]) => quotedName(file));
+  if (large.length) return { code: 'too_large', reason: `the added text of these files is too large to be checked: ${shown(large)}` };
+  // Also a file without an added line has a name. A name that goes away is on the remote, or came with an earlier of these commits.
+  for (let [index, file] of fields.entries()) if (index % 2 && fields[index - 1] !== 'D' && !added.has(file)) added.set(file, '');
+  let texts = [...added].map(([file, text]) => [file, text, quotedName(file)]);
+  texts.push(['', await read(['log', '--no-walk', '--format=%B', '--stdin'], dir, commits.map(([commit]) => `${commit}\n`).join('')), 'the commit message']);
+  let hits = [];
+  for (let [file, text, name] of texts) {
+    await pace();
+    let hit = fileHit(file, searchableText(Buffer.from(text)), harmlessLength);
+    if (hit) hits.push(`${name} (${hit})`);
+  }
+  return hits.length ? { code: 'content_refused', reason: `outgoing changes hold content that may not be published: ${shown(hits)}` } : null;
 }

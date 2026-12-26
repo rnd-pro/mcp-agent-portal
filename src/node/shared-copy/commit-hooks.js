@@ -6,7 +6,7 @@ import { git } from '../git-command.js';
 import { ABSENT, heldAt, heldNow } from './copy-files.js';
 
 const COMMIT_HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-merge-commit'];
-const OWN_SCOPES = ['local', 'worktree'];
+export const OWN_SCOPES = ['local', 'worktree'];
 
 /**
  * @param {string} dir a checkout of the repository
