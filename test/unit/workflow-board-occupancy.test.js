@@ -235,17 +235,16 @@ describe('workflow board occupancy + stale aging (Axis C)', () => {
       assert.equal(service.escalateStaleCards(DEFAULT_WORKFLOW_BOARD_ID).escalated.length, 0);
     });
 
-    it('escalates a card whose flag of an earlier failed run hides nothing any more, unless a recovery is pending', () => {
+    it('escalates a card whose flag of an earlier failed run hides nothing any more, unless its last run failed', () => {
       let board = service.ensureBoard();
       let flagged = makeCard({ columnId: 'in-progress' });
-      let recovering = makeCard({ columnId: 'in-progress' });
-      for (let card of [flagged, recovering]) {
-        seedRun(board.id, card.id, 'completed');
+      let failed = makeCard({ columnId: 'in-progress' });
+      for (let [card, status] of [[flagged, 'completed'], [failed, 'failed']]) {
+        seedRun(board.id, card.id, status);
         let base = sg.get(`workflowCards/${card.id}`);
         sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: {
           ...base,
           recoveryFlags: ['needs_audit'],
-          metadata: { ...base.metadata, ...(card === recovering ? { runRecovery: { phase: 'diagnose' } } : {}) },
         } }], 'test:seed-flag');
       }
 

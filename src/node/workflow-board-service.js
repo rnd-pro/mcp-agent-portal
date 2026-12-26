@@ -5076,16 +5076,15 @@ export function createWorkflowBoardService(opts = {}) {
     return state.kind === 'needs_decision' && Boolean(state.detail?.startsWith(restDetailStart(card)));
   }
 
-  // `needs_audit` stays after an interrupted run and names no driver, so it must not hide a stall. A pending recovery and
-  // the other error flags belong to work that goes on by itself, except on MAIN: a turn of it that will be tried again is queued.
+  // The error flag of an earlier run stays after the card went on, and names no driver then: it must not hide a stall.
+  // After a failed last run a recovery or the next start drives the card. A turn of MAIN that will be tried again is queued.
   function withoutIdleError(card) {
-    let main = isMainCard(card);
-    if (heldByPause(card.id) || card.blockers?.length || (!main && card.metadata?.runRecovery)) return card;
-    let recoveryFlags = main ? [] : (card.recoveryFlags ?? []).filter(flag => flag !== 'needs_audit');
-    return {
+    if (heldByPause(card.id) || card.blockers?.length) return card;
+    let idle = isMainCard(card) || storedRunsOf(card.id).at(-1)?.status === 'completed';
+    return idle ? {
       ...card,
-      recoveryFlags,
-    };
+      recoveryFlags: [],
+    } : card;
   }
 
   // A new question of MAIN to the owner that no turn of it asked: the metadata and the event, without a commit.
