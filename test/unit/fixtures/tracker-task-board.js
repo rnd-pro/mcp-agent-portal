@@ -212,7 +212,7 @@ export async function endTurn(h, end) {
   return run;
 }
 
-export async function projectSplit() {
+export async function projectSplit(prepare = async () => {}) {
   let h = open({ rows: [{ ...LAYOUT, project: 'shop' }], projectBoard: true });
   let cwd = path.join(h.dir, 'shop');
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd });
@@ -220,6 +220,7 @@ export async function projectSplit() {
   await h.poll();
   await h.tick();
   assert.equal(h.card().projectId, 'shop');
+  await prepare(h);
   let ids = ['provision', 'routing', 'acceptance'];
   return { h, result: await splitIntoSteps(h, MAIN, ids), ids };
 }
