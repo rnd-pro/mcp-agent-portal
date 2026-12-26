@@ -251,7 +251,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'rootConvergenceBreached', 'rootDecision', 'countedUnder', 'dependencyDecision', 'humanAnswer',
   'workRevisedAt', 'enteredColumn', 'enteredColumnAt', 'plan', 'auditPlan',
   'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist', 'outputs', 'reportedOutcome',
-  'readFolders',
+  'readFolders', 'executionChildren', 'splitEntry', 'processedIdeaVersion',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -2294,6 +2294,10 @@ export function createWorkflowBoardService(opts = {}) {
     // define_column-added column the board actually has, and a genuinely-unknown column is rejected.
     assertBoardColumn(board, card.columnId);
 
+    if (current?.metadata?.executionChildren && card.columnId !== current.columnId
+      && (isSuccessfulClose(board, card.columnId) || ['audit', 'publish'].includes(cardColumnAction(board, card)))) {
+      return { ok: false, status: 'blocked', failures: [{ gate: 'execution_delivery', reason: 'Close through the audited transition.' }] };
+    }
     if (card.parentCardId && card.parentCardId !== current?.parentCardId) {
       let refusal = pausedParentRefusal(card.parentCardId);
       if (refusal) {
@@ -2384,6 +2388,9 @@ export function createWorkflowBoardService(opts = {}) {
       });
       record = withHostVerification(record, principal);
       checks = record.checks;
+      if (checkPassed(record.checks.audit) && unfinishedPart(card)) {
+        return { ok: false, status: 'blocked', failures: [{ gate: 'execution_delivery', reason: 'Await audited child delivery.' }] };
+      }
       ops.push({ op: 'set', path: `workflowChecks/${card.id}`, value: record });
     }
 
@@ -2505,6 +2512,13 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (board.mode === 'paused') {
       failures.push(createFailure('board_mode', 'Board is paused.'));
+    }
+    if (['audit', 'publish'].includes(cardColumnAction(board, { columnId: request.toColumnId })) && unfinishedPart(card)) {
+      failures.push(createFailure('execution_delivery', 'Await audited child delivery before reviewing the assembled result.'));
+    }
+    if (isSuccessfulClose(board, request.toColumnId)) {
+      let reason = splitRefusal(card);
+      if (reason) failures.push(createFailure('execution_delivery', reason));
     }
     let destructive = hasDestructiveMove({ ...board, classifier }, card.columnId, request.toColumnId);
     if (classifier.isTerminal(request.toColumnId) && hasRuntimeAdvanceOwner(card)) {
@@ -3531,7 +3545,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function decompositionCloseColumnIdForParent(board, card) {
-    if (isMainCard(card) || !normalizeWorkflowBoardAutomation(board.automation).decompositionClosesParent) return null;
+    if (isMainCard(card) || card.metadata?.executionChildren || !normalizeWorkflowBoardAutomation(board.automation).decompositionClosesParent) return null;
     if (childCardsForParent(card.id).length === 0) return null;
     return releaseTailColumns(board).closeColumnId;
   }
@@ -8455,6 +8469,9 @@ export function createWorkflowBoardService(opts = {}) {
     for (let child of workCards()) {
       if (child.boardId !== board.id) continue;
       let outcome = childOutcomes.unreportedOutcome(child);
+      // The next sibling owns progress. Coalesce successes into the last return, never a failure or question.
+      if (outcome?.kind === 'completed' && stateGraph.get(`workflowCards/${child.parentCardId}`)?.metadata?.executionChildren
+        && childCardsForParent(child.parentCardId).some(mainResults.isOpen)) continue;
       let routed = outcome && routeReturnToParent(child.parentCardId, {
         eventId: `outcome-${child.id}:${outcome.key}`,
         kind: outcome.kind,
@@ -8664,6 +8681,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   // A daemon runtime advance records the column change and transition together.
   function runtimeAdvanceCardOps(board, card, toColumnId, principal, at, reason, sideEffectType) {
+    if (isSuccessfulClose(board, toColumnId) && splitRefusal(card)) return null;
     if (classifyWorkflowGraph(board).isTerminal(toColumnId) && hasRuntimeAdvanceOwner(card)) return null;
     // A card that is actually advancing is no longer parked for a human at its prior stage.
     let advancing = clearColumnMarkers(card);
@@ -9152,6 +9170,7 @@ export function createWorkflowBoardService(opts = {}) {
       // Active recovery (blocked / lost lease / mid-recovery) means the card is not cleanly finished.
       let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
       if (flags.has('blocked') || flags.has('recovering') || card.blockers?.length || auditHolds(card)) continue;
+      if (unfinishedPart(card)) continue;
       let baseVersion = card.version;
       let cardOps = [];
       let latestCard = card;
@@ -10407,7 +10426,7 @@ export function createWorkflowBoardService(opts = {}) {
         // card there with the plan, and an executor role runs it; the card is not complete, so no return is minted.
         // A turn that names no stage moves nothing: its outcome goes back to the orchestrator.
         let stageFailures = [];
-        let canRequestStage = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
+        let canRequestStage = terminal && !unfinishedPart(latestCard) && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
           && !revisionHold && escalationDelta?.status !== 'raised'
           && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks);
         let requestedStage = canRequestStage ? stageRequest(run, workerFinalAnswerText(run, runtimeTasks), stageFailures) : null;
@@ -11036,6 +11055,18 @@ export function createWorkflowBoardService(opts = {}) {
       }
       await redriveRefusedAudits(board, principal);
     }
+    // Recover a lost on-enter edge after the split transaction. Armed boards must never sweep manual intake.
+    if (drive && board.mode === 'armed') {
+      for (let child of workCards()) {
+        let entry = child.metadata?.splitEntry;
+        if (!entry || child.boardId !== board.id || child.columnId !== entry.columnId || child.projectId !== entry.projectId
+          || child.parentCardId !== entry.parentId || child.lifecycle !== 'idle' || storedRunsOf(child.id).length
+          || child.blockers?.length || hasActiveEscalation(child) || hasQueuedActionableReturn(child)) continue;
+        let parent = stateGraph.get(`workflowCards/${entry.parentId}`);
+        if (!parent || parent.createdAt !== entry.parentCreatedAt || closedAs(parent)) continue;
+        await driveSplitChildren(board, [child], { principal });
+      }
+    }
     if (drive) wakeMainForHandover(board);
     checklistLoop.enqueuePending(board);
     // Autonomous release tail (drive only, opt-in via board.mode==='autonomous'): walk audited cards
@@ -11538,6 +11569,54 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, ...result };
   }
 
+  function executionEntry(board) {
+    return board.columns.find(({ automation: lane }) => lane?.action === 'orchestrate'
+      && lane.trigger === 'on_enter' && lane.enabled !== false && lane.autoAdvance !== false)?.id;
+  }
+
+  // Bind the required work to its original identities. Reusing an id or moving a child cannot deliver it.
+  function executionChildren(parent, children) {
+    return [
+      ...(parent.metadata?.executionChildren ?? []),
+      ...children.map(({ id, createdAt, projectId }) => ({ id, createdAt, projectId })),
+    ];
+  }
+
+  function unfinishedPart(card, seen = new Set()) {
+    for (let ref of card.metadata?.executionChildren ?? []) {
+      let part = stateGraph.get(`workflowCards/${ref.id}`);
+      if (seen.has(ref.id) || part?.createdAt !== ref.createdAt || part.projectId !== ref.projectId || part.parentCardId !== card.id
+        || closedAs(part) !== 'done' || auditHolds(part) || !checkPassed(getChecks(part.id).audit)) return ref.id;
+      seen.add(ref.id);
+      let below = unfinishedPart(part, seen);
+      if (below) return below;
+    }
+    return null;
+  }
+
+  function splitRefusal(card) {
+    if (!card.metadata?.executionChildren) return null;
+    let part = unfinishedPart(card);
+    if (part) return `Required child ${part} has no audited delivery.`;
+    if (auditHolds(card) || !checkPassed(getChecks(card.id).audit)) return 'The assembled result requires a passing audit.';
+    return null;
+  }
+
+  // Persist dependency waits with the wave. A sibling that is about to be created is still unsatisfied.
+  function prepareSplitEntry(board, parent, child, ts) {
+    if (cardColumnAction(board, child) === 'orchestrate') {
+      child.metadata.splitEntry = {
+        parentId: parent.id,
+        parentCreatedAt: parent.createdAt,
+        columnId: child.columnId,
+        projectId: child.projectId,
+      };
+    }
+    if (!cardDependsOn(child).length || allDependenciesSatisfied(child, board, classifyWorkflowGraph(board), [])) return;
+    child.lifecycle = 'blocked';
+    child.metadata.dependencyBlock = { blockedAt: ts, releasedEdges: [] };
+  }
+
   function childItemsFromArgs(args = {}) {
     let value = args.childItems ?? args.child_items ?? args.children ?? args.items ?? args.subtasks;
     if (!Array.isArray(value) || value.length === 0) {
@@ -11565,6 +11644,7 @@ export function createWorkflowBoardService(opts = {}) {
     );
     if (!decomposeGate.ok) return decomposeGate;
     let parent = getCard(cardId);
+    if (args.recoverEventId !== undefined) return recoverSplit(parent, args, principal, context);
     let pausedParent = pausedParentRefusal(cardId);
     if (pausedParent) throw new Error(pausedParent);
     let expectedVersion = args.expectedVersion ?? args.expected_version;
@@ -11577,8 +11657,20 @@ export function createWorkflowBoardService(opts = {}) {
     let actor = principal.label;
     let board = ensureBoard(parent.boardId);
     let mainParent = isMainCard(parent);
+    let terminal = closedAs(parent);
+    if (terminal) {
+      let continuation = terminal === 'done' && parent.metadata?.processedIdeaVersion === parent.version
+        && (principal.kind === 'human' || storedRunsOf(parent.id).some(run =>
+          run.taskIds?.includes(context.verifiedTaskId) && cardOrderingDeps.endedBySplit(run)));
+      if (!continuation) return { ok: false, reason: 'terminal_card', cardId };
+    }
+    let intake = !mainParent && !parent.metadata?.tracker && !parent.metadata?.executionChildren
+      && (terminal || ['classify', 'scope'].includes(cardColumnAction(board, parent)))
+      && !(parent.parentCardId && stateGraph.get(`workflowCards/${parent.parentCardId}`)?.metadata?.executionChildren);
+    // An unbound planning call cannot implicitly dispatch a worker.
+    let dispatch = !intake && Boolean(context.verifiedTaskId || parent.metadata?.tracker || mainParent || activeRunForCard(parent.id));
     let childColumnId = textOrNull(args.childColumnId ?? args.child_column_id ?? args.columnId ?? args.column_id)
-      ?? columnIdByAction(board, 'scope') ?? entryPointColumnId(board);
+      ?? (dispatch ? executionEntry(board) : columnIdByAction(board, 'scope') ?? entryPointColumnId(board));
     let ts = now();
     let rootCardId = rootIdOf(parent);
     // Re-armable per-wave join (S6): each decompose strictly increments the parent's monotonic
@@ -11631,6 +11723,7 @@ export function createWorkflowBoardService(opts = {}) {
       // Board-driven column authority (S5 carry-over): a child card from untrusted childItems may only
       // land in a column the board actually has. The iso normalizer is board-agnostic, so this is the
       // chokepoint that rejects a genuinely-unknown column.
+      if (!columnId) throw new Error('No enabled on-enter orchestrate column. Choose a child column explicitly.');
       assertBoardColumn(board, columnId);
       let cwd = textOrNull(item.cwd ?? item.workingDirectory ?? item.working_directory);
       if (mainParent && !textOrNull(item.projectId ?? item.project_id)) {
@@ -11708,7 +11801,7 @@ export function createWorkflowBoardService(opts = {}) {
     // were actually created and a terminal column exists and the parent is not already there.
     let boardAutomation = normalizeWorkflowBoardAutomation(board.automation);
     let closeColumnId = releaseTailColumns(board).closeColumnId;
-    let parentCloses = !mainParent && boardAutomation.decompositionClosesParent
+    let parentCloses = intake && boardAutomation.decompositionClosesParent
       && children.length > 0
       && Boolean(closeColumnId)
       && parent.columnId !== closeColumnId;
@@ -11718,6 +11811,14 @@ export function createWorkflowBoardService(opts = {}) {
     // Persist the bumped wave seq on the parent regardless of close: a non-closing decompose still
     // advances the wave so a later re-orchestrate mints a fresh join rather than reusing a retired one.
     let parentMetadata = { ...asObject(parent.metadata), decomposeWaveSeq: currentWaveSeq };
+    if (intake && (parentCloses || terminal)) parentMetadata.processedIdeaVersion = parent.version + 1;
+    if (!intake && !mainParent) {
+      parentMetadata.executionChildren = executionChildren(parent, children);
+      let checks = getChecks(parent.id);
+      if (checkPassed(checks.audit)) {
+        parentOps.push(checksSetOp(parent.id, withStaleAudit(checks, 'New child work requires a fresh audit.', ts), ts, principal));
+      }
+    }
     if (parentCloses) {
       // Decomposing RESOLVES the parent's open escalation episode (the orchestrator chose to decompose
       // instead of the escalated ask) and its rework counter. Clearing them here — at the moment the
@@ -11777,7 +11878,19 @@ export function createWorkflowBoardService(opts = {}) {
       });
       parentOps.push({ op: 'set', path: `workflowCards/${parent.id}`, value: resultParent });
     }
+    if (new Set(children.map(child => child.id)).size !== children.length) {
+      throw new Error('Each child of a decomposition needs a distinct id.');
+    }
+    for (let child of children) {
+      if (dispatch && cardColumnAction(board, child) === 'orchestrate' && !readyCardHasExecutionContract(child)) {
+        throw new Error(`Child ${child.id} requires an owner and acceptance criteria before dispatch.`);
+      }
+      prepareSplitEntry(board, parent, child, ts);
+    }
     let eventId = textOrNull(args.eventId ?? args.event_id) ?? nextId(makeId, 'decomposition');
+    if (!isRecordId(eventId) || stateGraph.get(`workflowTransitions/${eventId}`)) {
+      throw new Error('Decomposition requires a unique event id.');
+    }
     let event = normalizeWorkflowTransitionEvent({
       id: eventId,
       eventType: 'decomposition',
@@ -11811,11 +11924,116 @@ export function createWorkflowBoardService(opts = {}) {
       ...parentOps,
       { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
     ], sourceForPrincipal(principal));
+    let drivenChildren = await driveSplitChildren(board, children, context);
+    return {
+      ok: true,
+      board,
+      parent: resultParent,
+      children,
+      event,
+      childCardIds: children.map(child => child.id),
+      parentClosed: parentCloses,
+      drivenChildren,
+      ...(deniedRights.length ? { deniedRightsFields: uniqueArray(deniedRights) } : {}),
+    };
+  }
+
+  // Before execution splits had their own lifecycle a tracker turn could retire itself into Done.
+  // There is no reliable way to infer intent from Backlog. Only the owner names a specific untouched wave.
+  async function recoverSplit(parent, args, principal, context) {
+    if (principal.kind !== 'human') return { ok: false, error: 'human_required' };
+    let board = ensureBoard(parent.boardId);
+    let verdict = gate('card.control', principal, { boardId: board.id, cardId: parent.id });
+    if (!verdict.ok) return verdict;
+    let refused = reason => ({ ok: false, error: 'split_recovery_refused', reason });
+    let sourceId = args.recoverEventId;
+    let source = typeof sourceId === 'string' && isRecordId(sourceId) && stateGraph.get(`workflowTransitions/${sourceId}`);
+    if (source?.eventType !== 'decomposition' || source.cardId !== parent.id || source.boardId !== board.id
+      || source.status !== 'accepted' || !source.sideEffects.some(effect => effect.type === 'parent_closed')) {
+      return refused('Expected an accepted decomposition that closed this parent.');
+    }
+    let effects = source.sideEffects.filter(effect => effect.type === 'child_card_created');
+    let ids = effects.map(effect => effect.cardId);
+    if (!ids.length || !Array.isArray(args.childCardIds) || ids.length !== args.childCardIds.length
+      || ids.some((id, index) => id !== args.childCardIds[index]) || args.expectedVersion !== source.cardVersion) {
+      return refused('Confirm the original parent version and ordered child ids.');
+    }
+    let eventId = 'split-recovered-' + crypto.createHash('sha256').update(source.id).digest('hex').slice(0, 24);
+    let receipt = stateGraph.get(`workflowTransitions/${eventId}`);
+    if (receipt) return receipt.eventType === 'decomposition_recovered' && receipt.cardId === parent.id
+      && effects[0].parentCreatedAt === parent.createdAt
+      ? { ok: true, alreadyRecovered: true, event: receipt } : refused('Recovery identity conflict.');
+    let entry = executionEntry(board);
+    let caller = source.sideEffects.find(effect => effect.type === 'decomposition_caller')?.createdBy;
+    let runs = storedRunsOf(parent.id);
+    let run = runs[0];
+    let unchanged = card => card.lifecycle === 'idle' && !card.blockers?.length && !card.recoveryFlags?.length
+      && !heldByPause(card.id) && !hasRuntimeAdvanceOwner(card) && !liveQueueEntryForCard(board.id, card.id)
+      && !hasActiveEscalation(card) && !hasQueuedActionableReturn(card) && !card.metadata?.resolution
+      && !card.metadata?.commitDecision && !card.metadata?.releaseRecord && !Object.keys(getChecks(card.id)).length;
+    if (!entry || entry !== source.fromColumnId || !['armed', 'autonomous'].includes(board.mode)
+      || board.automation.pickup !== 'auto' || !parent.metadata?.tracker?.taskId || parent.parentCardId
+      || parent.metadata.decomposeWaveSeq !== 1 || parent.metadata.executionChildren || parent.version !== source.cardVersion
+      || parent.updatedAt !== source.createdAt || parent.columnId !== source.toColumnId || closedAs(parent) !== 'done'
+      || !unchanged(parent) || caller?.type !== 'agent_run' || runs.length !== 1 || !isOrchestratorRun(run)
+      || run.id !== caller.runId || !run.taskIds.includes(caller.taskId) || run.status !== 'completed'
+      || run.completedAt !== source.createdAt || run.inputRevision !== workRevisionOf(parent)) {
+      return refused('The tracker claim, board policy, parent or closing turn no longer matches.');
+    }
+    let family = childCardsForParent(parent.id);
+    if (family.length !== ids.length || new Set(ids).size !== ids.length) return refused('The wave changed.');
+    let ts = now();
+    let children = [];
+    for (let effect of effects) {
+      let child = family.find(item => item.id === effect.cardId);
+      if (!child || effect.parentCreatedAt !== parent.createdAt || effect.parentCardId !== parent.id
+        || child.boardId !== board.id || child.projectId !== parent.projectId || effect.projectId !== child.projectId
+        || child.createdAt !== source.createdAt || child.version !== 1 || child.metadata?.waveSeq !== 1
+        || child.metadata.callerStamps?.createdBy?.runId !== run.id || child.columnId !== effect.columnId
+        || cardColumnAction(board, child) !== 'scope' || cardAutomation(board, child).trigger !== 'manual'
+        || !unchanged(child) || storedRunsOf(child.id).length || childCardsForParent(child.id).length
+        || cardDependsOn(child).some(dep => !ids.includes(dep.cardId)) || dependencyClosureIsCyclic(child.id)) {
+        return refused(`Child ${effect.cardId} is no longer an untouched planning card.`);
+      }
+      let next = cardWithMetadata(child, { columnId: entry }, ts, principal);
+      let lane = cardAutomation(board, next);
+      if (!readyCardHasExecutionContract(next) || lane.action !== 'orchestrate' || lane.trigger !== 'on_enter'
+        || lane.enabled === false || !readyOrchestrationGate(board, next).ok) return refused(`Cannot admit ${child.id}.`);
+      prepareSplitEntry(board, parent, next, ts);
+      children.push(next);
+    }
+    let restored = cardWithMetadata(parent, {
+      columnId: entry,
+      metadata: { ...parent.metadata, executionChildren: executionChildren(parent, children) },
+    }, ts, principal);
+    let event = normalizeWorkflowTransitionEvent({
+      eventType: 'decomposition_recovered',
+      boardId: board.id,
+      cardId: parent.id,
+      fromColumnId: parent.columnId,
+      toColumnId: entry,
+      actor: principal.label,
+      reason: `Resume original execution split ${source.id}.`,
+      status: 'accepted',
+      cardVersion: restored.version,
+      sideEffects: [{ type: 'children_resumed', sourceId, childCardIds: ids }],
+    }, { id: eventId, now: ts });
+    stateGraph.commit([
+      ...[restored, ...children].map(value => ({ op: 'set', path: `workflowCards/${value.id}`, value })),
+      { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
+    ], sourceForPrincipal(principal));
+    let drivenChildren = await driveSplitChildren(board, children, context);
+    return { ok: true, event, childCardIds: ids, drivenChildren };
+  }
+
+  async function driveSplitChildren(board, children, context) {
     let drivenChildren = [];
     let daemon = daemonPrincipal();
     for (let child of children) {
       let current = stateGraph.get(`workflowCards/${child.id}`);
-      if (!current) continue;
+      if (!current || current.createdAt !== child.createdAt || current.parentCardId !== child.parentCardId
+        || current.columnId !== child.columnId || current.lifecycle !== 'idle' || heldByPause(current.id)
+        || hasRuntimeAdvanceOwner(current) || liveQueueEntryForCard(board.id, current.id)) continue;
       let automation = cardAutomation(board, current);
       if (automation.trigger !== 'on_enter' || !['orchestrate', 'audit'].includes(automation.action)) continue;
       let outcome = null;
@@ -11835,17 +12053,7 @@ export function createWorkflowBoardService(opts = {}) {
         error: outcome?.error ?? null,
       });
     }
-    return {
-      ok: true,
-      board,
-      parent: resultParent,
-      children,
-      event,
-      childCardIds: children.map(child => child.id),
-      parentClosed: parentCloses,
-      drivenChildren,
-      ...(deniedRights.length ? { deniedRightsFields: uniqueArray(deniedRights) } : {}),
-    };
+    return drivenChildren;
   }
 
   function updateWorkflowColumn(args = {}, context = {}) {
@@ -13768,6 +13976,8 @@ export function createWorkflowBoardService(opts = {}) {
     let denied = stageCallerFailure(run, args, principal, context.verifiedTaskId)
       ?? stageAuthorityFailure(run, card) ?? stageTurnFailure(run);
     if (denied) return rejectWith('stage_authority_mismatch', [denied]);
+    let part = unfinishedPart(card);
+    if (part) return rejectWith('child_delivery_pending', [createFailure('execution_delivery', `Await child ${part}.`)]);
     let intent = {
       runId: run.id, leaseOwner: run.leaseOwner, revisions: stageDecisionRevisions(card),
       agent: principal.id, taskId: context.verifiedTaskId, stage: args.stage, plan: args.plan,
@@ -16628,6 +16838,7 @@ export function createWorkflowBoardService(opts = {}) {
   function cardDeliveryDeps() {
     return {
       requestCardTick,
+      splitRefusal,
       gate,
       resolvePrincipal,
       getCard,

@@ -80,7 +80,7 @@ describe('MAIN orders the cards below its tasks', () => {
     await harness.tick();
     assert.equal(harness.turns('task').length, read + 1, 'the handover wakes the parent task once');
     let prompt = harness.pool.calls.at(-1).prompt;
-    assert.match(prompt, /stopped without a stage decision[^]*- b in backlog: The turn ended without a stage decision/);
+    assert.match(prompt, /stopped without a stage decision[^]*- b in backlog: Project orchestrator: No stage decision or actionable wait/);
 
     let started = harness.turns('b').length;
     assert.equal((await harness.call('task', move('b'))).status, 'accepted');
@@ -249,7 +249,7 @@ describe('a project orchestrator orders the cards of its project', () => {
         await harness.service.replyToCard({ cardId: 'a', body: 'Go on.' }, HUMAN);
         await harness.tick();
       }
-      assert.match(harness.pool.calls.at(-1).prompt, new RegExp(`- b in ${column}: The turn ended`));
+      assert.match(harness.pool.calls.at(-1).prompt, new RegExp(`- b in ${column}: Project orchestrator: No stage decision or actionable wait`));
       if (column === 'in-progress') {
         assertRefused(await harness.call('a', move('b')), /Restart it with toColumnId in-progress/, 'a move past the gates');
       }

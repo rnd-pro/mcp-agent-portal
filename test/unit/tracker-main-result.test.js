@@ -2,7 +2,10 @@
 // which events wake MAIN meanwhile.
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import path from 'node:path';
 
+import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
@@ -68,9 +71,13 @@ function open(options = {}) {
   });
   harnesses.push(harness);
   useMainCoordinator(harness, 'shop');
+  if (options.projectBoard) {
+    harness.service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { coordinator: null } } });
+  }
   harness.service.updateWorkflowBoard({
     patch: {
-      mode: 'autonomous',
+      mode: options.mode ?? 'autonomous',
+      ...(options.projectBoard && !options.dir ? { automation: { publishMode: 'after_audit' } } : {}),
     },
     actor: 'test',
     reason: 'test',
@@ -168,6 +175,192 @@ function open(options = {}) {
     },
   };
 }
+
+async function projectSplit() {
+  let h = open({ rows: [{ ...LAYOUT, project: 'shop' }], projectBoard: true });
+  let cwd = path.join(h.dir, 'shop');
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd });
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'base'], { cwd });
+  await h.poll();
+  await h.tick();
+  let run = h.runOf(MAIN);
+  assert.equal(h.card().projectId, 'shop');
+  let ids = ['provision', 'routing', 'acceptance'];
+  let response = await handleWorkflowBoardTool(
+    { ...h.pool.proxy, workflowBoardService: h.service },
+    'workflow_board',
+    {
+      action: 'decompose',
+      cardId: MAIN,
+      childItems: ids.map((id, index) => ({
+        id,
+        title: 'Step ' + id,
+        body: 'Work on ' + id,
+        owner: ['tooling-engineer', 'backend-engineer', 'qa-engineer'][index],
+        acceptanceCriteria: ['Verified'],
+        dependsOn: index ? [ids[index - 1]] : [],
+      })),
+    },
+    'mcp',
+    { context: { verifiedSlug: run.roleRouting.agent, verifiedTaskId: run.taskIds[0] } },
+  );
+  let result = JSON.parse(response.content[0].text).result;
+  assert.ok(result?.ok, response.content[0].text.slice(0, 400));
+  return { h, result, ids };
+}
+
+it('runs a project tracker split in dependency order and keeps the same claim through restart', async () => {
+  let { h, result, ids } = await projectSplit();
+  assert.deepEqual([result.parentClosed, ...ids.map(id => h.card(id).columnId)], [false, 'ready', 'ready', 'ready']);
+  await h.finish(MAIN, 'Split into steps.\nWORKFLOW_RESULT: needs_follow_up');
+  await h.tick();
+  await h.poll();
+  assert.equal(h.service.cardWaiting(MAIN)?.cause, 'child_cards');
+  assert.deepEqual(ids.map(id => h.turns(id).length), [1, 0, 0]);
+  for (let id of ids.slice(1)) assert.equal(h.service.cardWaiting(id)?.reason, 'dependency');
+  let row = h.readRows()[0];
+  assert.equal(row.status, 'In progress');
+  assert.match(row.stage, /Step provision/);
+  let denied = await h.service.completeCard({ cardId: MAIN, reason: 'Too early' }, HUMAN);
+  assert.equal(denied.error, 'execution_delivery');
+  let early = h.service.createOrUpdateCard({ id: MAIN, checks: { audit: { status: 'passed' } } }, HUMAN.principal);
+  assert.equal(early.ok, false);
+  assert.equal(h.service.createOrUpdateCard({ id: MAIN, columnId: 'done' }, HUMAN.principal).ok, false);
+  await h.close();
+  harnesses.pop();
+  let again = open({ dir: h.dir, projectBoard: true });
+  await again.tick();
+  await again.poll();
+  assert.equal(again.readRows()[0].claim, row.claim);
+  assert.deepEqual([MAIN, ...ids].map(id => again.turns(id).length), [1, 1, 0, 0]);
+
+  async function deliver(id) {
+    await again.finish(id, 'Implement the step.\nNEXT_STAGE: execute');
+    await again.tick();
+    assert.equal(again.runOf(id).roleRouting.stage, 'execute', JSON.stringify(again.card(id).metadata.orchestratorBlock));
+    await again.finish(id, 'Done.\nWORKFLOW_RESULT: completed');
+    again.clock.value += HOUR;
+    await again.tick();
+    await again.finish(id, 'Verify the result.\nNEXT_STAGE: audit');
+    await again.tick();
+    assert.equal(again.runOf(id).roleRouting.stage, 'audit');
+    await again.finish(id, 'Verified.\nCOMPLETION_PROOF: PASS');
+    let auditRun = again.runOf(id);
+    let tasks = new Map(auditRun.taskIds.map(taskId => [taskId, {
+      id: taskId, status: 'completed', completedAt: again.clock.value, events: [{ text: 'Verified.\nCOMPLETION_PROOF: PASS' }],
+    }]));
+    await again.service.reconcileWorkflowRuntimeTasks({ boardId: again.board.id }, tasks, { drive: true });
+    let decision = await again.service.completeCard({ cardId: id, reason: 'Verified' }, AGENT);
+    assert.ok(decision.ok, JSON.stringify(decision).slice(0, 200));
+    await again.tick();
+    await again.poll();
+    assert.equal(again.card(id).columnId, 'done');
+  }
+
+  for (let [index, id] of ids.entries()) {
+    assert.equal(again.runOf(id).status, 'running');
+    await deliver(id);
+    assert.equal(again.readRows()[0].status, 'In progress');
+    assert.equal(again.turns().length, index === 2 ? 2 : 1);
+    if (index === 0) {
+      let other = again.runOf('routing');
+      let extra = await again.service.decomposeWorkItem({
+        cardId: id, childItems: [{ title: 'Duplicate', owner: 'orchestrator', acceptanceCriteria: ['Done'] }],
+      }, { ...AGENT, verifiedTaskId: other.taskIds[0] });
+      assert.equal(extra.reason, 'terminal_card');
+    }
+    if (index < 2) assert.match(again.readRows()[0].stage, new RegExp(ids[index + 1]));
+  }
+  assert.equal(again.runOf(MAIN).roleRouting.stage, 'orchestrate');
+  assert.equal(again.card().columnId, 'ready');
+  let unaudited = await again.service.completeCard({ cardId: MAIN, reason: 'Too early' }, HUMAN);
+  assert.equal(unaudited.error, 'execution_delivery');
+  assert.match(unaudited.reason, /passing audit/);
+  await deliver(MAIN);
+  assert.equal(again.readRows()[0].status, 'Ready for Review');
+});
+
+// A pre-fix persisted wave. Its event, version, caller and original creation times identify the work.
+function retiredSplit(h) {
+  let boardId = h.board.id;
+  let caller = { type: 'agent_run', runId: 'old', taskId: 'old-task', name: 'orchestrator', at: 500 };
+  let metadata = { tracker: { taskId: 'T-1', revision: 1 }, decomposeWaveSeq: 1 };
+  let parent = { ...h.readyCard(MAIN, { projectId: 'shop', columnId: 'done' }), metadata, createdAt: 100, updatedAt: 500 };
+  let ids = ['first', 'next'];
+  let children = ids.map((id, index) => ({
+    ...h.readyCard(id, { projectId: 'shop', columnId: 'backlog', parentCardId: MAIN }),
+    createdAt: 500,
+    updatedAt: 500,
+    dependsOn: index ? [{ cardId: 'first', releaseWhen: 'card_done', onUpstreamFailure: 'block_and_escalate' }] : [],
+    metadata: { waveSeq: 1, rootCardId: MAIN, callerStamps: { createdBy: caller } },
+  }));
+  let event = {
+    id: 'old-split', boardId, eventType: 'decomposition', status: 'accepted', createdAt: 500,
+    cardId: MAIN, cardVersion: parent.version, fromColumnId: 'ready', toColumnId: 'done',
+    sideEffects: [
+      { type: 'decomposition_caller', createdBy: caller },
+      ...ids.map(cardId => ({
+        type: 'child_card_created', cardId, parentCardId: MAIN, parentCreatedAt: 100, projectId: 'shop', columnId: 'backlog',
+      })),
+      { type: 'parent_closed', cardId: MAIN, toColumnId: 'done' },
+    ],
+  };
+  h.sg.commit([
+    ...[parent, ...children].map(value => ({ op: 'set', path: 'workflowCards/' + value.id, value })),
+    { op: 'set', path: 'workflowTransitions/old-split', value: event },
+    { op: 'set', path: 'workflowRuns/old', value: {
+      id: 'old', cardId: MAIN, boardId, status: 'completed', startedAt: 200, completedAt: 500, inputRevision: 1,
+      taskIds: ['old-task'], roleRouting: { stage: 'orchestrate', agent: 'orchestrator' },
+    } },
+  ], 'fixture');
+  return { cardId: MAIN, recoverEventId: event.id, expectedVersion: parent.version, childCardIds: ids };
+}
+
+it('recovers only an untouched retired split and replays a lost armed on-enter once', async () => {
+  let options = { projectBoard: true, mode: 'armed' };
+  let h = open(options);
+  h.readyCard('manual', { projectId: 'shop', columnId: 'backlog' });
+  let args = retiredSplit(h);
+  assert.equal((await h.service.decomposeWorkItem(args, AGENT)).error, 'human_required');
+  assert.equal((await h.service.decomposeWorkItem({ ...args, expectedVersion: 8 }, HUMAN)).ok, false);
+  assert.equal((await h.service.decomposeWorkItem({ ...args, childCardIds: ['manual'] }, HUMAN)).ok, false);
+  assert.equal((await h.service.decomposeWorkItem({ cardId: MAIN, childItems: [{ title: 'Extra' }] }, HUMAN)).reason, 'terminal_card');
+  assert.equal(h.card().columnId, 'done');
+  let commit = h.sg.commit.bind(h.sg);
+  h.sg.commit = (ops, source) => {
+    let result = commit(ops, source);
+    if (ops.some(op => op.value?.eventType === 'decomposition_recovered')) throw new Error('crash after durable write');
+    return result;
+  };
+  await assert.rejects(h.service.decomposeWorkItem(args, HUMAN), /crash after durable write/);
+  h.sg.commit = commit;
+  assert.equal(h.turns('first').length, 0);
+  await h.close();
+  harnesses.pop();
+  let restarted = open({ ...options, dir: h.dir });
+  await restarted.tick();
+  let replay = await restarted.service.decomposeWorkItem(args, HUMAN);
+  assert.equal(replay.alreadyRecovered, true);
+  await restarted.tick();
+  assert.equal(restarted.card().columnId, 'ready');
+  assert.equal(restarted.service.cardWaiting(MAIN)?.cause, 'child_cards');
+  assert.equal(restarted.service.cardWaiting('next')?.reason, 'dependency');
+  assert.equal(restarted.card('manual').columnId, 'backlog');
+  assert.deepEqual([MAIN, 'first', 'next', 'manual'].map(id => restarted.turns(id).length), [1, 1, 0, 0]);
+  assert.equal(restarted.records('children_resumed').length, 1);
+});
+
+it('refuses the entire retired split if even one child has been edited', async () => {
+  let h = open({ projectBoard: true, mode: 'armed' });
+  let args = retiredSplit(h);
+  h.service.createOrUpdateCard({ id: 'next', title: 'Changed' });
+  let result = await h.service.decomposeWorkItem(args, HUMAN);
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /Child next/);
+  assert.equal(h.card().columnId, 'done');
+  assert.equal(h.card('first').columnId, 'backlog');
+  assert.equal(h.records('children_resumed').length, 0);
+});
 
 // The task is claimed, split into child cards, and MAIN waits for them.
 async function started(ids = ['a', 'b'], options = {}, prepare = () => {}) {

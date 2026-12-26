@@ -70,6 +70,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   function hasUnreadOutcome(card) {
     let since = lastTurn(card)?.startedAt ?? 0;
     return [...workBelow(card), ...childrenOf(card.id).filter(isRejected)].some(child => {
+      if (card.metadata?.executionChildren && closedAs(child) === 'done') return false;
       let at = changedAt(child);
       return at !== null && at > since;
     });
@@ -127,7 +128,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
 
   // The open child cards a finished turn of MAIN left, once it has read every outcome and the newest input.
   function openChildren(card) {
-    if (!isMain(card) || card.metadata?.orchestratorTurn || card.recoveryFlags?.includes('needs_resume')) return [];
+    if ((!isMain(card) && !card.metadata?.executionChildren) || card.metadata?.orchestratorTurn || card.recoveryFlags?.includes('needs_resume')) return [];
     let turn = lastTurn(card);
     if (turn?.status !== 'completed' || (turn.inputRevision ?? null) !== revisionOf(card)) return [];
     let open = childrenOf(card.id).filter(isOpen);
