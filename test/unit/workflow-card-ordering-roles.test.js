@@ -32,7 +32,6 @@ describe('work that is on this machine only', () => {
     } }], 'test');
     left('earlier', 'shop', 'stopped');
     left('foreign', 'docs', 'stopped');
-    left('waiting', 'other', 'due');
     let shop = path.join(harness.dir, 'shop');
     git(['init', '-q'], shop);
     writeFiles(shop, { 'draft.js': 'd\n' });
@@ -43,9 +42,10 @@ describe('work that is on this machine only', () => {
     assert.match(prompt, /- earlier, commit a{12} of 1970-01-01T00:00:01\.000Z: earlier was not pushed/);
     assert.doesNotMatch(prompt, /foreign was not pushed/);
     assert.match(prompt, /Uncommitted work of this project[^]*- main checkout: 1 changed files/);
+    left('a', 'shop', 'due');
     await harness.service.reconcileTick.tickOnce();
-    for (let tries = 0; harness.sg.get('workflowBranchPushes/waiting').state === 'due' && tries < 50; tries += 1) await new Promise(resolve => setTimeout(resolve, 20));
-    assert.equal(harness.sg.get('workflowBranchPushes/waiting').code, 'no_remote');
+    for (let tries = 0; harness.sg.get('workflowBranchPushes/a').state === 'due' && tries < 50; tries += 1) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(harness.sg.get('workflowBranchPushes/a').code, 'no_remote');
   });
 });
 
