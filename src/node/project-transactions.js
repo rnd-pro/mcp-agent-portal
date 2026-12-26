@@ -59,7 +59,8 @@ export function extractProjectTransactionsFromText(text = '') {
 }
 
 export function extractProjectTransactionsFromResult(parsedResult = null) {
-  const transactions = collectTransactionPayloads(parsedResult);
+  // `outcome` is the record of the run: what its tools printed is no request of the agent.
+  const transactions = collectTransactionPayloads(parsedResult && { ...parsedResult, outcome: null });
   if (typeof parsedResult?.response === 'string') {
     transactions.push(...extractProjectTransactionsFromText(parsedResult.response));
   }
