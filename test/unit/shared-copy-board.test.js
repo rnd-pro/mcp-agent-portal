@@ -82,6 +82,7 @@ beforeEach(() => {
       chatWsServer: { taskChatMap: new Map() },
     },
     defaultPrincipal: PERSON.principal,
+    branchPushOptions: { repositoryOf: url => (url.startsWith(place.root) ? 'example/demo' : null) },
   });
   service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
 });
@@ -321,6 +322,43 @@ describe('board with one shared copy', () => {
     assert.equal(busy.integration.ready, false);
     assert.match(busy.integration.blocked[0], /1 changed files/);
     assert.equal(read(place.repo, 'src/c.js'), 'a person edits\n');
+  });
+
+  it('pushes a commit beside the board, and the card and its closing do not notice', async t => {
+    let remote = path.join(place.root, 'remote.git');
+    git(['init', '-q', '--bare', '-b', 'main', remote], place.root);
+    git(['remote', 'add', 'origin', remote], place.repo);
+    git(['push', '-q', 'origin', 'main'], place.repo);
+    let memory = path.join(place.root, 'memory');
+    writeFiles(memory, { 'workspace/demo/context.md': '## Agent Permissions\n\nAgent Permissions · Owner 2026-01-02 · '
+      + 'Milestone saves to development branches. Mode: allowed within stated scope. Push finished stages in example/demo.\n' });
+    let before = process.env.AGENT_PORTAL_MEMORY_ROOT;
+    process.env.AGENT_PORTAL_MEMORY_ROOT = memory;
+    t.after(() => {
+      if (before === undefined) delete process.env.AGENT_PORTAL_MEMORY_ROOT;
+      else process.env.AGENT_PORTAL_MEMORY_ROOT = before;
+    });
+    let pushOf = id => stateGraph.get(`workflowBranchPushes/${id}`);
+    let arrived = async id => {
+      for (let tries = 0; pushOf(id).state === 'due' && tries < 100; tries += 1) await new Promise(resolve => setTimeout(resolve, 50));
+      return pushOf(id);
+    };
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    await start('two');
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n', 'src/b.js': 'half done\n' });
+    await finish('one');
+    let landed = await commit('one', ['src/a.js']);
+    assert.equal(pushOf('one').state, 'due', 'the answer does not wait for the push');
+    let version = cardOf('one').version;
+    let pushed = await arrived('one');
+    assert.equal(pushed.state, 'pushed', JSON.stringify(pushed));
+    assert.equal(cardOf('one').version, version);
+    let [name] = git(['for-each-ref', '--format=%(refname:short)', 'refs/heads/agent-portal-shared-*'], remote).split('\n');
+    assert.equal(git(['rev-parse', name], remote), landed.sha);
+    assert.equal(git(['show', `${name}:src/b.js`], remote), 'b1', 'the open file of the other card stays here');
+    assert.equal((await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON)).ok, true);
   });
 
   it('tells the orchestrator once that the copy cannot follow its base', async () => {

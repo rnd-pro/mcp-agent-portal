@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 import { writeJsonAtomic } from '../ops/file-lock.js';
 import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/state-file.js';
 
@@ -28,6 +30,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {{ fingerprint: string, firstSeenAt: number, answer?: string|null }} [pending] an input edit that is still settling, and
  *   the status the owner set with it to answer a question
  * @property {string} [lastStatus] the row status at the last poll
+ * @property {boolean} [rowOver] whether the last status seen on the row of an ended task was one that accepts or cancels it
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
  * @property {boolean} [paused] paused by a status event
  * @property {number} [statusEvents] status events (pause, resume, cancellation, owner response) delivered so far
@@ -53,6 +56,14 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {number} expiresAt claim expiry written to the row
  * @property {number} updatedAt
  */
+
+/**
+ * @param {string} sourceId
+ * @returns {string} the name of the files kept for a source
+ */
+export function sourceKeyOf(sourceId) {
+  return crypto.createHash('sha256').update(sourceId).digest('hex').slice(0, 12);
+}
 
 /**
  * The installation's local record of claimed tasks for one source, kept in a JSON file. Only the holder of the

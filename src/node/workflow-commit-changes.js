@@ -27,12 +27,15 @@ async function otherWorktree(checkoutPath) {
 /**
  * The changed paths of a worktree (untracked files listed one by one, a rename lists both paths).
  * @param {string} worktreePath
+ * @param {{ timeout?: number, isReadOnly?: boolean }} [options] `isReadOnly`: Git does not store what it learned in the index either
  * @returns {Promise<{ ok: boolean, entries: { path: string, kind: string }[], detail?: string }>}
  */
-export async function changedPaths(worktreePath) {
+export async function changedPaths(worktreePath, { timeout = 10_000, isReadOnly = false } = {}) {
   let other = await otherWorktree(worktreePath);
   if (other) return { ok: false, entries: [], detail: other };
-  let status = await plainGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'], worktreePath, { timeout: 10_000 });
+  let status = await plainGit([
+    ...(isReadOnly ? ['--no-optional-locks'] : []), 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
+  ], worktreePath, { timeout });
   if (!status.ok) return { ok: false, entries: [], detail: (status.stderr || '').trim() };
   let records = status.stdout.split('\0');
   let entries = new Map();

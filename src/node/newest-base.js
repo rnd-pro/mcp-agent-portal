@@ -10,7 +10,8 @@ const START_WAIT_MS = 5000;
 const FRESH_MS = 30_000;
 // An unreachable remote is not asked at every start.
 const FAILED_MS = 5 * 60_000;
-const QUIET_ENV = {
+/** No Git command of the host asks anyone. */
+export const QUIET_ENV = {
   GIT_TERMINAL_PROMPT: '0',
   GIT_ASKPASS: '',
   SSH_ASKPASS: '',
