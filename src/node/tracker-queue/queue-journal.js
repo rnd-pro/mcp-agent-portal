@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 import { writeJsonAtomic } from '../ops/file-lock.js';
 import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/state-file.js';
 
@@ -53,6 +55,14 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {number} expiresAt claim expiry written to the row
  * @property {number} updatedAt
  */
+
+/**
+ * @param {string} sourceId
+ * @returns {string} the name of the files kept for a source
+ */
+export function sourceKeyOf(sourceId) {
+  return crypto.createHash('sha256').update(sourceId).digest('hex').slice(0, 12);
+}
 
 /**
  * The installation's local record of claimed tasks for one source, kept in a JSON file. Only the holder of the

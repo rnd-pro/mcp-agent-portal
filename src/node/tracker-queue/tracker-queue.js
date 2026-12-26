@@ -1,9 +1,8 @@
-import crypto from 'node:crypto';
 import path from 'node:path';
 
 import { tryFileLock } from '../ops/file-lock.js';
 import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
-import { createQueueJournal } from './queue-journal.js';
+import { createQueueJournal, sourceKeyOf } from './queue-journal.js';
 import { reportDisplacedWrite } from './displaced-writes.js';
 import { awaitsOwnerReview } from './review-stage.js';
 import { createClaimWriter, ownerFields } from './tracker-claim.js';
@@ -199,7 +198,7 @@ export function createTrackerQueue(options) {
   ]);
   let guardFields = ownerFields(options);
   let owner = `${workerId}@${installationId}`;
-  let sourceKey = crypto.createHash('sha256').update(source.id).digest('hex').slice(0, 12);
+  let sourceKey = sourceKeyOf(source.id);
   let dispatcher = fencedDispatcher(options.dispatcher, fence);
   let journal = createQueueJournal(path.join(stateDir, `${sourceKey}.json`), fence);
   let lockPath = path.join(stateDir, `${sourceKey}.lock`);

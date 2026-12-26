@@ -18,6 +18,7 @@ import { delegationTechnicalContext } from '../project-graph/delegation-step.js'
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
 import { appendRunConfigurationEvents } from '../chat-events/config-events.js';
 import { savedSessionOf } from '../session-id.js';
+import { removalNotice } from '../workspace-lifecycle/conversation-removals.js';
 
 export { DEFAULT_CHAT_AGENT, resolveChatCreationAgent };
 
@@ -355,6 +356,12 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   // Agent Pool sends this brief when the resumed session has no transcript; it carries the same context as prompt.
   if (next.session_id && !next.fallback_prompt) {
     next.fallback_prompt = `${HISTORY_UNAVAILABLE_NOTICE}\n\n${next.prompt}`;
+  }
+  let removed = next.session_id ? await removalNotice(next.session_id) : null;
+  if (removed) {
+    next.prompt = `${removed}\n\n${next.fallback_prompt}`;
+    delete next.session_id;
+    delete next.fallback_prompt;
   }
 
   delete next.chatId;

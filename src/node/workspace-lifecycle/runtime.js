@@ -7,15 +7,26 @@ import { processExists } from '../../../packages/agent-pool-mcp/src/operations/p
 import { conversationFolders, conversationTotals } from '../../../packages/agent-pool-mcp/src/runner/conversation-archive.js';
 import { portalStatePath } from '../ops/portal-paths.js';
 import { getStateGraph } from '../state-graph.js';
+import { createRowEndCheck } from '../tracker-queue/row-end.js';
+import { createClockCheck, removeOldConversations } from './conversation-expiry.js';
 import { archiveFinishedConversations } from './conversations.js';
 import { isPublicationInBase } from './durable-outcome.js';
 import { prepareManagedLayout } from './managed-folders.js';
 import { createRegistry } from './registry.js';
 import { createWorkspaceLifecycle } from './service.js';
 import { allManagedRoots } from './exclusion.js';
-import { archivesConversations, normalizeLifecycleSettings } from './settings.js';
+import { archivesConversations, conversationArchiveHours, normalizeLifecycleSettings } from './settings.js';
 
 const COMPLETION_DEBOUNCE_MS = 2000;
+
+function removalOptions(stateGraph) {
+  let settings = stateGraph.getSettings();
+  return {
+    stateGraph,
+    hours: archivesConversations(settings) ? conversationArchiveHours(settings) : null,
+    readRowEnd: createRowEndCheck(portalStatePath(['tracker-queue'])),
+  };
+}
 
 /**
  * @param {{ stateGraph?: any, operations?: OperationLedger, registryPath?: string }} [options]
@@ -40,6 +51,10 @@ export function createPortalWorkspaceLifecycle(options = {}) {
       publication: stateGraph.get(`workflowCards/${entry.cardId}`)?.metadata?.publication ?? null,
     }),
     getConversationTotals: () => conversationTotals(conversationFolders().archive),
+    getConversationRemovals: () => removeOldConversations({
+      ...removalOptions(stateGraph),
+      isDryRun: true,
+    }),
     ownerId,
   });
 }
@@ -63,15 +78,17 @@ export function prepareConfiguredRoots(settings) {
 }
 
 /**
- * Packs saved conversations where the setting allows it. Why a pass stopped early is reported once, not on every pass.
+ * Packs saved conversations where the setting allows it, then removes the packed ones that are old enough. Why packing stopped
+ * early is reported once, not on every pass.
  *
  * @param {any} stateGraph
- * @param {Pick<import('./conversations.js').ArchiveOptions, 'refusal'>} [options]
+ * @param {Pick<import('./conversations.js').ArchiveOptions, 'refusal'> & {isClockEven?: () => boolean}} [options]
  * @returns {(signal: AbortSignal) => Promise<void>}
  */
-export function createConversationArchiver(stateGraph, options = {}) {
+export function createConversationArchiver(stateGraph, { isClockEven = createClockCheck(), ...options } = {}) {
   let reported = null;
   return async (signal) => {
+    let isEven = isClockEven();
     if (!archivesConversations(stateGraph.getSettings())) return;
     let { failed, stopped } = await archiveFinishedConversations({
       ...options,
@@ -83,6 +100,15 @@ export function createConversationArchiver(stateGraph, options = {}) {
     }
     if (stopped && stopped !== reported && !signal.aborted) console.error(`[workspace-lifecycle] no conversations are packed now: ${stopped}`);
     reported = stopped;
+    if (!isEven) return;
+    let { removed, packedBytes, failed: unremoved } = await removeOldConversations({
+      ...options,
+      ...removalOptions(stateGraph),
+      isClockEven,
+      signal,
+    });
+    for (let { sessionId, error } of unremoved) console.error(`[workspace-lifecycle] packed conversation ${sessionId} stays: ${error}`);
+    if (removed) console.error(`[workspace-lifecycle] ${removed} packed conversations of finished work were removed (${(packedBytes / 1024 ** 2).toFixed(1)} MB)`);
   };
 }
 

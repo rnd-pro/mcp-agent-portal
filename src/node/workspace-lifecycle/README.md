@@ -13,6 +13,7 @@ Managed, disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`workt
 - `deliverables.js`: where the audited [result files of a card](../../../docs/autonomous-board-worktrees.md#output-files-outside-git) are kept, `artifacts/<repository folder>/<card>/`. No cleanup takes anything from a card's folder there.
 - `stored-results.js`: large tool results and full run reports of a card, `artifacts/<repository folder>/<card>+results/{tools,reports}/`. Its own cleanup is the only one that removes anything there: `tools/` 30 days after the card was closed or deleted. An open or held card, or one whose state cannot be read, keeps them; reports stay. `quarantine.js` and `protection.js` refuse every path in `artifacts/`.
 - `conversations.js`: chooses the saved Claude conversations nothing goes on with ([rules and recovery](#packed-conversations)); its waiting time and limits are `PACKING` in `settings.js`. `conversation-folders.js` removes the empty folders they leave. `finished-cards.js` reads the finish times of all cards in one walk for the record of an archive, `conversation-host.js` holds packing back while memory or disk space is short, and `conversation-packer-process.js` starts the packing process, `conversation-packer.js`.
+- `conversation-expiry.js`: removes packed conversations of finished work ([rule](#removal-of-packed-conversations)). `conversation-removals.js` removes the files, writes the note and tells a later start.
 - `quarantine.js`: moves a safe previews directory into `trash/` with a content digest; restore and purge re-verify the digest.
 - `service.js`: inventory, dry run, quarantine, restore, purge and the single `reconcile` pass used on task completion, startup and the periodic timer. Every action re-evaluates the entry from the live filesystem, leases and card status first.
 - `runtime.js`: wires the service to the state graph, the Agent Pool lease ledger and git.
@@ -25,7 +26,7 @@ Git worktrees made through this module are inventoried and protected but never m
 
 A conversation is packed six hours after its last line, also while its card is open, when nothing can go on with it. A start resumes only the session its chat names (`savedSessionOf`), so that one stays while the chat is open: for a rework, an orchestrator, MAIN, a paused card, one that waits for capacity or for an answer. A run or task that is not over or was suspended, an unhandled event, a direct chat, an open card with a text that names it, an unknown owner or a record of an unknown kind keeps it too. A closed card's conversation is unpacked when somebody writes in its chat. One process at the lowest priority packs, unpacks for comparison and only then removes the original; its PID is in `packer.lock`. It can be killed at any time.
 
-- Place: `conversation-archive/` of the state folder, `<session>.<stamp>.tar.zst` with the sub-agent files and `<session>.<stamp>.json` with the project folder, sizes and checksums. Both have one name that is never used again. The record comes first; an archive without one, or a record alone, is not complete. An archive goes only when a later one continues every file of it. `packedFor` in the record holds the cards and when they were finished, whether it was a direct chat, and the records with a text that names the session. No rule removes archives by age yet.
+- Place: `conversation-archive/` of the state folder, `<session>.<stamp>.tar.zst` with the sub-agent files and `<session>.<stamp>.json` with the project folder, sizes and checksums. Both have one name that is never used again. The record comes first; an archive without one, or a record alone, is not complete. An archive goes only when a later one continues every file of it. `packedFor` in the record holds the cards and when they were finished, whether it was a direct chat, and the records with a text that names the session. Only the [rule below](#removal-of-packed-conversations) removes archives by age.
 - A conversation that does not begin like the packed one is a fragment: lines a process wrote after the original was gone. A resume goes on with the packed one, moves the fragment to `<session>.kept-<time>/` and says so. A packed fragment (`isFragment` in the record) is never resumed.
 - Agent Pool unpacks a session before it resumes it. By hand, with Node.js 24 and in `<projects folder of the CLI>/<project from the .json>`:
 
@@ -36,6 +37,22 @@ A conversation is packed six hours after its last line, also while its card is o
 - A run starts only on a conversation with every packed turn. When the last archive or its record cannot be used, Agent Pool starts nothing, takes no older archive and packs nothing over it. A conversation in its place still goes on when the record is readable and proves that it begins with the whole packed one.
 - Switch: the Portal setting `conversationArchive`, also in `POST /api/workspaces/settings`. `null` or none is on once a root is configured.
 - Rollback: an earlier version ignores the switch and does not know the archive. A session that is packed then starts fresh, so unpack it by hand first if it is needed.
+
+### Removal of packed conversations
+
+After packing, the same pass removes all archives of a conversation together, 24 hours after the work was over. **A removed conversation cannot be brought back.** Cards, runs, results and reports stay; they have their own rules. All of this has to be proven from the present state, again under the lock of the session directly before the first file goes; what cannot be read or is not known keeps the archive:
+
+- Each archive is whole and packed 24 hours ago, and its record names the cards. A fragment, a damaged pair or a link in place of a file or the folder keeps all of them.
+- Only runs of the stages `execute`, `audit` and `publish` used it: no orchestrator, MAIN or direct chat.
+- Its cards and every card above them were closed 24 hours ago, and none is blocked, held or deleted. The owner has accepted or cancelled the tracker task, as the journal of the tracker queue shows; the sheet is not read.
+- Nothing can go on with it by the rules of packing, no text of a record names it, and no file or folder of it is in a project folder, `.kept-*` included.
+
+These stay for good, because nobody can find out later: archives without `packedFor`, conversations no record names any more or with a run of an unknown role such as consultations, and tasks whose end the queue has not seen, also when a person moved the row to the history tab before the queue had shown the acceptance. The dry run counts them: `conversations.wouldKeep` by reason, `wouldKeepUnknown` together. A moved row that still waited for the review counts there as one the owner may review.
+
+- Switch: the Portal setting `conversationArchiveHours`, also in `POST /api/workspaces/settings`: a number of one or more, `null` for never, none for 24. Nothing is removed while packing is off.
+- Clock: nothing is removed until the clock has run evenly for an hour, after a start of the Portal and after each jump. Memory pressure holds removal back, a full disk does not.
+- Note: `<session>.removed.json` is written before the first file goes and holds the time, the hours and the stamps of the archives. The oldest archive goes first, each before its record: after a kill the last archive is still whole, or the note is true, and the next pass clears the records left. Notes are small and stay; no rule removes them.
+- A later start gets a fresh session with its whole brief and the line that the conversation was removed, and when. Without the note Agent Pool only says that the session is missing.
 
 ### Damaged archive
 

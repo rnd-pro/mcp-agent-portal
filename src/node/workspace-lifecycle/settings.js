@@ -19,6 +19,8 @@ export const PACKING = Object.freeze({
   passBytes: 1024 ** 3,
 });
 
+const DEFAULT_ARCHIVE_HOURS = 24;
+
 const ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LIFECYCLE_SETTINGS));
 const OVERRIDE_SCOPES = ['host', 'executor'];
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -86,20 +88,38 @@ export function archivesConversations({ conversationArchive, workspaceLifecycle 
   return roots.length > 0 || overrides.length > 0;
 }
 
+function isArchiveHours(value) {
+  return value === null || (Number.isFinite(value) && value >= 1);
+}
+
 /**
- * Splits what a client sends into the Portal settings to store. The switch is left as it is when it is not named, and
- * `null` clears it.
+ * How long after the end of the work a packed conversation is kept: the Portal setting `conversationArchiveHours`.
+ *
+ * @param {{ conversationArchiveHours?: unknown }} portalSettings
+ * @returns {number|null} null: for good, as with a value that is not valid
+ */
+export function conversationArchiveHours({ conversationArchiveHours: hours = DEFAULT_ARCHIVE_HOURS }) {
+  return isArchiveHours(hours) ? hours : null;
+}
+
+/**
+ * Splits what a client sends into the Portal settings to store. What is not named is left as it is; `null` clears
+ * the switch, and as the number of hours it keeps packed conversations for good.
  *
  * @param {Record<string, unknown>} body
- * @returns {{ workspaceLifecycle: ReturnType<typeof normalizeLifecycleSettings>, conversationArchive?: boolean|null }}
+ * @returns {{ workspaceLifecycle: ReturnType<typeof normalizeLifecycleSettings>, conversationArchive?: boolean|null, conversationArchiveHours?: number|null }}
  */
-export function lifecycleSettingsUpdate({ conversationArchive, ...lifecycle }) {
+export function lifecycleSettingsUpdate({ conversationArchive, conversationArchiveHours: hours, ...lifecycle }) {
   if (conversationArchive !== undefined && conversationArchive !== null && typeof conversationArchive !== 'boolean') {
     throw new Error(`Conversation archive must be true, false or null, got "${conversationArchive}"`);
+  }
+  if (hours !== undefined && !isArchiveHours(hours)) {
+    throw new Error(`Conversation archive hours must be a number of one or more, or null, got "${hours}"`);
   }
   return {
     workspaceLifecycle: normalizeLifecycleSettings(lifecycle),
     ...(conversationArchive === undefined ? {} : { conversationArchive }),
+    ...(hours === undefined ? {} : { conversationArchiveHours: hours }),
   };
 }
 

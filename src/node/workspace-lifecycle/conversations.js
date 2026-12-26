@@ -44,13 +44,26 @@ function isWrittenDown(value, sessionId, recordField) {
 }
 
 /**
+ * Whether a record names the session in a text, as evidence does.
+ *
+ * @param {any} stateGraph
+ * @param {[collection: string, id: string|null]} place
+ * @param {string} sessionId
+ * @returns {boolean}
+ */
+export function namesInText(stateGraph, [collection, id], sessionId) {
+  let records = stateGraph.get(collection);
+  return isWrittenDown(id === null ? records : records?.[id], sessionId, SESSION_FIELD);
+}
+
+/**
  * Where the state names each session.
  *
  * @param {any} stateGraph
  * @param {Set<string>} sessions
  * @returns {Promise<Map<string, [collection: string, id: string|null][]>>}
  */
-async function findMentions(stateGraph, sessions) {
+export async function findMentions(stateGraph, sessions) {
   let mentions = new Map([...sessions].map(id => [id, []]));
   let pace = createPacer();
   let note = (value, place) => {
@@ -200,7 +213,7 @@ function createOwners(stateGraph) {
  *
  * @param {any} stateGraph
  */
-function followState(stateGraph) {
+export function followState(stateGraph) {
   let changes = 0;
   let view = null;
   /** @type {Map<string, Set<string>|null>} the written records of a collection; null means all of them */
@@ -258,6 +271,8 @@ function followState(stateGraph) {
       }
     },
     writtenPlaces,
+    /** @returns {number} another one after each change of the board */
+    version: () => changes,
     stop: () => stateGraph.off('commit', onCommit),
   };
 }
@@ -316,7 +331,7 @@ export async function archiveFinishedConversations({
         finishedAt: finishTimes(id),
       })),
       isDirectChat: false,
-      namedBy: places.filter(([collection, id]) => isWrittenDown(id === null ? stateGraph.get(collection) : stateGraph.get(collection)?.[id], sessionId, SESSION_FIELD))
+      namedBy: places.filter(place => namesInText(stateGraph, place, sessionId))
         .map(([collection, id]) => ({
           collection,
           id,

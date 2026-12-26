@@ -21,7 +21,7 @@ function waitsForOwner(card) {
 }
 
 /** The card and every card above it, by each link a card has to one. */
-function* lineOf(cardId, cards) {
+export function* lineOf(cardId, cards) {
   let seen = new Set([cardId]);
   for (let id of seen) {
     yield id;

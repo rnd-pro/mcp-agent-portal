@@ -29,6 +29,7 @@ function validateEntry(entry) {
  *   verifyDurableOutcome: (entry: object) => Promise<boolean> | boolean,
  *   ownerId: string,
  *   getConversationTotals?: () => Promise<{ count: number, bytes: number, packedBytes: number }>,
+ *   getConversationRemovals?: () => Promise<{ removed: number, packedBytes: number, kept: Record<string, number>, keptUnknown: number }>,
  *   now?: () => number
  * }} deps
  */
@@ -152,10 +153,19 @@ export function createWorkspaceLifecycle(deps) {
   // What reconcile would do right now, changing nothing.
   async function dryRun() {
     let { items } = await inventory();
+    let conversations = await deps.getConversationRemovals?.();
     return {
       wouldQuarantine: items.filter(item => item.decision === 'quarantine').map(item => item.id),
       wouldKeep: items.filter(item => item.decision === 'keep').map(item => ({ id: item.id, reason: item.reason })),
       wouldPurge: items.filter(item => item.quarantine && now() >= item.quarantine.retainUntil).map(item => item.id),
+      ...(conversations ? {
+        conversations: {
+          wouldRemove: conversations.removed,
+          packedBytes: conversations.packedBytes,
+          wouldKeep: conversations.kept,
+          wouldKeepUnknown: conversations.keptUnknown,
+        },
+      } : {}),
     };
   }
 
