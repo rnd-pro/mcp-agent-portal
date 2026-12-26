@@ -13,6 +13,7 @@ import { setCopyLimit } from './copy-limit.js';
 import {
   changesOfRun, claimConflicts, heldBy, waitCycle, withClaims, withGitNames, withoutClaims, withRun, withWait,
 } from './file-claims.js';
+import { baseGapText } from './follow-base.js';
 import { createIgnoredRelease } from './ignored-files.js';
 import { copyIdOf, provisionSharedCopy } from './provision-copy.js';
 import { commitSharedManifest, recoverLanded, reviewSharedCommit } from './shared-commit.js';
@@ -94,7 +95,8 @@ export function createSharedCopies({
    * The working copy of a card that has none yet or already works in the shared one.
    * @param {any} card
    * @param {string} repoRoot
-   * @returns {Promise<{ record: object }|{ error: string }|null>} null: the card gets its own copy
+   * @returns {Promise<{ record: object, notice: { text: string, eventId: string }|null }|{ error: string }|null>} null: the
+   *   card gets its own copy; `notice`: the copy cannot follow its base until someone acts
    */
   async function ensure(card, repoRoot) {
     let current = card.metadata?.worktree;
@@ -125,6 +127,10 @@ export function createSharedCopies({
         shared: copy.id, path: copy.path, branch: copy.branch, baseRef: copy.baseRef, repoRoot: copy.repoRoot,
         provisionedAt: current?.provisionedAt ?? now(),
       },
+      notice: copy.baseGap && copy.baseGap.reason !== 'busy' ? {
+        text: baseGapText(copy.baseGap, copy.baseRef),
+        eventId: `shared-copy-base:${copy.baseGap.reason}:${copy.baseGap.base}`,
+      } : null,
     };
   }
 
@@ -417,6 +423,7 @@ export function createSharedCopies({
       path: record.path,
       branch: record.branch,
       baseRef: record.baseRef,
+      baseGap: record.baseGap ? baseGapText(record.baseGap, record.baseRef) : null,
       folder: cardFolder(card.id),
       held,
       commit: (await commitOf(card, record))?.sha ?? null,
@@ -469,6 +476,7 @@ export function createSharedCopies({
  * @property {string} path
  * @property {string} branch
  * @property {string|null} baseRef
+ * @property {string|null} baseGap why the copy lacks commits of the base
  * @property {string} folder
  * @property {string[]} held
  * @property {string|null} commit

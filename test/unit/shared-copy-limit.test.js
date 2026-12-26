@@ -6,8 +6,10 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 
 import { readWorktreeOwner } from '../../src/node/card-worktree-record.js';
+import { copiesReport } from '../../src/node/shared-copy/copies-report.js';
 import { setCopyLimit } from '../../src/node/shared-copy/copy-limit.js';
 import { copySettingWarnings, provisionSharedCopy } from '../../src/node/shared-copy/provision-copy.js';
+import { sharedCopyHint } from '../../src/node/shared-copy/shared-prompt.js';
 import { createManagedWorktree } from '../../src/node/workspace-lifecycle/worktree.js';
 import { provisionWorktree, reapOrphanWorktrees, removeWorktree } from '../../src/node/workflow-worktree.js';
 import { git, read, sharedFixture, temporaryRepo, userGitConfig, writeFiles } from '../setup/shared-copy-repo.js';
@@ -108,6 +110,78 @@ describe('limit on the copies of a repository', () => {
     git(['commit', '-qam', 'experiment'], place.repo);
     assert.equal((await fixture.card('c')).metadata.worktree.baseRef, 'main');
     assert.equal(read(dir, 'src/a.js'), 'newer\n');
+  });
+
+  // The commit of a card stays in the shared branch while the base moves.
+  async function ownCommitBesideBase(base) {
+    let dir = (await fixture.card('a')).metadata.worktree.path;
+    writeFiles(dir, { 'src/a.js': 'of the card\n' });
+    git(['commit', '-qam', 'fix: change a'], dir);
+    writeFiles(place.repo, base);
+    git(['add', '--', ...Object.keys(base)], place.repo);
+    git(['commit', '-qm', 'newer'], place.repo);
+    return { dir, own: git(['rev-parse', 'HEAD'], dir) };
+  }
+
+  async function report() {
+    let [record] = fixture.copies.records();
+    return copiesReport(record, { runsIn: () => [], now: Date.now() });
+  }
+
+  it('brings the newer base in beside own commits, and keeps them', async () => {
+    let { dir, own } = await ownCommitBesideBase({ 'src/b.js': 'newer\n' });
+    let [b] = await Promise.all([fixture.card('b'), fixture.card('c')]);
+    assert.deepEqual([read(dir, 'src/a.js'), read(dir, 'src/b.js')], ['of the card\n', 'newer\n']);
+    assert.deepEqual(git(['show', '-s', '--format=%P', 'HEAD'], dir).split(' '), [own, git(['rev-parse', 'main'], place.repo)]);
+    assert.equal(git(['status', '--porcelain'], dir), '');
+    assert.doesNotMatch(git(['show', '-s', '--format=%B', 'HEAD'], dir), /Card:/);
+    let head = git(['rev-parse', 'HEAD'], dir);
+    await fixture.card('d');
+    assert.equal(git(['rev-parse', 'HEAD'], dir), head, 'no second merge without a newer base');
+    assert.equal((await fixture.copies.brief(b)).baseGap, null);
+    let { shared, integration, warnings } = await report();
+    assert.deepEqual([shared.behind, shared.ahead, shared.waiting, integration.fastForward, warnings], [0, 2, 1, true, []]);
+  });
+
+  it('changes nothing on a conflict, and says so to the card and in the report', async () => {
+    let { dir, own } = await ownCommitBesideBase({ 'src/a.js': 'of the base\n', 'src/b.js': 'newer\n' });
+    let made = await fixture.copies.ensure({ id: 'b', projectId: 'demo', metadata: {} }, place.repo);
+    assert.match(made.notice.text, /1 commits behind main, because its own commits conflict in src\/a\.js\./);
+    assert.deepEqual([git(['rev-parse', 'HEAD'], dir), git(['status', '--porcelain'], dir), read(dir, 'src/b.js')], [own, '', 'b1\n']);
+    let b = await fixture.card('b');
+    assert.match(sharedCopyHint(await fixture.copies.brief(b)), /conflict in src\/a\.js.*git show main:<file>/s);
+    assert.match((await report()).warnings.join('\n'), /conflict in src\/a\.js/);
+
+    writeFiles(dir, { 'src/a.js': 'of the base\n' });
+    git(['commit', '-qam', 'fix: take the change of the base'], dir);
+    assert.equal((await fixture.copies.ensure(b, place.repo)).notice, null);
+    assert.equal(read(dir, 'src/b.js'), 'newer\n');
+    assert.deepEqual((await report()).warnings, []);
+  });
+
+  it('stays behind and loses nothing while a card holds a file, or a changed or ignored file is in the way', async () => {
+    let { dir, own } = await ownCommitBesideBase({ 'src/b.js': 'newer\n', 'notes.txt': 'of the base\n' });
+    let stays = async reason => {
+      let made = await fixture.copies.ensure({ id: 'b', projectId: 'demo', metadata: {} }, place.repo);
+      assert.equal(fixture.copies.records()[0].baseGap.reason, reason);
+      assert.deepEqual([git(['rev-parse', 'HEAD'], dir), read(dir, 'src/b.js')], [own, 'b1\n']);
+      return made.notice?.text ?? null;
+    };
+    let a = fixture.cards.get('a');
+    assert.equal((await fixture.copies.hold(a, ['src/c.js'])).granted, true);
+    assert.equal(await stays('busy'), null);
+    assert.deepEqual(fixture.copies.heldFiles(a), ['src/c.js']);
+    fixture.copies.release(a);
+
+    writeFiles(dir, { 'src/c.js': 'nobody\n' });
+    assert.match(await stays('changed'), /src\/c\.js/);
+    assert.equal(read(dir, 'src/c.js'), 'nobody\n');
+    writeFiles(dir, { 'src/c.js': 'c1\n' });
+
+    fs.appendFileSync(path.join(place.repo, '.git/info/exclude'), 'notes.txt\n');
+    writeFiles(dir, { 'notes.txt': 'only here\n' });
+    assert.match(await stays('failed'), /notes\.txt/);
+    assert.equal(read(dir, 'notes.txt'), 'only here\n');
   });
 
   it('refuses submodules', async () => {

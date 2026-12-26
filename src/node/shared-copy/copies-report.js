@@ -7,6 +7,7 @@ import path from 'node:path';
 import { git, plainGit } from '../git-command.js';
 import { changedIn } from './copy-files.js';
 import { copiesOf, MAX_COPIES, SHARED_BRANCH } from './copy-limit.js';
+import { baseGapText } from './follow-base.js';
 
 const WARN_COMMITS = 20;
 const WARN_AGE_MS = 24 * 60 * 60_000;
@@ -42,8 +43,15 @@ async function distance(dir, baseRef) {
   let counts = await plainGit(['rev-list', '--left-right', '--count', `${baseRef}...HEAD`], dir, { keepShallow: true });
   if (!counts.ok) return null;
   let [behind, ahead] = counts.stdout.trim().split(/\s+/).map(Number);
-  let oldest = ahead ? await plainGit(['log', '--reverse', '--format=%ct', `${baseRef}..HEAD`], dir, { keepShallow: true }) : null;
-  return { ahead, behind, oldestAt: oldest?.ok ? Number(oldest.stdout.split('\n')[0]) * 1000 : null };
+  // A merge of the base brings no work of its own.
+  let log = ahead ? await plainGit(['log', '--reverse', '--no-merges', '--format=%ct', `${baseRef}..HEAD`], dir, { keepShallow: true }) : null;
+  let waiting = log?.ok ? log.stdout.split('\n').filter(Boolean) : [];
+  return {
+    ahead,
+    behind,
+    waiting: waiting.length,
+    oldestAt: waiting.length ? Number(waiting[0]) * 1000 : null,
+  };
 }
 
 /**
@@ -75,17 +83,18 @@ export async function copiesReport(record, { runsIn, now }) {
     })),
     overLimit: copies.length > MAX_COPIES,
     main: { path: main.path, branch: main.branch, head: main.head, ...state, runs },
-    shared: { path: record.path, branch: record.branch, baseRef: record.baseRef, commit, ...(gap ?? { ahead: null, behind: null, oldestAt: null }) },
+    shared: { path: record.path, branch: record.branch, baseRef: record.baseRef, commit, ...(gap ?? { ahead: null, behind: null, waiting: null, oldestAt: null }) },
     integration: {
       commit,
       ready: !blocked.length,
       blocked,
-      // Otherwise the base moved, and the merge is made in the shared branch first.
+      // Otherwise the base moved. A card that starts in the free copy merges it into the shared branch.
       fastForward: Boolean(gap && gap.ahead && !gap.behind && main.branch === record.baseRef),
       note: 'Editors, terminals and people who use the main checkout cannot be detected.',
     },
     warnings: [
-      ...(gap?.ahead > WARN_COMMITS ? [`${gap.ahead} commits wait for the integration`] : []),
+      ...(gap?.behind && record.baseGap ? [baseGapText(record.baseGap, record.baseRef)] : []),
+      ...(gap?.waiting > WARN_COMMITS ? [`${gap.waiting} commits wait for the integration`] : []),
       ...(gap?.oldestAt && now - gap.oldestAt > WARN_AGE_MS ? ['the oldest commit waits for the integration for more than a day'] : []),
       ...(record.unassigned.length ? [`${record.unassigned.length} changed files belong to no card`] : []),
     ],

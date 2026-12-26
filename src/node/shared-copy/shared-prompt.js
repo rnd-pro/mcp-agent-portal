@@ -17,6 +17,7 @@ export function sharedCopyHint(brief) {
   return [
     `\n\nWorking directory: ${brief.path}`,
     `This is a SHARED Git checkout on branch \`${brief.branch}\` (it returns to \`${brief.baseRef}\`). Runs of other cards change files here at the same time.`,
+    ...(brief.baseGap ? [`${brief.baseGap} Read a newer file with \`git show ${brief.baseRef}:<file>\`, and say in your answer if this task depends on it.`] : []),
     'This project works in one shared copy on purpose. It replaces any general rule to make a branch, a worktree or a clean checkout for a task.',
     ...(brief.held.length ? ['Files this card holds:', ...listed(brief.held.map(file => `- ${file}`))] : ['This card holds no file now.']),
     ...(brief.foreign.length ? [

@@ -13,6 +13,7 @@ import { prepareWorktreePath } from '../workspace-lifecycle/worktree.js';
 import { repositoryHook } from './commit-hooks.js';
 import { CARD_FOLDERS, changedIn, saveState, withCopyLock } from './copy-files.js';
 import { copiesOf, setCopyLimit, SHARED_BRANCH, withinCopyLimit } from './copy-limit.js';
+import { followBase } from './follow-base.js';
 
 const COPY_NAME = 'shared';
 const CLAIMS_FILE = 'agent-portal-claims.json';
@@ -27,6 +28,7 @@ const START_MARK = 'agent-portal-shared-copy-start.json';
  * @property {string} path
  * @property {string} branch
  * @property {string|null} baseRef
+ * @property {import('./follow-base.js').BaseGap|null} baseGap why the copy lacked commits of the base at the last start of a card
  * @property {string} claimsFile the list the run guards read
  */
 
@@ -79,14 +81,6 @@ async function hookReason(dir) {
   return hook && `it has a commit hook of its own (${hook}), which could change the files of all cards`;
 }
 
-// Nothing of a card is in the copy: it may follow the base. Otherwise its commit stays.
-async function followBase(copyPath, baseRef, isFree) {
-  let behind = await plainGit(['rev-list', '--left-right', '--count', `${baseRef}...HEAD`], copyPath, { keepShallow: true });
-  let [ahead, own] = behind.stdout.trim().split(/\s+/).map(Number);
-  if (!behind.ok || !ahead || own || (await changedIn(copyPath)).length || !isFree()) return;
-  await git(['merge', '--ff-only', '--quiet', baseRef], copyPath, { timeout: 60_000 });
-}
-
 /**
  * Makes the shared copy of a repository, or finds it.
  * @param {{ repoRoot: string, worktreeRoot: string, projectsRoot: string|null, owner: string, mayFollow: (id: string) => boolean,
@@ -131,7 +125,8 @@ export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot
     await excludeLocalArtifacts(copyPath);
     await excludeInWorktree(copyPath, `/${CARD_FOLDERS}/`);
     let isFree = () => mayFollow(named.id);
-    if (isFree()) await withCopyLock(copyPath, () => followBase(copyPath, baseRef, isFree));
+    // Without the lock it only reads why the copy stays behind.
+    let baseGap = isFree() ? await withCopyLock(copyPath, () => followBase(copyPath, baseRef, isFree)) : await followBase(copyPath, baseRef, () => false);
     let adminDir = await worktreeAdminDir(copyPath);
     if (!adminDir) return { ok: false, reason: `the Git record of ${copyPath} cannot be read` };
     return {
@@ -142,6 +137,7 @@ export async function provisionSharedCopy({ repoRoot, worktreeRoot, projectsRoot
         path: copyPath,
         branch: SHARED_BRANCH,
         baseRef,
+        baseGap,
         claimsFile: path.join(adminDir, CLAIMS_FILE),
       },
     };

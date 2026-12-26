@@ -1491,6 +1491,12 @@ export function createWorkflowBoardService(opts = {}) {
       persistCardMetadata(card, (m) => {
         m.worktree = shared.record;
         delete m.worktreeError;
+        if (shared.notice) {
+          m.returns = coalesceReturnEvents(m.returns, normalizeWorkflowReturnEvent({
+            kind: 'discovered',
+            detail: shared.notice.text,
+          }, { now: now(), correlationId: card.id, raisedBy: 'board', eventId: shared.notice.eventId }));
+        }
       });
       return shared.record;
     }

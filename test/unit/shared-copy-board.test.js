@@ -259,6 +259,24 @@ describe('board with one shared copy', () => {
     assert.equal(read(place.repo, 'src/c.js'), 'a person edits\n');
   });
 
+  it('tells the orchestrator once that the copy cannot follow its base', async () => {
+    createCard('one', ['src/a.js']);
+    await start('one');
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n' });
+    await finish('one');
+    await commit('one', ['src/a.js']);
+    writeFiles(place.repo, { 'src/a.js': 'of the base\n' });
+    git(['commit', '-qam', 'newer'], place.repo);
+    createCard('two', ['src/b.js']);
+    await start('two');
+    let notes = () => cardOf('two').metadata.returns.filter(item => /behind main, because its own commits conflict in src\/a\.js/.test(item.detail));
+    assert.equal(notes().length, 1);
+    assert.match(delegated().at(-1).prompt, /1 commits behind main, because its own commits conflict in src\/a\.js/);
+    await finish('two');
+    await start('two', { force: true });
+    assert.equal(notes().length, 1);
+  });
+
   it('judges a read-only run by the files of its card', async () => {
     createCard('one', ['src/a.js']);
     createCard('two', ['src/b.js']);
