@@ -597,11 +597,15 @@ describe('push of finished work to development branches', () => {
     assert.equal((await deliver('one', dir, commit(dir, { 'src/a.js': 'a2\n' }))).state, 'pushed');
     assert.deepEqual([...new Set(fs.readFileSync(used, 'utf8').trim().split('\n'))], ['of-user']);
 
+    let harmless = [['push.gpgSign', 'false'], ['remote.origin.mirror', 'no'], ['remote.backup.mirror', 'true']];
+    for (let [name, value] of harmless) git(['config', name, value], repo);
+    assert.equal((await deliver('one', dir, commit(dir, { 'src/a.js': 'a3\n' }))).state, 'pushed');
+    for (let [name] of harmless) git(['config', '--unset', name], repo);
     fs.rmSync(used);
     for (let [name, value] of [['http.proxy', 'http://jsmith'], ['http.https://github.com/.sslVerify', 'false'], ['credential.helper', '!jsmith'], ['remote.origin.proxy', 'jsmith'],
-      ['remote.origin.receivepack', 'jsmith'], ['remote.origin.uploadpack', 'jsmith'], ['remote.origin.mirror', 'true'], ['push.gpgSign', 'true'], ['push.pushOption', 'jsmith']]) {
+      ['remote.origin.receivepack', 'jsmith'], ['remote.origin.uploadpack', 'jsmith'], ['remote.origin.mirror', 'true'], ['push.gpgSign', 'true'], ['push.gpgSign', 'if-asked'], ['push.pushOption', 'jsmith']]) {
       git(['config', name, value], repo);
-      let record = await deliver('one', dir, commit(dir, { 'src/a.js': `${name}\n` }));
+      let record = await deliver('one', dir, commit(dir, { 'src/a.js': `${name} ${value}\n` }));
       assert.deepEqual([record.state, record.code], ['stopped', 'repository_config'], name);
       assert.match(record.reason, new RegExp(name.split('.')[0]));
       assert.doesNotMatch(record.reason, /jsmith/);

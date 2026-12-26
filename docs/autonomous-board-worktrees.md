@@ -316,8 +316,9 @@ Agent Permissions · Owner <date> · Milestone saves to development branches. Mo
   repository on GitHub. The push itself is bound to the address that was checked.
 - The way there comes from the user or the machine. A `core.sshCommand` of the
   repository is not used. These settings of the repository stop the push and are named: a
-  proxy, a certificate setting, a `credential.helper`, `push.gpgSign`, `push.pushOption`
-  and the `vcs`, `mirror`, `receivepack` and `uploadpack` of a remote.
+  proxy, a certificate setting, a `credential.helper`, `push.pushOption`, the `vcs`,
+  `receivepack` and `uploadpack` of a remote, and `push.gpgSign` or the `mirror` of
+  `origin` unless they are off.
 
 A card branch keeps its name. The branch of a shared copy gets a short ID of the
 machine: `agent-portal-shared-<id>`. The default branch, the base and any branch the

@@ -16,7 +16,10 @@ const PUSH_MS = 5 * 60_000;
 const SSH = 'core.sshcommand';
 // Settings that lead a push elsewhere, add to it, weaken its encryption or run a command. A card can write them into the
 // repository. The other keys of `push` and `remote` say nothing about a push with a commit, a branch and these options.
-const WAY = '^(core\\.sshcommand|http\\.(.*\\.)?(proxy|sslverify|sslcainfo|sslcapath|curloptresolve)|credential\\.(.*\\.)?helper|remote\\..*\\.(proxy|vcs|receivepack|uploadpack|mirror)|push\\.(gpgsign|pushoption))$';
+const WAY = '^(core\\.sshcommand|http\\.(.*\\.)?(proxy|sslverify|sslcainfo|sslcapath|curloptresolve)|credential\\.(.*\\.)?helper|remote\\..*\\.(proxy|vcs|receivepack|uploadpack)|remote\\.origin\\.mirror|push\\.(gpgsign|pushoption))$';
+// Switched off, these two do nothing. A key without a value is on.
+const SWITCHES = ['remote.origin.mirror', 'push.gpgsign'];
+const OFF = ['false', 'no', 'off', '0', ''];
 const GITHUB = /^(?:https:\/\/(?:[^/@]+@)?|ssh:\/\/git@|git@)github\.com[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i;
 
 /** Why a push did not happen. A final one is not tried again. */
@@ -68,6 +71,7 @@ export function createRemoteBranch({ ruleOf, isRecorded, repositoryOf = githubRe
     let ssh;
     for (let index = 0; index + 1 < fields.length; index += 2) {
       let [name, ...value] = fields[index + 1].split('\n');
+      if (SWITCHES.includes(name) && value.length && OFF.includes(value.join('\n').toLowerCase())) continue;
       if (!OWN_SCOPES.includes(fields[index])) ssh = name === SSH ? value.join('\n') : ssh;
       else if (name !== SSH) own.push(quotedName(name));
     }
