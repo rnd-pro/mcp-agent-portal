@@ -24,7 +24,7 @@ const REASON = /Nothing was started: the packed conversation of Claude session .
 
 // Agent Pool itself takes each start in the damaged session here, with a CLI that only notes that it was started. The
 // other starts go to the stub of the board fixture.
-describe('a start whose packed conversation cannot be unpacked', () => {
+describe('a start whose conversation cannot be unpacked or is missing', () => {
   let harness;
   let poolCall;
   let launches;
@@ -53,6 +53,10 @@ describe('a start whose packed conversation cannot be unpacked', () => {
     fs.mkdirSync(bin);
     fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
 require('node:fs').appendFileSync(${JSON.stringify(launches)}, process.argv.includes('--resume') ? 'resumed\\n' : 'fresh\\n');
+if (require('node:fs').existsSync(${JSON.stringify(path.join(harness.dir, 'forgotten'))})) {
+  console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: '${SESSION}', errors: ['No conversation found with session ID: ${SESSION}'] }));
+  process.exit(1);
+}
 console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT: completed', is_error: false, num_turns: 1, session_id: '${SESSION}' }));
 `, { mode: 0o755 });
     process.env.PATH = `${bin}${path.delimiter}${KEPT.PATH}`;
@@ -222,6 +226,24 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     assert.deepEqual([launched(), resumes.length], [['resumed'], 2]);
     assert.equal(latest('execute').status, 'completed');
     assert.equal(harness.service.getCard('work').metadata.runRecovery, undefined);
+  });
+
+  it('starts a new conversation for a missing one only on the decision of the orchestrator', async () => {
+    fs.rmSync(getPortalStatePath('conversation-archive'), {
+      recursive: true,
+    });
+    fs.writeFileSync(path.join(harness.dir, 'forgotten'), '');
+    await failedExecution();
+    let failed = latest('execute');
+    assert.deepEqual([failed.status, launched()], ['error', ['resumed']], 'Agent Pool replaces nothing');
+    assert.equal(harness.service.getCard('work').metadata.runRecovery.evidence, 'missing_reported');
+
+    await harness.finish('work', decide('new_session'));
+    await tick(2);
+    assert.deepEqual([launched(), resumes.length], [['resumed'], 1]);
+    let start = harness.pool.calls.at(-1);
+    assert.deepEqual([start.route.stage, start.session_id, start.recovery_attempt], ['execute', undefined, true]);
+    assert.match(start.prompt, /Half of the work[^]*Go on with the rest\./);
   });
 
   function assertStopped(cardId, attempts) {
