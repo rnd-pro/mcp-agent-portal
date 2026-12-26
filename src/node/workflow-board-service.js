@@ -4522,6 +4522,8 @@ export function createWorkflowBoardService(opts = {}) {
     // Only its orchestrator goes on after an audit that did not complete, and only an open return wakes it.
     let isStranded = !hasActiveEscalation(upstreamCard) && auditNeedsOrder(board ?? ensureBoard(upstreamCard.boardId), upstreamCard);
     if (latest.providerLimit && !isStranded && restartsByItself(upstreamCard)) return false;
+    // Its orchestrator goes on after a run its own limit stopped (endedAtItsLimit).
+    if (latest.stopped && latest.roleRouting?.stage !== 'audit') return false;
     return ['error', 'failed', 'cancelled'].includes(textOrNull(latest.status));
   }
 
@@ -8115,7 +8117,8 @@ export function createWorkflowBoardService(opts = {}) {
       }
       let result = lastWorkflowResult(text);
       // Only a blocked outcome (explicit, or an inferred terminal block) is an escalation.
-      if (result && result !== 'blocked') return null;
+      // A failed run finished nothing, whatever it stated; an ended audit has its own return.
+      if (result && result !== 'blocked' && (fromAuditColumn || !opts.terminalBlocked)) return null;
       if (!result && !opts.terminalBlocked) return null;
       let kind = text.match(ESCALATION_KIND_PATTERN)?.[1]?.toLowerCase() ?? null;
       let detail = textOrNull(text.match(ESCALATION_DETAIL_PATTERN)?.[1]);
@@ -8202,7 +8205,7 @@ export function createWorkflowBoardService(opts = {}) {
     let earlierFailures = existing?.history?.length ?? 0;
     let limitWait = providerLimitWait(run, runtimeTasks);
     let limited = limitWait !== null;
-    let environmentFailure = limitWait >= DISTANT_RESET_MS || (limited || Boolean(errorText)) && earlierFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
+    let environmentFailure = limitWait >= DISTANT_RESET_MS || (limited || Boolean(errorText) && !run.stopped) && earlierFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
     let waitUntil = (limited ? null : quotaExhaustion(errorText, currentNow)?.retryAt)
       ?? (environmentFailure ? threadBusy(errorText, currentNow)?.retryAt : null)
       ?? (limited || environmentFailure
@@ -8309,6 +8312,14 @@ export function createWorkflowBoardService(opts = {}) {
       ],
     });
     return { ...metadata, escalation: state };
+  }
+
+  // A run that its own time or activity limit stopped (`run.stopped`) ends its stage: the orchestrator reads what it left
+  // once and decides, nothing is retried. An audit that did not complete stays an error, so its verdict never counts.
+  function endedAtItsLimit(run, runtimeTasks) {
+    let failed = uniqueArray(run.taskIds).filter(id => TASK_ERROR_STATUSES.has(runtimeStatusForTaskId(runtimeTasks, id)));
+    return (run.roleRouting?.stage ?? run.routing?.stage) !== 'audit'
+      && failed.length > 0 && failed.every(id => runtimeTasks.get(id).status === 'error' && runtimeTasks.get(id).stopped?.reason);
   }
 
   function workflowRunStatusFromRuntime(run, runtimeTasks) {
@@ -10841,6 +10852,9 @@ export function createWorkflowBoardService(opts = {}) {
           && nextStatus === 'error'
           && (watchdogLost || runInterruptionResumable(run, runtimeTasks))
           && !resumeExhausted;
+        // The record keeps the error of a run its limit stopped; for the card its stage has ended.
+        let recordedStatus = nextStatus;
+        if (nextStatus === 'error' && !watchdogLost && !routeStop && endedAtItsLimit(run, runtimeTasks)) nextStatus = 'completed';
         // An input revision the run predates has not been delivered to the orchestrator yet: the run's result
         // is kept and the orchestrator decides first, at this stage boundary, before any further stage starts.
         let revisionHold = terminal && !settledByDecomposition && !resumableInterruption && undeliveredRevisionOf(latestCard, run);
@@ -10866,14 +10880,14 @@ export function createWorkflowBoardService(opts = {}) {
               text: boundedAnswer(workerFinalAnswerText(run, runtimeTasks), 4000),
             }
             : run.verification,
-          status: nextStatus,
+          status: recordedStatus,
           lostReason: watchdogLost ? watchdogReason : run.lostReason ?? null,
           criticalReason: routeStop?.reason ?? null,
           unpackFailed: terminal && runtimeUnpackFailed(run, runtimeTasks),
           stopped: stoppedRunOf(run, runtimeTasks),
           liveWorkerWait: softTimeoutLiveWait(run, runtimeTasks),
           completedAt: terminal ? completedAt : run.completedAt,
-          error: terminal && nextStatus !== 'completed' ? runErrorText(run, runtimeTasks) : null,
+          error: terminal && recordedStatus !== 'completed' ? runErrorText(run, runtimeTasks) : null,
           tokens: runtimeTaskTokenTotal(run, runtimeTasks) ?? run.tokens ?? null,
           usage: runtimeTaskUsage(run, runtimeTasks) ?? run.usage ?? null,
           cost: runtimeTaskCost(run, runtimeTasks) ?? run.cost ?? null,
@@ -11275,7 +11289,7 @@ export function createWorkflowBoardService(opts = {}) {
           && escalationDelta?.status !== 'raised'
           && turnLeftUndecided(board, { ...latestCard, metadata: nextMetadata })) {
           let settled = { ...latestCard, metadata: nextMetadata };
-          let result = auditHolds(latestCard) || hasActiveEscalation(settled) ? null
+          let result = recordedStatus !== 'completed' || auditHolds(latestCard) || hasActiveEscalation(settled) ? null
             : mainResults.resultOf(settled, run, workerFinalAnswerText(run, runtimeTasks), completedAt ?? currentNow);
           nextMetadata = result ? { ...asObject(nextMetadata), awaitingAcceptance: result }
             : undecidedTurn(latestCard, nextMetadata, run, completedAt ?? currentNow, {
@@ -16671,9 +16685,10 @@ export function createWorkflowBoardService(opts = {}) {
 
       // New audit feedback or a stopped checklist is ready now. Keep the accrued cooldown on the card for repeat wakes
       // and on the queue entry for provider failures. Both use ordinary admission and its limits.
+      let raisingRun = accrued ? stateGraph.get(`workflowRuns/${accrued.lastRunId}`) : null;
       let readyReturn = accrued?.kind === 'rework' && attemptCount === 1
         && (cardColumnAction(board, card) === 'audit' || card.metadata.orchestratorReturns?.cause?.startsWith('checklist_'))
-        && stateGraph.get(`workflowRuns/${accrued.lastRunId}`)?.status === 'completed';
+        && (raisingRun?.status === 'completed' || Boolean(raisingRun?.stopped));
       // Batch queued returns in the reason so the orchestrator wakes once.
       let reengageReason = escalated
         ? `Escalation re-engagement #${attemptCount} (${accrued.kind}).`

@@ -172,6 +172,7 @@ export class TaskRouter {
         // A run that ended at its checkpoint is told apart from a finished one in the same way (runtime-continuity/drain.js).
         let result = data?.result ?? data;
         if (result?.unpackFailed) taskUpdate.unpackFailed = true;
+        if (result?.stopped) taskUpdate.stopped = result.stopped;
         if (result?.suspended) taskUpdate.suspended = { ...result.suspended, sessionId: result.sessionId ?? null };
       }
       let ops = [{ op: 'merge', path: `tasks/${taskId}`, value: taskUpdate }];

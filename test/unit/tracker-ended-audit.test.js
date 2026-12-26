@@ -87,4 +87,26 @@ describe('the row of a card whose audit needs an order', () => {
     assert.match(rowText(), /did not complete.*Orchestrator decides the next step at /);
     assert.doesNotMatch(rowText(), /Scheduler|Only the orchestrator reads this/);
   });
+
+  it('goes to the orchestrator at once and only once when its time limit stopped it', async () => {
+    let run = harness.runOf('page');
+    harness.sg.set(`tasks/${run.taskIds[0]}`, {
+      status: 'error',
+      error: 'The run was stopped at its 2400s ceiling after 2400s.',
+      stopped: {
+        reason: 'ceiling',
+        limitSeconds: 2400,
+        elapsedSeconds: 2400,
+      },
+      completedAt: harness.clock.value,
+    });
+    let turns = harness.pool.calls.length;
+    await tick();
+    assert.equal(harness.runOf('page').roleRouting.stage, 'orchestrate');
+    assert.match(harness.pool.calls.at(-1).prompt, /did not complete: The run was stopped at its 2400s ceiling/);
+    await harness.finish('page', 'Nothing decided.');
+    harness.clock.value += 60 * 60_000;
+    await tick();
+    assert.equal(harness.pool.calls.length, turns + 1);
+  });
 });

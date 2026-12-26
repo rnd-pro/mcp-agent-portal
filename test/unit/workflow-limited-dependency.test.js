@@ -147,6 +147,16 @@ describe('a card its provider limited', () => {
     assert.equal(blocked, reads());
   });
 
+  it('keeps its dependent waiting after its own time limit stopped the run: its orchestrator goes on', async () => {
+    let board = await limitedBoard();
+    await board.fail({
+      error: 'The run was stopped at its 2400s ceiling after 2400s.',
+      stopped: { reason: 'ceiling', limitSeconds: 2400, elapsedSeconds: 2400 },
+    });
+    await board.tick();
+    assertWaits(board);
+  });
+
   it('fails its dependent like any failure when the limit is not what ended it, or nothing restarts it', async () => {
     let stopped = await limitedBoard();
     await stopped.fail({ error: 'claude reported extra usage: usage limit' });
