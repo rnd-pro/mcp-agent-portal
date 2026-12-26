@@ -1,14 +1,15 @@
-import crypto from 'node:crypto';
 import path from 'node:path';
 
 import { tryFileLock } from '../ops/file-lock.js';
 import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
-import { createQueueJournal } from './queue-journal.js';
+import { createQueueJournal, sourceKeyOf } from './queue-journal.js';
 import { reportDisplacedWrite } from './displaced-writes.js';
 import { awaitsOwnerReview } from './review-stage.js';
 import { createClaimWriter, ownerFields } from './tracker-claim.js';
 import { createArchiveRules } from './archive-rules.js';
 import { createArchivedTasks } from './archived-tasks.js';
+import { outcomeOf } from './acceptance-patch.js';
+import { ENDED } from './row-end.js';
 import { createAcceptanceDisplay } from './tracker-acceptance.js';
 import { createLateInputHint } from './late-input.js';
 import { createArtifactColumn } from './artifact-column.js';
@@ -199,7 +200,7 @@ export function createTrackerQueue(options) {
   ]);
   let guardFields = ownerFields(options);
   let owner = `${workerId}@${installationId}`;
-  let sourceKey = crypto.createHash('sha256').update(source.id).digest('hex').slice(0, 12);
+  let sourceKey = sourceKeyOf(source.id);
   let dispatcher = fencedDispatcher(options.dispatcher, fence);
   let journal = createQueueJournal(path.join(stateDir, `${sourceKey}.json`), fence);
   let lockPath = path.join(stateDir, `${sourceKey}.lock`);
@@ -373,6 +374,16 @@ export function createTrackerQueue(options) {
       assignedHere,
     }),
   });
+  // For the removal of old conversations (row-end.js), which reads no sheet.
+  function noteRowEnd(task) {
+    let entry = journal.get(task.taskId);
+    if (!ENDED.has(entry?.state)) return;
+    let rowOver = outcomeOf(task.status, statusEvents) !== null;
+    if (entry.rowOver !== rowOver) journal.put({
+      ...entry,
+      rowOver,
+    });
+  }
 
   return {
     owner,
@@ -409,6 +420,7 @@ export function createTrackerQueue(options) {
         for (let task of listed) {
           let unique = listed.filter(item => item.taskId === task.taskId).length === 1;
           if (!unique) continue;
+          noteRowEnd(task);
           try {
             await applyAcceptance(journal.get(task.taskId), task, result);
           } catch (error) {

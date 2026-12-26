@@ -7,7 +7,7 @@ import { parsedMessage, reportSocketProblems } from './socket-problems.js';
 import { normalizeResourceGroup, prepareDelegateTaskCall, resolveChatCreationAgent } from './chat-delegate-routing.js';
 import { localOwnerPage } from '../server/caller-audit.js';
 import { verifiedRequestContext } from '../server/agent-identity-resolver.js';
-import { recordCreatedChat, recordOwnerMessage, recordOwnerRun } from '../orchestration/chat-access.js';
+import { recordCreatedChat, recordOwnerMessage, recordOwnerRun, recordPersonMessage } from '../orchestration/chat-access.js';
 import { guardChatRequest } from '../server/chat-limit-guard.js';
 import { guardTaskStop, recordDelegation, taskLinkRefusal } from '../server/task-stop-scope.js';
 
@@ -173,6 +173,7 @@ export class ChatWsServer {
 
     // The prompt also holds the goal and queued messages, which agents can write.
     recordOwnerMessage(sg, chatId, params.ownerText, context?.caller);
+    recordPersonMessage(sg, chatId, context?.caller);
     let resolvedCwd = ws ? params.cwd : null;
     if (!resolvedCwd) {
       let chat = sg.readWorkingChat(chatId);

@@ -69,7 +69,7 @@ import {
 import {
   buildWorkflowMarkdown, parseWorkflowMarkdown, WORKFLOW_MARKDOWN_SCHEMA, workflowMarkdownArtifact,
 } from './workflow-markdown.js';
-import { quotedProjectRule } from './team-memory/project-rule.js';
+import { milestoneSavesRule, quotedProjectRule } from './team-memory/project-rule.js';
 import { cloudTeamMemory } from './team-memory/team-memory-agents.js';
 import { getAgentList } from './adapters/index.js';
 import { readConfig } from './config-store.js';
@@ -253,7 +253,10 @@ import { cardStopRefusal, guardStop, refuseStop, stoppableTasks } from './server
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
 import { createSharedCopies } from './shared-copy/shared-copies.js';
 import { copiesReport } from './shared-copy/copies-report.js';
+import { createBranchPush } from './branch-push/branch-push.js';
+import { createUncommittedWork } from './uncommitted-work.js';
 import { savedSessionOf } from './session-id.js';
+import { removalNotice } from './workspace-lifecycle/conversation-removals.js';
 import { createRunClaims } from './shared-copy/run-claims.js';
 import { SHARED_PLAN_RULE, sharedAuditLines, sharedCopyHint, sharedCopyRules } from './shared-copy/shared-prompt.js';
 
@@ -1141,6 +1144,8 @@ export function createWorkflowBoardService(opts = {}) {
     docResultDelivery = null,
     // Test seams of the design preview publication (preview-publication/card-preview.js).
     previewPublication = undefined,
+    // Test seams of the push of finished work (branch-push/branch-push.js).
+    branchPushOptions = undefined,
   } = opts;
   if (!stateGraph) {
     throw new Error('Workflow board service requires a StateGraph instance.');
@@ -1254,6 +1259,21 @@ export function createWorkflowBoardService(opts = {}) {
       if (card?.files?.some(isGone)) stateGraph.merge(`workflowCards/${cardId}`, { files: card.files.filter(file => !isGone(file)) }, WORKFLOW_SOURCE);
     },
   });
+  let branchPush = createBranchPush({
+    stateGraph,
+    now,
+    source: WORKFLOW_SOURCE,
+    ruleOf: async (projectId, repository) => milestoneSavesRule(projectId ? stateGraph.get(`projects/${projectId}`) : null, repository),
+    placeOf: cardId => {
+      let card = stateGraph.get(`workflowCards/${cardId}`);
+      return !card ? 'gone' : closedAs(card) ? 'closed' : 'open';
+    },
+    isBusy: cardId => {
+      let { commitDecisionPending, commitDecision } = asObject(stateGraph.get(`workflowCards/${cardId}`)?.metadata);
+      return Boolean(commitDecisionPending || commitDecision) || !runsAreOver(getRunsForCard(cardId));
+    },
+    notify: addBoardReturn,
+  }, branchPushOptions);
   let runClaims = createRunClaims({
     copies: sharedCopies,
     scopeOf: workerFileScope,
@@ -1269,11 +1289,29 @@ export function createWorkflowBoardService(opts = {}) {
     notify: addBoardReturn,
   });
 
+  function runsIn(dir) {
+    return Object.values(collectionView(stateGraph, 'workflowRuns')).filter(run => RUNNING_RUN_STATUSES.has(run.status) && !isOrchestratorRun(run)
+      && (run.workingDir === dir || run.workingDir?.startsWith(`${dir}${path.sep}`))).map(run => run.id);
+  }
+
+  let uncommittedWork = createUncommittedWork({
+    now,
+    cardsOf: projectId => workCards().filter(card => card.projectId === projectId).map(card => {
+      let worktree = cardWorktree(card);
+      return { id: card.id, columnId: card.columnId, ownCopy: worktree && !worktree.shared ? worktree.path : null };
+    }),
+    folderOf: projectId => stateGraph.get(`projects/${projectId}`)?.path ?? null,
+    sharedOf: projectId => {
+      let used = new Set(workCards().filter(card => card.projectId === projectId).map(card => cardWorktree(card)?.shared));
+      return sharedCopies.records().filter(record => used.has(record.id));
+    },
+    isRunning: cardId => !runsAreOver(storedRunsOf(cardId)),
+    hasRun: dir => runsIn(dir).length > 0,
+    lastRunAt: cardId => storedRunsOf(cardId).reduce((last, run) => Math.max(last, Number(run.completedAt ?? run.updatedAt) || 0), 0) || null,
+  });
+
   // The checkouts of every repository that works with a shared copy (shared-copy/copies-report.js).
   async function getCopiesReport() {
-    let active = Object.values(collectionView(stateGraph, 'workflowRuns'))
-      .filter(run => RUNNING_RUN_STATUSES.has(run.status) && run.workingDir && !isOrchestratorRun(run));
-    let runsIn = dir => active.filter(run => run.workingDir === dir || run.workingDir.startsWith(`${dir}${path.sep}`)).map(run => run.id);
     let copies = await Promise.all(sharedCopies.records().map(record => copiesReport(record, { runsIn, now: now() })
       .catch(error => ({ id: record.id, repoRoot: record.repoRoot, error: error.message }))));
     return { ok: true, copies };
@@ -13331,6 +13369,11 @@ export function createWorkflowBoardService(opts = {}) {
       above,
       doneAt: !children.length && isSuccessfulClose(ensureBoard(card.boardId), card.columnId) ? card.metadata?.enteredColumnAt : null,
     };
+    let event = boardEvent(ensureBoard(card.boardId), principal, {}, {
+      eventType: 'card_deleted',
+      reason: `Deleted card ${cardId}.`,
+      sideEffects: [{ type: 'card_deleted', cardId, rootCardId: root, above }],
+    });
     let ts = now();
     let parent = card.parentCardId ? stateGraph.get(`workflowCards/${card.parentCardId}`) : null;
     let judged = parent && !closedAs(parent) && parent.metadata?.executionChildren?.some(ref => ref.id === cardId)
@@ -13338,6 +13381,7 @@ export function createWorkflowBoardService(opts = {}) {
     stateGraph.commit([
       ...(judged ? [checksSetOp(parent.id, withStaleAudit(getChecks(parent.id),
         `Child ${cardId} was deleted after the audit of the assembled result. Audit the result again.`, ts), ts, principal)] : []),
+      { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
       ...storedRuns().filter(run => run.cardId === cardId).map(run => ({
         op: 'set',
         path: `workflowRuns/${run.id}`,
@@ -14001,6 +14045,8 @@ export function createWorkflowBoardService(opts = {}) {
             agentRoutes: agentExecutionOptions(args.resourceGroup, ensureBoard(card.boardId).columns.map(column => column.id)),
           }) : '',
       args.projectSession ? undecidedCardsBlock({ cardId: card.id, projectOrchestrator: args.projectSession.key }) : '',
+      args.projectSession ? branchPush.promptBlock(card.projectId) : '',
+      args.uncommitted ?? '',
       isOrchestrate ? waitingBelowBlock(card) : '',
       isOrchestrate ? openOperationBlock(card) : '',
       ...stageInstructions(ensureBoard(card.boardId), card),
@@ -14446,6 +14492,8 @@ export function createWorkflowBoardService(opts = {}) {
       });
     }
     freshReason ??= runThatLeftSession(cardRuns, continuity?.sessionId)?.sessionContinuity.reason ?? null;
+    let removed = continuity?.resume && !recovery ? await removalNotice(continuity.sessionId) : null;
+    if (removed) freshReason ??= 'conversation_removed';
     let leavesSession = Boolean(freshReason && continuity?.resume);
     if (leavesSession) {
       continuity = {
@@ -14484,6 +14532,7 @@ export function createWorkflowBoardService(opts = {}) {
       ownerGuidance,
       sharedBrief,
       reports: routedStage === 'orchestrate' && projectSession?.record.key !== MAIN_SCOPE ? await storeReportsFor(card) : null,
+      uncommitted: projectSession && routedStage === 'orchestrate' ? await uncommittedWork(card.projectId) : '',
     };
     let plan = card.metadata?.plan?.structured
       ? card.metadata.plan.text : boundedPlanText(card.metadata?.plan?.text);
@@ -14559,6 +14608,7 @@ export function createWorkflowBoardService(opts = {}) {
       }));
     }
     if (approved) fresh.push(continuationBrief(approved));
+    if (removed) fresh.unshift(removed);
     let prompt = !recovery && resumed && previousExecutor && routedStage !== 'audit'
       ? `${reworkDeltaBrief(delta)}${sharedBrief ? sharedCopyHint(sharedBrief) : ''}\n\n${executorRules(card)}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
       : fresh.join('\n\n');
@@ -17850,6 +17900,7 @@ export function createWorkflowBoardService(opts = {}) {
       } catch (err) {
         onError(err, DEFAULT_WORKFLOW_BOARD_ID);
       }
+      branchPush.tick();
       let { boards } = listWorkflowBoards({ includeArchived: false });
       for (let board of boards) {
         try {
@@ -18065,6 +18116,7 @@ export function createWorkflowBoardService(opts = {}) {
       persistCardMetadata,
       worktreeOps,
       sharedCopies,
+      branchPush,
       ensureBoard,
       releaseTailColumns,
       rejectTerminalColumnId,

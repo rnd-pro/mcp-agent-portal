@@ -20,16 +20,51 @@ function waitsForOwner(card) {
     || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human');
 }
 
-/** The card and every card above it, by each link a card has to one. */
+// Each link a card has to one above it; the root of a tree names itself or none.
+function linksAbove(card) {
+  return [card?.parentCardId, card?.metadata?.rootCardId, card?.metadata?.countedUnder].filter(id => id && id !== card.id);
+}
+
+/** The card and every card above it. */
 function* lineOf(cardId, cards) {
   let seen = new Set([cardId]);
   for (let id of seen) {
     yield id;
-    let card = cards[id];
-    for (let above of [card?.parentCardId, card?.metadata?.rootCardId, card?.metadata?.countedUnder]) {
-      if (above) seen.add(above);
+    for (let above of linksAbove(cards[id])) seen.add(above);
+  }
+}
+
+/**
+ * The cards of each tree: a root and everything below it, by each link. A card that is named but gone is one of them.
+ *
+ * @param {Record<string, any>} cards
+ * @param {Map<string, Set<string>>} recorded more cards above a card, also of deleted ones
+ * @returns {(cardId: string) => {ids: Set<string>, hasRoot: boolean}} without a root the links go in a circle
+ */
+export function readTrees(cards, recorded) {
+  let trees = new Map();
+  let linksOf = id => [...linksAbove(cards[id]), ...(recorded.get(id) ?? [])];
+  let treeOf = (id) => {
+    if (!trees.has(id)) trees.set(id, new Set([id]));
+    return trees.get(id);
+  };
+  for (let id of [...Object.keys(cards), ...recorded.keys()]) {
+    for (let above of linksOf(id)) {
+      let [small, large] = [treeOf(id), treeOf(above)].sort((left, right) => left.size - right.size);
+      if (small === large) continue;
+      for (let member of small) {
+        large.add(member);
+        trees.set(member, large);
+      }
     }
   }
+  return (cardId) => {
+    let ids = trees.get(cardId) ?? new Set([cardId]);
+    return {
+      ids,
+      hasRoot: [...ids].some(id => !linksOf(id).length),
+    };
+  };
 }
 
 function createTerminalTest(boards) {

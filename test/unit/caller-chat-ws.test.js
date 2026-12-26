@@ -6,6 +6,7 @@ import { createProjectRoutes } from '../../src/node/server/api-routes-projects.j
 import { isWorkingChat } from '../../src/node/orchestration/chat-access.js';
 import { _routeToolCall } from '../../src/node/server/web-server.js';
 import { ChatWsServer } from '../../src/node/proxy/chat-ws-server.js';
+import { resumeChatTool } from '../../src/node/proxy/mcp-multiplexer.js';
 import { getStateGraph } from '../../src/node/state-graph.js';
 import { getTaskSecretStore } from '../../packages/agent-pool-mcp/src/runner/task-secret-store.js';
 import { setVerifiedRunLookup, TASK_SECRET_HEADER } from '../../src/node/server/agent-identity-resolver.js';
@@ -98,6 +99,36 @@ describe('what a chat keeps of the caller that wrote it', () => {
     assert.equal(sg.get(`tasks/${taskId}`).ownerChatId, chatId);
     sg.deleteChat(chatId, 'test');
     assert.equal(sg.get(`chatAccess/${chatId}`) ?? null, null);
+  });
+
+  it('remembers that a person wrote in it, in the page or through the tool, and nothing of an agent', async () => {
+    let sg = getStateGraph();
+    let proxy = {
+      projectRoot: '/tmp',
+      servers: new Map(),
+      stateGraph: sg,
+      broadcastMonitor() {},
+    };
+    let answer = async () => ({
+      content: [],
+      structuredContent: {
+        taskId: '11111111-2222-4333-8444-777777777777',
+      },
+    });
+    server.mcpProxy.requestFromChild = answer;
+    proxy.requestFromChild = answer;
+    let ways = {
+      page: (chatId, caller) => server._handleChatSend(null, { chatId, prompt: 'Go on.' }, { caller }),
+      tool: (chatId, caller) => resumeChatTool(proxy, { chatId, prompt: 'Go on.', workflow_bypass_reason: 'test' }, { caller }).catch(() => null),
+    };
+    for (let [way, write] of Object.entries(ways)) {
+      let { id: chatId } = sg.createChat({ name: way, approval_mode: 'plan' }, 'test');
+      let personAt = () => sg.get(`chatAccess/${chatId}`)?.personAt;
+      await write(chatId, AGENT_CALLER);
+      assert.equal(personAt(), undefined, way);
+      await write(chatId, OWNER_CALLER);
+      assert.ok(personAt() > 0, way);
+    }
   });
 
   it('records the limits of the run that creates a chat, by the tool or by the route', async () => {

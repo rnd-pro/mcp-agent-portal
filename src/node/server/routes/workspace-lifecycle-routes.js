@@ -2,7 +2,7 @@ import path from 'node:path';
 
 import { createPortalWorkspaceLifecycle } from '../../workspace-lifecycle/runtime.js';
 import { allManagedRoots } from '../../workspace-lifecycle/exclusion.js';
-import { lifecycleSettingsUpdate, normalizeLifecycleSettings } from '../../workspace-lifecycle/settings.js';
+import { conversationArchiveHours, lifecycleSettingsUpdate, normalizeLifecycleSettings } from '../../workspace-lifecycle/settings.js';
 import { getStateGraph } from '../../state-graph.js';
 import { localPageWriteRefusal } from '../network-auth.js';
 import { json, parseBody } from './http.js';
@@ -49,10 +49,12 @@ export function createWorkspaceLifecycleRoutes(ctx = {}) {
     },
     'GET /api/workspaces/settings': async (_req, res) => {
       try {
-        let { workspaceLifecycle, conversationArchive = null } = getGraph().getSettings();
+        let settings = getGraph().getSettings();
+        let { workspaceLifecycle, conversationArchive = null } = settings;
         json(res, {
           ...normalizeLifecycleSettings(workspaceLifecycle),
           conversationArchive,
+          conversationArchiveHours: conversationArchiveHours(settings),
         });
       } catch (err) {
         json(res, { error: err.message }, 500);

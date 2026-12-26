@@ -44,13 +44,26 @@ function isWrittenDown(value, sessionId, recordField) {
 }
 
 /**
+ * Whether a record names the session in a text, as evidence does.
+ *
+ * @param {any} stateGraph
+ * @param {[collection: string, id: string|null]} place
+ * @param {string} sessionId
+ * @returns {boolean}
+ */
+export function namesInText(stateGraph, [collection, id], sessionId) {
+  let records = stateGraph.get(collection);
+  return isWrittenDown(id === null ? records : records?.[id], sessionId, SESSION_FIELD);
+}
+
+/**
  * Where the state names each session.
  *
  * @param {any} stateGraph
  * @param {Set<string>} sessions
  * @returns {Promise<Map<string, [collection: string, id: string|null][]>>}
  */
-async function findMentions(stateGraph, sessions) {
+export async function findMentions(stateGraph, sessions) {
   let mentions = new Map([...sessions].map(id => [id, []]));
   let pace = createPacer();
   let note = (value, place) => {
@@ -72,6 +85,15 @@ async function findMentions(stateGraph, sessions) {
 }
 
 /**
+ * @param {any} stateGraph
+ * @returns {Set<string>} the chats MAIN and the project orchestrators have or had
+ */
+export function orchestratorChatsOf(stateGraph) {
+  return new Set([stateGraph.get('orchestrationMain'), ...Object.values(stateGraph.get('projectOrchestrators') ?? {})]
+    .flatMap(record => [record?.chatId, ...(record?.previousChatIds ?? [])]).filter(Boolean));
+}
+
+/**
  * The cards behind one record of the state, by its collection. Each throws `Kept` when something can go on with the session or
  * uses it. A start resumes only the session its chat names (`savedSessionOf`), and the chats of an open card are open.
  *
@@ -80,9 +102,7 @@ async function findMentions(stateGraph, sessions) {
  */
 function createOwners(stateGraph) {
   let history = taskHistory(stateGraph);
-  let main = stateGraph.get('orchestrationMain');
-  let orchestratorChats = new Set([main, ...Object.values(stateGraph.get('projectOrchestrators') ?? {})]
-    .flatMap(record => [record?.chatId, ...(record?.previousChatIds ?? [])]));
+  let orchestratorChats = orchestratorChatsOf(stateGraph);
 
   function ofCard(cardId) {
     if (!cardId) throw new Kept('its card is unknown');
@@ -199,8 +219,9 @@ function createOwners(stateGraph) {
  * since the pass began, which can name a session the first look did not find there.
  *
  * @param {any} stateGraph
+ * @param {(collection: string, id: string|undefined) => void} [onWrite] told of each write
  */
-function followState(stateGraph) {
+export function followState(stateGraph, onWrite = () => {}) {
   let changes = 0;
   let view = null;
   /** @type {Map<string, Set<string>|null>} the written records of a collection; null means all of them */
@@ -209,6 +230,7 @@ function followState(stateGraph) {
     for (let { path } of ops) {
       if (BOARD_PATH.test(path)) changes += 1;
       let [collection, id] = path.split('/');
+      onWrite(collection, id);
       if (id === undefined) written.set(collection, null);
       else if (!written.has(collection)) written.set(collection, new Set([id]));
       else written.get(collection)?.add(id);
@@ -258,6 +280,8 @@ function followState(stateGraph) {
       }
     },
     writtenPlaces,
+    /** @returns {number} another one after each change of the board */
+    version: () => changes,
     stop: () => stateGraph.off('commit', onCommit),
   };
 }
@@ -316,7 +340,7 @@ export async function archiveFinishedConversations({
         finishedAt: finishTimes(id),
       })),
       isDirectChat: false,
-      namedBy: places.filter(([collection, id]) => isWrittenDown(id === null ? stateGraph.get(collection) : stateGraph.get(collection)?.[id], sessionId, SESSION_FIELD))
+      namedBy: places.filter(place => namesInText(stateGraph, place, sessionId))
         .map(([collection, id]) => ({
           collection,
           id,

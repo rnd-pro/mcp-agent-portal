@@ -18,6 +18,7 @@ import { delegationTechnicalContext } from '../project-graph/delegation-step.js'
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
 import { appendRunConfigurationEvents } from '../chat-events/config-events.js';
 import { savedSessionOf } from '../session-id.js';
+import { removalNotice } from '../workspace-lifecycle/conversation-removals.js';
 
 export { DEFAULT_CHAT_AGENT, resolveChatCreationAgent };
 
@@ -335,6 +336,11 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     }
   }
 
+  // The rule for finished work removed the conversation on purpose: the start says so and goes on in a fresh one. An
+  // approved recovery names its session, and only another decision may replace it.
+  let removed = next.session_id && options.preserveSession !== true ? await removalNotice(next.session_id) : null;
+  if (removed) delete next.session_id;
+
   if (contextChat) {
     // A rework that resumes its executor session already holds the goal; its prompt is the delta only.
     let resumedRework = next.preparation_trigger === 'rework' && Boolean(next.session_id);
@@ -352,6 +358,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     next.prompt = step.prompt;
     if (step.focusGraph) next.focus_graph = step.focusGraph;
   }
+  if (removed) next.prompt = `${removed}\n\n${next.prompt}`;
   delete next.chatId;
   delete next.parentChatId;
   if (!next.resource_group) delete next.resource_group;

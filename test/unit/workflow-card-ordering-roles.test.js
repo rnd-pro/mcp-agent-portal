@@ -1,9 +1,11 @@
 // How MAIN and a project orchestrator order their cards on a board: real turns of both roles.
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 
 import { signalDesktopHandover } from '../../src/node/orchestration/runtime-signals.js';
 import { prepareOrchestratorTurn } from '../../src/node/orchestration/turn-context.js';
+import { git, writeFiles } from '../setup/shared-copy-repo.js';
 import {
   HUMAN,
   ROUTES,
@@ -20,6 +22,32 @@ import {
 } from './fixtures/card-ordering-board.js';
 
 afterEach(closeBoards);
+
+describe('work that is on this machine only', () => {
+  it('is named to the orchestrator of its project only, and a due push is retried on the tick', async () => {
+    let harness = openBoard();
+    let left = (cardId, projectId, state) => harness.sg.commit([{ op: 'set', path: `workflowBranchPushes/${cardId}`, value: {
+      cardId, projectId, sha: 'a'.repeat(40), branch: 'agent-portal/x', path: harness.dir, repoRoot: harness.dir, submodules: [], state, code: 'remote_moved',
+      reason: `${cardId} was not pushed`, attempts: 0, nextAt: 0, at: 1000,
+    } }], 'test');
+    left('earlier', 'shop', 'stopped');
+    left('foreign', 'docs', 'stopped');
+    let shop = path.join(harness.dir, 'shop');
+    git(['init', '-q'], shop);
+    writeFiles(shop, { 'draft.js': 'd\n' });
+    await split(harness, [item('a', 'shop')]);
+    assert.equal((await harness.call('task', move('a'))).status, 'accepted');
+    await harness.tick();
+    let { prompt } = harness.pool.calls.at(-1);
+    assert.match(prompt, /- earlier, commit a{12} of 1970-01-01T00:00:01\.000Z: earlier was not pushed/);
+    assert.doesNotMatch(prompt, /foreign was not pushed/);
+    assert.match(prompt, /Uncommitted work of this project[^]*- main checkout: 1 changed files/);
+    left('a', 'shop', 'due');
+    await harness.service.reconcileTick.tickOnce();
+    for (let tries = 0; harness.sg.get('workflowBranchPushes/a').state === 'due' && tries < 50; tries += 1) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(harness.sg.get('workflowBranchPushes/a').code, 'no_remote');
+  });
+});
 
 describe('MAIN orders the cards below its tasks', () => {
   it('starts the second of two children in two projects only after the first is done, also across a restart', async () => {
