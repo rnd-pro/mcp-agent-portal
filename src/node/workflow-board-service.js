@@ -5922,9 +5922,11 @@ export function createWorkflowBoardService(opts = {}) {
     if (!other) return null;
     let reason = orderingRefusal({ run, cardId: card.id, upstreamIds: [id] }, cardOrderingDeps);
     if (reason) return { reason };
-    if (other.boardId !== card.boardId || heldByPause(id)) {
-      return { reason: 'The target is paused or outside this board.' };
-    }
+    if (other.boardId !== card.boardId) return { reason: 'The card is outside this board.' };
+    // An unconfirmed stop is no pause: the card goes on by itself once the process has ended.
+    let hold = pauseOver(other)?.reason ?? other.blockers?.find(blocker => !isStopBlocker(blocker))
+      ?? (hasPausedRun(id) ? 'Its run is paused.' : null);
+    if (hold) return { reason: `The card is held: ${hold}` };
     let board = ensureBoard(other.boardId);
     let closed = classifyWorkflowGraph(board).isTerminal(other.columnId);
     let justDone = isSuccessfulClose(board, other.columnId)
@@ -5940,6 +5942,7 @@ export function createWorkflowBoardService(opts = {}) {
     let upstream = collectionView(stateGraph, 'workflowRuns')[id];
     if (upstream && RUNNING_RUN_STATUSES.has(upstream.status) && upstream.cardId !== card.id
       && waitCardTarget(card, run, upstream.cardId)?.ok) {
+      if (stopNeedsPerson(upstream, now())) return { reason: unconfirmedRunReason(upstream) };
       return { kind: 'run', id, cardId: upstream.cardId, actor: upstream.leaseOwner ?? 'Executor' };
     }
     let task = collectionView(stateGraph, 'tasks')[id];
@@ -5958,6 +5961,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (op.kind === 'run') {
       let run = collectionView(stateGraph, 'workflowRuns')[op.id];
       if (!run || run.cardId !== op.cardId) return { problem: 'Run identity unavailable' };
+      if (stopNeedsPerson(run, ts)) return { status: 'held', answer: unconfirmedRunReason(run) };
       if (RUNNING_RUN_STATUSES.has(run.status) || run.status === 'paused') return null;
       return TERMINAL_RUN_STATUSES.has(run.status) ? { status: run.status }
         : { problem: 'Unconfirmed run outcome' };
@@ -6011,7 +6015,7 @@ export function createWorkflowBoardService(opts = {}) {
         }, ts);
       } else {
         let { status, answer } = outcome;
-        let detail = `${op.actor} ${op.kind} ${op.id} ended: ${status}. ${wait.reason}`
+        let detail = `${op.actor} ${op.kind} ${op.id} ${status === 'held' ? 'is held' : `ended: ${status}`}. ${wait.reason}`
           + (answer ? `\n${answer}` : ` Review the run of card ${op.cardId}.`);
         let event = normalizeWorkflowReturnEvent({
           kind: 'discovered', detail, payload: { operation: op, status },

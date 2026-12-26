@@ -45,11 +45,11 @@ export function declaredWait(answer, run, { cardTarget, operationTarget, at }) {
       continue;
     }
     let operation = !target && names.length === 1 && operationTarget(id);
-    if (operation) {
+    if (operation?.kind) {
       wait.operation = operation;
       wait.waitingFor.push(id);
     } else {
-      let why = target?.reason ?? `${id} is not a card, an eligible run or a delegated task.`;
+      let why = target?.reason ?? operation?.reason ?? `${id} is not a card, an eligible run or a delegated task.`;
       wait.rejected.push(`This turn cannot wait for ${id}. ${why}`);
     }
   }
