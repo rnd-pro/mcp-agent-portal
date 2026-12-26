@@ -17,6 +17,9 @@ import { installGoogleAuthNotice } from './common/google-auth-notice.js';
 import { frameOrTimeout } from './common/frame.js';
 import { emit, events, settleProjectRegistry } from './explorer-context.js';
 import { followRoutes, markSelectionRestored, refreshActiveWorkspace, routeInitialHash, updateTopbarPath } from './workspace-router.js';
+import { startInterfaceTheme } from './common/interface-theme-start.js';
+import { layoutStorageKey } from './common/layout-key.js';
+import { getWorkspaceHost } from './common/interface-host.js';
 import './panels/FileTree/FileTree.js';
 import './panels/CodeViewer/CodeViewer.js';
 import './panels/GitChanges/GitChanges.js';
@@ -194,7 +197,7 @@ function receiveMonitor(instance, message, raw) {
 function applyRuntimeTransaction(projectId, transaction) {
   let project = applyPortalProjectTransaction(projectId, transaction);
   for (let [layoutId, root] of getTransactionLayoutRoots(project, transaction)) {
-    let storageKey = `pg-layout-v4-${projectId || 'global'}-${layoutId}`;
+    let storageKey = layoutStorageKey(projectId, layoutId);
     persistLayout(storageKey, root);
   }
   let route = getRoute();
@@ -210,7 +213,7 @@ function applyRuntimeTransaction(projectId, transaction) {
 }
 
 function getActiveWorkspaceLayout() {
-  let workspace = /** @type {PgWorkspace | null} */ (document.querySelector('pg-workspace:not([hidden])'));
+  let workspace = /** @type {PgWorkspace | null} */ (getWorkspaceHost()?.querySelector('pg-workspace:not([hidden])'));
   return workspace?.ref?.layout || workspace?.querySelector?.('panel-layout') || null;
 }
 
@@ -386,6 +389,7 @@ async function u() {
         navigate(defaultSection, '', params);
       }
     });
+    startInterfaceTheme();
   });
 }
 

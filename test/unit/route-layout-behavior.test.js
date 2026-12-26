@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { LayoutTree } from 'symbiote-ui/layout';
 
 const {
   getHomeSections,
@@ -129,5 +130,17 @@ describe('Agent Portal routed layout behavior metadata', () => {
     assert.equal(layoutMatchesSection('dashboard', getLayout('dashboard')), true);
     assert.equal(layoutMatchesSection('agent-chat', getLayout('agent-chat')), true);
     assert.equal(layoutMatchesSection('explorer', getLayout('explorer')), true);
+  });
+  it('keeps a customized saved layout with the UI-opened theme gallery panel', () => {
+    let customized = structuredClone(getLayout('agent-chat'));
+    customized.ratio = 0.41;
+    let opened = LayoutTree.openPanel(customized, 'theme-gallery', { uiInvoked: true, reuseExisting: true });
+
+    assert.equal(layoutMatchesSection('agent-chat', customized), true);
+    assert.equal(layoutMatchesSection('agent-chat', opened.root), true);
+
+    let withoutUserMetadata = structuredClone(opened.root);
+    withoutUserMetadata.first.behavior = undefined;
+    assert.equal(layoutMatchesSection('agent-chat', withoutUserMetadata), false);
   });
 });

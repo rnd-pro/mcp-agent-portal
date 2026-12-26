@@ -280,6 +280,59 @@ chat-message-item[data-process-sync-active] {
 }
 
 /* === Workspace: sidebar + content area === */
+.app-workspace[hidden] {
+  display: none;
+}
+
+#interface-theme-way-back,
+#interface-theme-notice {
+  position: fixed;
+  z-index: 1000;
+  inset-block-end: var(--sn-step-2, 4px);
+  font: inherit;
+  font-size: var(--sn-text-xs, 12px);
+  color: var(--sn-sys-on-surface, CanvasText);
+  background: var(--sn-sys-surface-raised, Canvas);
+  border: 1px solid var(--sn-sys-outline, GrayText);
+  border-radius: var(--sn-radius-sm, 4px);
+  padding: var(--sn-step-2, 4px) var(--sn-step-3, 6px);
+}
+
+#interface-theme-way-back {
+  inset-inline-end: var(--sn-step-2, 4px);
+  cursor: pointer;
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+#interface-theme-notice {
+  inset-inline-start: var(--sn-step-12, 48px);
+  max-inline-size: min(28rem, calc(100vw - 6rem));
+  display: flex;
+  align-items: center;
+  gap: var(--sn-step-3, 6px);
+
+  &[hidden] {
+    display: none;
+  }
+
+  & :is([data-notice-action], [data-notice-secondary]) {
+    font: inherit;
+    color: var(--sn-sys-on-surface, CanvasText);
+    text-decoration: underline;
+    background: none;
+    border: 0;
+    cursor: pointer;
+  }
+
+  & :is([data-notice-action], [data-notice-secondary]):focus-visible {
+    outline: 2px solid var(--sn-sys-accent, LinkText);
+    outline-offset: 2px;
+  }
+}
+
 .app-workspace, .workspaces-container {
   flex: 1;
   overflow: hidden;

@@ -5,17 +5,22 @@ import { followRun, runCommand } from './portal-client.js';
  * before posting so an immediate answer can be matched to its HTTP receipt.
  * @param {Record<string, any>} client
  * @param {string} chatId
- * @param {{taskId?: string, prompt?: string, params?: Record<string, any>, restart?: boolean}} options
+ * @param {{taskId?: string, prompt?: string, params?: Record<string, any>, restart?: boolean, onAccepted?: () => void}} options
  * @returns {Promise<string>}
  */
-export function trackChatRun(client, chatId, { taskId, prompt = '', params = {}, restart = false }) {
+export function trackChatRun(client, chatId, { taskId, prompt = '', params = {}, restart = false, onAccepted }) {
   let active = prompt ? null : taskId;
   let ended = false;
   let early = [];
   let stop;
   let release = client._follow(chatId, () => active ?? '');
   let resolve;
-  let done = new Promise(complete => { resolve = complete; });
+  let reject;
+  let accepted = false;
+  let done = new Promise((complete, fail) => {
+    resolve = complete;
+    reject = fail;
+  });
   let notify = (name, ...args) => client._notifyView(chatId, name, ...args);
 
   function close() {
@@ -29,7 +34,8 @@ export function trackChatRun(client, chatId, { taskId, prompt = '', params = {},
 
   function abandon() {
     close();
-    resolve('');
+    if (accepted || !prompt) resolve('');
+    else reject(Object.assign(new Error('The connection closed before the run was accepted'), { reason: 'connection' }));
   }
 
   function finish(error = '', reason = 'run') {
@@ -74,12 +80,14 @@ export function trackChatRun(client, chatId, { taskId, prompt = '', params = {},
       if (ended) return;
       if (!result.ok || !result.taskId) return finish(result.error || 'Missing run receipt');
       active = result.taskId;
+      accepted = true;
       notify('onTaskStarted', { chatId, taskId: active });
       for (let event of early) receive(event);
       early = [];
       if (result.settled && !ended) {
         receive({ method: 'chat.control', params: { chatId, control: { settled: { [active]: result.settled } } } });
       }
+      onAccepted?.();
     }).catch(error => finish(error.message, 'connection'));
   }
   return done;

@@ -5,6 +5,7 @@ import {
   readCascadeThemeScopeState,
   resolveCascadeThemeVariantState,
 } from 'symbiote-ui/themes/Theme.js';
+import { INTERFACE_APPLY_TYPE } from './interface-theme-gallery.js';
 
 const CASCADE_MODES = Object.freeze(['dark', 'light']);
 
@@ -95,13 +96,15 @@ const APPLY_HANDLERS = Object.freeze({
 
 /**
  * A look is usable only when the Portal marks it available and it has a handler. Folder records never get this state.
+ * An interface entry is usable only when the Portal's status of its installed pack is available; its switch is
+ * asynchronous and runs through switchToInterfaceEntry in interface-theme-gallery-actions.js, never through switchLook.
  * @param {Record<string, any>} entry
  * @returns {boolean}
  */
 export function canApply(entry) {
-  return entry?.state === 'available'
-    && entry.internal !== true
-    && typeof APPLY_HANDLERS[entry.apply?.type] === 'function';
+  if (entry?.state !== 'available' || entry.internal === true) return false;
+  if (entry.apply?.type === INTERFACE_APPLY_TYPE) return entry.kind === 'interface';
+  return typeof APPLY_HANDLERS[entry.apply?.type] === 'function';
 }
 
 /**
@@ -112,7 +115,7 @@ export function canApply(entry) {
  * @returns {void}
  */
 export function switchLook(entry, widget, mode = null) {
-  if (!canApply(entry)) throw new Error('look-not-available');
+  if (!canApply(entry) || entry.apply.type === INTERFACE_APPLY_TYPE) throw new Error('look-not-available');
   let before = snapshotOf(widget);
   try {
     APPLY_HANDLERS[entry.apply.type](entry, widget, mode);

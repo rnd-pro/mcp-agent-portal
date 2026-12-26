@@ -1,0 +1,58 @@
+import { configureLocalization } from 'symbiote-ui/locale';
+
+// Text of the interface theme notice and the way back. The reason code selects the message; the standard interface
+// never shows a message that is not in this catalog.
+export const INTERFACE_THEME_LOCALE_MESSAGES = Object.freeze({
+  en: {
+    'portal.interface.reason.theme-unavailable': 'The selected interface theme is not available. The standard interface is shown.',
+    'portal.interface.reason.not-approved': 'The selected interface theme is not approved on this Portal. The standard interface is shown.',
+    'portal.interface.reason.changed-since-approval': 'The interface theme changed after it was approved. The standard interface is shown.',
+    'portal.interface.reason.folder-missing': 'The interface theme folder is missing. The standard interface is shown.',
+    'portal.interface.reason.manifest-invalid': 'The interface theme package is damaged. The standard interface is shown.',
+    'portal.interface.reason.status-unavailable': 'The interface theme state could not be read. The standard interface is shown.',
+    'portal.interface.reason.start-already-open': 'A theme start was left open. The standard interface is shown. Try again starts the theme; Return to standard clears the start.',
+    'portal.interface.reason.attempt-refused': 'The theme could not be started. The standard interface is shown.',
+    'portal.interface.reason.previous-start-unfinished': 'The previous start of the theme did not finish. The standard interface is shown.',
+    'portal.interface.reason.theme-start-failed': 'The theme failed to start. The standard interface is shown.',
+    'portal.interface.reason.theme-timeout': 'The theme took too long to start. The standard interface is shown.',
+    'portal.interface.reason.confirm-refused': 'The Portal did not confirm the theme start. The standard interface is shown.',
+    'portal.interface.reason.safe-start': 'Started in the standard interface. The selected theme was not loaded.',
+    'portal.interface.reason.unsaved-text': 'Text typed here is not saved or sent yet and may be lost when the interface changes.',
+    'portal.interface.reason.action-failed': 'The interface change stopped with an error. The Portal state is shown again on the next check.',
+    'portal.interface.switchAnyway': 'Switch anyway',
+    'portal.interface.stay': 'Stay',
+    'portal.interface.reason.return-not-saved': 'Returned to the standard interface on this page, but the choice was not saved.',
+    'portal.interface.returnToStandard': 'Return to standard',
+    'portal.interface.tryAgain': 'Try again',
+    'portal.interface.dismiss': 'Dismiss',
+    'portal.interface.wayBack': 'Standard interface',
+    'portal.interface.wayBackHint': 'Return to the standard interface (Ctrl+Alt+Shift+0)',
+  },
+  ru: {
+    'portal.interface.reason.theme-unavailable': 'Выбранная тема интерфейса недоступна. Показан стандартный интерфейс.',
+    'portal.interface.reason.not-approved': 'Выбранная тема интерфейса не одобрена на этом Портале. Показан стандартный интерфейс.',
+    'portal.interface.reason.changed-since-approval': 'Тема интерфейса изменилась после одобрения. Показан стандартный интерфейс.',
+    'portal.interface.reason.folder-missing': 'Папка темы интерфейса отсутствует. Показан стандартный интерфейс.',
+    'portal.interface.reason.manifest-invalid': 'Пакет темы интерфейса повреждён. Показан стандартный интерфейс.',
+    'portal.interface.reason.status-unavailable': 'Не удалось прочитать состояние тем интерфейса. Показан стандартный интерфейс.',
+    'portal.interface.reason.start-already-open': 'Запуск темы не завершён. Показан стандартный интерфейс. «Повторить» запускает тему, «Вернуть стандартный» сбрасывает запуск.',
+    'portal.interface.reason.attempt-refused': 'Тему не удалось запустить. Показан стандартный интерфейс.',
+    'portal.interface.reason.previous-start-unfinished': 'Предыдущий запуск темы не завершился. Показан стандартный интерфейс.',
+    'portal.interface.reason.theme-start-failed': 'Тема не запустилась. Показан стандартный интерфейс.',
+    'portal.interface.reason.theme-timeout': 'Запуск темы занял слишком много времени. Показан стандартный интерфейс.',
+    'portal.interface.reason.confirm-refused': 'Портал не подтвердил запуск темы. Показан стандартный интерфейс.',
+    'portal.interface.reason.safe-start': 'Запущено в стандартном интерфейсе. Выбранная тема не загружена.',
+    'portal.interface.reason.unsaved-text': 'Текст, который вы ввели, ещё не сохранён и не отправлен; при смене интерфейса он может потеряться.',
+    'portal.interface.reason.action-failed': 'Смена интерфейса остановилась с ошибкой. Состояние Portal будет показано при следующей проверке.',
+    'portal.interface.switchAnyway': 'Всё равно переключить',
+    'portal.interface.stay': 'Остаться',
+    'portal.interface.reason.return-not-saved': 'На этой странице возвращён стандартный интерфейс, но выбор не сохранён.',
+    'portal.interface.returnToStandard': 'Вернуть стандартный',
+    'portal.interface.tryAgain': 'Повторить',
+    'portal.interface.dismiss': 'Скрыть',
+    'portal.interface.wayBack': 'Стандартный интерфейс',
+    'portal.interface.wayBackHint': 'Вернуться к стандартному интерфейсу (Ctrl+Alt+Shift+0)',
+  },
+});
+
+configureLocalization({ messages: INTERFACE_THEME_LOCALE_MESSAGES });

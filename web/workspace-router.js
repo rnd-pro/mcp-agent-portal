@@ -11,6 +11,7 @@ import { isGlobalSection } from './router-registry.js';
 import { GLOBAL_WORKSPACE_ICON } from './components/ProjectTabs/global-workspace.js';
 import { state as dashState, emit as dashEmit } from './dashboard-state.js';
 import { api, beginProjectTree, clearProjectTrees, emit, skeletonMatchesProject, state } from './explorer-context.js';
+import { getPresentHost, getThemeScope, getThemeTrees, getWorkspaceHost } from './common/interface-host.js';
 
 /** @typedef {import('./components/PgWorkspace/PgWorkspace.js').PgWorkspace} PgWorkspace */
 
@@ -44,7 +45,7 @@ function setWorkspaceActive(workspace, active) {
 }
 
 function ensureWorkspace(projectId) {
-  let host = document.getElementById('main-layout');
+  let host = getWorkspaceHost();
   if (!host) return null;
   let workspaceId = getWorkspaceId(projectId);
   let workspace = /** @type {HTMLElement | null} */ (host.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`));
@@ -52,21 +53,37 @@ function ensureWorkspace(projectId) {
   workspace = document.createElement('pg-workspace');
   workspace.dataset.workspaceId = workspaceId;
   workspace.setAttribute('project-id', workspaceId);
+  let themeId = getThemeScope();
+  if (themeId) {
+    workspace.setAttribute('theme-scope', themeId);
+    workspace.defaultTrees = getThemeTrees();
+  }
   host.appendChild(workspace);
   return workspace;
 }
 
 function activateWorkspace(projectId) {
-  let host = document.getElementById('main-layout');
+  let host = getWorkspaceHost();
   if (!host) return;
+  if (getThemeScope()) {
+    for (let workspace of getPresentHost()?.querySelectorAll('pg-workspace') ?? []) {
+      setWorkspaceActive(workspace, false);
+    }
+  }
   let activeWorkspace = ensureWorkspace(projectId);
   for (let workspace of host.querySelectorAll('pg-workspace')) {
     setWorkspaceActive(workspace, workspace === activeWorkspace);
   }
 }
 
+/** Activates the workspace of the current route in the host that is current now. */
+export function activateRouteWorkspace() {
+  let projectId = parseQuery(getRoute().query).project || null;
+  activateWorkspace(projectId);
+}
+
 export function refreshActiveWorkspace(projectId) {
-  let host = document.getElementById('main-layout');
+  let host = getWorkspaceHost();
   let workspaceId = getWorkspaceId(projectId);
   let workspace = /** @type {PgWorkspace | null} */ (host?.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`));
   workspace?.refreshCurrentLayout?.();

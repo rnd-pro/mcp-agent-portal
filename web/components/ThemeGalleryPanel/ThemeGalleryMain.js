@@ -3,7 +3,7 @@ import { canApply } from '../../common/theme-gallery-apply.js';
 import { buildCard } from './ThemeGalleryView.js';
 import { buildFamilySheet } from './ThemeGalleryFamily.js';
 import { buildCompare } from './ThemeGalleryCompare.js';
-import { familyKey, label } from './ThemeGalleryFacts.js';
+import { familyKey, isConcept, isPendingInterface, label } from './ThemeGalleryFacts.js';
 
 /**
  * @param {Record<string, any>[]} ready
@@ -24,6 +24,31 @@ function buildReadySection(ready, cardContext) {
   note.textContent = tPortal('themeGallery.readyNote');
   head.append(title, note);
   section.append(head, ...ready.map((entry) => buildCard(entry, { ...cardContext(entry), inline: true })));
+  return section;
+}
+
+/**
+ * Installed interface themes that wait for approval. They are shown apart from the concepts.
+ * @param {Record<string, any>[]} pending
+ * @param {(entry: Record<string, any>) => any} cardContext
+ * @returns {HTMLElement}
+ */
+function buildPendingSection(pending, cardContext) {
+  let section = document.createElement('section');
+  section.className = 'tg-pending';
+  let head = document.createElement('div');
+  head.className = 'tg-ready-head';
+  let title = document.createElement('h2');
+  title.className = 'tg-gallery-title';
+  title.textContent = label('pendingSection');
+  let note = document.createElement('p');
+  note.className = 'tg-sheet-text';
+  note.textContent = label('pendingNote');
+  head.append(title, note);
+  let cards = document.createElement('div');
+  cards.className = 'tg-cards';
+  cards.append(...pending.map((entry) => buildCard(entry, { ...cardContext(entry), inline: true })));
+  section.append(head, cards);
   return section;
 }
 
@@ -63,7 +88,9 @@ export function buildOverview(data) {
   overview.className = 'tg-overview';
   let ready = shown.filter(canApply);
   if (ready.length) overview.append(buildReadySection(ready, cardContext));
-  let concepts = shown.filter((entry) => !canApply(entry));
+  let pending = shown.filter(isPendingInterface);
+  if (pending.length) overview.append(buildPendingSection(pending, cardContext));
+  let concepts = shown.filter(isConcept);
   if (!concepts.length) return overview;
   overview.append(buildBoardHead(concepts.length));
   let sheets = document.createElement('div');
