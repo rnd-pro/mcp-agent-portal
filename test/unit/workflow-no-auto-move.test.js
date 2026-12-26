@@ -176,6 +176,7 @@ describe('workflow board: no automatic card move', () => {
     await executed();
     await wake();
     let key = harness.runOf('task').projectOrchestrator;
+    harness.readyCard('child-1');
     await harness.finish('task', 'WAIT_FOR: child-1 | Awaiting audit evidence\nWORKFLOW_RESULT: completed');
     await wake();
     assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
