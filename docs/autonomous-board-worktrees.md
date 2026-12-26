@@ -587,10 +587,13 @@ stages or child cards. Children already report to their parent. A process
 guard refusal is evidence of a blocked check and grants no permission.
 
 The card records its reason and targets. A delegated result or failure
-returns once to its orchestrator, including after restart. Only a stage
+returns once to its orchestrator, including after restart. So does a run whose
+stop stays unconfirmed, with the reason. Only a stage
 decision can send the work to audit. The tracker keeps the claim and shows
 the stage and next action during technical waits, quota delays and recovery.
-Only an owner decision changes the status to Waiting for user.
+Only an owner decision changes the status to Waiting for user. A stop of MAIN
+that nobody else can release becomes such a decision after the stale age of its
+column.
 
 A self-reference or invalid target cannot authorize a wait. The card reports
 the refusal and retains any valid prerequisite edges. A turn without a stage
