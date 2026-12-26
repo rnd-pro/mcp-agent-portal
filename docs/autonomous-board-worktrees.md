@@ -372,7 +372,8 @@ live site. Implemented in `src/node/preview-publication/`.
 
 In a shared copy the audit covers only the files of the card, so the preview holds
 only these: files the card changed, and unchanged files of its own earlier commits.
-Any other file in the folder is refused by name (`foreign_file`); put the preview in
+Any other file in the folder is refused by name (`foreign_file`), and so is a preview
+without a committed file of the card that another change deleted; put the preview in
 a folder of its own. After the commit of the card its preview comes from that commit
 alone: later changes in the copy, new files there or a removed folder do not matter.
 

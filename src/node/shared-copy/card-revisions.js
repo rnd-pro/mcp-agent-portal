@@ -52,7 +52,7 @@ export function createCardRevisions({ recordOfCard }) {
       held,
       commit,
       paths: commit?.paths ?? await changedOf(record.path, held),
-      ownCommits: (card.metadata?.publication?.commits ?? []).map(entry => entry.sha),
+      ownCommits: card.metadata?.publication?.commits ?? [],
       otherHolder: file => [holderOf(record, file)].find(id => id && id !== card.id) ?? null,
     });
   }

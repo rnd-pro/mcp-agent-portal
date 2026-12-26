@@ -73,6 +73,11 @@ async function commit(id, paths) {
   return committed.commit;
 }
 
+// The card gets work again after its commit.
+function reopen(id, files) {
+  stateGraph.merge(`workflowCards/${id}`, { columnId: 'in-progress', lifecycle: 'idle', assignedAgent: 'backend-engineer', files }, 'test');
+}
+
 function publish(id = 'one', preview = ALBUM) {
   return service.commitCardForCard({ cardId: id, preview }, ORCHESTRATOR);
 }
@@ -221,13 +226,82 @@ describe('preview of a card in the shared copy', () => {
     await commit('one', Object.keys(FIRST));
     let first = await publish();
     assert.equal(first.ok, true, first.reason);
-    stateGraph.merge('workflowCards/one', { columnId: 'in-progress', lifecycle: 'idle', assignedAgent: 'backend-engineer', files: ['preview/two.webp'] }, 'test');
+    reopen('one', ['preview/two.webp']);
     await work('one', ['preview/two.webp'], { 'preview/two.webp': 'image two, again\0' });
     await audit('one');
     let second = await publish();
     assert.equal(second.ok, true, second.reason);
     assert.equal(second.preview.link, first.preview.link);
     assert.deepEqual([shown('one.webp'), shown('two.webp')], ['image one\0', 'image two, again\0']);
+  });
+
+  it('refuses to publish without a file of the card that another card deleted, before and after the commit', async () => {
+    await work('one', undefined, FIRST);
+    await audit('one');
+    await commit('one', Object.keys(FIRST));
+    await start('two', { files: ['preview/one.webp'], force: true });
+    fs.rmSync(path.join(copy(), 'preview/one.webp'));
+    await finish('two');
+    await audit('two');
+    await commit('two', ['preview/one.webp']);
+    reopen('one', ['preview/two.webp']);
+    await work('one', ['preview/two.webp'], { 'preview/two.webp': 'image two, again\0' });
+    await audit('one');
+    let isRefused = async () => {
+      let answer = await publish();
+      assert.equal(answer.error, 'foreign_file', JSON.stringify(answer));
+      assert.match(answer.reason, /preview\/one\.webp is gone/);
+    };
+    await isRefused();
+    await commit('one', ['preview/two.webp']);
+    await isRefused();
+  });
+
+  it('publishes without a file the card deleted itself, also in a later revision', async () => {
+    await work('one', undefined, FIRST);
+    await audit('one');
+    await commit('one', Object.keys(FIRST));
+    reopen('one', ['preview/one.webp']);
+    await start('one', { files: ['preview/one.webp'], force: true });
+    fs.rmSync(path.join(copy(), 'preview/one.webp'));
+    await finish('one');
+    await audit('one');
+    let isPublished = async text => {
+      let answer = await publish();
+      assert.equal(answer.ok, true, answer.reason);
+      assert.throws(() => shown('one.webp'));
+      assert.equal(shown('two.webp'), text);
+    };
+    await isPublished('image two\0');
+    await commit('one', ['preview/one.webp']);
+    await isPublished('image two\0');
+    reopen('one', ['preview/two.webp']);
+    await work('one', ['preview/two.webp'], { 'preview/two.webp': 'image two, again\0' });
+    await audit('one');
+    await isPublished('image two, again\0');
+  });
+
+  it('does not ask who holds a committed file now', async () => {
+    await work('one', undefined, FIRST);
+    await audit('one');
+    await commit('one', Object.keys(FIRST));
+    reopen('one', ['preview/two.webp']);
+    await work('one', ['preview/two.webp'], { 'preview/two.webp': 'image two, again\0' });
+    await audit('one');
+    await commit('one', ['preview/two.webp']);
+    await work('two', ['preview/one.webp'], { 'preview/one.webp': 'image of two\0' });
+    let answer = await publish();
+    assert.equal(answer.ok, true, answer.reason);
+    assert.equal(shown('one.webp'), 'image one\0');
+  });
+
+  it('refuses a committed file named as the folder', async () => {
+    await work('one', undefined, FIRST);
+    await audit('one');
+    await commit('one', Object.keys(FIRST));
+    let answer = await publish('one', { ...ALBUM, path: 'preview/one.webp' });
+    assert.equal(answer.error, 'outside_preview', answer.reason);
+    assert.match(answer.reason, /a real folder in the commit/);
   });
 
   it('gives the technical check of a card its own files only', async () => {
@@ -296,7 +370,7 @@ describe('files of a preview that change while they are copied', () => {
   });
 
   it('counts the copied bytes in the revision, not those on disk later', async () => {
-    let input = { held: ['preview/one.webp'], paths: ['preview/one.webp'], ownCommits: [git(['rev-parse', 'HEAD'], dir)] };
+    let input = { held: ['preview/one.webp'], paths: ['preview/one.webp'], ownCommits: [{ sha: git(['rev-parse', 'HEAD'], dir) }] };
     let audited = await snapshot(input);
     let changed = await snapshot(input, () => writeFiles(dir, { 'preview/one.webp': 'changed\0' }));
     assert.equal(read(target, 'preview/one.webp'), 'changed\0');
@@ -304,7 +378,7 @@ describe('files of a preview that change while they are copied', () => {
   });
 
   it('refuses an unchanged file that was copied with other bytes', async () => {
-    let input = { held: ['preview/one.webp'], paths: ['preview/one.webp'], ownCommits: [git(['rev-parse', 'HEAD'], dir)] };
+    let input = { held: ['preview/one.webp'], paths: ['preview/one.webp'], ownCommits: [{ sha: git(['rev-parse', 'HEAD'], dir) }] };
     await assert.rejects(snapshot(input, () => writeFiles(dir, { 'preview/old.webp': 'new\0' })), error => {
       assert.equal(error.code, 'not_audited');
       assert.match(error.message, /was not shown this version of the file: preview\/old\.webp/);

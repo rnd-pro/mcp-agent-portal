@@ -167,25 +167,34 @@ describe('commits hold the bytes the audit read (real git fixtures)', () => {
     fs.rmSync(configDir, { recursive: true, force: true });
   });
 
-  it('sees an edit of the same size made within the same second as the index, also after a refused commit', async () => {
-    let second = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000);
-    let setTime = file => fs.utimesSync(file, second, second);
+  // A file and an index of the same second, then an edit of the same size in that second.
+  function editWithinSecond(fraction) {
+    let second = Math.floor(Date.now() / 1000) - 60;
     let file = path.join(repoRoot, 'a.txt');
-    let index = path.join(repoRoot, '.git/index');
     // The change time of a file cannot be set.
     git(['config', 'core.trustctime', 'false'], repoRoot);
-    setTime(file);
+    fs.utimesSync(file, second, second);
     git(['update-index', '--refresh'], repoRoot);
-    setTime(index);
+    fs.utimesSync(path.join(repoRoot, '.git/index'), second + fraction, second + fraction);
     fs.writeFileSync(file, 'edit\n');
-    setTime(file);
-    let tree = await scratchTreeOf(repoRoot, ['a.txt']);
-    assert.equal(tree.ok, true, tree.reason);
-    assert.equal(git(['show', `${tree.tree}:a.txt`], repoRoot), 'edit');
-    await withIndexRollback(repoRoot, async () => ({ ok: false, committed: false }));
-    assert.deepEqual((await stagedPaths(repoRoot)).paths, []);
-    assert.equal(git(['diff-files', '--name-only'], repoRoot), 'a.txt');
-  });
+    fs.utimesSync(file, second, second);
+  }
+
+  for (let fraction of [0, 0.9997]) {
+    it(`stages an edit of the same size made within the same second as the index (${fraction} s)`, async () => {
+      editWithinSecond(fraction);
+      let tree = await scratchTreeOf(repoRoot, ['a.txt']);
+      assert.equal(tree.ok, true, tree.reason);
+      assert.equal(git(['show', `${tree.tree}:a.txt`], repoRoot), 'edit');
+    });
+
+    it(`sees such an edit after a refused commit (${fraction} s)`, async () => {
+      editWithinSecond(fraction);
+      await withIndexRollback(repoRoot, async () => ({ ok: false, committed: false }));
+      assert.deepEqual((await stagedPaths(repoRoot)).paths, []);
+      assert.equal(git(['diff-files', '--name-only'], repoRoot), 'a.txt');
+    });
+  }
 
   for (let [where, folder, file] of [['the parent', '.', 'a.txt'], ['a submodule', LIB, 'x.js']]) {
     let manifest = [path.posix.join(folder, file)];

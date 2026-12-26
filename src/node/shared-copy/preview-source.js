@@ -6,7 +6,7 @@ import path from 'node:path';
 import { plainGit } from '../git-command.js';
 import { PreviewRefusal } from '../preview-publication/preview-refusal.js';
 import { withScratchIndex } from '../workflow-commit-changes.js';
-import { ABSENT, commitAt, filesRevision } from './copy-files.js';
+import { ABSENT, commitAt, filesRevision, heldAt } from './copy-files.js';
 
 const LITERAL = { GIT_LITERAL_PATHSPECS: '1' };
 
@@ -29,7 +29,7 @@ function unreadable(what) {
  * @param {string[]} input.held the files the card holds
  * @param {{ sha: string, paths: string[] }|null} input.commit the commit that holds the files of the card, once it landed
  * @param {string[]} input.paths the files the card changed
- * @param {string[]} input.ownCommits all commits of the card
+ * @param {{ sha: string, paths?: string[] }[]} input.ownCommits all commits of the card, oldest first
  * @param {(file: string) => string|null} input.otherHolder another card that holds the file
  * @returns {PreviewSource}
  */
@@ -51,7 +51,7 @@ export function createPreviewSource({ dir, held, commit, paths, ownCommits, othe
   async function isFromOwnCommit(sha, file) {
     if (!stored.has(file) || !ownCommits.length) return false;
     let last = await plainGit(['log', '-1', '--format=%H', sha, '--', file], dir, { env: LITERAL, keepShallow: true });
-    return last.ok && ownCommits.includes(last.stdout.trim());
+    return last.ok && ownCommits.some(({ sha: own }) => own === last.stdout.trim());
   }
 
   async function assertOwn(sha, files) {
@@ -63,6 +63,24 @@ export function createPreviewSource({ dir, held, commit, paths, ownCommits, othe
       if (!holder && await isFromOwnCommit(sha, file)) continue;
       throw new PreviewRefusal('foreign_file', `${file} ${holder ? `belongs to card ${holder}` : 'is no change of this card, so its audit did not cover it'}. `
         + 'A preview from the shared copy holds only files this card made or changed: put it in a folder of its own.');
+    }
+  }
+
+  // The preview would go live without a file the card made, when someone else deleted it. The newest commit of the card that
+  // names a file tells whether the card deleted it itself.
+  async function assertNoneGone(folder) {
+    let seen = new Set(paths);
+    for (let { sha, paths: committed = [] } of [...ownCommits].reverse()) {
+      let named = committed.filter(file => file.startsWith(`${folder}/`) && !seen.has(file));
+      named.forEach(file => seen.add(file));
+      let held = await heldAt(dir, sha, named).catch(() => {
+        throw unreadable('an earlier commit of the card cannot be read');
+      });
+      let gone = named.find(file => held.get(file) !== ABSENT && !stored.has(file) && path.basename(file) !== '.DS_Store');
+      if (gone) {
+        throw new PreviewRefusal('foreign_file', `${gone} is gone: this card committed it, and another change deleted it, so its audit did not cover that. `
+          + 'Restore the file in this card, or put the preview in a folder of its own.');
+      }
     }
   }
 
@@ -88,6 +106,7 @@ export function createPreviewSource({ dir, held, commit, paths, ownCommits, othe
       if (commit && !stored.size) throw new PreviewRefusal('invalid_path', 'the commit of the card holds no such preview folder');
       if (commit && stored.has(folder)) throw new PreviewRefusal('outside_preview', 'the preview folder must be a real folder in the commit of the card');
       await assertOwn(sha, new Set([...listed, ...stored.keys()]));
+      await assertNoneGone(folder);
       return commit ? { files: await extract(sha, target), from: target } : { files: listed, from: dir };
     },
 
