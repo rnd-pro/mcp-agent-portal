@@ -93,6 +93,7 @@ export function createCardDelivery(deps) {
     persistCardMetadata,
     worktreeOps,
     sharedCopies,
+    branchPush,
     ensureBoard,
     releaseTailColumns,
     rejectTerminalColumnId,
@@ -185,8 +186,9 @@ export function createCardDelivery(deps) {
   }
 
   // Records a commit on the card. The publication is rebuilt from the metadata the mutator re-reads, so a write
-  // that landed while the commit ran is kept.
+  // that landed while the commit ran is kept. The push comes first: a stop between the two records the commit again.
   function recordCommit(card, { wt, approvalId, commit }) {
+    branchPush.queue(card, wt, commit);
     persistCardMetadata(card, metadata => {
       metadata.publication = {
         ...asObject(metadata.publication),

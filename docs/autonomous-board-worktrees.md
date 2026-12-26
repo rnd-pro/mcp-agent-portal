@@ -290,6 +290,48 @@ commit. The board closes the card after result delivery, preserving a worktree
 that still holds work. The explicit `commit_card` decisions `finish` and
 `no_commit` remain supported.
 
+## Push to a development branch
+
+After a commit is recorded on its card, the host pushes that commit to a branch of its
+own on `origin`, when the owner allows it. The push runs beside the board: commit,
+audit, closing and a pause neither wait for it nor read its state. Only commits
+recorded since this feature exists start a push.
+
+The permission is an entry of the project context in Team Memory, in the form
+described under "Publishing a design preview":
+
+```text
+Agent Permissions · Owner <date> · Milestone saves to development branches. Mode: allowed within stated scope. Push finished stages to the development branch of the task in example/app. Exclusions: ... Excluded paths: design/, notes/internal/.
+```
+
+- The text before `Conditions`, `Exclusions` and `Excluded paths` names each repository
+  as `owner/name`. Without such an entry in the context of the card's project nothing
+  leaves the machine. The host reads the entry before it contacts the remote and again
+  directly before the push.
+- `Excluded paths` is optional: folders relative to the repository, each with its closing
+  slash, separated by commas and ended by a period. A push whose commits add, change,
+  rename or delete a file there does not happen. In any other form the phrase stops
+  every push.
+- The push address, after all rewriting by the Git configuration, must be that
+  repository on GitHub.
+
+A card branch keeps its name. The branch of a shared copy gets a short ID of the
+machine: `agent-portal-shared-<id>`. The default branch, the base and any branch the
+board did not make are never a target. There is no force and no merge.
+
+A push publishes every commit the remote does not have yet. Each has to be recorded on
+a card, or be the plain merge of the base; others are named and stop the push, for
+example commits of a local base that is ahead of its remote. Added lines and messages
+are checked for the private content a preview may not hold. In a shared copy a commit
+that is stopped also stops the later ones on that branch, until the remote has it.
+Submodule commits go first and need their own permission.
+
+A remote that does not answer is asked again after 1, 5 and 30 minutes. A refusal by a
+hook, the remote or one of the checks is final for that commit. A `pre-push` hook the
+repository itself brings does not run in a shared copy: the push stops there. The next
+turn of the project orchestrator lists what did not arrive, at most ten lines. For a
+technical failure an open card also gets one return.
+
 ## Output files outside Git
 
 Git carries no file it ignores, so the board copies a result file of that kind only

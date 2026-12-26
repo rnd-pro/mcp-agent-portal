@@ -21,6 +21,28 @@ import {
 
 afterEach(closeBoards);
 
+describe('commits that did not reach their development branch', () => {
+  it('are retried on the tick and named to the orchestrator of their project only', async () => {
+    let harness = openBoard();
+    let left = (cardId, projectId, state) => harness.sg.commit([{ op: 'set', path: `workflowBranchPushes/${cardId}`, value: {
+      cardId, projectId, sha: 'a'.repeat(40), branch: 'agent-portal/x', path: harness.dir, repoRoot: harness.dir, submodules: [], state, code: 'remote_moved',
+      reason: `${cardId} was not pushed`, attempts: 0, nextAt: 0, at: 1000,
+    } }], 'test');
+    left('earlier', 'shop', 'stopped');
+    left('foreign', 'docs', 'stopped');
+    left('waiting', 'other', 'due');
+    await split(harness, [item('a', 'shop')]);
+    assert.equal((await harness.call('task', move('a'))).status, 'accepted');
+    await harness.tick();
+    let { prompt } = harness.pool.calls.at(-1);
+    assert.match(prompt, /- earlier, commit a{12} of 1970-01-01T00:00:01\.000Z: earlier was not pushed/);
+    assert.doesNotMatch(prompt, /foreign was not pushed/);
+    await harness.service.reconcileTick.tickOnce();
+    for (let tries = 0; harness.sg.get('workflowBranchPushes/waiting').state === 'due' && tries < 50; tries += 1) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(harness.sg.get('workflowBranchPushes/waiting').code, 'no_remote');
+  });
+});
+
 describe('MAIN orders the cards below its tasks', () => {
   it('starts the second of two children in two projects only after the first is done, also across a restart', async () => {
     let harness = openBoard();
