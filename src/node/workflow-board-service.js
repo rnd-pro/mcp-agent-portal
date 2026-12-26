@@ -12756,8 +12756,14 @@ export function createWorkflowBoardService(opts = {}) {
       above,
       doneAt: !children.length && isSuccessfulClose(ensureBoard(card.boardId), card.columnId) ? card.metadata?.enteredColumnAt : null,
     };
+    let event = boardEvent(ensureBoard(card.boardId), principal, {}, {
+      eventType: 'card_deleted',
+      reason: `Deleted card ${cardId}.`,
+      sideEffects: [{ type: 'card_deleted', cardId, rootCardId: root, above }],
+    });
     let ts = now();
     stateGraph.commit([
+      { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
       ...storedRuns().filter(run => run.cardId === cardId).map(run => ({
         op: 'set',
         path: `workflowRuns/${run.id}`,
