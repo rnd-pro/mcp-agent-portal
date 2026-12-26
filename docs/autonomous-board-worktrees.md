@@ -93,6 +93,17 @@ A decision authorizes a single attempt under the card's permissions.
 Pause preserves the checkpoint. Cancellation, conflicting identity, a
 failed recovery or a stale decision prevents automatic replay.
 
+- A reply or a child's result that is open when a recovery is decided or stops
+  replaces it by one normal deciding turn, which reads both.
+- A turn of the recovery that was lost with a restart of the server, or that a
+  provider limit ended, is repeated at most twice at the same level.
+- When the saved conversation of MAIN is missing, the owner chooses in the
+  tracker between a new conversation with the present state and waiting. Any
+  other reply is kept for MAIN and repeats the question once.
+- A conversation that the rule for finished work removed is no failure: ordinary
+  work goes on in a fresh session with its whole brief. An approved recovery
+  still needs another decision for that.
+
 ## One worktree + branch per card
 
 Before a card's first file-mutating run is dispatched, the board provisions
@@ -699,9 +710,28 @@ returns once to its orchestrator, including after restart. So does a run whose
 stop stays unconfirmed, with the reason. Only a stage
 decision can send the work to audit. The tracker keeps the claim and shows
 the stage and next action during technical waits, quota delays and recovery.
-Only an owner decision changes the status to Waiting for user. A stop of MAIN
-that nobody else can release becomes such a decision after the stale age of its
-column.
+Only an owner decision changes the status to Waiting for user.
+
+News comes through a wait for an operation: a reply, a child's result or its
+question wakes the orchestrator at once. The operation stays open beside it, the
+turn names it, and its result still arrives. An operation whose card or run was
+deleted ends as a problem.
+
+Every stop has a next actor, whatever its cause:
+
+- It goes once to the level that ordered the work, the next open card above.
+- When the turn there ends without a restart, a replacement or a close, the stop
+  goes one level up.
+- Where no card is above, or after MAIN, the owner is asked once who has to act
+  and on what.
+- A part that waits for a stopped part of the same split gets no turn of its own
+  for it. The card above decides for both.
+- When a run cannot be proven to have ended and holds the orchestrator's session,
+  the owner is asked at once, on the first card whose turn waits for that session.
+
+The audit of a split result covers its parts as they were. A part that is
+reopened, delivered again or deleted afterwards makes it stale, and the result
+needs a new audit.
 
 A self-reference or invalid target cannot authorize a wait. The card reports
 the refusal and retains any valid prerequisite edges. A turn without a stage
