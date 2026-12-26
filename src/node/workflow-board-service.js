@@ -204,7 +204,7 @@ import {
 import { auditEndCause, auditReturnDetail } from './audit-end.js';
 import { auditVerdict, continueRunsReason, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
 import { declaredWait, missingDecision, TECHNICAL_WAIT_RULE } from './orchestration/turn-wait.js';
-import { boundedAnswer, decidingTurn, quotedText } from './run-answer-turns.js';
+import { boundedAnswer, decidingTurn, quotedText, sentence } from './run-answer-turns.js';
 import { sanitizeToken } from './card-worktree-location.js';
 import { resultsFolder, resultsFolderName } from './workspace-lifecycle/stored-results.js';
 import { orchestratorReports, REPORT_LIMIT } from './orchestration/stored-reports.js';
@@ -284,6 +284,7 @@ const COMMIT_WAKE_RUN_STAGES = new Set([
 ]);
 const STOP_UNCONFIRMED_BLOCKER = 'Stop requested, not confirmed by Agent Pool:';
 let isStopBlocker = blocker => blocker.startsWith(STOP_UNCONFIRMED_BLOCKER);
+const AUDIT_ORDER_TEXT = 'A new audit needs an order of the orchestrator or of a person.';
 const SILENT_UNPROVEN_TEXT = 'The run is silent and its process is not proven ended.';
 const LOST_UNPROVEN_TEXT = 'The run was interrupted and its process is not proven ended.';
 
@@ -3480,7 +3481,7 @@ export function createWorkflowBoardService(opts = {}) {
       upstream: stopped ? [] : openUpstreamOf(board, card),
       anyUpstream: Boolean(card.metadata?.joinPolicy),
       reason: stopped || (review ? 'Its independent audit gives no sign of life.' : null) || undecided || failed
-        || 'No agent is working on it and nothing is queued.',
+        || auditRestReason(board, card) || 'No agent is working on it and nothing is queued.',
     };
   }
 
@@ -6009,7 +6010,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (outcome.problem) {
         let actor = isMainCard(card) ? 'MAIN' : 'Project orchestrator';
         let nextAction = `Reconcile ${op.kind} ${op.id} before requesting more work.`;
-        let reason = `${actor}: ${outcome.problem}. ${wait.reason} ${nextAction}`;
+        let reason = `${actor}: ${outcome.problem}. ${sentence(wait.reason)} ${nextAction}`;
         metadata = blockOrchestratorMetadata({ ...card, metadata }, reason, {
           cause: 'undecided', code: 'operation_lost', runId: wait.runId, actor, nextAction,
         }, ts);
@@ -7773,6 +7774,8 @@ export function createWorkflowBoardService(opts = {}) {
       pendingResult: rests ? mainResults.pendingResult(card) : null,
       childWait: rest?.stops.length ? null : rest,
     });
+    let auditRest = waiting?.reason === 'run_error' ? auditRestReason(board, card) : null;
+    if (auditRest) return { ...waiting, message: auditRest, nextAction: AUDIT_ORDER_TEXT };
     if (waiting?.reason !== 'dependency') return waiting;
     let upstream = cardDependsOn(card).flatMap(dep => {
       let target = stateGraph.get(`workflowCards/${dep.cardId}`);
@@ -11714,6 +11717,12 @@ export function createWorkflowBoardService(opts = {}) {
     let run = lastAuditOf(board, card);
     return auditIsStopped(board, card) || Boolean(run?.taskIds?.length && Number(run.startedAt) >= auditOrderedAt(card)
       && TERMINAL_RUN_STATUSES.has(run.status) && run.status !== 'completed' && !run.suspension);
+  }
+
+  // Why the audit of a card rests until somebody orders a new one, or null.
+  function auditRestReason(board, card) {
+    if (!auditNeedsOrder(board, card)) return null;
+    return auditIsStopped(board, card) ? 'The audit was stopped.' : 'The last audit did not complete.';
   }
 
   // An audit that did not complete never counts: the orchestrator reads its cause and answer once and decides.

@@ -1,4 +1,4 @@
-import { boundedAnswer } from '../run-answer-turns.js';
+import { boundedAnswer, sentence } from '../run-answer-turns.js';
 
 const WAIT_LINE = /^[ \t]*WAIT_FOR[ \t]*:[ \t]*(.*)$/gm;
 const REASON_LIMIT = 500;
@@ -67,7 +67,7 @@ export function missingDecision({ waiting, main, answer }) {
     : 'Request the next authorized stage or link a real prerequisite.';
   let message = waiting?.rejected.join(' ') || 'No stage decision or actionable wait.';
   let detail = waiting?.reason || answer?.match(/^ESCALATION_DETAIL:[ \t]*(.+)$/m)?.[1];
-  let reason = detail ? `${message} Reason: ${boundedAnswer(detail, REASON_LIMIT)}` : message;
+  let reason = detail ? `${message} Reason: ${sentence(boundedAnswer(detail, REASON_LIMIT))}` : message;
   return {
     code: waiting?.self ? 'invalid_self_wait' : waiting ? 'invalid_wait' : 'missing_decision',
     actor,

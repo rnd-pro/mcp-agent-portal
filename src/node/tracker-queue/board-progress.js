@@ -5,6 +5,7 @@ import {
   answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
 } from './board-report.js';
 import { answerHint, childRunState, questionsWithNotice, questionWithOptions, waitingRollupReport, withChildQuestions } from './tracker-reports.js';
+import { sentence } from '../run-answer-turns.js';
 import { formatTrackerDate } from './tracker-rows.js';
 
 function columnTitle(column) {
@@ -58,20 +59,22 @@ function waitReason(service, card, column, waiting) {
   let stage = columnTitle(column);
   if (reason === 'guard') return nextAction ? `${stage}: ${message}` : message ?? label;
   if (reason === 'dependency') {
-    if (actor) return `${stage}: ${actor} — ${message}. ${nextAction}`;
+    if (actor) return `${stage}: ${actor} — ${sentence(message)} ${nextAction}`;
     let target = dependencyReason(service, card);
     if (target === 'dependency') return target;
-    let detail = message ? ` — ${message}` : '';
-    return `${target}${detail}. Board resumes ${stage} on upstream release.`;
+    return `${sentence(message ? `${target} — ${message}` : target)} Board resumes ${stage} on upstream release.`;
   }
   if (reason === 'capacity' && cause !== 'cli_missing') {
     let owner = waiting.owner === 'orchestrator' ? 'Orchestrator' : 'Scheduler';
     return `${label}. ${owner} retries ${stage} when capacity is available.`;
   }
   if (reason === 'backoff' || reason === 'run_error') {
-    let why = card.metadata?.escalation?.detail ?? message ?? waiting.detail ?? label;
-    let when = dueAt ? ` at ${timeOf(dueAt)}` : ' on reconciliation';
-    return `${stage}: ${why}. Scheduler checks recovery${when}.`;
+    // Without the answer of an ended audit, which only the orchestrator reads.
+    let why = sentence(message ?? card.metadata?.escalation?.detail?.split('\n')[0] ?? waiting.detail ?? label);
+    if (nextAction) return `${stage}: ${why} ${nextAction}`;
+    let returned = reason === 'backoff' && card.metadata?.escalation?.kind === 'rework';
+    let when = dueAt ? ` at ${timeOf(dueAt)}` : returned ? '' : ' on reconciliation';
+    return `${stage}: ${why} ${returned ? 'Orchestrator decides the next step' : 'Scheduler checks recovery'}${when}.`;
   }
   return label;
 }
