@@ -104,6 +104,11 @@ pg-marketplace {
     &.error {
       color: var(--sn-sys-danger);
     }
+
+    &.warning {
+      padding: var(--sn-step-5) var(--sn-step-8);
+      color: var(--sn-sys-warning);
+    }
   }
 
   .mp-context-intro {

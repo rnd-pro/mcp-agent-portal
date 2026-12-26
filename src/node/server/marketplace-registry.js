@@ -86,6 +86,13 @@ export let REGISTRY = [
     source: 'https://github.com/modelcontextprotocol/servers',
   },
   {
+    name: 'playwright',
+    description: 'Managed Playwright library and matching Chromium browser',
+    category: 'official',
+    source: 'https://playwright.dev/',
+    managedInstaller: 'playwright',
+  },
+  {
     name: 'brave-search',
     description: 'Web and local search via Brave Search API',
     command: 'npx',

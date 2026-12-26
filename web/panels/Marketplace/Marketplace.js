@@ -10,6 +10,14 @@ import './McpServerCard.js';
 import './McpCatalogSection.js';
 import './ContextCard.js';
 import { state as dashState } from '../../dashboard-state.js';
+import {
+  availableMarketplaceServers,
+  managedPlaywrightWarning,
+  installedMarketplaceEntries,
+  installedMarketplaceKey,
+  serverLifecyclePresentation,
+  withoutInstalledMarketplaceItem,
+} from './managedPlaywrightPresentation.js';
 
 /**
  * MCP Marketplace — curated catalog with categories, hot install/remove,
@@ -36,6 +44,13 @@ let ICON_MAP = {
   'docker': 'directions_boat', 'git': 'edit', 'sentry': 'bug_report', 'linear': 'assignment',
 };
 
+function removalRequest(name, managed) {
+  return {
+    url: managed ? '/api/marketplace/playwright' : '/api/marketplace/remove',
+    body: JSON.stringify(managed ? { action: 'remove' } : { name }),
+  };
+}
+
 class Marketplace extends Symbiote {
 
   init$ = {
@@ -43,6 +58,7 @@ class Marketplace extends Symbiote {
     installedItems: [],
     installedEmptyMessage: '',
     installedEmptyIcon: '',
+    managedWarning: '',
     catalogSections: [],
     contextItems: [],
     contextEmptyMessage: '',
@@ -50,7 +66,19 @@ class Marketplace extends Symbiote {
       let host = this._getItemHost(e, 'mp-server-card');
       if (!host) return;
       let btn = this._getEventButton(e);
-      if (host.$.action === 'remove') {
+      if (btn?.dataset?.managedAction === 'remove') {
+        this._removeServer(host.$.name, host, btn);
+      } else if (btn?.dataset?.managedAction === 'provision') {
+        this._installFromCatalog(host.$.name, btn, host);
+      } else if (host.$.action === 'managed-retry') {
+        this._installFromCatalog(host.$.name, btn, host);
+      } else if (host.$.action === 'managed-toggle') {
+        this._toggleManagedPlaywright(host, btn);
+      } else if (host.$.action === 'managed-cleanup') {
+        this._removeServer(host.$.name, host, btn);
+      } else if (host.$.action === 'managed-unsupported') {
+        return;
+      } else if (host.$.action === 'remove') {
         this._removeServer(host.$.name, host, btn);
       } else {
         this._installFromCatalog(host.$.name, btn, host);
@@ -130,10 +158,17 @@ class Marketplace extends Symbiote {
       let res = await fetch('/api/marketplace');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       let data = await res.json();
+      this.$.managedWarning = managedPlaywrightWarning(data.managed?.playwright?.warning);
 
-      let installedArray = Object.entries(data.installed).map(([name, def]) => ({ name, ...def }));
+      let managed = data.managed?.playwright;
+      let installedArray = installedMarketplaceEntries(data.installed, managed);
       this.$.serverCount = installedArray.length;
-      this._installedNames = new Set(installedArray.map(s => s.name));
+      this._installedNames = new Set(Object.keys(data.installed));
+      this._managedPlaywrightListed = Boolean(managed?.installationPresent || managed?.installed
+        || managed?.removalPending || managed?.settingsValid === false);
+      if (this._managedPlaywrightListed) {
+        this._installedNames.add('playwright');
+      }
       this._registry = data.available || [];
       this._categories = data.categories || {};
 
@@ -160,21 +195,20 @@ class Marketplace extends Symbiote {
 
   _toServerItem(key, server, isInstalled) {
     let icon = ICON_MAP[key] || 'bolt';
-    let desc = server.description || `${server.command} ${(server.args || []).join(' ')}`;
+    let desc = server.managedStatus?.reason
+      || server.description
+      || `${server.command} ${(server.args || []).join(' ')}`;
     let accent = CATEGORY_META[server.category]?.accent || 'var(--sn-provider-default-color)';
     let gradient = `linear-gradient(135deg, ${accent}, color-mix(in srgb, ${accent} 70%, var(--sn-sys-surface)))`;
-
     return {
       name: key,
+      itemKey: installedMarketplaceKey(key, Boolean(server.managedStatus)),
       description: desc,
       icon,
       gradient,
       sourceHost: this._getSourceHost(server.source),
       envHint: server.envHint ? tPortal('text.requiresList', { items: server.envHint.join(', ') }) : '',
-      status: isInstalled ? tPortal('text.running') : tPortal('text.available'),
-      action: isInstalled ? 'remove' : 'install',
-      actionLabel: isInstalled ? tPortal('text.remove') : tPortal('text.install'),
-      isInstalled: isInstalled ? 'true' : 'false',
+      ...serverLifecyclePresentation(server, isInstalled),
     };
   }
 
@@ -204,7 +238,11 @@ class Marketplace extends Symbiote {
       if (!servers || !servers.length) continue;
 
       // Filter out already installed
-      let available = servers.filter(s => !this._installedNames.has(s.name));
+      let available = availableMarketplaceServers(
+        servers,
+        this._installedNames,
+        this._managedPlaywrightListed,
+      );
       if (!available.length) continue;
 
       let meta = CATEGORY_META[catKey] || { label: catKey, icon: 'inventory_2' };
@@ -244,6 +282,7 @@ class Marketplace extends Symbiote {
       });
       let data = await res.json();
       if (!res.ok) throw new Error(data.error || tPortal('text.installFailed'));
+      let installWarning = managedPlaywrightWarning(data.warning);
 
       // Hot success — update UI
       btn.textContent = tPortal('text.installedCheck');
@@ -251,46 +290,90 @@ class Marketplace extends Symbiote {
       this._installedNames.add(name);
       this.$.serverCount = this._installedNames.size;
       // Refresh installed tab
-      this.loadServers();
+      await this.loadServers();
+      if (installWarning) this.$.managedWarning = installWarning;
     } catch (err) {
-      btn.disabled = false;
       btn.textContent = tPortal('text.install');
       alert(tPortal('text.installFailedWithMessage', { message: err.message }));
+    } finally {
+      btn.disabled = false;
     }
   }
 
   async _removeServer(name, card, btn = null) {
-    if (!(await uiConfirm(tPortal('text.removeServerConfirm', { name })))) return;
+    let confirmation = card.$.managed
+      ? tPortal('text.removeManagedBrowserConfirm')
+      : tPortal('text.removeServerConfirm', { name });
+    if (!(await uiConfirm(confirmation))) return;
     btn ||= card.shadowRoot?.querySelector('.mp-card-toggle');
     if (!btn) return;
     btn.disabled = true;
     btn.textContent = tPortal('text.removing');
     try {
-      let res = await fetch('/api/marketplace/remove', {
+      let managed = card.$.managed;
+      let request = removalRequest(name, managed);
+      let res = await fetch(request.url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name }),
+        body: request.body,
       });
       let data = await res.json();
       if (!res.ok) throw new Error(data.error || tPortal('text.removeFailed'));
+      let removalWarning = managedPlaywrightWarning(data.warning);
+      this.$.managedWarning = removalWarning;
 
-      card.classList.add('mp-card-removing');
-      setTimeout(() => {
-        let remaining = this.$.installedItems.filter(item => item.name !== name);
-        if (!remaining.length) {
-          this._renderInstalled([]);
-        } else {
-          this.$.installedItems = remaining;
-        }
-      }, 300);
-      this._installedNames.delete(name);
-      this.$.serverCount = this._installedNames.size;
-      // Re-render catalog to show it as available again
-      this._renderCatalog();
+      if (data.removalPending) {
+        await this.loadServers();
+        btn.disabled = false;
+        if (removalWarning) this.$.managedWarning = removalWarning;
+        return;
+      }
+      this._completeServerRemoval(name, card);
     } catch (err) {
       btn.disabled = false;
-      btn.textContent = tPortal('text.remove');
+      btn.textContent = card.$.managed
+        ? tPortal('text.removeManagedBrowser')
+        : tPortal('text.remove');
       alert(tPortal('text.removeFailedWithMessage', { message: err.message }));
+    }
+  }
+
+  _completeServerRemoval(name, card) {
+    card.classList.add('mp-card-removing');
+    setTimeout(() => {
+      let remaining = withoutInstalledMarketplaceItem(this.$.installedItems, card.$.itemKey);
+      if (!remaining.length) {
+        this._renderInstalled([]);
+      } else {
+        this.$.installedItems = remaining;
+      }
+    }, 300);
+    let anotherPlaywright = this.$.installedItems.some(item =>
+      item.name === name && item.itemKey !== card.$.itemKey);
+    if (card.$.managed) this._managedPlaywrightListed = false;
+    if (!anotherPlaywright) this._installedNames.delete(name);
+    this.$.serverCount = this.$.installedItems.length - 1;
+    this._renderCatalog();
+  }
+
+  async _toggleManagedPlaywright(card, btn) {
+    if (!btn) return;
+    let action = card.$.managedEnabled ? 'disable' : 'enable';
+    btn.disabled = true;
+    try {
+      let res = await fetch('/api/marketplace/playwright', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      let data = await res.json();
+      if (!res.ok) throw new Error(data.error || tPortal('text.installFailed'));
+      await this.loadServers();
+    } catch (error) {
+      alert(tPortal('text.installFailedWithMessage', { message: error.message }));
+    } finally {
+      // A keyed card keeps the same button when its label changes.
+      btn.disabled = false;
     }
   }
 

@@ -116,6 +116,7 @@ sn-button.mp-card-toggle[disabled] {
 export class McpServerCard extends Symbiote {
   init$ = {
     name: '',
+    itemKey: '',
     description: '',
     icon: 'bolt',
     gradient: 'linear-gradient(135deg, var(--sn-sys-accent), var(--sn-sys-accent-container))',
@@ -124,7 +125,13 @@ export class McpServerCard extends Symbiote {
     status: 'Available',
     action: 'install',
     actionLabel: 'Install',
-    isInstalled: 'false',
+    isInstalled: false,
+    managed: false,
+    managedEnabled: false,
+    managedRemoval: false,
+    managedRemoveLabel: 'Remove managed browser',
+    managedProvisionRetry: false,
+    provisionLabel: 'Retry provisioning',
   };
 }
 
@@ -148,6 +155,16 @@ McpServerCard.template = html`
       <span ${{ textContent: 'status' }}></span>
     </div>
     <sn-button class="mp-card-toggle" ${{ '@data-action': 'action', textContent: 'actionLabel', onclick: '^onServerAction' }}></sn-button>
+    <sn-button
+      class="mp-card-toggle"
+      data-managed-action="provision"
+      ${{ hidden: '!managedProvisionRetry', textContent: 'provisionLabel', onclick: '^onServerAction' }}
+    ></sn-button>
+    <sn-button
+      class="mp-card-toggle"
+      data-managed-action="remove"
+      ${{ hidden: '!managedRemoval', textContent: 'managedRemoveLabel', onclick: '^onServerAction' }}
+    ></sn-button>
   </div>
 </sn-card>
 `;
