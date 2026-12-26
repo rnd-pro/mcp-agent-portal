@@ -711,7 +711,7 @@ export class MCPProxyManager {
       if (key.startsWith(`${serverName}:`)) {
         this.pendingRequests.delete(key);
         req.watchdog?.stop();
-        req.reject(error);
+        req.reject(Object.assign(error, { deliveryUnknown: true }));
       }
     }
   }
@@ -850,7 +850,7 @@ export class MCPProxyManager {
         }
         if (this.pendingRequests.has(key)) {
           this.pendingRequests.delete(key);
-          reject(new Error('Timeout'));
+          reject(Object.assign(new Error('Timeout'), { deliveryUnknown: true }));
         }
       }, timeout);
 

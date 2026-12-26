@@ -106,4 +106,27 @@ describe('the end of a run in its chat', () => {
       assert.deepEqual(await ended.afterReading(), { answer: NO_ANSWER, chat: 'done', task: 'done' });
     });
   }
+
+  it('takes the late result after a soft timeout, and nothing after the final end', (t) => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-router-late-'));
+    let sg = new StateGraph({
+      snapshotPath: path.join(dir, 'state.json'),
+      walPath: path.join(dir, 'state.wal'),
+      chatsDir: path.join(dir, 'chats'),
+    });
+    t.after(() => {
+      sg.flush();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    let router = new TaskRouter({ stateGraph: sg, broadcastMonitor() {} });
+    let end = (type, softTimeout, response) => router.route({
+      params: { taskId: 'late', type, data: { response, meta: { status: type, softTimeout } } },
+    });
+    let final = 'RECOVERY_DECISION: {"runId":"one"}';
+    end('done', true, 'Still working');
+    end('done', false, final);
+    assert.deepEqual([sg.get('tasks/late').softTimeout, sg.get('tasks/late').recoveryFinal], [false, final]);
+    end('error', false, '');
+    assert.equal(sg.get('tasks/late').status, 'done');
+  });
 });

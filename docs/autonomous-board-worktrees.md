@@ -67,6 +67,32 @@ authenticated Portal MCP route and support for `mcp-hub` on every possible
 executor route. Runs without that capability use the directive protocol.
 Failure, interruption or a stale request leaves the card in place.
 
+## Recovering a conversation or a failed run
+
+The project orchestrator investigates a worker failure on the same card.
+MAIN investigates a failed project orchestrator. A failure of MAIN stops
+the chain and records the cause and the evidence needed to continue.
+Resource waits and bounded admission retries follow the scheduler's rules.
+
+The diagnostic turn is read-only. It checks the original run, conversation,
+commits, artifacts and remaining work. Its final answer must contain only
+`RECOVERY_DECISION: ` followed by a single JSON object on that line.
+Include the original `runId`, the `action` and nonempty `cause`, `evidence`,
+`completed` and `brief` strings. Each string of explanation may contain up
+to 4000 characters.
+
+- Choose `retry_same` for a safe retry of the original session, including
+  after a verified repair.
+- Choose `new_session` only when replacement is justified. Supply the
+  current assignment in `brief` and state what has already been completed.
+- Choose `blocked` when a repair or reconciliation is needed. Name the actor,
+  action and evidence that will allow the card to continue. If delivery is
+  uncertain, check the recorded admission before requesting further work.
+
+A decision authorizes a single attempt under the card's permissions.
+Pause preserves the checkpoint. Cancellation, conflicting identity, a
+failed recovery or a stale decision prevents automatic replay.
+
 ## One worktree + branch per card
 
 Before a card's first file-mutating run is dispatched, the board provisions

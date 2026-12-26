@@ -63,7 +63,9 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     let { enteredColumnAt, orchestratorBlock, escalation } = card.metadata ?? {};
     if (closedAs(card)) return enteredColumnAt ?? card.updatedAt;
     let askedAt = hasActiveEscalation(card) && escalation.kind === 'needs_human' ? escalation.lastAt ?? card.updatedAt : null;
-    let otherAt = asksOwner(card) ? askedAt ?? enteredColumnAt ?? card.updatedAt : orchestratorBlock ? orchestratorBlock.at : askedAt;
+    // A technical stop already has an actor and a wake condition. It cannot re-enter a failed MAIN.
+    let blockedAt = orchestratorBlock && orchestratorBlock.cause !== 'run_recovery' ? orchestratorBlock.at : askedAt;
+    let otherAt = asksOwner(card) ? askedAt ?? enteredColumnAt ?? card.updatedAt : blockedAt;
     let heldAt = holdDueAt?.(card) ?? null;
     if (heldAt === null) return otherAt;
     return otherAt === null ? heldAt : Math.max(heldAt, otherAt);

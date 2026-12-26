@@ -171,7 +171,16 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     });
   }
 
-  it('returns the card of an execute run to its orchestrator with the reason, and starts nothing by itself', async () => {
+  function decide(way = 'retry_same') {
+    let { recoveryFor } = latest('orchestrate');
+    return `RECOVERY_DECISION: ${JSON.stringify({
+      runId: recoveryFor, action: way, cause: 'The archive is damaged', evidence: 'Read the archive',
+      completed: 'Half of the work', brief: 'Go on with the rest.',
+    })}`;
+  }
+
+  // An execute run of the card "work" that could not unpack its conversation, up to the diagnosis of the orchestrator.
+  async function failedExecution() {
     autonomous();
     await orchestrated('work');
     await harness.finish('work', plan('do the work'));
@@ -182,38 +191,42 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     await harness.finish('work', 'Half done.\nWORKFLOW_RESULT: completed');
     await tick(1);
     await harness.finish('work', plan('do the rest'));
-    await tick(4);
+    await tick(2);
+    return first.sessionChatId;
+  }
 
-    let [failed, ...others] = runs('work', 'execute').slice(1);
-    assert.deepEqual([failed.status, others.length, resumes.length], ['error', 0, 1]);
-    assert.deepEqual(failed.taskIds, resumes);
-    assert.match(failed.error, REASON);
-    let turn = harness.runOf('work');
-    assert.deepEqual([turn.roleRouting.stage, turn.status], ['orchestrate', 'running']);
-    assert.match(harness.pool.calls.at(-1).prompt, REASON, 'the orchestrator reads why');
-    assertNothingLost(first.sessionChatId);
+  let latest = stage => runs('work', stage).at(-1);
 
-    await harness.finish('work', plan('do the rest'));
-    await tick(10);
-    assert.equal(resumes.length, 1, 'the same plan is not started again');
-    assert.equal(harness.service.getCard('work').metadata.orchestratorBlock.cause, 'duplicate_plan');
-    assertNothingLost(first.sessionChatId);
-
+  async function repaired(cardId) {
     fs.writeFileSync(archive, packed);
     harness.service.replyToCard({
-      cardId: 'work',
+      cardId,
       body: 'The archive is repaired.',
     });
     await tick(1);
-    await harness.finish('work', plan('go on after the repair'));
+  }
+
+  it('returns the card of an execute run to its orchestrator once with the reason, and goes on after the repair', async () => {
+    let chatId = await failedExecution();
+    let failed = latest('execute');
+    assert.deepEqual([failed.status, failed.unpackFailed, failed.taskIds], ['error', true, resumes]);
+    assert.match(failed.error, REASON);
+    let turn = latest('orchestrate');
+    assert.deepEqual([turn.status, turn.recoveryFor], ['running', failed.id]);
+    assert.match(harness.pool.calls.at(-1).prompt, REASON, 'the orchestrator reads why');
+    assertNothingLost(chatId);
+
+    fs.writeFileSync(archive, packed);
+    await harness.finish('work', decide());
     await tick(2);
     assert.deepEqual([launched(), resumes.length], [['resumed'], 2]);
-    assert.equal(runs('work', 'execute').at(-1).status, 'completed');
+    assert.equal(latest('execute').status, 'completed');
+    assert.equal(harness.service.getCard('work').metadata.runRecovery, undefined);
   });
 
   function assertStopped(cardId, attempts) {
     let { orchestratorBlock } = harness.service.getCard(cardId).metadata;
-    assert.deepEqual([orchestratorBlock?.cause, resumes.length], ['unpack_failed', attempts]);
+    assert.deepEqual([orchestratorBlock?.cause, resumes.length], ['run_recovery', attempts]);
     let report = cardReport(harness.service, harness.service.getCard(cardId));
     assert.deepEqual([report.state, report.kind], ['waiting', 'guard'], 'the tracker row waits for the owner');
     let [, reason] = orchestratorBlock.detail.match(/twice in a row\. (Nothing was started.*?)A busy lock.*Damaged archive.*Reply here/);
@@ -222,75 +235,36 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     assert.match(report.reason, /twice in a row.*Nothing was started/);
   }
 
-  it('stops a card after the second start in a row, although each plan is another one', async () => {
-    autonomous();
-    await orchestrated('work');
-    await harness.finish('work', plan('do the work'));
-    await harness.service.drainWorkflowQueue(harness.board.id, {});
-    let { sessionChatId } = harness.runOf('work');
-    harness.sg.updateChatSession(sessionChatId, SESSION);
-    await harness.finish('work', 'Half done.\nWORKFLOW_RESULT: completed');
-    await tick(1);
-    async function answers(count) {
-      for (let i = 0; i < count; i += 1) {
-        let run = harness.runOf('work');
-        if (run.roleRouting.stage === 'orchestrate' && run.status === 'running') await harness.finish('work', plan(`try way ${resumes.length}.${i}`));
-        await tick(1);
-      }
-    }
-    await answers(12);
+  it('stops a card when the approved start fails too, and a start that works ends the row', async () => {
+    let chatId = await failedExecution();
+    await harness.finish('work', decide());
+    await tick(2);
     assertStopped('work', 2);
-    assert.deepEqual(runs('work', 'execute').map(run => run.unpackFailed), [false, true, true]);
     let turns = runs('work', 'orchestrate').length;
-    await answers(6);
+    await tick(6);
     assert.deepEqual([resumes.length, runs('work', 'orchestrate').length], [2, turns], 'no further paid turn');
-    assertNothingLost(sessionChatId);
+    assertNothingLost(chatId);
 
-    // A start that works ends the row: one later failure does not stop the card.
-    fs.writeFileSync(archive, packed);
-    harness.service.replyToCard({
-      cardId: 'work',
-      body: 'The archive is repaired.',
-    });
-    await tick(1);
+    await repaired('work');
     await harness.finish('work', plan('go on after the repair'));
     await tick(2);
-    assert.equal(runs('work', 'execute').at(-1).status, 'completed');
+    assert.equal(latest('execute').status, 'completed');
     fs.writeFileSync(archive, 'damaged');
     fs.rmSync(transcript);
     await harness.finish('work', plan('do one thing more'));
-    await tick(4);
-    assert.equal(runs('work', 'execute').at(-1).unpackFailed, true);
+    await tick(2);
+    assert.equal(latest('execute').unpackFailed, true);
     assert.equal(harness.service.getCard('work').metadata.orchestratorBlock ?? null, null);
-    assert.equal(harness.runOf('work').roleRouting.stage, 'orchestrate');
+    assert.equal(latest('orchestrate').recoveryFor, latest('execute').id);
   });
 
-  it('stops a card after two turns when the conversation of its orchestrator is the damaged one', async () => {
+  it('asks MAIN once when the conversation of the project orchestrator is the damaged one', async () => {
     autonomous();
     let { sessionChatId } = await orchestrated('one');
     harness.sg.updateChatSession(sessionChatId, SESSION);
     await harness.finish('one', plan('do the work'));
-    await orchestrated('two');
-    await settle();
-    await tick(40);
-    assertStopped('two', 2);
-    assertNothingLost(sessionChatId);
-
-    fs.writeFileSync(archive, packed);
-    harness.service.replyToCard({
-      cardId: 'two',
-      body: 'The archive is repaired.',
-    });
-    await tick(1);
-    assert.deepEqual(launched(), ['resumed']);
-  });
-
-  it('stops a card although one of its stored runs has no list of tasks', async () => {
-    autonomous();
-    let { sessionChatId } = await orchestrated('one');
-    harness.sg.updateChatSession(sessionChatId, SESSION);
-    await harness.finish('one', plan('do the work'));
-    let first = await orchestrated('two');
+    let first = await orchestrated('work');
+    // A stored run without a list of tasks stops nothing.
     let damaged = { ...harness.sg.get(`workflowRuns/${first.id}`) };
     delete damaged.taskIds;
     harness.sg.set('workflowRuns/run-damaged', {
@@ -299,8 +273,16 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
       status: 'error',
     }, 'test');
     await settle();
-    await tick(40);
-    assertStopped('two', 2);
+    await tick(1);
+    let turn = latest('orchestrate');
+    assert.deepEqual([turn.projectOrchestrator, turn.recoveryFor], ['main', first.id]);
+    await harness.finish('work', decide());
+    await tick(2);
+    assertStopped('work', 2);
+    assertNothingLost(sessionChatId);
+
+    await repaired('work');
+    assert.deepEqual(launched(), ['resumed']);
   });
 
   it('answers a person in the chat with the reason, and goes on with the conversation after the repair', async () => {

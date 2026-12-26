@@ -80,11 +80,14 @@ describe('a run that its own limit stopped', () => {
     assert.equal(card().metadata.orchestratorBlock.cause, 'undecided');
   });
 
-  it('still retries later, without a spent attempt, after a failure of the environment', async () => {
+  it('asks the orchestrator for one diagnosis after a failure of the environment', async () => {
     await execute();
     await end({ error: 'Sandbox rejected the command', result: { response: '', errors: ['Sandbox rejected the command'], exitCode: 1 } });
     assert.equal(harness.runOf('task').status, 'error');
-    assert.equal(card().metadata.escalation.attemptCount, 0);
-    assert.ok(card().metadata.escalation.nextAttemptAt > harness.clock.value + MINUTE);
+    assert.equal(card().metadata.escalation, undefined, 'the failure is not counted a second way');
+    assert.equal(card().metadata.runRecovery.owner, 'project');
+    await tick();
+    assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
+    assert.match(harness.pool.calls.at(-1).prompt, /Sandbox rejected the command[^]*RECOVERY_DECISION/);
   });
 });

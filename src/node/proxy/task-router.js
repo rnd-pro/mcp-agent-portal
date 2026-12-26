@@ -1,6 +1,7 @@
 import { extractChatTitleFromAgentText } from 'symbiote-ui/chat/chat-title.js';
 import { portalCycleEnabled } from '../ops/isolation.js';
 import { getStateGraph } from '../state-graph.js';
+import { recoveryFinal, resumeEvidence } from '../orchestration/run-recovery.js';
 import { validSessionId } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import { endedRunAnswer, extractFinalAgentResponse } from './task-router-text.js';
@@ -155,6 +156,10 @@ export class TaskRouter {
     }
 
     let sessionId = validSessionId(data?.sessionId);
+    let previous = sg.get(`tasks/${taskId}`);
+    // The end by a soft timeout is provisional: the late result replaces it.
+    if (['completed', 'cancelled', 'error', 'done', 'failed'].includes(previous?.status) && !previous.softTimeout
+      && (type === 'session' || isTerminalTaskNotificationType(type))) return;
     let sessionReport = type === 'session' && sessionId;
     if ((meta || isTerminalTaskNotificationType(type) || sessionReport) && type !== 'event') {
       let taskUpdate = {
@@ -173,6 +178,10 @@ export class TaskRouter {
         let result = data?.result ?? data;
         if (result?.unpackFailed) taskUpdate.unpackFailed = true;
         if (result?.stopped) taskUpdate.stopped = result.stopped;
+        Object.assign(taskUpdate, resumeEvidence(result));
+        if (type === 'done') Object.assign(taskUpdate, recoveryFinal(result));
+        if (validSessionId(result?.sessionId)) taskUpdate.sessionId = result.sessionId;
+        if (type === 'error' && typeof data?.error === 'string') taskUpdate.error = data.error.slice(0, 400);
         if (result?.suspended) taskUpdate.suspended = { ...result.suspended, sessionId: result.sessionId ?? null };
       }
       let ops = [{ op: 'merge', path: `tasks/${taskId}`, value: taskUpdate }];
@@ -186,7 +195,7 @@ export class TaskRouter {
       }
     }
 
-    if (sessionReport && chatId) sg.updateChatSession(chatId, sessionId);
+    if (sessionReport && chatId && ownsSession(sg, chatId, taskId)) sg.updateChatSession(chatId, sessionId);
 
     // ── Phase 1: Atomically update chat.messages[] on server ──
     let metaDelta = null;
@@ -409,7 +418,7 @@ export class TaskRouter {
     let sessionId = validSessionId(parsedResult?.sessionId);
     if (sessionId) {
       if (!portalCycleEnabled()) meta.sessionId = sessionId;
-      sg.updateChatSession(chatId, sessionId);
+      if (ownsSession(sg, chatId, taskId)) sg.updateChatSession(chatId, sessionId);
     }
 
     // Persist the run-level token total onto the task record so the workflow board can aggregate it
@@ -526,3 +535,8 @@ export class TaskRouter {
 }
 
 export default TaskRouter;
+
+function ownsSession(sg, chatId, taskId) {
+  let chat = sg.readWorkingChat?.(chatId);
+  return !chat || chat.pendingTaskId === taskId;
+}

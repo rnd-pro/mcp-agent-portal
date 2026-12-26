@@ -130,6 +130,21 @@ describe('workflow board MCP tool', () => {
     assert.equal(schema.properties.to.type, 'string');
   });
 
+  it('refuses diagnostic ordering and proposals before and after the run is attached', async () => {
+    let calls = [];
+    let workflowService = { ...createFakeWorkflowService(calls), isDiagnosticTask: id => id === 'attached' };
+    for (let context of [{ verifiedScope: { diagnostic: true } }, { verifiedTaskId: 'attached' }]) {
+      for (let action of ['record_proposal', 'transition']) {
+        let result = await handleWorkflowBoardTool({}, 'workflow_board', {
+          action, cardId: 'card', toColumnId: 'done',
+        }, 'test', { context, workflowService });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, /recovery turn/);
+      }
+    }
+    assert.equal(calls.length, 0);
+  });
+
   it('returns a built-in help contract without requiring the workflow service', async () => {
     let result = await handleWorkflowBoardTool(
       {},
