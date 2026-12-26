@@ -240,6 +240,7 @@ import { cardStopRefusal, guardStop, refuseStop, stoppableTasks } from './server
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
 import { createSharedCopies } from './shared-copy/shared-copies.js';
 import { copiesReport } from './shared-copy/copies-report.js';
+import { savedSessionOf } from './session-id.js';
 import { createRunClaims } from './shared-copy/run-claims.js';
 import { SHARED_PLAN_RULE, sharedAuditLines, sharedCopyHint, sharedCopyRules } from './shared-copy/shared-prompt.js';
 
@@ -13365,7 +13366,7 @@ export function createWorkflowBoardService(opts = {}) {
         agent: previous.roleRouting?.agent ?? previous.leaseOwner ?? null,
         model: previousModel,
         cwd: previous.workingDir ?? null,
-        sessionId: previousChat?.sessionId ?? null,
+        sessionId: savedSessionOf(previousChat),
       },
       current: { agent, model: model ?? (previous.routing?.fallback ? null : previousModel), cwd },
     });

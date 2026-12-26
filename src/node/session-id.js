@@ -12,6 +12,15 @@ export function validSessionId(value) {
 }
 
 /**
+ * The session a new turn of a chat goes on with. Every start takes it from here, and the packing of old conversations keeps it.
+ * @param {{ sessionId?: string|null }|null|undefined} chat
+ * @returns {string | null}
+ */
+export function savedSessionOf(chat) {
+  return chat?.sessionId || null;
+}
+
+/**
  * @typedef {object} TaskSessionStateGraph
  * @property {(path: string) => any} get
  * @property {(chatId: string) => { pendingTaskId?: string|null }|null|undefined} readWorkingChat

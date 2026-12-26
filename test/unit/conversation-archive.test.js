@@ -6,11 +6,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { restoreConversation } from '../../packages/agent-pool-mcp/src/runner/conversation-archive.js';
 import { packingRefusal } from '../../src/node/workspace-lifecycle/conversation-host.js';
 import { createConversationArchiver, startWorkspaceReconciler } from '../../src/node/workspace-lifecycle/runtime.js';
 import { archiveFinishedConversations } from '../../src/node/workspace-lifecycle/conversations.js';
 import { createWorkspaceLifecycle } from '../../src/node/workspace-lifecycle/service.js';
-import { lifecycleSettingsUpdate, normalizeLifecycleSettings } from '../../src/node/workspace-lifecycle/settings.js';
+import { lifecycleSettingsUpdate, normalizeLifecycleSettings, PACKING } from '../../src/node/workspace-lifecycle/settings.js';
 
 const HOUR_MS = 3_600_000;
 const id = number => `2c3d4e5f-0000-4000-8000-${String(number).padStart(12, '0')}`;
@@ -19,7 +20,7 @@ const LATER_TASK = id(2);
 const CHAT = id(3);
 const ORCHESTRATOR = 'orchestrator-key';
 
-describe('packing the conversations of finished cards', () => {
+describe('packing the conversations nothing goes on with', () => {
   let root;
   let folders;
   let state;
@@ -153,13 +154,7 @@ describe('packing the conversations of finished cards', () => {
   });
 
   let reasons = {
-    'the card is open': () => {
-      addCard('card');
-    },
-    'the card was finished less than a day ago': () => {
-      addCard('card', 23);
-    },
-    'the conversation was written less than a day ago': () => save(SESSION, 23 * HOUR_MS),
+    'the conversation was written less than six hours ago': () => save(SESSION, 5 * HOUR_MS),
     'another card that is open names it': () => {
       addCard('other', null, {
         body: `Go on from session ${SESSION}.`,
@@ -174,10 +169,36 @@ describe('packing the conversations of finished cards', () => {
     'a task on it is active': () => {
       state.tasks[LATER_TASK].status = 'running';
     },
+    'a task on it was lost': () => {
+      state.tasks[LATER_TASK].status = 'lost';
+    },
+    'a restart has to recover it': () => {
+      state.runtimeContinuity = {
+        restart: {
+          taskIds: {
+            suspended: [SESSION],
+          },
+        },
+      };
+    },
+    'a run of an open card was suspended on it': () => {
+      addCard('card');
+      state.workflowRuns.second.status = 'stopped';
+      state.workflowRuns.second.suspension = {
+        sessionId: SESSION,
+      };
+    },
+    'a start of it waits for capacity': () => {
+      state.workflowQueueEntries = {
+        entry: {
+          sessionId: SESSION,
+        },
+      };
+    },
     'a task on it is queued': () => {
       state.tasks[LATER_TASK].status = 'queued';
     },
-    'a task on it runs in an open chat': () => {
+    'a task on it belongs to a direct chat': () => {
       state.chats.open = {
         archivedAt: null,
       };
@@ -223,34 +244,6 @@ describe('packing the conversations of finished cards', () => {
         },
       };
     },
-    'it belongs to a project orchestrator whose project has open work': () => {
-      state.projectOrchestrators = {
-        [ORCHESTRATOR]: {
-          projectId: 'shop',
-          previousSessionIds: [SESSION],
-        },
-      };
-      state.workflowRuns.first.projectOrchestrator = ORCHESTRATOR;
-      addCard('next');
-    },
-    'it belongs to an orchestrator of an unknown project and any card is open': () => {
-      state.projectOrchestrators = {
-        [ORCHESTRATOR]: {
-          projectId: null,
-          previousSessionIds: [SESSION],
-        },
-      };
-      state.workflowRuns.first.projectOrchestrator = ORCHESTRATOR;
-      addCard('elsewhere', null, {
-        projectId: 'docs',
-      });
-    },
-    'it belongs to MAIN and any card is open': () => {
-      state.workflowRuns.first.projectOrchestrator = 'main';
-      addCard('elsewhere', null, {
-        projectId: 'docs',
-      });
-    },
   };
   for (let [reason, prepare] of Object.entries(reasons)) {
     it(`leaves it alone when ${reason}`, async () => {
@@ -259,38 +252,156 @@ describe('packing the conversations of finished cards', () => {
     });
   }
 
-  it('packs one that a run was prepared with and that records mention', async () => {
-    state.runPreparations = {
-      [CHAT]: {
-        sessionId: SESSION,
-      },
-    };
+  let released = {
+    'its card is open': () => {
+      addCard('card');
+    },
+    'its card was finished a moment ago': () => {
+      addCard('card', 0);
+    },
+    'its open card names the runs': () => {
+      addCard('card', null, {
+        entityRefs: {
+          taskIds: [SESSION],
+        },
+      });
+    },
+    'it belongs to an earlier turn of a project orchestrator with open work': () => {
+      state.projectOrchestrators = {
+        [ORCHESTRATOR]: {
+          projectId: 'shop',
+          previousSessionIds: [SESSION],
+          lastTurn: {
+            resumedSession: SESSION,
+          },
+        },
+      };
+      state.workflowRuns.first.projectOrchestrator = ORCHESTRATOR;
+      addCard('next');
+    },
+    'a run was prepared with it': () => {
+      state.runPreparations = {
+        [CHAT]: {
+          sessionId: SESSION,
+        },
+      };
+    },
+    'only records mention it': () => {
+      state.improvementProposalCalls = {
+        call: {
+          taskId: SESSION,
+        },
+      };
+      state.orchestrationCheckpoints = {
+        main: {
+          pendingCallbacks: [{
+            taskId: SESSION,
+          }],
+        },
+      };
+      state.workflowTransitions = {
+        event: {
+          sideEffects: [{
+            taskId: SESSION,
+          }],
+        },
+      };
+    },
+  };
+  for (let [reason, prepare] of Object.entries(released)) {
+    it(`packs it when ${reason}`, async () => {
+      prepare();
+      assert.deepEqual((await pack()).packed, [SESSION]);
+    });
+  }
+
+  it('records what a later rule about the archive has to know', async () => {
+    addCard('card', 30);
     state.improvementProposals = {
       idea: {
+        evidence: [{
+          note: `Seen in session ${SESSION}.`,
+        }],
+      },
+      other: {
         history: [{
           taskId: SESSION,
         }],
       },
     };
-    state.improvementProposalCalls = {
-      call: {
-        taskId: SESSION,
-      },
-    };
-    state.orchestrationCheckpoints = {
-      main: {
-        pendingCallbacks: [{
-          taskId: SESSION,
-        }],
-      },
-    };
-    assert.deepEqual((await pack()).packed, [SESSION]);
+    let before = Date.now();
+    await pack();
+    let record = JSON.parse(fs.readFileSync(path.join(folders.archive, archived()[0]), 'utf8'));
+    assert.ok(record.packedAt >= before);
+    assert.deepEqual(record.packedFor, {
+      cards: [{
+        id: 'card',
+        columnId: 'done',
+        finishedAt: state.workflowCards.card.metadata.enteredColumnAt,
+      }],
+      isDirectChat: false,
+      namedBy: [{
+        collection: 'improvementProposals',
+        id: 'idea',
+      }],
+    });
+    assert.equal(await restoreConversation(folders, SESSION), 'restored');
   });
 
-  it('packs the earlier session of a project orchestrator once the project has no open work', async () => {
-    reasons['it belongs to a project orchestrator whose project has open work']();
-    addCard('next', 30);
-    assert.deepEqual((await pack()).packed, [SESSION]);
+  it('begins no further one after the amount of a pass', async () => {
+    save(id(7));
+    state.workflowRuns.first.taskIds.push(id(7));
+    let limits = {
+      ...PACKING,
+      passBytes: 1,
+    };
+    assert.equal((await pack({ limits })).packed.length, 1);
+    assert.equal((await pack({ limits })).packed.length, 1);
+  });
+
+  // Holds the pass at the moment when the archive has its name and the original is still in its place.
+  async function packUntilAsked(during) {
+    fs.appendFileSync(fileOf(SESSION), crypto.randomBytes(4_000_000).toString('base64'));
+    let time = new Date(Date.now() - 30 * HOUR_MS);
+    fs.utimesSync(fileOf(SESSION), time, time);
+    let content = fs.readFileSync(fileOf(SESSION), 'utf8');
+    let settled = false;
+    let packing = pack().finally(() => {
+      settled = true;
+    });
+    while (!settled && !archived().some(name => name.endsWith('.part'))) await new Promise(resolve => setImmediate(resolve));
+    await during();
+    return {
+      result: await packing,
+      content,
+    };
+  }
+
+  it('keeps the original when a start chooses the session while it is packed', async () => {
+    let { result } = await packUntilAsked(() => {
+      state.tasks[id(8)] = {
+        status: 'running',
+        sessionId: SESSION,
+      };
+      stateGraph.emit('commit', {
+        ops: [{
+          op: 'set',
+          path: `tasks/${id(8)}`,
+        }],
+      });
+    });
+    assert.deepEqual(result.packed, []);
+    assert.equal(fs.existsSync(fileOf(SESSION)), true);
+  });
+
+  it('gives a run its conversation when that starts while the state still knows nothing of it', async () => {
+    let restored;
+    let { result, content } = await packUntilAsked(() => {
+      restored = restoreConversation(folders, SESSION);
+    });
+    assert.ok(['present', 'restored'].includes(await restored));
+    assert.deepEqual(result.failed, []);
+    assert.equal(fs.readFileSync(fileOf(SESSION), 'utf8') === content, true);
   });
 
   it('does not count an event an orchestrator has handled', async () => {
@@ -303,22 +414,11 @@ describe('packing the conversations of finished cards', () => {
     assert.deepEqual((await pack()).packed, [SESSION]);
   });
 
-  it('keeps the original when its card is opened again while it is packed', async () => {
-    fs.appendFileSync(fileOf(SESSION), crypto.randomBytes(4_000_000).toString('base64'));
-    let time = new Date(Date.now() - 30 * HOUR_MS);
-    fs.utimesSync(fileOf(SESSION), time, time);
-    let settled = false;
-    let packing = pack().finally(() => {
-      settled = true;
+  it('keeps the original when its chat is opened again while it is packed', async () => {
+    let { result } = await packUntilAsked(() => {
+      state.chats[CHAT].archivedAt = null;
     });
-    while (!settled && !archived().some(name => name.endsWith('.part'))) await new Promise(resolve => setImmediate(resolve));
-    addCard('card');
-    stateGraph.emit('commit', {
-      ops: [{
-        path: 'workflowCards/card',
-      }],
-    });
-    assert.deepEqual((await packing).packed, []);
+    assert.deepEqual(result.packed, []);
     assert.equal(archived().some(name => name.endsWith('.tar.zst')), true);
     assert.equal(fs.existsSync(fileOf(SESSION)), true);
   });

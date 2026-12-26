@@ -17,6 +17,7 @@ import { prepareOrchestratorTurn } from '../orchestration/turn-context.js';
 import { delegationTechnicalContext } from '../project-graph/delegation-step.js';
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
 import { appendRunConfigurationEvents } from '../chat-events/config-events.js';
+import { savedSessionOf } from '../session-id.js';
 
 export { DEFAULT_CHAT_AGENT, resolveChatCreationAgent };
 
@@ -301,11 +302,11 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   if (
     !next.session_id
     && !next.sessionId
-    && contextChat?.sessionId
+    && savedSessionOf(contextChat)
     && !hasRoutingOverride
     && !freshSession
   ) {
-    next.session_id = contextChat.sessionId;
+    next.session_id = savedSessionOf(contextChat);
   }
   if (!next.cwd) {
     next.cwd = projectPathFromChat(sg, contextChat)
