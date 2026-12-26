@@ -6,6 +6,7 @@ import { WebSocket } from 'ws';
 import { applyViewOperations } from '../../src/iso/portal-view.js';
 import { createViewPublisher } from '../../src/node/proxy/portal-views.js';
 import { createPortalMux } from '../../src/node/proxy/portal-mux.js';
+import { StateGraph } from '../../src/node/state-graph.js';
 import { browserOps, browserPath, browserSnapshot } from '../../src/node/proxy/browser-state.js';
 import { createChatRunRoute } from '../../src/node/server/routes/chat-run.js';
 import { createViewSource } from '../../web/services/portal-client.js';
@@ -312,7 +313,9 @@ test('run receipts survive a lost response and refuse an ambiguous retry, confli
   assert.equal(calls, 1);
 
   let state = { chatRunReceipts: receipts, projectSeenReceipts: { private: true }, projects: {} };
-  assert.deepEqual(browserSnapshot({ getSnapshot: () => ({ state: structuredClone(state) }) }).state, { projects: {} });
+  let stateGraph = { _state: state, _version: 3, viewWithout: StateGraph.prototype.viewWithout };
+  assert.deepEqual(browserSnapshot(stateGraph), { state: { projects: {} }, v: 3 });
+  assert.ok('chatRunReceipts' in state && 'projectSeenReceipts' in state);
   assert.equal(browserPath('projectSeenReceipts/x'), false);
   assert.equal(browserPath('ui/__proto__/key'), false);
   assert.deepEqual(browserOps(12, [{ op: 'set', path: 'chatRunReceipts/x', value: 'private' }]),

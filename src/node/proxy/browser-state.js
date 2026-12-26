@@ -41,13 +41,12 @@ export function browserWritable(ops) {
 }
 
 /**
- * @param {Record<string, any>} graph
- * @returns {Record<string, any>}
+ * Live view of the state: serialize it in the same synchronous step, never change or keep it.
+ * @param {{ viewWithout: (roots: Iterable<string>) => { state: object, v: number } }} graph
+ * @returns {{ state: object, v: number }}
  */
 export function browserSnapshot(graph) {
-  let snapshot = graph.getSnapshot();
-  for (let root of PRIVATE_ROOTS) delete snapshot.state[root];
-  return snapshot;
+  return graph.viewWithout(PRIVATE_ROOTS);
 }
 
 // The previous client checks a contiguous global version even on rollback.

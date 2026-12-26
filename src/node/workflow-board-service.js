@@ -6126,6 +6126,8 @@ export function createWorkflowBoardService(opts = {}) {
     try {
       let entries = admissionOrder(board.id, listQueueEntries(board.id));
       let processed = 0;
+      // Sessions another Portal process held in this pass: their other cards wait without an attempt.
+      let busySessions = new Map();
       let lastHeartbeat = now();
       for (let queuedEntry of entries) {
         let entry = stateGraph.get(`workflowQueueEntries/${queuedEntry.admissionId}`);
@@ -6174,12 +6176,13 @@ export function createWorkflowBoardService(opts = {}) {
           heartbeatAdmissionLease(board.id, owner, lease.leaseEpoch);
           lastHeartbeat = now();
         }
-        let outcome = await admitQueueEntry(liveBoard, entry, lease, opts, context);
+        let outcome = await admitQueueEntry(liveBoard, entry, lease, opts, context, busySessions);
         if (outcome.admitted) admitted.push(outcome);
         else if (outcome.rolledBack) rolledBack.push(outcome);
         else skipped.push(outcome);
         // Cards waiting for one busy project orchestrator must not spend the budget of the other cards.
         if (outcome.refusal?.reason === 'orchestrator_busy') processed -= 1;
+        if (outcome.rolledBack && outcome.busySession) busySessions.set(outcome.busySession, outcome.refusal);
         // Agent Pool refused for the whole host (load, agent limit, concurrency limit): the other
         // entries would be refused alike, so they only show the reason and keep their places, and the
         // next tick or task end retries. A full resource group or a provider cooldown lets the pass continue with others.
@@ -6291,13 +6294,39 @@ export function createWorkflowBoardService(opts = {}) {
     console.warn(`[workflow-board] start of card ${entry.cardId} refused (${reason}), next try at ${next}: ${refusal?.message ?? error ?? 'no slot granted'}`);
   }
 
+  // The busy wait of a card whose project orchestrator session runs another turn, or null. A session that another
+  // Portal process held earlier in this pass is remembered, so its other cards wait without an attempt.
+  function busyOrchestratorWaitOf(board, card, agent, opts, busySessions) {
+    let stage = textOrNull(opts.action) ?? cardStageAction(board, card) ?? 'delegate';
+    if (!isProjectOrchestratorTurn(agent, stage)) return null;
+    let sessionKey = turnSessionKeyOf(card);
+    let refusal = busySessions.get(sessionKey) ?? orchestratorBusyRefusal(card, sessionKey, null);
+    return refusal ? { refusal, sessionKey, stage } : null;
+  }
+
+  // The card waits for its session with no admission record, run or rollback. The first wait for a holder enqueues the
+  // card-ready event and records the reason; the same holder writes nothing.
+  function waitForOrchestratorSession(card, entry, { refusal, sessionKey, stage }) {
+    logStartRefusal(entry, refusal);
+    if (entryWaitChanged(entry, refusal)) {
+      orchestratorInboxes.enqueue(sessionKey, {
+        id: `card-ready:${card.id}:${stage}:${refusal.holderRunId ?? entry.admissionId}`,
+        type: 'card-ready',
+        taskId: card.id,
+        payload: { stage, cardId: card.id },
+      });
+      recordEntryWait(entry, refusal);
+    }
+    return { admissionId: entry.admissionId, cardId: card.id, reason: refusal.reason, refusal };
+  }
+
   // Admit one queue entry. (1) commitCAS-fenced admission write (D1.3, inv 36): in one durable frame
   // write the admission record carrying admissionId + set lifecycle=admitting. (2) Reserve the slot
   // by delegating with admission_id (D1.1/D1.2): agent-pool acquires the ledger slot keyed by
   // admissionId and persists its dedup record before ack. (3) On grant → lifecycle=running + remove
   // the queue entry. On at-capacity/not-granted → rollback to queued (head of class, enqueuedAt
   // preserved). A stale-epoch admitter's CAS fails and it writes nothing (no late compensation).
-  async function admitQueueEntry(board, entry, lease, opts = {}, context = {}) {
+  async function admitQueueEntry(board, entry, lease, opts = {}, context = {}, busySessions = new Map()) {
     let card = stateGraph.get(`workflowCards/${entry.cardId}`);
     if (!card) {
       // Card vanished — drop the orphan entry under the same epoch fence.
@@ -6404,6 +6433,8 @@ export function createWorkflowBoardService(opts = {}) {
     let automation = cardStageAutomation(board, card);
     let role = chooseStageRole(automation, card, opts);
     if (role.refused) return refuseAdmissionForRole(board, card, entry, role);
+    let busy = activeRunForCard(card.id) ? null : busyOrchestratorWaitOf(board, card, role.agent, opts, busySessions);
+    if (busy) return waitForOrchestratorSession(card, entry, busy);
     let principal = daemonPrincipal();
     let admittingStartedAt = now();
     let admissionRecord = {
@@ -6631,6 +6662,7 @@ export function createWorkflowBoardService(opts = {}) {
         rolledBack: true,
         refusal,
         reason: orchestrateResult?.error ?? 'slot_not_granted',
+        ...(refusal?.reason === 'orchestrator_busy' ? { busySession: turnSessionKeyOf(card) } : {}),
       };
     }
 
@@ -13417,7 +13449,7 @@ export function createWorkflowBoardService(opts = {}) {
     let desiredAgent = textOrNull(args.agent ?? args.agent_slug ?? card.assignedAgent) ?? 'orchestrator';
     // The orchestrate column runs the card's owner: the orchestrator role plans and delegates there (a
     // project orchestrator turn), any other owner executes, so its run is routed as execute.
-    let orchestratorTurn = isOrchestratorAgent(desiredAgent) && PROJECT_ORCHESTRATOR_STAGES.has(stage);
+    let orchestratorTurn = isProjectOrchestratorTurn(desiredAgent, stage);
     let routedStage = stage === 'orchestrate' && !orchestratorTurn ? 'execute' : stage;
     let choice = routedStage === 'execute' ? card.metadata?.modelChoice?.execute : null;
     let explicitRoute = args.provider || args.model || card.provider || card.model;
@@ -13473,18 +13505,18 @@ export function createWorkflowBoardService(opts = {}) {
       });
       // One turn at a time per project session: a resumed session cannot run twice at once. The card
       // waits (an admission refusal, not a failure) and is admitted again when the running turn ends.
-      let busyRun = runningProjectOrchestratorTurn(projectSession.record.key, run.id);
+      let busyWait = orchestratorBusyRefusal(card, projectSession.record.key, run.id);
       // Another backend on these projects holds the session's turn lease (a turn it runs right now).
-      let lease = busyRun ? null : orchestratorLeases?.claim(projectSession.record.key, run.id);
-      if (busyRun || lease?.ok === false) {
+      let lease = busyWait ? null : orchestratorLeases?.claim(projectSession.record.key, run.id);
+      if (busyWait || lease?.ok === false) {
         orchestratorInboxes.enqueue(projectSession.record.key, {
           id: `card-ready:${card.id}:${stage}:${run.id}`,
           type: 'card-ready',
           taskId: card.id,
           payload: { stage, cardId: card.id },
         });
-        let message = busyRun
-          ? `The ${card.projectId ?? 'project'} orchestrator session is running a turn for card ${busyRun.cardId}; this card starts when it ends.`
+        let message = busyWait
+          ? busyWait.message
           : `The ${card.projectId ?? 'project'} orchestrator session is running a turn in another Portal process (pid ${lease.holder?.pid ?? 'unknown'}, run ${lease.holder?.runId ?? 'unknown'}); this card starts when it ends.`;
         return {
           ok: false,
@@ -14243,6 +14275,26 @@ export function createWorkflowBoardService(opts = {}) {
       ?? null);
   }
 
+  function isProjectOrchestratorTurn(agent, stage) {
+    return isOrchestratorAgent(agent) && PROJECT_ORCHESTRATOR_STAGES.has(stage);
+  }
+
+  // The session a turn of this card runs in: MAIN has one fixed session, a project card its project's session.
+  function turnSessionKeyOf(card) {
+    return isMainCard(card) ? MAIN_SCOPE : projectOrchestrators.keyOf({ projectId: card.projectId, cwd: cardBaseRepo(card) });
+  }
+
+  // The one decision that a session is busy with another turn: the refusal the card gets, or null.
+  function orchestratorBusyRefusal(card, key, exceptRunId) {
+    let busyRun = runningProjectOrchestratorTurn(key, exceptRunId);
+    if (!busyRun) return null;
+    return {
+      reason: 'orchestrator_busy',
+      message: `The ${card.projectId ?? 'project'} orchestrator session is running a turn for card ${busyRun.cardId}; this card starts when it ends.`,
+      holderRunId: busyRun.id,
+    };
+  }
+
   // The refused route of a failed delegation: Agent Pool's routing refusal, or a terminal admission
   // refusal (a provider that is not enabled). Null for any other failure.
   function refusedRoute(delegated) {
@@ -14410,9 +14462,8 @@ export function createWorkflowBoardService(opts = {}) {
 
   // Show on the queue entry why the pass left it queued; a repeated reason with the same limit writes nothing.
   function recordEntryWait(entry, refusal) {
+    if (!entryWaitChanged(entry, refusal)) return false;
     let capacityWait = capacityWaitRecord(entry.capacityWait, refusal);
-    if (entry.capacityWait?.reason === refusal.reason
-      && phaseCount(capacityWait.record) === phaseCount(cleanCapacityWait(entry.capacityWait.record))) return;
     stateGraph.commit([{
       op: 'set',
       path: `workflowQueueEntries/${entry.admissionId}`,
@@ -14421,6 +14472,15 @@ export function createWorkflowBoardService(opts = {}) {
         capacityWait,
       },
     }], sourceForPrincipal(daemonPrincipal()));
+    return true;
+  }
+
+  // A busy session names its holder in the message: another holder is a changed wait, the same one is not.
+  function entryWaitChanged(entry, refusal) {
+    let capacityWait = capacityWaitRecord(entry.capacityWait, refusal);
+    let sameHolder = refusal.reason !== 'orchestrator_busy' || entry.capacityWait?.message === refusal.message;
+    return !(entry.capacityWait?.reason === refusal.reason && sameHolder
+      && phaseCount(capacityWait.record) === phaseCount(cleanCapacityWait(entry.capacityWait.record)));
   }
 
   function recheckAt(capacityWait) {
