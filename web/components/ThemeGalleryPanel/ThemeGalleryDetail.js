@@ -10,6 +10,7 @@ import {
 } from './ThemeGalleryFacts.js';
 import { buildState } from './ThemeGalleryView.js';
 import { barButton } from './ThemeGalleryBars.js';
+import { buildInterfaceActions } from './ThemeGalleryInterface.js';
 
 /**
  * @param {string} title
@@ -184,7 +185,7 @@ function buildExtraPictures(entry) {
 /**
  * The detail column for one entry, in the order of the concept board.
  * @param {Record<string, any>} entry
- * @param {{ close: () => void, inUse: boolean, family: string, task: string|null, picked: boolean, mode: string|null, modeLabels: Record<string, string>, onMode: (mode: string) => void, onApply: (mode: string|null) => void, onPick: (id: string) => void, onAdjust: () => void }} context
+ * @param {{ close: () => void, inUse: boolean, family: string, task: string|null, picked: boolean, mode: string|null, modeLabels: Record<string, string>, onMode: (mode: string) => void, onApply: (mode: string|null) => void, onPick: (id: string) => void, onAdjust: () => void, interface: import('./ThemeGalleryInterface.js').InterfaceContext }} context
  * @returns {DocumentFragment}
  */
 export function buildDetailPane(entry, context) {
@@ -198,6 +199,10 @@ export function buildDetailPane(entry, context) {
   text.className = 'tg-detail-text';
   text.textContent = textOf(entry);
   fragment.append(buildHead(entry, context), picture, title, text);
+  if (entry.kind === 'interface') {
+    fragment.append(buildInterfaceActions(entry, context.interface), buildFacts(entry, context), buildExtraPictures(entry));
+    return fragment;
+  }
   if (canApply(entry)) fragment.append(buildModes(entry, context));
   if (entry.options?.length) fragment.append(buildOptions(entry));
   if (canApply(entry)) {

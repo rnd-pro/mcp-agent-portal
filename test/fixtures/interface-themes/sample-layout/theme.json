@@ -1,0 +1,13 @@
+{
+  "contract": 1,
+  "interfaceVersion": 1,
+  "id": "sample-layout",
+  "name": "Sample layout (test fixture)",
+  "version": "1.0.0",
+  "entry": "theme.js",
+  "files": ["theme.js", "theme.css", "agent-chat.json", "workflow-board.json"],
+  "defaultTrees": {
+    "agent-chat": "agent-chat.json",
+    "workflow-board": "workflow-board.json"
+  }
+}

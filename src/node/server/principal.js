@@ -314,6 +314,14 @@ const AGENT_RUN_REFUSALS = {
   'state.reset': () => true,
 };
 
+/**
+ * Actions only the owner's own page may perform: a person decides them in the app window. Every other caller is
+ * refused, an unidentified one included.
+ */
+const OWNER_PAGE_ACTIONS = Object.freeze({
+  'interface.theme': 'approve, revoke, start or end an interface theme',
+});
+
 const REFUSAL_PHRASES = Object.freeze({
   'process.stop': 'stop the Portal backend',
   'process.restart': 'restart the Portal backend',
@@ -331,6 +339,9 @@ const REFUSAL_PHRASES = Object.freeze({
  * @returns {string|null} refusal reason, null when allowed
  */
 export function callerRefusal(caller, action) {
+  if (Object.hasOwn(OWNER_PAGE_ACTIONS, action) && caller?.type !== CALLER_TYPE.OWNER_PAGE) {
+    return `Caller "${caller?.name ?? 'unidentified'}" is refused: only the owner's Portal page may ${OWNER_PAGE_ACTIONS[action]}.`;
+  }
   if (caller?.type !== CALLER_TYPE.AGENT_RUN) return null;
   let refuses = AGENT_RUN_REFUSALS[action];
   if (!refuses || !refuses(caller)) return null;
