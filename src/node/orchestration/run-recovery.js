@@ -1,5 +1,6 @@
 import { validSessionId } from '../session-id.js';
 import { MAIN_SCOPE } from './checkpoint-fold.js';
+import { normalizeSessionChange } from './session-change.js';
 
 const LOST_TEXTS = {
   exited: 'Its worker process ended without a result.',
@@ -15,7 +16,10 @@ const EVIDENCE = new Set(['missing_reported', 'archive_error', 'uncertain']);
 export function resumeEvidence(result) {
   let signal = result?.resumeFailure;
   let sessionId = validSessionId(signal?.sessionId);
-  if (!sessionId || !EVIDENCE.has(signal.evidence) || !/^[a-z][a-z0-9_-]{0,40}$/.test(signal.provider)) return {};
+  let sessionChange = normalizeSessionChange(result?.sessionChange);
+  if (!sessionId || !EVIDENCE.has(signal.evidence) || !/^[a-z][a-z0-9_-]{0,40}$/.test(signal.provider)) {
+    return sessionChange ? { sessionChange } : {};
+  }
   return { resumeFailure: { provider: signal.provider, sessionId, evidence: signal.evidence } };
 }
 

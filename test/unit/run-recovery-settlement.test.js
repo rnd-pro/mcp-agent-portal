@@ -254,6 +254,70 @@ it('waits for a provider limit that is reported after the run was judged, withou
   assert.match(h.pool.calls.at(-1).prompt, /A provider limit ended the run/);
 });
 
+describe('a provider without credits', () => {
+  let credits = { until: null, kind: 'credits' };
+
+  async function assertAskedOnce(h, turns) {
+    for (let hour = 0; hour < 30; hour++) {
+      h.clock.value += 3_600_000;
+      await h.tick();
+    }
+    await h.poll();
+    assert.equal(h.turns().length, turns, 'no run starts into it');
+    assert.equal(h.row('T-1').status, 'Waiting for user');
+    assert.match(h.row('T-1').notification, /has no credits left.*Add credits or choose another provider/s);
+    assert.equal(h.alerts.filter(alert => alert.reason === 'task_needs_decision').length, 1);
+  }
+
+  it('stops the card without a diagnosis and asks the owner once', async () => {
+    let h = await recoveringProject();
+    await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+    await h.tick();
+    let run = h.runOf(MAIN);
+    let turns = h.turns().length;
+    await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id }, new Map([[run.taskIds[0], {
+      id: run.taskIds[0], status: 'error', provider: 'codex', error: 'You are out of credits.', completedAt: h.clock.value,
+      events: [], providerLimit: credits,
+    }]]));
+    assert.equal(h.card().metadata.runRecovery, undefined);
+    await assertAskedOnce(h, turns);
+    reply(h, HUMAN);
+    await h.tick();
+    assert.equal(h.turns().length, turns + 1, 'the answer lets the card go on');
+  });
+
+  it('stops a pending diagnosis when the report comes late', async () => {
+    let h = await recoveringProject();
+    await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+    await h.tick();
+    let [id] = h.runOf(MAIN).taskIds;
+    await failedAttempt(h, 'Stream closed', false, false);
+    let turns = h.turns().length;
+    h.sg.set(`tasks/${id}`, { id, status: 'error', provider: 'codex', providerLimit: credits });
+    await assertAskedOnce(h, turns);
+  });
+});
+
+it('continues the session that answered and tells the deciding turn what may be missing', async () => {
+  let h = await recoveringProject();
+  let ordered = '11111111-1111-4111-8111-111111111111';
+  let answered = '22222222-2222-4222-8222-222222222222';
+  await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+  await h.tick();
+  let run = h.runOf(MAIN);
+  h.sg.updateChatSession(run.sessionChatId, ordered);
+  await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id }, new Map([[run.taskIds[0], {
+    id: run.taskIds[0], status: 'done', completedAt: h.clock.value, events: [{ text: 'Built.\nWORKFLOW_RESULT: completed' }],
+    sessionChange: { provider: 'claude', requestedSessionId: ordered, actualSessionId: answered, evidence: 'other_session' },
+  }]]));
+  assert.equal(h.sg.readWorkingChat(run.sessionChatId).sessionId, answered);
+  assert.equal(h.sg.get(`workflowRuns/${run.id}`).status, 'completed', 'the answer is kept');
+  reply(h, HUMAN);
+  await h.tick();
+  assert.equal(h.runOf(MAIN).roleRouting.stage, 'orchestrate');
+  assert.match(h.pool.calls.at(-1).prompt, new RegExp(`${run.id} was to continue session ${ordered} and answered in ${answered}, which does not hold`));
+});
+
 describe('a missing conversation of MAIN', () => {
   let questions = h => h.alerts.filter(alert => alert.reason === 'task_needs_decision').length;
 

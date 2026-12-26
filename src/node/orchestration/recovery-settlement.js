@@ -4,13 +4,13 @@ import { isCardReply, isWakeDrivingReturn } from '../../iso/workflow-board.js';
 import { sentence } from '../run-answer-turns.js';
 import { orchestratorReturnCount, withOrchestratorTurn } from '../workflow-orchestrator-return.js';
 import { unpackStopDetail } from '../workflow-run-controls.js';
-import { providerLimitWait, threadBusy } from '../workflow-run-error.js';
+import { outOfCredits, providerLimitWait, threadBusy } from '../workflow-run-error.js';
 import { RUN_LOST_REASON_QUIET } from '../workflow-run-liveness.js';
 import { lastWorkflowResult } from '../workflow-run-markers.js';
 import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { recoveryDecision, recoveryFacts, recoveryRequest, repeatedRecovery, yieldsToNews } from './run-recovery.js';
 
-const REPLACED = 'recovery_replaced';
+export const REPLACED = 'recovery_replaced';
 
 /**
  * @typedef {object} RecoverySettlement
@@ -28,9 +28,9 @@ const REPLACED = 'recovery_replaced';
  * @param {(card: object) => number} deps.returnCapOf
  * @param {(run: object, tasks: Map<string, object>) => {text: string}|null} deps.finalAnswerOf
  * @param {(card: object, reason: string, marker: object, at: number) => object} deps.blockMetadata
- * @param {(taskId: string) => {until: number}|null|undefined} deps.limitOf the provider limit Agent Pool reported for a task
+ * @param {(taskId: string) => object|null|undefined} deps.taskRecordOf the stored record of a task, with a limit that was reported late
  */
-export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapOf, finalAnswerOf, blockMetadata, limitOf }) {
+export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapOf, finalAnswerOf, blockMetadata, taskRecordOf }) {
   /**
    * The replies and child results that a turn has to read before the card goes on or rests. The notice of an earlier stop
    * is no news, and an agent cannot start a failed MAIN again.
@@ -64,6 +64,7 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
     return withOrchestratorTurn(metadata, recoveryFacts(recovery, why), at);
   }
 
+  let creditsStop = (provider, runId) => `${provider} has no credits left, so ${runId} ended without its work. Add credits or choose another provider or model for the card, then reply.`;
   let isMoved = (card, recovery) => scopeOf(card) !== recovery.scope || card.columnId !== recovery.columnId;
 
   /**
@@ -77,8 +78,15 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
     if (!recovery) return null;
     if (isMoved(card, recovery)) return withDecidingTurn(card, 'The task or its column changed since the run failed.', at);
     // The report of the limit came after the run was judged as failed. It ended for no reason of its own.
-    let limit = recovery.phase === 'diagnose' ? limitOf(recovery.taskId) : null;
-    if (limit) {
+    let record = recovery.phase === 'diagnose' ? taskRecordOf(recovery.taskId) : null;
+    if (outOfCredits(record) && !hasNews(card)) {
+      let { runRecovery, orchestratorTurn, escalation, ...metadata } = card.metadata;
+      return stoppedMetadata({ ...card, metadata }, creditsStop(record.provider ?? recovery.provider, recovery.runId), at, {
+        runId: recovery.runId, code: 'provider_credits',
+      });
+    }
+    let limit = record?.providerLimit;
+    if (limit?.until) {
       let metadata = withDecidingTurn(card, 'A provider limit ended the run.', at);
       metadata.orchestratorTurn.providerLimit = { provider: recovery.provider, until: limit.until };
       return metadata;
@@ -165,15 +173,16 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
     let task = taskOf(run, tasks);
     let failed = ['error', 'failed'].includes(run.status) || unavailable;
     let limited = !unavailable && providerLimitWait(run, tasks) !== null;
-    if (!recovery && needsNoDiagnosis(run, tasks, ts, { failed, limited, unavailable })) return null;
+    let creditsOf = failed ? outOfCredits(task) : null;
+    if (!recovery && !creditsOf && needsNoDiagnosis(run, tasks, ts, { failed, limited, unavailable })) return null;
 
     let metadata = { ...card.metadata };
     delete metadata.orchestratorTurn;
     if (!metadata.orchestratorWait?.operation) delete metadata.orchestratorWait;
     delete metadata.escalation;
     let replaced = why => ({ detail: why, metadata: withDecidingTurn({ ...card, metadata }, why, ts, recovery ?? recoveryRequest(run, task, card, scopeOf(card))) });
-    let stop = (detail, { missingSession = null, final = false } = {}) => {
-      if (!final && !missingSession && hasNews(card, failed ? run.id : undefined) && orchestratorReturnCount(card, returnCapOf(card)) < returnCapOf(card)) {
+    let stop = (detail, { missingSession = null, final = false, code = undefined } = {}) => {
+      if (!final && !missingSession && hasNews(card, failed && !code ? run.id : undefined) && orchestratorReturnCount(card, returnCapOf(card)) < returnCapOf(card)) {
         return replaced(detail);
       }
       return {
@@ -182,12 +191,15 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
           runId: run.id,
           ...(run.projectOrchestrator === MAIN_SCOPE ? { actor: 'Portal operator' } : {}),
           ...(missingSession ? { missingSession } : {}),
+          ...(code ? { code } : {}),
         }),
       };
     };
     if (['cancelled', 'stopped'].includes(run.status)) {
       return stop('Recovery was cancelled. Confirm the current task and evidence before continuing.', { final: true });
     }
+    // Another start would end the same way. The answer of a person or of the level above names what changed.
+    if (creditsOf) return stop(creditsStop(creditsOf, run.id), { code: 'provider_credits' });
     if (recovery && isMoved(card, recovery)) return replaced('The task or its column changed since the run failed.');
     if (recovery && (run.recoveryFor !== recovery.runId || run.recoveryDecision !== (recovery.decision?.decisionRunId ?? null))) {
       return stop('The recovery target changed. Inspect the latest card revision and failed run before continuing.');

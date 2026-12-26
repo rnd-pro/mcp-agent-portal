@@ -330,7 +330,11 @@ describe('read-only stage worktree check', () => {
     assert.equal(returns(), 1);
     assert.equal(harness.service.getCard('down').metadata.orchestratorBlock ?? null, null);
 
-    hold(null);
+    // The owner was asked about that stop, and the answer lets the card go on.
+    harness.service.replyToCard({
+      cardId: 'up',
+      body: 'Go on.',
+    });
     await tick(2, wait);
     await harness.finish('up', 'Audit it again.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: audit');
     await tick(1, wait);

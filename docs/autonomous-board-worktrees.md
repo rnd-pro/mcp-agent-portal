@@ -97,6 +97,12 @@ failed recovery or a stale decision prevents automatic replay.
   replaces it by one normal deciding turn, which reads both.
 - A turn of the recovery that was lost with a restart of the server, or that a
   provider limit ended, is repeated at most twice at the same level.
+- A provider without credits ends by no wait. The card stops without a diagnosis
+  and names what to add or change. Agent Pool has tried the other profiles of the
+  group before; the Portal starts no other one.
+- When a run answered in another session than the ordered one, its answer is kept
+  and the next resume continues the session that answered. The next deciding turn
+  reads that the earlier conversation may be missing there.
 - When the saved conversation of MAIN is missing, the owner chooses in the
   tracker between a new conversation with the present state and waiting. Any
   other reply is kept for MAIN and repeats the question once.

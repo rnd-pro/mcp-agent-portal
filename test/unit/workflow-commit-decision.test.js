@@ -1840,7 +1840,9 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
         assert.equal(attempts, 6);
         assert.match(service.getCard(id).metadata.orchestratorBlock.detail, /Unknown resource group\./);
       }
-      assert.equal(service.getCard(id).columnId, 'ready');
+      // No card is above it: the owner is asked, and the answer takes it back.
+      assert.equal(service.getCard(id).columnId, 'needs-decision');
+      assert.equal(service.getCard(id).metadata.escalation.kind, 'needs_human');
 
       delegate = start;
       prompts.length = 0;

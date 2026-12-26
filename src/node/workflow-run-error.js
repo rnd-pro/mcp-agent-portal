@@ -42,6 +42,16 @@ export function providerLimitWait(run, runtimeTasks) {
 }
 
 /**
+ * The provider whose account has no credits left, or null. No wait ends that: a person has to act. Agent Pool has tried
+ * the other profiles of the group itself.
+ * @param {{ provider?: string, providerLimit?: { kind?: string } }|null|undefined} task
+ * @returns {string|null}
+ */
+export function outOfCredits(task) {
+  return task?.providerLimit?.kind === 'credits' ? task.provider ?? 'the provider' : null;
+}
+
+/**
  * Whether the run's session thread was still held by the writer of the run before it (a new turn started in the same
  * second the previous one ended), and from when a new run may take it. The holder lets go within moments, so the wait is short.
  * @param {string|null|undefined} text

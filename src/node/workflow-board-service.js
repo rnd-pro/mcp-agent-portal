@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { lowDiskWatch } from './low-disk.js';
 import { validSessionId } from './session-id.js';
-import { createRecoverySettlement } from './orchestration/recovery-settlement.js';
+import { createRecoverySettlement, REPLACED } from './orchestration/recovery-settlement.js';
+import { normalizeSessionChange, sessionChangeBlock } from './orchestration/session-change.js';
 import { continuationBrief, diagnosticPrompt, pinRecoveryRoute } from './orchestration/run-recovery.js';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
 import fs from 'node:fs/promises';
@@ -1197,7 +1198,7 @@ export function createWorkflowBoardService(opts = {}) {
     returnCapOf: card => returnCapFor(ensureBoard(card.boardId)),
     finalAnswerOf: workerFinalAnswer,
     blockMetadata: blockOrchestratorMetadata,
-    limitOf: taskId => stateGraph.get(`tasks/${taskId}`)?.providerLimit,
+    taskRecordOf: taskId => stateGraph.get(`tasks/${taskId}`),
   });
   let projectOrchestrators = createProjectOrchestrators({ stateGraph, now, source: WORKFLOW_SOURCE });
   let initialBoard;
@@ -2712,8 +2713,10 @@ export function createWorkflowBoardService(opts = {}) {
     // Rework authorization is the board's own return/escalation re-engagement waking a dormant
     // orchestrator (e.g. quality-audit → ready). It is honored ONLY for the daemon board-self-drive —
     // a caller-supplied flag from a human/agent transition is ignored, so the rework edge stays governed.
-    let reworkAuthorized = isDaemonPrincipal(principal)
-      && (input.reworkAuthorized === true || input.rework_authorized === true);
+    // The turn that decides in place of a recovery is such a re-engagement: the failed run is its reason.
+    let decidesAnew = Boolean(card.metadata?.orchestratorTurn) && card.metadata.orchestratorReturns?.cause === REPLACED;
+    let reworkAuthorized = decidesAnew || (isDaemonPrincipal(principal)
+      && (input.reworkAuthorized === true || input.rework_authorized === true));
     // The restart of an undecided card in its own column passes no column gate.
     let restart = ordered && request.toColumnId === card.columnId;
     let gateResult = restart ? { ok: true, checks: [], failures: [] } : evaluateRequest(board, card, checks, {
@@ -3662,7 +3665,7 @@ export function createWorkflowBoardService(opts = {}) {
   // Whether a prerequisite, or one of its own, stopped. The stop has its own actor, who is asked for it.
   function waitsForStop(board, card, seen = new Set([card.id])) {
     return openUpstreamOf(board, card).some(item => {
-      if (!item.id || seen.has(item.id)) return false;
+      if (!item.id || seen.has(item.id) || !parentDecides(card, item)) return false;
       seen.add(item.id);
       return Boolean(item.metadata?.orchestratorBlock || heldRunOf(item) || stopLadder.stopOf(item)) || waitsForStop(board, item, seen);
     });
@@ -4663,9 +4666,12 @@ export function createWorkflowBoardService(opts = {}) {
       && (card.metadata?.dependencyReturns?.[edge.cardId] === upstreamFailureKey(board, upstream) || parentDecides(card, upstream));
   }
 
-  // An open part goes on by itself or stops at the card above it, which decides for the parts that wait for it as well.
+  // An open part of a split goes on by itself or stops at the card above it, whose session decides for the parts that wait
+  // for it as well.
   function parentDecides(card, upstream) {
-    return Boolean(upstream?.parentCardId && !closedAs(upstream) && upstream.parentCardId === card.parentCardId);
+    let parent = upstream?.parentCardId === card.parentCardId ? stateGraph.get(`workflowCards/${card.parentCardId}`) : null;
+    let parts = parent?.metadata?.executionChildren?.map(part => part.id) ?? [];
+    return Boolean(parent) && !closedAs(parent) && !closedAs(upstream) && parts.includes(card.id) && parts.includes(upstream.id);
   }
 
   // Apply the policy of one edge whose upstream failed or was deleted.
@@ -6493,7 +6499,15 @@ export function createWorkflowBoardService(opts = {}) {
           skipped.push({ admissionId: entry.admissionId, cardId: entry.cardId, reason: 'root_convergence' });
           continue;
         }
-        if (heldSessionRunOf(liveBoard, getCard(entry.cardId))) {
+        let waitingCard = stateGraph.get(`workflowCards/${entry.cardId}`);
+        if (waitingCard?.metadata?.runRecovery && !activeRunForCard(entry.cardId)) {
+          waitingCard = withoutReplacedRecovery(clone(waitingCard));
+          if (waitingCard.metadata.orchestratorBlock) {
+            skipped.push({ admissionId: entry.admissionId, cardId: entry.cardId, reason: 'run_recovery' });
+            continue;
+          }
+        }
+        if (waitingCard && heldSessionRunOf(liveBoard, waitingCard)) {
           skipped.push({ admissionId: entry.admissionId, cardId: entry.cardId, reason: 'orchestrator_busy' });
           continue;
         }
@@ -8766,8 +8780,12 @@ export function createWorkflowBoardService(opts = {}) {
     let metadata = recoveries.replacedRecovery(card, now());
     if (!metadata) return card;
     let principal = daemonPrincipal();
-    let next = cardWithMetadata(card, { metadata }, now(), principal);
-    stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: next }], sourceForPrincipal(principal));
+    let stops = Boolean(metadata.orchestratorBlock);
+    let next = cardWithMetadata(card, { ...(stops ? { lifecycle: 'idle' } : {}), metadata }, now(), principal);
+    stateGraph.commit([
+      { op: 'set', path: `workflowCards/${card.id}`, value: next },
+      ...(stops ? queueEntryDropOps(stateGraph, card.id) : []),
+    ], sourceForPrincipal(principal));
     return next;
   }
 
@@ -11126,6 +11144,7 @@ export function createWorkflowBoardService(opts = {}) {
           criticalReason: routeStop?.reason ?? null,
           unpackFailed: terminal && runtimeUnpackFailed(run, runtimeTasks),
           stopped: stoppedRunOf(run, runtimeTasks),
+          sessionChange: normalizeSessionChange(runtimeTasks.get(run.taskIds.at(-1))?.sessionChange) ?? run.sessionChange,
           liveWorkerWait: terminal ? null : softTimeoutLiveWait(run, runtimeTasks),
           completedAt: terminal ? completedAt : run.completedAt,
           error: terminal && recordedStatus !== 'completed' ? runErrorText(run, runtimeTasks) : null,
@@ -11147,6 +11166,11 @@ export function createWorkflowBoardService(opts = {}) {
           updatedAt: completedAt ?? currentNow,
         });
         ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: nextRun });
+        // The next resume continues the session that answered, also when its own report did not arrive.
+        let { requestedSessionId, actualSessionId } = nextRun.sessionChange ?? {};
+        if (terminal && actualSessionId && savedSessionOf(stateGraph.readWorkingChat(run.sessionChatId)) === requestedSessionId) {
+          stateGraph.updateChatSession(run.sessionChatId, actualSessionId);
+        }
 
         let settlement = terminal && !settledByDecomposition && !routeStop && !revisionHold && !resumableInterruption
           && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
@@ -11933,7 +11957,8 @@ export function createWorkflowBoardService(opts = {}) {
         if (card.lifecycle !== 'idle' || heldByPause(card.id) || card.blockers?.length
           || card.metadata.orchestratorBlock || hasActiveEscalation(card)
           || activeRunForCard(card.id) || liveQueueEntryForCard(board.id, card.id)) continue;
-        enqueueWorkItem(board, clone(withoutReplacedRecovery(card)));
+        let next = withoutReplacedRecovery(card);
+        if (!next.metadata.orchestratorBlock) enqueueWorkItem(board, clone(next));
       }
     }
     if (drive) wakeMainForHandover(board);
@@ -14047,6 +14072,7 @@ export function createWorkflowBoardService(opts = {}) {
       args.projectSession ? undecidedCardsBlock({ cardId: card.id, projectOrchestrator: args.projectSession.key }) : '',
       args.projectSession ? branchPush.promptBlock(card.projectId) : '',
       args.uncommitted ?? '',
+      args.projectSession ? sessionChangeBlock(storedRuns(), { cardId: card.id, sessionKey: args.projectSession.key }) : '',
       isOrchestrate ? waitingBelowBlock(card) : '',
       isOrchestrate ? openOperationBlock(card) : '',
       ...stageInstructions(ensureBoard(card.boardId), card),
@@ -17281,6 +17307,7 @@ export function createWorkflowBoardService(opts = {}) {
       let orchestrateStageId = columnIdByAction(board, 'orchestrate');
       if (!orchestrateStageId) continue;
       card = withoutReplacedRecovery(card);
+      if (card.metadata.orchestratorBlock?.code === 'provider_credits') continue;
       // The diagnosis ends first: its decision reads the news (recovery-settlement.js).
       if (card.metadata.runRecovery?.phase === 'diagnose' || card.metadata.runRecovery?.interrupted) continue;
       // A person's reply takes a card out of the decision lane; every other wake leaves it where it rests.

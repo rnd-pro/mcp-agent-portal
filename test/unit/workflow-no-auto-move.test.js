@@ -232,8 +232,10 @@ describe('workflow board: no automatic card move', () => {
       await harness.finish('task', answer);
       await wake();
       await harness.service.drainWorkflowQueue(harness.board.id, {});
-      assert.equal(card().columnId, 'in-progress');
-      assert.equal(card().metadata.awaitingHuman, undefined);
+      // No card is above it, so the owner is asked. The board moves it for no other reason.
+      assert.equal(card().columnId, 'needs-decision');
+      assert.equal(card().metadata.escalation.kind, 'needs_human');
+      assert.equal(card().metadata.ownerHoldQuestion.columnId, 'in-progress');
       assert.equal(card().metadata.orchestratorBlock.cause, scenario === 'no decision' ? 'undecided' : 'duplicate_plan');
       assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
     });
@@ -252,8 +254,8 @@ describe('workflow board: no automatic card move', () => {
       }
       await retryWake();
     }
-    assert.equal(card().columnId, 'in-progress');
-    assert.equal(harness.service.cardWaiting('task').reason, 'guard');
+    assert.equal(card().metadata.ownerHoldQuestion.columnId, 'in-progress');
+    assert.equal(harness.service.cardWaiting('task').reason, 'human', 'the owner is asked');
     assert.equal(stages().filter(stage => stage === 'execute').length, 1);
     assert.ok(harness.pool.calls.length < 12, 'the wakes stop');
   });
