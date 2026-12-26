@@ -4333,7 +4333,7 @@ export function createWorkflowBoardService(opts = {}) {
   // queue let that one orchestrator turn run). Its block clock restarts, so a dependent the orchestrator keeps
   // waiting is asked again only after a new horizon. A card that is not dependency-blocked keeps the in-place
   // escalation, which re-engages the orchestrator by itself. Returns the updated card.
-  function escalateBlockedDependent(board, card, principal, detail, suggestedResolution, decideNow = false) {
+  function escalateBlockedDependent(board, card, principal, detail, suggestedResolution, decideNow = false, extraMetadata = {}) {
     let blocked = decideNow || normalizeWorkflowLifecycle(card.lifecycle) === 'blocked' || Boolean(dependencyBlockState(card));
     if (!blocked || activeRunForCard(card.id)) {
       return raiseDependencyEscalation(board, card, principal, detail, suggestedResolution);
@@ -4346,6 +4346,7 @@ export function createWorkflowBoardService(opts = {}) {
       cause: 'dependency_blocked',
       detail: `${detail} ${suggestedResolution}`,
       extraMetadata: {
+        ...extraMetadata,
         dependencyDecision: {
           detail,
           at: ts,
@@ -4508,6 +4509,13 @@ export function createWorkflowBoardService(opts = {}) {
     return ['error', 'failed', 'cancelled'].includes(textOrNull(latest.status));
   }
 
+  // Names one failure of an upstream: its last run, and whether the card was retired since.
+  function upstreamFailureKey(board, upstream) {
+    if (!upstream) return null;
+    let isRetired = upstream.columnId === rejectTerminalColumnId(board);
+    return [storedRunsOf(upstream.id).at(-1)?.id, upstream.metadata?.resolution?.status, isRetired].join('|');
+  }
+
   // Apply the policy of one edge whose upstream failed or was deleted.
   function resolveUpstreamEdge(board, card, edge, principal, kind, decideNow = false) {
     let detail = dependencyFailureDetail(edge.cardId, card.id, edge.onUpstreamFailure, kind);
@@ -4521,7 +4529,10 @@ export function createWorkflowBoardService(opts = {}) {
       return 'cancel_self';
     }
     // block_and_escalate (default): the dependent's blocked edge is a decision for the orchestrator.
-    escalateBlockedDependent(board, card, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.', decideNow);
+    let failure = kind === 'deleted' ? null : upstreamFailureKey(board, stateGraph.get(`workflowCards/${edge.cardId}`));
+    escalateBlockedDependent(board, card, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.', decideNow, failure ? {
+      dependencyReturns: { ...card.metadata?.dependencyReturns, [edge.cardId]: failure },
+    } : {});
     return 'block_and_escalate';
   }
 
@@ -4646,6 +4657,9 @@ export function createWorkflowBoardService(opts = {}) {
           if (upstream) live = excuseProviderLimit(live, upstream, principal);
           continue;
         }
+        // The orchestrator has read this failure and let the card wait: only another one is news.
+        if (dep.onUpstreamFailure !== 'release' && dep.onUpstreamFailure !== 'cancel_self'
+          && live.metadata?.dependencyReturns?.[dep.cardId] === upstreamFailureKey(board, upstream)) continue;
         resolveUpstreamEdge(board, live, dep, principal);
         live = clone(stateGraph.get(`workflowCards/${card.id}`));
         // Cancelled, or returned to the orchestrator: the other edges have nothing left to decide.
@@ -11150,6 +11164,7 @@ export function createWorkflowBoardService(opts = {}) {
             : readOnlyResult?.changed
               ? `Workflow run ${run.id} of a read-only stage changed its checkout (${run.readOnlyCheck.before} -> ${readOnlyResult.after ?? 'unknown'}), so it failed.`
               : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`
+                + (readOnlyResult?.stagingOnly ? ' Only the staging area of its checkout changed; HEAD and all files are as they were.' : '')
                 + folderCheckText(folderResults.get(run.id)),
           status: 'accepted',
           sideEffects: [{
@@ -11411,6 +11426,12 @@ export function createWorkflowBoardService(opts = {}) {
         continue;
       }
       let enteredAt = Number(card.metadata?.enteredColumnAt);
+      let ended = runs.filter(run => ['failed', 'error'].includes(run.status) && run.taskIds?.length
+        && Number(run.startedAt) >= Math.max(enteredAt || 0, requestedAt) && isAuditStageRun(run, board, auditColumnId, card));
+      if (ended.length && ended.at(-1) === runs.filter(run => run.status !== 'recovery_detected').at(-1)) {
+        await settleEndedAudit(board, card, ended, principal);
+        continue;
+      }
       let refusals = runs.filter(run => run.status === 'failed' && !run.taskIds?.length && Number(run.startedAt) >= enteredAt);
       let latest = runs.at(-1);
       if (!refusals.length || latest !== refusals.at(-1)) continue;
@@ -11435,6 +11456,33 @@ export function createWorkflowBoardService(opts = {}) {
         // best-effort — a refused re-drive must not abort the reconcile pass.
       }
     }
+  }
+
+  // An audit that started and failed gave no verdict, and its own failed return wakes nobody. On the same content it is
+  // repeated once; otherwise the orchestrator decides. It never counts as passed.
+  async function settleEndedAudit(board, card, ended, principal) {
+    let { commitDecisionPending, commitDecision, orchestratorReturns } = card.metadata ?? {};
+    let run = ended.at(-1);
+    if (hasActiveEscalation(card) || hasQueuedActionableReturn(card) || auditHolds(card) || card.blockers?.length || liveQueueEntryForCard(board.id, card.id)
+      || commitDecisionPending || commitDecision || Number(orchestratorReturns?.at) >= Number(run.updatedAt)) return;
+    let content = (await auditArtifactRevision(card))?.key;
+    if (getCard(card.id)?.version !== card.version) return;
+    let isUnchanged = content && run.auditRevision?.artifactRevision === content && run.auditRevision.scopeRevision === scopeRevision(card);
+    if (ended.length === 1 && isUnchanged) {
+      try {
+        await maybeAutoOrchestrateCard(board, clone(card), {}, { principal });
+      } catch {
+        // best-effort: the next pass tries again.
+      }
+      return;
+    }
+    let cause = run.readOnlyCheck?.changed ? 'it changed the checkout it had to read' : textOrNull(run.error) ?? `it ended as ${run.status}`;
+    let returned = returnToOrchestratorOps(board, clone(card), {
+      cause: 'audit_failed',
+      detail: `The audit run ${run.id} of ${card.id} gave no verdict: ${cause}. The work is not audited. Read its changes, then order a new audit or rework.`,
+      runId: run.id,
+    }, principal, now());
+    stateGraph.commit(returned.ops, sourceForPrincipal(principal));
   }
 
   // The recovery flags of a card from its live records; reads only, never copies. Shared by the flag
@@ -13807,7 +13855,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (requestedReadOnly) delegateArgs.read_only = true;
     // A read-only stage's checkout is pinned now and compared when the run ends (workflow-read-only-check.js).
-    let readOnlyCheck = readOnly ? await pinReadOnlyCheckout(delegateArgs.cwd, worktree?.shared ? sharedCopies.heldFiles(card) : null) : null;
+    let readOnlyCheck = readOnly ? await pinReadOnlyCheckout(delegateArgs.cwd, worktree?.shared ? sharedCopies.heldFiles(card) : null, Boolean(cardWorktree(card))) : null;
     let folderCheck = await pinHandedFolders(handedFolders.paths);
     // D2.1 (parent side): the board declares the server-assigned slug for the spawned task so the
     // portal's connection→{taskId, serverAssignedSlug} principal map can be established when the
