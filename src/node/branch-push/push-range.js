@@ -1,6 +1,7 @@
 // What a push would publish: every commit the remote does not have, not only the one that is pushed.
 import { plainGit } from '../git-command.js';
 import { fileHit, searchableText } from '../preview-publication/preview-content.js';
+import { harmlessLength } from './harmless-values.js';
 
 const SHOWN = 5;
 const TIMEOUT_MS = 60_000;
@@ -73,6 +74,6 @@ export async function rangeRefusal({ dir, sha, heads, isRecorded, excludedPaths 
   if (excluded.length) return { code: 'excluded_path', reason: `the permission keeps these files out of a push: ${shown(excluded)}` };
   let added = addedText(await read([...DIFF_TREE, '-p', '-U0', '--text', '--src-prefix=a/', '--dst-prefix=b/'], dir, input));
   added.set('the commit message', await read(['log', '--no-walk', '--format=%B', '--stdin'], dir, input));
-  let hits = [...added].map(([file, text]) => [file, fileHit(file, searchableText(Buffer.from(text)))]).filter(([, hit]) => hit);
+  let hits = [...added].map(([file, text]) => [file, fileHit(file, searchableText(Buffer.from(text)), harmlessLength)]).filter(([, hit]) => hit);
   return hits.length ? { code: 'content_refused', reason: `outgoing changes hold content that may not be published: ${shown(hits.map(([file, hit]) => `${file} (${hit})`))}` } : null;
 }

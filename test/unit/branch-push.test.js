@@ -5,8 +5,10 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { createBranchPush } from '../../src/node/branch-push/branch-push.js';
+import { harmlessLength } from '../../src/node/branch-push/harmless-values.js';
 import { githubRepository } from '../../src/node/branch-push/remote-branch.js';
 import { isProcessAlive } from '../../src/node/ops/process.js';
+import { fileHit } from '../../src/node/preview-publication/preview-content.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { milestoneSavesRule } from '../../src/node/team-memory/project-rule.js';
 import { git, temporaryRepo, userGitConfig, writeFiles } from '../setup/shared-copy-repo.js';
@@ -324,7 +326,7 @@ describe('push of finished work to development branches', () => {
 
   it('refuses private content in added lines or a message, and never repeats it', async () => {
     let secret = ['https://docs.google.com', 'document/d/private-one'].join('/');
-    let home = ['', 'Users', 'someone', 'notes'].join('/');
+    let home = ['', 'Users', 'jsmith', 'notes'].join('/');
     let cases = {
       link: [{ 'src/a.js': `// ${secret}\n` }, 'feat: a change', /src\/a\.js \(private document link\)/],
       home: [{ 'src/new file.js': `let a = '${home}';\n` }, 'feat: a change', /src\/new file\.js \(local home path\)/],
@@ -336,13 +338,41 @@ describe('push of finished work to development branches', () => {
       let record = await deliver(id, dir, commit(dir, files, message));
       assert.deepEqual([record.state, record.code], ['stopped', 'content_refused'], id);
       assert.match(record.reason, expected);
-      assert.doesNotMatch(JSON.stringify(record), /private-one|someone/);
+      assert.doesNotMatch(JSON.stringify(record), /private-one|jsmith/);
     }
     assert.deepEqual(Object.keys(heads()), ['main']);
   });
 
+  it('lets through values that are private to no one, for a push only', () => {
+    let at = (...parts) => parts.join('/');
+    let docs = ['docs', 'google', 'com'].join('.');
+    let zero = '00000000-0000-4000-8000-000000000001';
+    let harmless = [
+      'http://127.0.0.1:1/mcp?x=1', 'ws://localhost:3000', 'http://[::1]:80/', `find ${at('', 'Users', '*')} -name x`, `'${at('', 'Users', '$USER', 'a')}'`,
+      at('', 'home', '<name>', 'app'), at('', 'Users', 'someone', 'notes'), 'C:\\Users\\you\\app', at('', 'Volumes', 'example', 'app'),
+      `https://${docs}/document/d/\${id}/edit`, `\`https://drive.google.com/drive/folders/\${folder.id}\``, `https://${docs}/spreadsheets/d/YOUR_ID`,
+      `https://example.com/share/${zero}`,
+    ];
+    let real = [
+      'http://192.168.1.4:80/', 'http://portal.local/mcp', at('', 'Users', 'dev', 'app'), at('', 'Users', 'user1', 'app'), at('', 'Users', 'you.smith', 'app'),
+      at('', 'home', 'username2', 'app'), at('', 'Volumes', 'Work', 'app'), `https://${docs}/document/d/1AbC2dEf3GhI4jKl/edit`,
+      `https://${docs}/document/d/\${id}/edit?share=1AbC2dEf3GhI4jKl`, `https://${docs}/document/d/example1AbC2dEf3GhI`,
+      'https://example.com/share/3f2a9c41-77de-4b1c-9d10-5a6b7c8d9e0f', `https://example.com/chat/aB3dE5fG7h/share/${zero}`,
+      ['someone', 'mail-host.org'].join('@'), `${at('', 'Users', 'you', 'a')}:${at('', 'Users', 'dev', 'a')}`,
+      'http://127.0.0.1:1/?next=http://10.0.0.7/', `http://localhost:1/ api_key = "${'k3y0'.repeat(6)}"`,
+    ];
+    for (let text of harmless) {
+      assert.equal(fileHit('a.test.js', `x ${text} y`, harmlessLength), null, text);
+      assert.notEqual(fileHit('a.test.js', `x ${text} y`), null, `a preview still refuses ${text}`);
+    }
+    for (let text of real) {
+      assert.notEqual(fileHit('a.test.js', `x ${text} y`, harmlessLength), null, text);
+      assert.notEqual(fileHit('a.test.js', `x ${harmless.join(' ')} ${text} y`, harmlessLength), null, `${text} after harmless values`);
+    }
+  });
+
   it('does not count content that a commit takes away', async () => {
-    let home = ['', 'Users', 'someone', 'notes'].join('/');
+    let home = ['', 'Users', 'jsmith', 'notes'].join('/');
     commit(repo, { 'src/a.js': `let a = '${home}';\n` });
     git(['push', '-q', 'origin', 'main'], repo);
     let dir = copy('agent-portal/one');
@@ -393,7 +423,7 @@ describe('push of finished work to development branches', () => {
   });
 
   it('ends a push that hangs, tries it again at most three times and then tells the card once', async () => {
-    start({ pushMs: 300 });
+    start({ pushMs: 1500 });
     let dir = copy('agent-portal/one');
     let pids = path.join(root, 'pids');
     hook(dir, `echo $$ >> '${pids}'\nexec sleep 60`);

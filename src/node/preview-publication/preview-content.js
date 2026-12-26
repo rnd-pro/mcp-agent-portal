@@ -62,8 +62,17 @@ const CONTENT_RULES = [
   },
 ];
 
-function firstHit(rules, text) {
-  return rules.find(({ pattern }) => text.search(pattern) !== -1)?.label ?? null;
+function firstHit(rules, text, harmless = null) {
+  return rules.find(({ label, pattern }) => {
+    if (!harmless) return text.search(pattern) !== -1;
+    let every = new RegExp(pattern, `${pattern.flags.replace('g', '')}g`);
+    for (let match = every.exec(text); match; match = every.exec(text)) {
+      let length = harmless(label, match);
+      if (!length) return true;
+      every.lastIndex = match.index + length;
+    }
+    return false;
+  })?.label ?? null;
 }
 
 /**
@@ -85,11 +94,12 @@ export function secretHit(text) {
 
 /**
  * @param {string} text
- * @param {{ binary?: boolean }} [options] binary data is not searched for addresses: random bytes look like them
+ * @param {{ binary?: boolean, harmless?: ((label: string, match: RegExpExecArray) => number)|null }} [options] binary data is not
+ *   searched for addresses: random bytes look like them; `harmless`: how much of a match is no hit, nothing for a preview
  * @returns {string|null} the kind of content that may not be published, or null
  */
-export function contentHit(text, { binary = false } = {}) {
-  let hit = firstHit(CONTENT_RULES, text);
+export function contentHit(text, { binary = false, harmless = null } = {}) {
+  let hit = firstHit(CONTENT_RULES, text, harmless);
   if (hit) return hit;
   if (binary) return null;
   for (let [, domain] of text.matchAll(EMAIL)) {
@@ -101,11 +111,12 @@ export function contentHit(text, { binary = false } = {}) {
 /**
  * @param {string} file
  * @param {string} text what the file holds, or a part of it
+ * @param {((label: string, match: RegExpExecArray) => number)|null} [harmless] see contentHit
  * @returns {string|null} the kind of content in the name or the text that may not be published, or null
  */
-export function fileHit(file, text) {
+export function fileHit(file, text, harmless = null) {
   let binary = (text.match(CONTROL_BYTES)?.length ?? 0) > text.length / 50;
-  return contentHit(file) ?? contentHit(text, { binary });
+  return contentHit(file) ?? contentHit(text, { binary, harmless });
 }
 
 /**

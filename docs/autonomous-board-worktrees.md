@@ -322,8 +322,10 @@ board did not make are never a target. There is no force and no merge.
 A push publishes every commit the remote does not have yet. Each has to be recorded on
 a card, or be the plain merge of the base; others are named and stop the push, for
 example commits of a local base that is ahead of its remote. Added lines and messages
-are checked for the private content a preview may not hold. In a shared copy a commit
-that is stopped also stops the later ones on that branch, until the remote has it.
+are checked for the private content a preview may not hold, except loopback addresses
+with a port and paths or links with a plain placeholder for the user or ID. In a shared
+copy a commit that is stopped also stops the later ones on that branch. To clear it, a
+person checks the commit and pushes it by hand; the next push then goes on.
 Submodule commits go first and need their own permission.
 
 A remote that does not answer is asked again after 1, 5 and 30 minutes. A refusal by a
