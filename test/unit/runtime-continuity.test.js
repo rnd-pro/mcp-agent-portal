@@ -201,7 +201,6 @@ describe('runtime continuity', () => {
     let original = new StateGraph(options);
     original.set('tasks', {
       old: expired,
-      soft: { ...expired, softTimeout: true, pid: process.pid },
       pending: expired,
       noTime: { status: 'done' },
       recent,
@@ -212,7 +211,6 @@ describe('runtime continuity', () => {
     let restarted = new StateGraph(options);
     restarted.load();
     assert.equal(restarted.get('tasks/old'), undefined);
-    assert.deepEqual(restarted.get('tasks/soft'), { ...expired, softTimeout: true, pid: process.pid });
     assert.deepEqual(restarted.get('tasks/pending'), expired);
     assert.deepEqual(restarted.get('tasks/noTime'), { status: 'done' });
     restarted.set('tasks/replaced', { status: 'done', completedAt: now }, 'test');

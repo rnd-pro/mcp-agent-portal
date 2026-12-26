@@ -157,18 +157,20 @@ describe('a card its provider limited', () => {
     assertWaits(board);
   });
 
-  it('fails its dependent like any failure when the limit is not what ended it, or nothing restarts it', async () => {
+  it('keeps its dependent waiting during the diagnosis of another failure, and fails it when nothing restarts the card', async () => {
     let stopped = await limitedBoard();
     await stopped.fail({ error: 'claude reported extra usage: usage limit' });
     await stopped.tick();
-    assert.match(stopped.card('c').metadata.escalation.detail, /Upstream dependency b reached a terminal failure/);
+    assert.equal(stopped.card('b').metadata.runRecovery.phase, 'diagnose');
+    assertWaits(stopped);
 
     let again = await limitedBoard();
     await again.limit(HOUR);
     await again.pass(2 * HOUR);
     await again.fail({ error: 'SyntaxError' });
     await again.tick();
-    assert.match(again.card('c').metadata.escalation.detail, /Upstream dependency b reached a terminal failure/);
+    assert.equal(again.card('b').metadata.runRecovery.phase, 'diagnose');
+    assertWaits(again);
 
     let held = await limitedBoard();
     await held.limit(HOUR);
