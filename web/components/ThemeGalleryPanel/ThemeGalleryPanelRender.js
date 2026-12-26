@@ -97,7 +97,7 @@ export function renderMain(grid, data) {
  * @returns {string} the look as the user reads it, for example "Modern, light"
  */
 export function lookName(entries, modeLabels, variant, mode) {
-  let entry = entries.find((item) => canApply(item) && item.apply.variant === variant);
+  let entry = entries.find((item) => canApply(item) && item.kind !== 'interface' && item.apply.variant === variant);
   let name = entry?.name ?? variant ?? '';
   let modeName = mode ? modeLabels[mode] : '';
   return modeName ? `${name}, ${modeName.toLowerCase()}` : name;

@@ -7,6 +7,7 @@ import 'symbiote-ui/ui/surface';
 import { stateSync } from '../../state-sync.js';
 import { tPortal } from '../../common/localization.js';
 import { readLayout, persistLayout, persistUiValue, readUiValue } from '../../common/ui-state.js';
+import { monitoringLayoutKey } from '../../common/layout-key.js';
 import { WIDGET_ROUTES, dashboardLayout, dashboardTree, dashboardRatios } from './dashboard-layout.js';
 import './MonitoringWidget.js';
 import './ObservePanel.js';
@@ -14,7 +15,6 @@ import template from './MonitoringDashboard.tpl.js';
 import css from './MonitoringDashboard.css.js';
 import cssMonitor from '../RuntimeControl/host-monitor.css.js';
 
-const LAYOUT_KEY = 'pg-monitoring-v1';
 const LANDING_PATH = 'ui/preferences/monitoringLanding';
 const LANDING_CACHE = 'pg-monitoring-landing';
 
@@ -23,11 +23,16 @@ export class MonitoringDashboard extends Symbiote {
     landing: readUiValue(LANDING_PATH, LANDING_CACHE, false) === true,
   };
 
-  _layout = dashboardLayout(readLayout(LAYOUT_KEY));
+  _layout = dashboardLayout(null);
   _columns = 0;
+
+  _layoutKey() {
+    return monitoringLayoutKey(this.closest('pg-workspace')?.getAttribute('theme-scope') || null);
+  }
 
   /** @returns {void} */
   initCallback() {
+    this._layout = dashboardLayout(readLayout(this._layoutKey()));
     let { widgets, landing, picker, add, remove, before, after, reset } = this.ref;
     for (let key of Object.keys(WIDGET_ROUTES)) {
       let title = tPortal('monitor.' + key);
@@ -54,14 +59,14 @@ export class MonitoringDashboard extends Symbiote {
         ...this._layout,
         ratios: { ...this._layout.ratios, [this._columns]: ratios },
       };
-      persistLayout(LAYOUT_KEY, this._layout);
+      persistLayout(this._layoutKey(), this._layout);
     });
     this._unsubStatus = stateSync.onStatus(status => { this.ref.offline.hidden = status === 'open'; });
     this._unsubUi = stateSync.on('ui', () => {
       this.$.landing = readUiValue(LANDING_PATH, LANDING_CACHE, false) === true;
     });
     this._unsubLayout = stateSync.on('layouts', () => {
-      let saved = readLayout(LAYOUT_KEY);
+      let saved = readLayout(this._layoutKey());
       if (!saved || JSON.stringify(saved) === JSON.stringify(this._layout)) return;
       this._layout = dashboardLayout(saved);
       this._rebuild();
@@ -117,7 +122,7 @@ export class MonitoringDashboard extends Symbiote {
       this._layout = { ...this._layout, order };
     }
     this._rebuild();
-    persistLayout(LAYOUT_KEY, this._layout);
+    persistLayout(this._layoutKey(), this._layout);
     if (action !== 'remove' && action !== 'reset') {
       this.ref.widgets.querySelector(`[data-widget="${key}"]`)?.scrollIntoView({ block: 'nearest' });
     }

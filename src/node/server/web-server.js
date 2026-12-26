@@ -60,6 +60,8 @@ import { createRequestGuard } from './request-origin.js';
 import { AGENT_ROUTE_META } from '../google-workspace/agent-servers.js';
 import { callerRoute } from '../google-workspace/agent-scope.js';
 import { chatDelegationRefusal } from '../proxy/chat-delegation-limits.js';
+import { serveInterfaceThemeFile } from './routes/interface-theme-routes.js';
+import { isDemoRefusedPath } from './demo-refusals.js';
 import {
   BROWSER_META_TOOLS,
   browserChildToolRefusal,
@@ -473,7 +475,7 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
       }
     }
 
-    if (serverDemoMode.enabled && (isMcpHttpPath(url.pathname) || url.pathname.startsWith('/anthropic/'))) {
+    if (serverDemoMode.enabled && isDemoRefusedPath(url.pathname, isMcpHttpPath)) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Unavailable in public demo mode' }));
       return;
@@ -482,6 +484,11 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     // MCP Streamable HTTP endpoint
     if (isMcpHttpPath(url.pathname)) {
       getMcpHandler()(req, res);
+      return;
+    }
+
+    if (url.pathname.startsWith('/interface-themes/')) {
+      serveInterfaceThemeFile(req, res, url.pathname);
       return;
     }
 

@@ -2,6 +2,15 @@ import { Symbiote } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
 import { mergeCatalog } from '../../common/theme-catalog.js';
 import { canApply } from '../../common/theme-gallery-apply.js';
+import {
+  approveInterfaceEntry,
+  returnFromInterface,
+  revokeInterfaceEntry,
+  switchToInterfaceEntry,
+} from '../../common/interface-theme-gallery-actions.js';
+import { fetchInterfaceStatus, withInterfaceEntries } from '../../common/interface-theme-gallery.js';
+import { activeInterfaceThemeId, guardedLeave, INTERFACE_STATE_EVENT } from '../../common/interface-theme-start.js';
+import { noticeText as interfaceNoticeText, showInterfaceNotice } from '../../common/interface-theme-notice.js';
 import { GALLERY_REQUEST_EVENT, takeGalleryRequest } from '../../common/theme-gallery-request.js';
 import { cardContext } from './ThemeGalleryFamily.js';
 import { escapeTarget, focusByKey } from './ThemeGalleryFocus.js';
@@ -10,6 +19,7 @@ import {
   familyKey,
   label,
   OTHER_FAMILY,
+  refusalText,
   taskLabel,
 } from './ThemeGalleryFacts.js';
 import { ThemeGalleryLookBar } from './ThemeGalleryLookBar.js';
@@ -28,8 +38,36 @@ import css from './ThemeGalleryPanel.css.js';
 
 const COMPARE_MIN = 2;
 
+/**
+ * A return during a start is a normal outcome. When the save failed, the Portal notice already says so, so the gallery
+ * shows no second text.
+ * @param {{ saved?: boolean }} result
+ * @returns {{ message: string, kind: 'success' | 'info' }}
+ */
+function returnedOutcome(result) {
+  if (result.saved === false) return { message: '', kind: 'info' };
+  return { message: label('interface.returned'), kind: 'success' };
+}
+
+/**
+ * A rejected interface action is shown as an error; it never reaches the page as an unhandled rejection.
+ * @param {() => Promise<{ message?: string, kind?: string }>} action
+ * @returns {Promise<{ message: string, kind: string }>}
+ */
+async function settleOutcome(action) {
+  try {
+    return await action();
+  } catch {
+    return { message: interfaceNoticeText('action-failed'), kind: 'error' };
+  }
+}
+
 export class ThemeGalleryPanel extends Symbiote {
   #catalog = null;
+  #host = null;
+  #interfaceBusy = false;
+  #activeInterfaceId = null;
+  #interfaceStatusFailed = false;
   #families = new Map();
   #selectedId = null;
   #detailMode = null;
@@ -63,6 +101,7 @@ export class ThemeGalleryPanel extends Symbiote {
     this.#widget?.addEventListener('cascade-theme-change', this.#onThemeChange);
     this.addEventListener('keydown', this.#onKey);
     document.addEventListener(GALLERY_REQUEST_EVENT, this.#onRequest);
+    document.addEventListener(INTERFACE_STATE_EVENT, this.#onInterfaceState);
     this.#load();
   }
 
@@ -70,10 +109,18 @@ export class ThemeGalleryPanel extends Symbiote {
     this.#widget?.removeEventListener('cascade-theme-change', this.#onThemeChange);
     this.removeEventListener('keydown', this.#onKey);
     document.removeEventListener(GALLERY_REQUEST_EVENT, this.#onRequest);
+    document.removeEventListener(INTERFACE_STATE_EVENT, this.#onInterfaceState);
   }
 
   #onRequest = () => {
     if (this.#catalog) this.#applyRequest();
+  };
+
+  /** The page mounted or removed an interface theme, by any route (gallery, way back, shortcut). */
+  #onInterfaceState = () => {
+    if (!this.#catalog) return;
+    if (!this.#interfaceBusy) this.#setStatus('');
+    this.#refreshInterfaces();
   };
 
   /** Shows the entry a menu thumbnail or the browse control asked for; an unknown id or no id shows the overview. */
@@ -132,24 +179,49 @@ export class ThemeGalleryPanel extends Symbiote {
   }
 
   async #load() {
-    let host = null;
     try {
       let response = await fetch('/api/theme-gallery');
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      host = await response.json();
+      this.#host = await response.json();
     } catch {
-      host = { notice: 'request-failed' };
+      this.#host = { notice: 'request-failed' };
     }
-    this.#catalog = mergeCatalog(host);
-    this.#families = new Map(this.#catalog.families.map((family) => [family.id, family]));
+    await this.#buildCatalog();
     this.#showNotice(this.#catalog);
     this.#render();
     this.ref.loading.hidden = true;
     this.#applyRequest();
   }
 
+  /**
+   * Reads the Portal's status of installed packs and rebuilds the catalog from the folder records and that status.
+   * A failed status request leaves every other entry usable and says so.
+   * @returns {Promise<void>}
+   */
+  async #buildCatalog() {
+    let interfaces = await fetchInterfaceStatus();
+    this.#activeInterfaceId = activeInterfaceThemeId();
+    this.#catalog = withInterfaceEntries(mergeCatalog(this.#host ?? {}), interfaces.ok ? interfaces.themes : []);
+    this.#families = new Map(this.#catalog.families.map((family) => [family.id, family]));
+    this.#interfaceStatusFailed = !interfaces.ok;
+  }
+
+  /**
+   * Re-reads the Portal after an interface action, so the gallery shows the state the Portal reports.
+   * @returns {Promise<void>}
+   */
+  async #refreshInterfaces() {
+    await this.#buildCatalog();
+    this.#render();
+  }
+
+  /**
+   * The notice area keeps a failed status read visible for as long as the last read failed; no action clears it.
+   * @param {Record<string, any>} catalog
+   */
   #showNotice(catalog) {
-    let text = noticeText(catalog, tPortal);
+    let parts = [noticeText(catalog, tPortal), this.#interfaceStatusFailed ? label('interface.statusFailed') : null];
+    let text = parts.filter(Boolean).join(' ') || null;
     this.ref.notice.hidden = text === null;
     if (text !== null) this.ref.notice.textContent = text;
   }
@@ -225,7 +297,22 @@ export class ThemeGalleryPanel extends Symbiote {
     return this.#widget?.state?.mode ?? null;
   }
 
-  #isInUse = (entry) => canApply(entry) && entry.apply.variant === this.#currentVariant();
+  #isInUse = (entry) => canApply(entry)
+    && entry.kind !== 'interface'
+    && typeof entry.apply.variant === 'string'
+    && entry.apply.variant === this.#currentVariant();
+
+  /** @param {Record<string, any>} entry */
+  #interfaceContext(entry) {
+    return {
+      active: entry.interfaceId === this.#activeInterfaceId,
+      busy: this.#interfaceBusy,
+      onUse: (entry) => this.#useInterface(entry),
+      onReturn: () => this.#returnInterface(),
+      onApprove: (entry) => this.#approveInterface(entry),
+      onRevoke: (entry) => this.#revokeInterface(entry),
+    };
+  }
 
   #modeLabels() {
     return { dark: tPortal('themeGallery.modeDark'), light: tPortal('themeGallery.modeLight') };
@@ -266,6 +353,7 @@ export class ThemeGalleryPanel extends Symbiote {
   #render() {
     if (!this.#catalog) return;
     if (this.#comparing && this.#picks.ids.length < COMPARE_MIN) this.#comparing = false;
+    this.#showNotice(this.#catalog);
     this.#renderSide();
     this.#looks.render();
     renderTray(this.ref.tray, {
@@ -357,6 +445,7 @@ export class ThemeGalleryPanel extends Symbiote {
       onApply: (mode) => this.#apply(entry, mode),
       onPick: (id) => this.#togglePick(id),
       onAdjust: () => this.#adjustColours(),
+      interface: this.#interfaceContext(entry),
     });
   }
 
@@ -449,6 +538,10 @@ export class ThemeGalleryPanel extends Symbiote {
    * @param {string|null} mode
    */
   #apply(entry, mode) {
+    if (entry.kind === 'interface') {
+      this.#useInterface(entry);
+      return;
+    }
     if (!this.#widget) {
       this.#setStatus(tPortal('themeGallery.noWidget'), 'error');
       return;
@@ -461,6 +554,113 @@ export class ThemeGalleryPanel extends Symbiote {
     this.#setStatus('');
     this.#render();
     focusByKey(this, outcome === 'applied' ? 'back' : 'fault-retry');
+  }
+
+  /**
+   * Runs one interface action while the gallery is busy; the Portal's answer is re-read and shown. A gated action asks
+   * first when text would be lost: while the question is open the gallery shows that state, "Stay" clears it, and
+   * "Switch anyway" replaces it with the real outcome of the action.
+   * @param {string} working
+   * @param {() => Promise<{ message?: string, kind?: 'success' | 'error' | 'info', reason?: string }>} action
+   * @param {boolean} [gated]
+   */
+  async #interfaceAction(working, action, gated = false) {
+    this.#interfaceBusy = true;
+    this.#setStatus(working, 'info');
+    this.#render();
+    let outcome;
+    try {
+      outcome = gated
+        ? await guardedLeave(() => settleOutcome(action), {
+          onStay: () => this.#clearHeldStatus(),
+          onDone: (result) => this.#finishHeld(result),
+        })
+        : await action();
+    } finally {
+      this.#interfaceBusy = false;
+    }
+    if (outcome.held) {
+      this.#setStatus(interfaceNoticeText('unsaved-text'), 'info');
+      this.#render();
+      return;
+    }
+    await this.#reportOutcome(outcome);
+  }
+
+  #clearHeldStatus() {
+    if (!this.isConnected) return;
+    this.#setStatus('', 'info');
+    this.#render();
+  }
+
+  /** @param {{ message?: string, kind?: string }} outcome */
+  #finishHeld(outcome) {
+    this.#reportOutcome(outcome);
+  }
+
+  /**
+   * Shows an action outcome in this gallery. When the action has taken the gallery out of the page (for example a return to
+   * the standard interface), the outcome goes to the Portal notice, and every mounted gallery re-reads the Portal state.
+   * @param {{ message?: string, kind?: string }} outcome
+   * @returns {Promise<void>}
+   */
+  async #reportOutcome(outcome) {
+    document.dispatchEvent(new CustomEvent(INTERFACE_STATE_EVENT));
+    if (this.isConnected) {
+      await this.#showOutcome(outcome);
+      return;
+    }
+    showInterfaceNotice(null, { message: outcome.message ?? '' });
+  }
+
+  /** @param {{ message?: string, kind?: string }} outcome */
+  async #showOutcome(outcome) {
+    await this.#buildCatalog();
+    this.#setStatus(outcome.message ?? '', outcome.kind ?? 'info');
+    this.#render();
+  }
+
+  /** @param {Record<string, any>} entry */
+  #useInterface(entry) {
+    return this.#interfaceAction(label('interface.switching'), async () => {
+      let result = await switchToInterfaceEntry(entry);
+      if (result.state === 'theme') return { message: label('interface.switched', { name: entry.name }), kind: 'success' };
+      if (result.reason === 'returned') return returnedOutcome(result);
+      return { message: interfaceNoticeText(String(result.reason ?? 'theme-unavailable')), kind: 'error' };
+    }, true);
+  }
+
+  #returnInterface() {
+    return this.#interfaceAction(label('interface.returning'), async () => {
+      let result = await returnFromInterface();
+      if (result.saved === false) return { message: interfaceNoticeText('return-not-saved'), kind: 'error' };
+      return { message: label('interface.returned'), kind: 'success' };
+    }, true);
+  }
+
+  /** @param {Record<string, any>} entry */
+  #approveInterface(entry) {
+    return this.#interfaceAction(label('interface.approving'), async () => {
+      let result = await approveInterfaceEntry(entry);
+      if (result.ok) return { message: label('interface.approved', { name: entry.name }), kind: 'success' };
+      return { message: label('interface.approveRefused', { reason: refusalText(result.reason) }), kind: 'error' };
+    });
+  }
+
+  /** @param {Record<string, any>} entry */
+  #revokeInterface(entry) {
+    return this.#interfaceAction(label('interface.revoking'), async () => {
+      if (this.#activeInterfaceId === entry.interfaceId) {
+        let back = await returnFromInterface();
+        if (activeInterfaceThemeId() === entry.interfaceId) {
+          return { message: label('interface.revokeBlocked'), kind: 'error' };
+        }
+        if (back.saved === false) return { message: interfaceNoticeText('return-not-saved'), kind: 'error' };
+      }
+      let result = await revokeInterfaceEntry(entry);
+      if (result.ok) return { message: label('interface.revoked', { name: entry.name }), kind: 'success' };
+      return { message: label('interface.revokeRefused', { reason: refusalText(result.reason) }), kind: 'error' };
+    }, true);
   }
 
   #closeFault() {

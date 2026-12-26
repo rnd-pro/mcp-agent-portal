@@ -10,6 +10,7 @@ import {
 } from './ThemeGalleryFacts.js';
 import { buildState } from './ThemeGalleryView.js';
 import { barButton } from './ThemeGalleryBars.js';
+import { buildInterfaceActions } from './ThemeGalleryInterface.js';
 
 /**
  * @param {string} title
@@ -198,6 +199,10 @@ export function buildDetailPane(entry, context) {
   text.className = 'tg-detail-text';
   text.textContent = textOf(entry);
   fragment.append(buildHead(entry, context), picture, title, text);
+  if (entry.kind === 'interface') {
+    fragment.append(buildInterfaceActions(entry, context.interface), buildFacts(entry, context), buildExtraPictures(entry));
+    return fragment;
+  }
   if (canApply(entry)) fragment.append(buildModes(entry, context));
   if (entry.options?.length) fragment.append(buildOptions(entry));
   if (canApply(entry)) {

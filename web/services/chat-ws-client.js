@@ -57,6 +57,9 @@ export class ChatWsClient {
     this._chatCounts = new Map();
     /** @type {Set<() => void>} Ends a live listener of send or resume without a view update */
     this._liveListenerReleases = new Set();
+    /** @type {number} Handed-over sends that still need the socket */
+    this._handOverHolds = 0;
+    this._disposeWhenIdle = false;
   }
 
   /**
@@ -64,6 +67,7 @@ export class ChatWsClient {
    * Runs go on in the server; the next send or resume opens a new socket.
    */
   dispose() {
+    this._disposeWhenIdle = false;
     for (let release of [...this._liveListenerReleases]) release();
     for (let chatId of [...this._pullTimers.keys()]) this._stopPull(chatId);
     let ws = this._chatWs;
@@ -73,6 +77,32 @@ export class ChatWsClient {
     ws.onopen = null;
     ws.onclose = null;
     try { ws.close(); } catch { /* already closed */ }
+  }
+
+  /**
+   * A handed-over send keeps the socket until it is accepted, fails or ends. The returned release is called once.
+   * @returns {() => void}
+   */
+  holdForHandOver() {
+    this._handOverHolds += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this._handOverHolds -= 1;
+      if (this._handOverHolds === 0 && this._disposeWhenIdle) this.dispose();
+    };
+  }
+
+  /** Disposes at once when no handed-over send holds the socket, otherwise after the last one releases it. */
+  disposeWhenIdle() {
+    this._disposeWhenIdle = true;
+    if (this._handOverHolds === 0) this.dispose();
+  }
+
+  /** The panel is in use again: a pending disposal request no longer closes the socket. */
+  keepInUse() {
+    this._disposeWhenIdle = false;
   }
 
   /** @returns {ChatSocketStatus} */
@@ -235,7 +265,11 @@ export class ChatWsClient {
   send(chatId, prompt, chatParams, sessionId, options = {}) {
     if (portalCycle) {
       return trackChatRun(this, chatId, {
-        prompt, params: chatParams, taskId: options.taskId, restart: options.method === 'chat.restart',
+        prompt,
+        params: chatParams,
+        taskId: options.taskId,
+        restart: options.method === 'chat.restart',
+        onAccepted: options.onAccepted,
       });
     }
     return new Promise((resolve, reject) => {
@@ -249,11 +283,13 @@ export class ChatWsClient {
       let onClose = null;
       let release = this._follow(chatId, () => activeTaskId);
       let isFinished = false;
+      let accepted = false;
       let abandon = () => {
         if (isFinished) return;
         isFinished = true;
         cleanup();
-        resolve('');
+        if (accepted) resolve('');
+        else reject(runEndError('connection'));
       };
       this._liveListenerReleases.add(abandon);
       let cleanup = () => {
@@ -284,8 +320,12 @@ export class ChatWsClient {
         isFinished = true;
         cleanup();
         this._endView(chatId);
-        this._notifyView(chatId, 'onError', '', { chatId, taskId: activeTaskId, reason: 'connection' });
         this._pullMessages(chatId, { final: true });
+        if (!accepted) {
+          reject(runEndError('connection'));
+          return;
+        }
+        this._notifyView(chatId, 'onError', '', { chatId, taskId: activeTaskId, reason: 'connection' });
         resolve('');
       };
       ws.addEventListener('close', onClose);
@@ -303,8 +343,10 @@ export class ChatWsClient {
             case 'chat.delegated': {
               // Server created the task — start periodic pulling for messages
               activeTaskId = msg.params?.taskId || activeTaskId;
+              accepted = true;
               this._notifyView(chatId, 'onTaskStarted', msg.params || {});
               this._startPull(chatId);
+              options.onAccepted?.();
               break;
             }
 
@@ -374,6 +416,10 @@ export class ChatWsClient {
         isFinished = true;
         cleanup();
         this._endView(chatId);
+        if (!accepted) {
+          reject(runEndError('timeout'));
+          return;
+        }
         this._notifyView(chatId, 'onError', '', { chatId, taskId: activeTaskId, reason: 'timeout' });
         resolve('');
       }, 600_000);
@@ -392,11 +438,12 @@ export class ChatWsClient {
     });
   }
 
-  restart(chatId, prompt, chatParams, sessionId, taskId) {
+  restart(chatId, prompt, chatParams, sessionId, taskId, onAccepted) {
     return this.send(chatId, prompt, chatParams, sessionId, {
       method: 'chat.restart',
       taskId,
       cancelTaskId: taskId,
+      onAccepted,
     });
   }
 

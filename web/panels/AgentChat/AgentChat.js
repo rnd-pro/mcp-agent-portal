@@ -41,6 +41,20 @@ import './TaskStageItem.js';
 import { ICONS } from '../../common/icons.js';
 import { selectDefaultChat } from '../../components/ChatSidebar/chat-tree.js';
 import { ChatWsClient } from '../../services/chat-ws-client.js';
+import {
+  chooseDraft,
+  draftStore,
+  handOver,
+  composerAcceptsSend,
+  mergeDrafts,
+  ownsCreatedChat,
+  parkedComposerDraft,
+  queuedDispatch,
+  runningAtPark,
+  showsSendFailure,
+  takeNewChatDraft,
+} from '../../services/chat-hand-over.js';
+import { hostEvents, isPanelParked } from '../../common/interface-host.js';
 import { ChatAutocomplete } from '../../services/chat-autocomplete.js';
 import {
   extractAttachedFilePaths,
@@ -130,7 +144,6 @@ export class AgentChat extends Symbiote {
   /** @type {Map<string, string> | null} */
   _chatEventFilters = null;
   /** @type {Set<string> | null} */
-  _appliedProjectTransactions = null;
   _audioRecorder = new VoiceRuntime();
   _voiceController = new VoiceController({
     // Share the process-wide speaking channel so chat mic capture (listening) and
@@ -184,6 +197,12 @@ export class AgentChat extends Symbiote {
   _chatRequests = createChatRequests();
   /** @type {Map<string | null, { inputVal: string, attachedContext: object[] }>} */
   _drafts = new Map();
+  // Set while the panel sits outside the host that shows it (a theme took over): nothing loads, sends or dispatches.
+  _parked = false;
+  /** @type {Set<{ parked: boolean }>} */
+  _sendStates = new Set();
+  /** @type {{ inputVal: string, attachedContext: object[], projectKey: string, parked: boolean } | null} */
+  _sendCapture = null;
   /** @type {Map<string, { input: any, result: any }>} */
   _loadedTools = new Map();
   _teardown = new AbortController();
@@ -234,6 +253,11 @@ export class AgentChat extends Symbiote {
   };
 
   renderCallback() {
+    let hostSignal = this._teardown.signal;
+    hostEvents.addEventListener('host-leave', () => this._onHostLeave(), { signal: hostSignal });
+    hostEvents.addEventListener('host-enter', () => this._onHostEnter(), { signal: hostSignal });
+    handOver.onSettled((event) => this._onHandOverSettled(event.detail), { signal: hostSignal });
+    if (isPanelParked(this)) this._park();
 
     // Initial empty state
     queueMicrotask(() => this._updateEmptyState());
@@ -245,6 +269,7 @@ export class AgentChat extends Symbiote {
     this._loadVoiceInputSettings();
 
     let composer = this._getComposer();
+    composer?.getInputElement?.()?.setAttribute('data-keeps-text', '');
     this._ac = new ChatAutocomplete({
       popupEl: composer?.getAutocompleteElement?.(),
       textareaEl: composer?.getInputElement?.(),
@@ -326,6 +351,7 @@ export class AgentChat extends Symbiote {
     dashEvents.addEventListener('chat-deleted', /** @param {CustomEvent} e */ (e) => {
       let id = e.detail.id;
       this._drafts.delete(id);
+      draftStore.dropChat(id);
       if (id === this._loadedChatId) this._setDraft();
     }, { signal });
     dashEvents.addEventListener('graph-task-selected', /** @param {CustomEvent} e */ (e) => {
@@ -409,6 +435,7 @@ export class AgentChat extends Symbiote {
   // A layout move reconnects the panel without a new renderCallback, so the overlay sync it dropped is bound again.
   connectedCallback() {
     super.connectedCallback();
+    this._wsClient?.keepInUse();
     if (this._composerBound) this._bindOverlayStackLayout();
   }
 
@@ -425,7 +452,7 @@ export class AgentChat extends Symbiote {
     this._audioRecorder.cancel();
     this._voiceController.destroy();
     this._removeVoicePreview();
-    this._wsClient?.dispose();
+    this._wsClient?.disposeWhenIdle();
     this._delegation.stop();
     // A destroyed panel can be connected again: it gets a fresh guard and loads its chat anew.
     this._chatRequests.dispose();
@@ -456,6 +483,137 @@ export class AgentChat extends Symbiote {
       this._startWakeListening();
     }
     this._resumeWakeAfterLayoutSuspend = false;
+  }
+
+  _onHostLeave() {
+    if (!this._parked && isPanelParked(this)) this._park();
+  }
+
+  _onHostEnter() {
+    if (this._parked && !isPanelParked(this)) this._resume();
+  }
+
+  // Parking keeps unsent text in memory and stops everything that would load or send for the chat. A send in
+  // progress keeps its captured text: it is completed by _sendMessage and the panel's view is left alone.
+  _park() {
+    let projectKey = this._chatProjectScope();
+    let chatId = this._loadedChatId ?? null;
+    this._parked = true;
+    if (this._isSending || this._sendStates.size || handOver.isActive(projectKey, chatId)) runningAtPark.mark(chatId);
+    for (let send of this._sendStates) {
+      send.parked = true;
+      if (!send.registered && !send.accepted) this._holdSend(send);
+    }
+    let kept = parkedComposerDraft({ inputVal: this.$.inputVal, attachedContext: this.$.attachedContext }, this._sendCapture);
+    if (kept) draftStore.put(projectKey, chatId, kept);
+    for (let [draftChatId, draft] of this._drafts) draftStore.put(projectKey, draftChatId, draft);
+    this._drafts.clear();
+    this._setDraft();
+    if (this._isSending) this._setSending(false, { speak: false });
+    this.suspendLayout();
+    this._delegation.stop();
+    this._delegationBoard = null;
+    clearTimeout(this._externalChatUpdateTimer);
+    this._chatRequests.dispose();
+    this._chatRequests = createChatRequests();
+    this._pageCache = null;
+    this._loadedTools.clear();
+    this._shownChatId = null;
+    this._loadedChatId = null;
+    this.$.messageWindow = null;
+    this.$.messages = [];
+    this._sendRunId = (this._sendRunId || 0) + 1;
+  }
+
+  // The route decides which chat comes back; a draft stored for it is taken by _switchDraft, and the new-chat
+  // composer draft is taken here because _loadChat(null) is not called when the route shows a chat.
+  _resume() {
+    this._parked = false;
+    this._wsClient?.keepInUse();
+    this.resumeLayout();
+    this._syncChatFromRouter();
+    if (!this._loadedChatId) {
+      this._restoreNewChatDraft();
+      this._applyHandOverOutcomes(null, null, outcome => outcome.type === 'failed' && !outcome.saved);
+    }
+  }
+
+  _restoreNewChatDraft() {
+    let composerEmpty = !this.$.inputVal && !this.$.attachedContext?.length;
+    let draft = takeNewChatDraft(draftStore, this._chatProjectScope(), composerEmpty);
+    if (draft) this._setDraft(draft);
+  }
+
+  // A parked send is registered with the page-wide hand-over register and holds the socket until it is settled.
+  _holdSend(state) {
+    state.registered = true;
+    state.handOver = { ticket: handOver.begin(state.projectKey, state.chatId), release: this._wsClient.holdForHandOver() };
+  }
+
+  _settleHandOver(state, outcome) {
+    let hand = state.handOver;
+    if (!hand) return;
+    state.handOver = null;
+    handOver.settle(hand.ticket, outcome);
+    hand.release();
+  }
+
+  _failSend(state, failedKey, error, retry, reason = '') {
+    let notice = { key: failedKey, error, retry, reason };
+    state.failure = state.saved
+      ? { type: 'failed', saved: true, notice }
+      : { type: 'failed', saved: false, inputVal: state.sentText.inputVal, attachedContext: state.sentText.attachedContext, notice };
+  }
+
+  _onHandOverSettled({ projectId, chatId, reload }) {
+    if (this._parked || projectId !== this._chatProjectScope() || chatId !== this._loadedChatId) return;
+    if (reload) {
+      this._loadChat(chatId);
+      return;
+    }
+    this._applyHandOverOutcomes(chatId, null, outcome => outcome.type === 'failed' && !outcome.saved);
+  }
+
+  /**
+   * Shows what handed-over sends settled for this chat: a failed send returns its text when nothing was saved, and
+   * a failure of a saved send shows its notice only when the server neither runs nor answered it. The context is
+   * read from the loaded chat; null means nothing is known, which shows the notice.
+   * @param {string|null} chatId
+   * @param {{ running: boolean, answered: boolean }|null} context
+   * @param {(outcome: object) => boolean} [select]
+   */
+  _applyHandOverOutcomes(chatId, context, select) {
+    let projectKey = this._chatProjectScope();
+    let outcomes = handOver.takeOutcomes(projectKey, chatId, select);
+    let failed = outcomes.filter(outcome => outcome.type === 'failed');
+    let shown = failed.filter(outcome => !outcome.saved || showsSendFailure({
+      reason: outcome.notice.reason,
+      running: Boolean(context?.running),
+      answered: Boolean(context?.answered),
+    }));
+    for (let outcome of shown) {
+      if (!outcome.saved) this._restoreSendText(chatId, outcome);
+      this._showChatNotice(outcome.notice.key, outcome.notice.error, { retry: outcome.notice.retry });
+    }
+    if (shown.length && !handOver.isActive(projectKey, chatId)) this._setSending(false, { speak: false });
+  }
+
+  _restoreSendText(chatId, { inputVal, attachedContext }) {
+    let projectKey = this._chatProjectScope();
+    let draft = { inputVal, attachedContext };
+    let composerEmpty = !this.$.inputVal && !this.$.attachedContext?.length;
+    if (composerEmpty && this._loadedChatId === chatId) {
+      this._setDraft(draft);
+      this._getComposer()?.setValue?.(inputVal);
+      return;
+    }
+    draftStore.put(projectKey, chatId, mergeDrafts(draft, draftStore.take(projectKey, chatId)));
+  }
+
+  // A chat that was running when it was parked is dispatched once, when it loads again and has no running run.
+  _dispatchQueuedAfterPark(chatId, running) {
+    if (handOver.isActive(this._chatProjectScope(), chatId) || !runningAtPark.take(chatId)) return;
+    if (!running) this._dispatchNextQueuedGoalMessage();
   }
 
   _getWorkspace() {
@@ -793,6 +951,7 @@ export class AgentChat extends Symbiote {
   }
 
   _attachContext(item) {
+    if (this._parked) return;
     this.$.attachedContext = mergeAttachedContext(this.$.attachedContext || [], item);
   }
 
@@ -1159,10 +1318,10 @@ export class AgentChat extends Symbiote {
   }
 
   async _dispatchNextQueuedGoalMessage() {
-    if (this._dispatchingQueuedGoalMessage || !this.$.activeGoal?.id || !this._isGoalIntentActive()) return;
+    if (this._parked || this._dispatchingQueuedGoalMessage || !this.$.activeGoal?.id || !this._isGoalIntentActive()) return;
     let queue = Array.isArray(this.$.activeGoal.queue) ? this.$.activeGoal.queue : [];
     let item = queue.find(message => message?.status === 'queued' && message?.delivery === 'after' && message?.text);
-    if (!item) return;
+    if (!item || !queuedDispatch.begin(item.id)) return;
     this._dispatchingQueuedGoalMessage = true;
     try {
       let res = await fetch('/api/goals/queue/apply', {
@@ -1181,6 +1340,7 @@ export class AgentChat extends Symbiote {
       console.warn('[AgentChat] queued goal dispatch failed:', err.message);
     } finally {
       this._dispatchingQueuedGoalMessage = false;
+      queuedDispatch.end(item.id);
     }
   }
 
@@ -2402,6 +2562,7 @@ export class AgentChat extends Symbiote {
   }
 
   _syncChatFromRouter() {
+    if (this._parked) return;
     let route = getRoute();
     let globals = parseQuery(route.query || '');
     // Router state is shared. A hidden panel retains its transcript and draft
@@ -2433,6 +2594,7 @@ export class AgentChat extends Symbiote {
         return;
       }
       if (this._loadedChatId) this._loadChat(null);
+      else this._restoreNewChatDraft();
       return;
     }
     if (chatId && chatId !== dashState.activeChatId) {
@@ -2801,26 +2963,22 @@ export class AgentChat extends Symbiote {
   }
 
   _applyProjectTransactions(messages) {
-    this._appliedProjectTransactions ??= new Set();
     let route = getRoute();
     let globals = parseQuery(route.query);
     let projectId = globals.project || dashState.activeProjectId || null;
     applyProjectTransactionsFromMessages({
       messages,
       projectId,
-      applied: this._appliedProjectTransactions,
     });
   }
 
   _applyProjectTransactionEvent(detail = {}) {
-    this._appliedProjectTransactions ??= new Set();
     let route = getRoute();
     let globals = parseQuery(route.query);
     let projectId = detail.projectId || globals.project || dashState.activeProjectId || null;
     applyProjectTransactions({
       transactions: detail.transaction ? [detail.transaction] : detail.transactions,
       projectId,
-      applied: this._appliedProjectTransactions,
     });
   }
 
@@ -2834,22 +2992,18 @@ export class AgentChat extends Symbiote {
     return tPortal('settings.voice.transcriptionNote');
   }
 
-  _buildAgentPrompt(prompt, { voiceTranscribed = false, requestChatTitle = false, queuedGoalMessages = [] } = {}) {
+  _buildAgentPrompt(prompt, { voiceTranscribed = false, requestChatTitle = false, queuedGoalMessages = [], goal } = {}) {
     let parts = [];
     if (voiceTranscribed) parts.push(this._voiceTranscriptionPromptNote());
     let body = String(prompt || '');
-    if (this._isGoalIntentActive()) {
-      let goalBlock = formatChatGoalPromptBlock(this.$.activeGoal);
+    if (goal.goalIntent) {
+      let goalBlock = formatChatGoalPromptBlock(goal.activeGoal);
       if (goalBlock && !body.includes('[Active Goal]')) {
         parts.push(goalBlock);
-        let queueBlock = formatChatGoalQueuePromptBlock(this.$.activeGoal, queuedGoalMessages);
+        let queueBlock = formatChatGoalQueuePromptBlock(goal.activeGoal, queuedGoalMessages);
         if (queueBlock && !body.includes('[Goal Queue]')) parts.push(queueBlock);
       } else if (!goalBlock && !body.includes('[Goal Intent]')) {
-        let routeParams = parseQuery(getRoute().query || '');
-        parts.push(formatChatGoalIntentPromptBlock({
-          chatId: this._loadedChatId || dashState.activeChatId || '',
-          projectId: dashState.activeProjectId || routeParams.project || '',
-        }));
+        parts.push(formatChatGoalIntentPromptBlock({ chatId: goal.chatId || '', projectId: goal.projectId }));
       }
     }
     parts.push(prompt);
@@ -2859,7 +3013,38 @@ export class AgentChat extends Symbiote {
     return parts.join('\n\n');
   }
 
-  async _sendMessage({ voiceTranscribed = false, restartTaskId = '', queuedGoalMessages = [], promptOverride = '' } = {}) {
+  async _sendMessage(options = {}) {
+    let state = {
+      parked: false,
+      registered: false,
+      saved: false,
+      failure: null,
+      handOver: null,
+      accepted: false,
+      projectKey: this._chatProjectScope(),
+      chatId: null,
+      sentText: { inputVal: '', attachedContext: [] },
+    };
+    this._sendStates.add(state);
+    try {
+      await this._sendTurn(options, state);
+    } finally {
+      this._sendStates.delete(state);
+      this._releaseSendCapture(state);
+      this._settleHandOver(state, this._sendOutcome(state));
+    }
+  }
+
+  _sendOutcome(state) {
+    if (state.failure) return state.failure;
+    if (state.saved) return { type: 'accepted' };
+    let notice = runFailureNotice(undefined);
+    this._failSend(state, notice.failedKey, new Error(notice.detail), notice.retry);
+    return state.failure;
+  }
+
+  async _sendTurn({ voiceTranscribed = false, restartTaskId = '', queuedGoalMessages = [], promptOverride = '' } = {}, state) {
+    if (this._parked) return;
     this._syncComposerParamsFromDom();
     if (this.$.isInputDisabled) return;
     if (this._isSending && !restartTaskId) {
@@ -2868,6 +3053,7 @@ export class AgentChat extends Symbiote {
       }
       return;
     }
+    if (!restartTaskId && handOver.isActive(this._chatProjectScope(), this._loadedChatId || dashState.activeChatId || null)) return;
     let chatId = this._loadedChatId || dashState.activeChatId;
     if (!chatId) {
       let routeProject = parseQuery(getRoute().query || '').project || null;
@@ -2881,9 +3067,16 @@ export class AgentChat extends Symbiote {
         dashEmit('active-chat-changed', { id: chatId, fromRouteDefault: true });
       }
     }
+    state.chatId = chatId || null;
     let overridePrompt = String(promptOverride || '').trim();
     let prompt = overridePrompt || this.$.inputVal.trim();
     if (!prompt) return;
+    // Captured before the first await: a parked send builds its prompt from the goal it was sent with.
+    let goal = {
+      activeGoal: this.$.activeGoal,
+      goalIntent: this._isGoalIntentActive(),
+      projectId: dashState.activeProjectId || parseQuery(getRoute().query || '').project || '',
+    };
     // A second Enter while the new chat is being created would create a second chat.
     if (this._creatingChat) return;
     // What the owner typed: not a queued message, which agents can write too, and not what is added to the prompt below.
@@ -2900,10 +3093,19 @@ export class AgentChat extends Symbiote {
     let draftText = this.$.inputVal;
     let draftContext = this.$.attachedContext;
     let draftProjectId = dashState.activeProjectId;
-    // A late create or settings response must not consume another composer's draft.
-    let ownsDraft = () => !this._teardown.signal.aborted && draftProjectId === dashState.activeProjectId
+    state.sentText = overridePrompt
+      ? { inputVal: overridePrompt, attachedContext: [] }
+      : { inputVal: draftText, attachedContext: draftContext };
+    // The captured text belongs to this send from now on: a park during the send keeps it here, not in the store.
+    let sendCapture = overridePrompt ? null : state;
+    if (sendCapture) Object.assign(sendCapture, { inputVal: draftText, attachedContext: draftContext, projectKey: this._chatProjectScope() });
+    this._sendCapture = sendCapture;
+    let sessionId = this._sessionId;
+    // A late create or settings response must not consume another composer's draft. A send whose panel was
+    // parked keeps going: it touches no view of the parked panel.
+    let ownsDraft = () => Boolean(state.parked) || (!this._teardown.signal.aborted && draftProjectId === dashState.activeProjectId
       && chatId === (this._loadedChatId || dashState.activeChatId)
-      && (Boolean(overridePrompt) || (draftText === this.$.inputVal && draftContext === this.$.attachedContext));
+      && (Boolean(overridePrompt) || (draftText === this.$.inputVal && draftContext === this.$.attachedContext)));
 
     // Auto-create chat on first message (quick-start flow)
     if (!chatId) {
@@ -2916,22 +3118,46 @@ export class AgentChat extends Symbiote {
         // Include current chatParams (provider, model, etc.) in the new chat
         let createPayload = { ...persistedParams, adapter, projectId, name };
         let data = await postJson('/api/chats', createPayload);
-        if (!ownsDraft()) return;
+        let createdOwned = data.ok && ownsCreatedChat({
+          parked: state.parked,
+          torn: this._teardown.signal.aborted,
+          projectSame: draftProjectId === dashState.activeProjectId,
+          openedChatId: this._loadedChatId || dashState.activeChatId,
+          createdChatId: data.id,
+        });
+        if (!createdOwned && !ownsDraft()) {
+          this._releaseSendCapture(sendCapture);
+          return;
+        }
+        if (createdOwned && !state.parked) this._claimCreatedSend(draftText, draftContext);
         if (data.ok) {
           chatId = data.id;
+          state.chatId = chatId;
+          if (state.handOver) handOver.rekey(state.handOver.ticket, chatId);
           checkpoint = data.control;
           this._pendingAgentTitleChatId = chatId;
-          // The new chat is the one on screen: its first load refreshes it and keeps the message being sent.
-          this._shownChatId = chatId;
-          dashState.activeChatId = chatId;
-          updateParams({ chat: chatId });
-          dashEmit('active-chat-changed', { id: chatId });
+          if (!state.parked) {
+            // The new chat is the one on screen: its first load refreshes it and keeps the message being sent.
+            this._shownChatId = chatId;
+            dashState.activeChatId = chatId;
+            updateParams({ chat: chatId });
+            dashEmit('active-chat-changed', { id: chatId });
+          } else if (draftProjectId === dashState.activeProjectId && !dashState.activeChatId) {
+            dashState.activeChatId = chatId;
+            updateParams({ chat: chatId });
+            dashEmit('active-chat-changed', { id: chatId });
+          }
         } else {
-          this._showChatNotice('chat.createFailed', new Error(data.error || tPortal('chat.runFailedDetail')), { retry: false });
+          let error = new Error(data.error || tPortal('chat.runFailedDetail'));
+          this._failSend(state, 'chat.createFailed', error, false);
+          if (!state.parked) this._showChatNotice('chat.createFailed', error, { retry: false });
+          this._releaseSendCapture(sendCapture);
           return;
         }
       } catch (err) {
-        if (ownsDraft()) this._showChatNotice('chat.createFailed', err, { retry: false });
+        this._failSend(state, 'chat.createFailed', err, false);
+        if (!state.parked && ownsDraft()) this._showChatNotice('chat.createFailed', err, { retry: false });
+        this._releaseSendCapture(sendCapture);
         return;
       } finally {
         this._creatingChat = false;
@@ -2939,7 +3165,7 @@ export class AgentChat extends Symbiote {
     }
 
     // Sync any default/unsaved params from the UI dropdowns
-    let changedParams = this._syncComposerParamsFromDom();
+    let changedParams = state.parked ? false : this._syncComposerParamsFromDom();
     if (changedParams) {
       sendParams = this._getChatSendParams();
       persistedParams = this._getPersistedChatParams(sendParams);
@@ -2955,9 +3181,14 @@ export class AgentChat extends Symbiote {
           let response = await update;
           if (!response.ok) throw new Error('Cannot save chat settings.');
           checkpoint = (await response.json()).control;
-          if (!ownsDraft()) return;
+          if (!ownsDraft()) {
+            this._releaseSendCapture(sendCapture);
+            return;
+          }
         } catch (error) {
-          if (ownsDraft()) this._showChatNotice('chat.loadFailed', error);
+          this._failSend(state, 'chat.loadFailed', error, true);
+          if (!state.parked && ownsDraft()) this._showChatNotice('chat.loadFailed', error);
+          this._releaseSendCapture(sendCapture);
           return;
         }
       }
@@ -2975,25 +3206,30 @@ export class AgentChat extends Symbiote {
     if (contextText) {
       prompt = contextText + prompt;
     }
-    let agentPrompt = this._buildAgentPrompt(prompt, { voiceTranscribed, requestChatTitle, queuedGoalMessages });
-    let sendRunId = (this._sendRunId || 0) + 1;
-    this._sendRunId = sendRunId;
+    let agentPrompt = this._buildAgentPrompt(prompt, { voiceTranscribed, requestChatTitle, queuedGoalMessages, goal: { ...goal, chatId } });
+    // A parked send does not take the run id of the panel: the send that the resumed panel started owns it.
+    let sendRunId = 0;
+    if (!state.parked) {
+      sendRunId = (this._sendRunId || 0) + 1;
+      this._sendRunId = sendRunId;
+    }
 
     this._snapshotVoiceResponseBaseline();
     let clientRequestId = portalCycle ? crypto.randomUUID() : null;
-    let confirmed = false;
-    this._appendVisibleMessages([{
-      role: 'user', text: prompt, ...(clientRequestId ? { requestId: clientRequestId } : {}),
-    }], { persisted: !portalCycle });
-    if (!overridePrompt) {
+    if (!state.parked) {
+      this._appendVisibleMessages([{
+        role: 'user', text: prompt, ...(clientRequestId ? { requestId: clientRequestId } : {}),
+      }], { persisted: !portalCycle });
+    }
+    if (!overridePrompt && !state.parked && this.$.inputVal === draftText && this.$.attachedContext === draftContext) {
       this.$.inputVal = '';
       this.$.attachedContext = []; // Clear context after send
       this._getComposer()?.setValue?.('');
       this._getComposer()?.resetInputHeight?.();
     }
     // A notice of the previous run goes with the new message.
-    if (this._chatNoticeShown && this._chatRequests.isOpen(chatId)) this._setChatLoadState('ready');
-    this._setSending(true);
+    if (!state.parked && this._chatNoticeShown && this._chatRequests.isOpen(chatId)) this._setChatLoadState('ready');
+    if (!state.parked) this._setSending(true);
 
     try {
       // Persist: a failure here ends the stop mode below instead of leaving it on.
@@ -3003,22 +3239,33 @@ export class AgentChat extends Symbiote {
           chatId, requestId: clientRequestId, kind: 'user/message', text: prompt,
           ...(restartTaskId ? { restartTaskId } : {}),
         });
-        confirmed = true;
-      } else await postJson('/api/chats/message', { chatId, role: 'user', text: prompt });
+        state.saved = true;
+      } else {
+        await postJson('/api/chats/message', { chatId, role: 'user', text: prompt });
+        state.saved = true;
+      }
       let reply = '';
       let structuredEvents = null;
 
       if (adapter === 'pool') {
-        this._setBackgroundActive(true);
+        if (!state.parked) this._setBackgroundActive(true);
 
+        let onAccepted = () => {
+          state.accepted = true;
+          this._settleHandOver(state, { type: 'accepted' });
+        };
         reply = restartTaskId
-          ? await this._wsClient.restart(chatId, agentPrompt, sendParams, this._sessionId, restartTaskId)
-          : await this._wsClient.send(chatId, agentPrompt, sendParams, this._sessionId);
+          ? await this._wsClient.restart(chatId, agentPrompt, sendParams, sessionId, restartTaskId, onAccepted)
+          : await this._wsClient.send(chatId, agentPrompt, sendParams, sessionId, { onAccepted });
+        if (reply) {
+          let notice = runFailureNotice('run', reply);
+          this._failSend(state, notice.failedKey, new Error(notice.detail), notice.retry, 'run');
+        }
 
         // _sendViaWs handles thinking block, final messages, and persistence
       } else {
-        if (!portalCycle) this._appendVisibleMessages([{ role: 'system', text: tPortal('text.processing') }]);
-        this._setBackgroundActive(true);
+        if (!portalCycle && !state.parked) this._appendVisibleMessages([{ role: 'system', text: tPortal('text.processing') }]);
+        if (!state.parked) this._setBackgroundActive(true);
 
         let payload = {
           ...sendParams,
@@ -3039,7 +3286,7 @@ export class AgentChat extends Symbiote {
           });
           data = await res.json();
         }
-        if (this._chatRequests.isOpen(chatId)) {
+        if (!state.parked && this._chatRequests.isOpen(chatId)) {
           this.$.messages = this.$.messages.filter(m => m.text !== tPortal('text.processing'));
         }
 
@@ -3071,7 +3318,7 @@ export class AgentChat extends Symbiote {
           generatedMessages.push({ role: 'agent', text: reply });
         }
         // A late answer for a chat that is no longer open is saved to that chat without touching the open one.
-        let isOpen = this._chatRequests.isOpen(chatId);
+        let isOpen = !state.parked && this._chatRequests.isOpen(chatId);
         if (isOpen) this._appendVisibleMessages(generatedMessages, { persisted: true });
         if (!isOpen || this._pageCache?.keys || this.$.messageWindow?.hasOlder) {
           let fullChat = await fetchFullChat(chatId);
@@ -3088,11 +3335,13 @@ export class AgentChat extends Symbiote {
         });
         dashEmit('chats-updated');
         // The run's events were stored by the server with the run; the saved list keeps them.
-        await this._pullVisibleMessageWindow(chatId);
+        if (!state.parked) await this._pullVisibleMessageWindow(chatId);
       }
     } catch (err) {
-      if (this._chatRequests.isOpen(chatId)) {
-        if (portalCycle && !confirmed) {
+      let notice = runFailureNotice(err?.reason, err?.message);
+      this._failSend(state, notice.failedKey, new Error(notice.detail), notice.retry, err?.reason);
+      if (!state.parked && this._chatRequests.isOpen(chatId)) {
+        if (portalCycle && !state.saved) {
           this.$.messages = this.$.messages.filter(row => row.requestId !== clientRequestId);
           if (!overridePrompt && !this.$.inputVal && !this.$.attachedContext?.length) {
             this.$.inputVal = draftText;
@@ -3100,14 +3349,17 @@ export class AgentChat extends Symbiote {
             this._getComposer()?.setValue?.(draftText);
           }
         }
-        let notice = runFailureNotice(err?.reason, err?.message);
         this._showChatNotice(notice.failedKey, new Error(notice.detail), { retry: notice.retry });
       }
     }
-    if (this._sendRunId === sendRunId) {
+    if (!state.parked && this._sendRunId === sendRunId) {
       this._setSending(false);
       this._setBackgroundActive(false);
     }
+  }
+
+  _releaseSendCapture(capture) {
+    if (capture && this._sendCapture === capture) this._sendCapture = null;
   }
 
   _handlePulledChat(chat, detail = {}) {
@@ -3222,7 +3474,7 @@ export class AgentChat extends Symbiote {
   }
 
   _handleExternalChatUpdate(detail = {}) {
-    if (portalCycle) return;
+    if (portalCycle || this._parked) return;
     let chatId = detail?.id || null;
     let activeChatId = this._loadedChatId || dashState.activeChatId || null;
     if (!chatId || chatId !== activeChatId) return;
@@ -3233,6 +3485,7 @@ export class AgentChat extends Symbiote {
   }
 
   async _refreshExternalChat(chatId) {
+    if (this._parked) return;
     try {
       await this._pullVisibleMessageWindow(chatId);
     } catch (err) {
@@ -3296,16 +3549,28 @@ export class AgentChat extends Symbiote {
   }
 
   /** @param {string | null} chatId The new-chat composer has no id until its first send. */
+  // A send that created the chat it now shows: its text is no draft of the new chat, and an empty composer gets it back.
+  _claimCreatedSend(inputVal, attachedContext) {
+    let stored = this._drafts.get(null);
+    if (stored?.inputVal === inputVal && stored.attachedContext === attachedContext) this._drafts.delete(null);
+    if (composerAcceptsSend({ inputVal: this.$.inputVal, attachedContext: this.$.attachedContext })) {
+      this.$.inputVal = inputVal;
+      this.$.attachedContext = attachedContext;
+    }
+  }
+
   _switchDraft(chatId) {
     let previous = this._loadedChatId ?? null;
     if (chatId === previous || (this._creatingChat && !previous && chatId === this._shownChatId)) return;
     let { inputVal, attachedContext } = this.$;
     if (inputVal || attachedContext?.length) this._drafts.set(previous, { inputVal, attachedContext });
-    this._setDraft(this._drafts.get(chatId));
+    let stored = draftStore.take(this._chatProjectScope(), chatId);
+    this._setDraft(chooseDraft(this._drafts.get(chatId), stored) ?? undefined);
     this._drafts.delete(chatId);
   }
 
   async _loadChat(chatId, { filterChanged = false } = {}) {
+    if (this._parked) return;
     let canonical = dashState.chats?.find(item => item.previousChatIds?.includes(chatId));
     if (canonical) {
       dashState.activeChatId = canonical.id;
@@ -3321,7 +3586,7 @@ export class AgentChat extends Symbiote {
     let refresh = Boolean(chatId) && chatId === this._shownChatId;
     if (chatId) this._setChatLoadState(refresh ? 'refreshing' : 'loading');
     if (!refresh) {
-      if (portalCycle) this._pendingAgentTitleChatId = '';
+      if (portalCycle && this._pendingAgentTitleChatId !== chatId) this._pendingAgentTitleChatId = '';
       this._loadedTools.clear();
       this._shownChatId = null;
       this.$.messageWindow = null;
@@ -3335,8 +3600,10 @@ export class AgentChat extends Symbiote {
       this._syncVoiceControls();
       this._setSending(false, { speak: false });
     }
+    if (handOver.isActive(this._chatProjectScope(), chatId)) this._setSending(true);
     if (!chatId) {
       this._setChatLoadState('idle');
+      this._applyHandOverOutcomes(chatId, null);
       this.$.chatName = tPortal('text.newChat');
       this.$.chatAdapter = 'pool';
       this.$.chatParams = {};
@@ -3365,14 +3632,19 @@ export class AgentChat extends Symbiote {
       }
       this._shownChatId = chatId;
       this._setChatLoadState('ready');
+      let running = Boolean(chat.pendingTaskId) && (!portalCycle || ['running', 'queued'].includes(page.control?.status));
+      let dialogue = (page.messages || []).filter(message => message?.role === 'user' || message?.role === 'agent');
+      let answered = dialogue.length > 0 && dialogue.at(-1).role !== 'user';
+      this._applyHandOverOutcomes(chatId, { running, answered });
 
       // Resume pending task if exists (e.g. browser was reloaded mid-chat)
-      if (chat.pendingTaskId && (!portalCycle || ['running', 'queued'].includes(page.control?.status))) {
+      if (running) {
         this._setSending(true);
         this._wsClient.resume(chatId, chat.pendingTaskId);
       } else if (!filterChanged) {
         this._focusInput();
       }
+      this._dispatchQueuedAfterPark(chatId, running);
       
     } catch (err) {
       if (isAbortError(err) || !view.isCurrent()) return;

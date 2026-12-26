@@ -21,6 +21,7 @@ import { createProjectRootRoutes } from './routes/project-root-routes.js';
 import { createReviewRoutes } from './routes/review-routes.js';
 import { createStateRoutes } from './routes/state-routes.js';
 import { createTrackerQueueRoutes } from './routes/tracker-queue-routes.js';
+import { createInterfaceThemeRoutes } from './routes/interface-theme-routes.js';
 import { createWorkflowBoardRoutes } from './routes/workflow-board-routes.js';
 import { createRuntimeContinuityRoutes } from './routes/runtime-continuity-routes.js';
 import { createWorkspaceLifecycleRoutes } from './routes/workspace-lifecycle-routes.js';
@@ -52,6 +53,7 @@ export function createRoutes(ctx) {
     ...createReviewRoutes(ctx),
     ...createArtifactRoutes(ctx),
     ...createTrackerQueueRoutes(),
+    ...createInterfaceThemeRoutes(),
     ...createGoogleWorkspaceRoutes(),
     ...createHostResourcesRoutes(),
     ...createRuntimeContinuityRoutes(),
