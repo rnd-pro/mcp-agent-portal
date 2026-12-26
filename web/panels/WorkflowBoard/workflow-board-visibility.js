@@ -1,3 +1,5 @@
+import { isCardActive } from './workflow-card-telemetry.js';
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WINDOWS = {
   active: null,
@@ -23,6 +25,8 @@ const UNFINISHED = new Set([
 
 /**
  * @typedef {object} VisibilityCard
+ * @property {string} [id]
+ * @property {string} [parentCardId]
  * @property {string} [projectId]
  * @property {{projectId?: string}} [entityRefs]
  * @property {boolean} [terminal]
@@ -49,12 +53,31 @@ function settlementTime(card) {
 }
 
 function hasUnfinishedWork(card) {
-  if ((card.terminal ?? card.raw?.terminal) !== true || card.waiting || card.raw?.waiting) {
+  if ((card.terminal ?? card.raw?.terminal) !== true || card.waiting || card.raw?.waiting || isCardActive(card)) {
     return true;
   }
   let lifecycle = String(card.lifecycle || card.raw?.lifecycle || '').toLowerCase();
   let status = String(card.status || card.raw?.status || '').toLowerCase();
   return UNFINISHED.has(lifecycle) || UNFINISHED.has(status);
+}
+
+/**
+ * The cards above unfinished work: a settled parent stays with its unfinished children.
+ * @param {VisibilityCard[]} cards
+ * @returns {Set<string>}
+ */
+export function parentsOfUnfinishedWork(cards) {
+  let parentOf = new Map(cards.map(card => [card.id, card.parentCardId]));
+  let parents = new Set();
+  for (let card of cards) {
+    if (!hasUnfinishedWork(card)) continue;
+    let parentId = card.parentCardId;
+    while (parentId && !parents.has(parentId)) {
+      parents.add(parentId);
+      parentId = parentOf.get(parentId);
+    }
+  }
+  return parents;
 }
 
 /**

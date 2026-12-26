@@ -1,4 +1,4 @@
-import { boardCardProjectId, isBoardCardVisible } from './workflow-board-visibility.js';
+import { boardCardProjectId, isBoardCardVisible, parentsOfUnfinishedWork } from './workflow-board-visibility.js';
 
 function asArray(value) {
   return Array.isArray(value) ? value : [];
@@ -92,6 +92,7 @@ export function createWorkflowBoardRenderContext(board = null, scope = {}, {
   let projectId = normalizeText(scope.projectId);
   let goalId = normalizeText(scope.goalId);
   let chatId = normalizeText(scope.chatId);
+  let parents = parentsOfUnfinishedWork(cards);
   let visibleCards = cards
     .filter(card => {
       let owner = boardCardProjectId(card);
@@ -99,7 +100,7 @@ export function createWorkflowBoardRenderContext(board = null, scope = {}, {
     })
     .filter(card => !goalId || card.entityRefs?.goalId === goalId)
     .filter(card => !chatId || card.entityRefs?.chatId === chatId)
-    .filter(card => isBoardCardVisible(card, visibility, now, archivedProjects));
+    .filter(card => parents.has(card.id) || isBoardCardVisible(card, visibility, now, archivedProjects));
   let visibleCardById = buildCardIndex(visibleCards);
   let columns = asArray(board?.columns).map(column => {
     let cards = asArray(column.cards).filter(card => visibleCardById.has(normalizeText(card?.id)));

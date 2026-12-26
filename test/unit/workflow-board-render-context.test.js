@@ -4,6 +4,7 @@ import {
   archivedBoardProjects,
   nextBoardVisibilityChange,
 } from '../../web/panels/WorkflowBoard/workflow-board-visibility.js';
+import { buildWorkflowBoardGraphModel } from '../../web/services/board-graph.js';
 import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
 
 import {
@@ -380,5 +381,87 @@ describe('workflow board visibility', () => {
       visibility: 'all',
       now,
     }).visibleCardById.has('old'));
+  });
+
+  function familyBoard(child) {
+    return normalizeWorkflowBoardPayload({
+      projection: {
+        board: {
+          id: 'board',
+        },
+        columns: [
+          {
+            id: 'work',
+            title: 'Work',
+            cards: [
+              {
+                id: 'idea',
+                terminal: true,
+                settledAt: now - 20 * day,
+              },
+              {
+                id: 'part',
+                parentCardId: 'idea',
+                terminal: true,
+                settledAt: now - 10 * day,
+              },
+              {
+                id: 'child',
+                parentCardId: 'part',
+                ...child,
+              },
+            ],
+          },
+        ],
+      },
+    });
+  }
+
+  it('keeps the settled parents of unfinished work with their graph links', () => {
+    let view = child => {
+      let context = createWorkflowBoardRenderContext(familyBoard(child), {}, {
+        visibility: 'active',
+        now,
+      });
+      let graph = buildWorkflowBoardGraphModel(buildWorkflowBoardProjectionFromContext(context));
+      return {
+        ids: context.visibleCards.map(card => card.id),
+        links: graph.metadata.decompositionCount,
+      };
+    };
+    assert.deepEqual(view({
+      terminal: false,
+    }), {
+      ids: [
+        'idea',
+        'part',
+        'child',
+      ],
+      links: 2,
+    });
+    assert.deepEqual(view({
+      terminal: true,
+      settledAt: now - 2 * day,
+    }), {
+      ids: [],
+      links: 0,
+    });
+  });
+
+  it('keeps a settled card whose run still works', () => {
+    let context = createWorkflowBoardRenderContext(familyBoard({
+      terminal: true,
+      settledAt: now - 2 * day,
+      runs: [
+        {
+          id: 'late-run',
+          status: 'running',
+        },
+      ],
+    }), {}, {
+      visibility: 'active',
+      now,
+    });
+    assert.ok(context.visibleCardById.has('child'));
   });
 });

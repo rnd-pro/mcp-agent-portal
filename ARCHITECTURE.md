@@ -243,7 +243,8 @@ The shared visibility preference defaults to Active and is saved through the UI 
 store with a browser cache. Active keeps unfinished work and cards settled within 24 hours,
 except settled cards belonging to archived projects. Last 24 hours and Last 7 days use inclusive
 rolling windows from the recorded terminal transition; cards without a reliable settlement time
-remain visible. Paused, blocked, waiting and reopened cards remain visible regardless of age.
+remain visible. Paused, blocked, waiting and reopened cards remain visible regardless of age,
+and so do settled parents of unfinished cards.
 Restoring a project restores its eligible cards. All reveals cards hidden by visibility within
 the current project, goal and chat scope. Kanban counts and the graph use the same filtered
 projection. Visibility never changes workflow state or intake eligibility and does not replace

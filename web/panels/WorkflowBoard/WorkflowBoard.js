@@ -16,6 +16,7 @@ import {
   isBoardCardVisible,
   nextBoardVisibilityChange,
   normalizeBoardVisibility,
+  parentsOfUnfinishedWork,
 } from './workflow-board-visibility.js';
 import { followWorkspace, portalCycle } from '../../services/portal-client.js';
 import { createQuotaReset } from '../../services/monitoring-sources.js';
@@ -1153,7 +1154,7 @@ export class WorkflowBoard extends Symbiote {
 
   #revealCard(id) {
     let card = this.#cardById(id);
-    if (card && !isBoardCardVisible(
+    if (card && !parentsOfUnfinishedWork(this.#board.cards).has(card.id) && !isBoardCardVisible(
       card, this.#visibility, Date.now(), archivedBoardProjects(dashState.projectHistory || []),
     )) this.#setVisibility('all', false);
   }
