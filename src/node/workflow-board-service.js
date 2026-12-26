@@ -192,7 +192,6 @@ import {
   taskRecordProof,
   runWorkerState,
   hasProvisionalEnd,
-  lateResultWait,
   softTimeoutLiveWait,
   lookupTask,
   taskActivityTimestamp,
@@ -8354,10 +8353,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (statuses.some(status => !status)) return null;
     if (statuses.some(status => status === 'cancelled')) return 'cancelled';
     if (statuses.some(status => TASK_ERROR_STATUSES.has(status))) return 'error';
-    if (lateResultWait(run, runtimeTasks, now())) return 'running';
-    // A verdict counts only with the final result.
-    if (hasProvisionalEnd(run, runtimeTasks) && (run.roleRouting?.stage ?? run.routing?.stage) === 'audit') return 'error';
-    if (statuses.every(status => RUNTIME_DONE_STATUSES.has(status))) return 'completed';
+    if (softTimeoutLiveWait(run, runtimeTasks)) return 'running';
+    // Only the final result completes a run.
+    if (statuses.every(status => RUNTIME_DONE_STATUSES.has(status))) return hasProvisionalEnd(run, runtimeTasks) ? 'error' : 'completed';
     if (statuses.some(status => RUNTIME_RUNNING_STATUSES.has(status))) return 'running';
     if (statuses.some(status => RUNTIME_READY_STATUSES.has(status))) return 'requested';
     return null;
@@ -10803,8 +10801,7 @@ export function createWorkflowBoardService(opts = {}) {
         // a resumable terminal status (`error` + watchdogLost) so the card self-heals (re-queued for
         // resume) instead of wedging "running" forever: a phantom-active run otherwise blocks its own
         // re-engagement (self-feed guard), holds its file scope, and cannot be deleted.
-        if (RUNNING_RUN_STATUSES.has(run.status) && (nextStatus === null || nextStatus === 'running')
-          && !lateResultWait(run, runtimeTasks, currentNow)?.exitedAt) {
+        if (RUNNING_RUN_STATUSES.has(run.status) && (nextStatus === null || nextStatus === 'running')) {
           let lastActivityAt = latestRuntimeTaskTimestamp(run, runtimeTasks);
           let referenceAt = lastActivityAt ?? Number(run.updatedAt ?? run.startedAt ?? 0);
           let silentMs = currentNow - referenceAt;
@@ -10897,7 +10894,7 @@ export function createWorkflowBoardService(opts = {}) {
         }
 
         if (!nextStatus || nextStatus === run.status) {
-          let liveWait = lateResultWait(run, runtimeTasks, currentNow);
+          let liveWait = softTimeoutLiveWait(run, runtimeTasks);
           if (nextStatus === run.status && JSON.stringify(liveWait) !== JSON.stringify(run.liveWorkerWait ?? null)) {
             let waitingRun = normalizeWorkflowRunInput({
               ...run,
@@ -11049,7 +11046,7 @@ export function createWorkflowBoardService(opts = {}) {
           criticalReason: routeStop?.reason ?? null,
           unpackFailed: terminal && runtimeUnpackFailed(run, runtimeTasks),
           stopped: stoppedRunOf(run, runtimeTasks),
-          liveWorkerWait: lateResultWait(run, runtimeTasks, currentNow),
+          liveWorkerWait: terminal ? null : softTimeoutLiveWait(run, runtimeTasks),
           completedAt: terminal ? completedAt : run.completedAt,
           error: terminal && recordedStatus !== 'completed' ? runErrorText(run, runtimeTasks) : null,
           tokens: runtimeTaskTokenTotal(run, runtimeTasks) ?? run.tokens ?? null,

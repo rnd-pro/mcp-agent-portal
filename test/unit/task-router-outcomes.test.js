@@ -107,7 +107,7 @@ describe('the end of a run in its chat', () => {
     });
   }
 
-  it('takes the late result after a soft timeout, and nothing after the final end', (t) => {
+  it('takes one final end of a task, also after a soft timeout', (t) => {
     let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-router-late-'));
     let sg = new StateGraph({
       snapshotPath: path.join(dir, 'state.json'),
@@ -119,14 +119,18 @@ describe('the end of a run in its chat', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     });
     let router = new TaskRouter({ stateGraph: sg, broadcastMonitor() {} });
-    let end = (type, softTimeout, response) => router.route({
-      params: { taskId: 'late', type, data: { response, meta: { status: type, softTimeout } } },
+    let end = (taskId, type, softTimeout, response) => router.route({
+      params: { taskId, type, data: { response, meta: { status: type, softTimeout } } },
     });
     let final = 'RECOVERY_DECISION: {"runId":"one"}';
-    end('done', true, 'Still working');
-    end('done', false, final);
+    sg.set('tasks/late', { status: 'running', softTimeout: true }, 'test');
+    end('late', 'done', false, final);
     assert.deepEqual([sg.get('tasks/late').softTimeout, sg.get('tasks/late').recoveryFinal], [false, final]);
-    end('error', false, '');
+    end('late', 'error', false, '');
     assert.equal(sg.get('tasks/late').status, 'done');
+    // A stop of a task past its soft timeout is its end: a result that comes later changes nothing.
+    end('stopped', 'cancelled', true, '');
+    end('stopped', 'done', false, final);
+    assert.deepEqual([sg.get('tasks/stopped').status, sg.get('tasks/stopped').recoveryFinal], ['cancelled', undefined]);
   });
 });

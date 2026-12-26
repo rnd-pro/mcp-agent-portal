@@ -352,7 +352,6 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     next.prompt = step.prompt;
     if (step.focusGraph) next.focus_graph = step.focusGraph;
   }
-  delete next.fallback_prompt;
   delete next.chatId;
   delete next.parentChatId;
   if (!next.resource_group) delete next.resource_group;

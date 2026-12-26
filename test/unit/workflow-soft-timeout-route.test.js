@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it, mock } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,11 +16,8 @@ import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { TaskRouter } from '../../src/node/proxy/task-router.js';
 import { closeTestBoard, openTestBoard, plantCard } from './support/workflow-board-fixture.js';
 
-const TASK_RECORD_TTL_MS = 10 * 60 * 1000;
-const DEAD_PID = 999999;
-
-// The Portal learns a soft timeout only through the notification Agent Pool sends and the stored task record the router
-// writes from it. These tests run that real path, not a planted runtime-task map.
+// The Portal learns the end of a task only through the notification Agent Pool sends and the stored task record the router
+// writes from it. This test runs that real path, not a planted runtime-task map.
 describe('a soft-timed-out Agent Pool task through the task router and the board reconcile', () => {
   let tmpDir;
   let board;
@@ -104,74 +101,37 @@ describe('a soft-timed-out Agent Pool task through the task router and the board
 
   afterEach(async () => {
     setNotifyCallback(null);
-    mock.timers.reset();
     for (let index = 1; index <= taskSeq; index += 1) removeTask(`soft-route-${index}`);
     await closeTestBoard(board, tmpDir);
   });
 
-  it('keeps the run in flight with its named wait while the worker lives, then completes on the late result', async () => {
+  it('keeps the run in flight after the soft timeout, and completes it on the one final result', async () => {
     let taskId = `soft-route-${++taskSeq}`;
     startPoolTask(taskId, process.pid);
     let runId = plantRunOn(taskId);
+    board.sg.set(`tasks/${taskId}`, {
+      id: taskId,
+      status: 'running',
+      pid: process.pid,
+      updatedAt: board.clock.now,
+    }, 'test:started');
     completeTask(taskId, {
       exitCode: 0,
       response: 'Partial response',
       softTimeout: true,
       timeoutSeconds: 600,
     });
-    routeNotice(lastNotice(taskId, 'done'));
-
+    assert.equal(lastNotice(taskId, 'done'), undefined, 'the partial answer ends nothing');
     await reconcile();
-
-    let waiting = board.sg.get(`workflowRuns/${runId}`);
-    assert.equal(waiting.status, 'running', 'a live worker keeps the run in flight');
-    assert.equal(waiting.liveWorkerWait?.reason, 'waiting_live_worker');
-    assert.equal(waiting.liveWorkerWait?.pid, process.pid);
+    assert.equal(board.sg.get(`workflowRuns/${runId}`).status, 'running');
 
     updateTaskResult(taskId, {
       exitCode: 0,
       response: 'Final response',
     });
     routeNotice(lastNotice(taskId, 'done'));
-
     await reconcile();
-
-    let finished = board.sg.get(`workflowRuns/${runId}`);
-    assert.equal(finished.status, 'completed', 'the late result completes the run');
-    assert.equal(finished.liveWorkerWait ?? null, null);
-  });
-
-  it('keeps a soft-timed-out task record past the record TTL while its worker lives', () => {
-    mock.timers.enable({ apis: ['setTimeout'] });
-    let taskId = `soft-route-${++taskSeq}`;
-    startPoolTask(taskId, process.pid);
-    completeTask(taskId, {
-      exitCode: 0,
-      response: 'Partial response',
-      softTimeout: true,
-      timeoutSeconds: 600,
-    });
-    routeNotice(lastNotice(taskId, 'done'));
-
-    mock.timers.tick(TASK_RECORD_TTL_MS + 1000);
-
-    assert.notEqual(board.sg.get(`tasks/${taskId}`), undefined, 'the live worker keeps its record');
-  });
-
-  it('removes a soft-timed-out task record once its worker process is gone', () => {
-    mock.timers.enable({ apis: ['setTimeout'] });
-    let taskId = `soft-route-${++taskSeq}`;
-    startPoolTask(taskId, DEAD_PID);
-    completeTask(taskId, {
-      exitCode: 0,
-      response: 'Partial response',
-      softTimeout: true,
-      timeoutSeconds: 600,
-    });
-    routeNotice(lastNotice(taskId, 'done'));
-
-    mock.timers.tick(TASK_RECORD_TTL_MS + 1000);
-
-    assert.equal(board.sg.get(`tasks/${taskId}`), undefined, 'a dead worker leaves no record behind');
+    assert.equal(notifications.filter(item => item.taskId === taskId && item.type === 'done').length, 1);
+    assert.equal(board.sg.get(`workflowRuns/${runId}`).status, 'completed');
   });
 });

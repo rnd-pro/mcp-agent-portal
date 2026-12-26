@@ -11,7 +11,6 @@ export const RUN_LOST_REASON_EXITED = 'exited';
 export const RUN_LOST_REASON_QUIET = 'quiet';
 
 export const LIVE_WORKER_WAIT_REASON = 'waiting_live_worker';
-const LATE_RESULT_GRACE_MS = 60_000;
 
 const STALE_AUDIT_REFUSAL_PATTERN = /artifacts changed after the audit/i;
 
@@ -92,8 +91,7 @@ export function hasLiveWorker(runs, runtimeTasks, isAlive = isProcessAlive) {
 
 /**
  * The named wait of a run whose task hit the delegate soft timeout while its worker process still runs. Agent Pool
- * keeps such a task running or, in some results, settles it as done; either way the run stays in flight until the late
- * result arrives or the process exits.
+ * keeps such a task running until its one final result.
  * @param {{taskIds?: string[]}} run
  * @param {Map<string, object>|object} runtimeTasks
  * @param {(pid: number) => boolean} [isAlive]
@@ -114,28 +112,14 @@ export function softTimeoutLiveWait(run, runtimeTasks, isAlive = isProcessAlive)
 }
 
 /**
- * Whether a task of the run ended only by its soft timeout: its final result has not arrived.
+ * Whether the last word of a task of the run is the partial answer of its soft timeout. An earlier Agent Pool settled such
+ * a task as done.
  * @param {{taskIds?: string[]}} run
  * @param {Map<string, object>|object} runtimeTasks
  * @returns {boolean}
  */
 export function hasProvisionalEnd(run, runtimeTasks) {
   return (run?.taskIds ?? []).some(taskId => lookupTask(runtimeTasks, taskId)?.softTimeout === true);
-}
-
-/**
- * The live-worker wait, and after the worker exited the short wait for the late result, which Agent Pool reports only
- * once the output of the process is read.
- * @param {{taskIds?: string[], liveWorkerWait?: {exitedAt?: number}|null}} run
- * @param {Map<string, object>|object} runtimeTasks
- * @param {number} now epoch milliseconds
- * @returns {object|null}
- */
-export function lateResultWait(run, runtimeTasks, now) {
-  let live = softTimeoutLiveWait(run, runtimeTasks);
-  if (live || !hasProvisionalEnd(run, runtimeTasks) || runWorkerState(run, runtimeTasks) !== WORKER_EXITED) return live;
-  let exitedAt = run.liveWorkerWait?.exitedAt ?? now;
-  return now - exitedAt < LATE_RESULT_GRACE_MS ? { reason: LIVE_WORKER_WAIT_REASON, exitedAt } : null;
 }
 
 /**

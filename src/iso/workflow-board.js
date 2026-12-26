@@ -2203,11 +2203,12 @@ export function normalizeProviderLimit(limit, endedAt) {
 }
 
 function normalizeRunStop(value) {
-  let stop = /** @type {{ reason?: unknown, limitSeconds?: unknown, elapsedSeconds?: unknown } | null} */ (value);
+  let stop = /** @type {{ reason?: unknown, limitSeconds?: unknown, limitSteps?: unknown, elapsedSeconds?: unknown } | null} */ (value);
   if (!stop || typeof stop !== 'object' || !textOrNull(stop.reason)) return null;
   return {
     reason: textOrNull(stop.reason),
     limitSeconds: Number(stop.limitSeconds) || null,
+    ...(Number(stop.limitSteps) ? { limitSteps: Number(stop.limitSteps) } : {}),
     elapsedSeconds: Number(stop.elapsedSeconds) || null,
   };
 }

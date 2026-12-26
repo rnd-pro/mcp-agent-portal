@@ -7,8 +7,8 @@ import path from 'node:path';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { closeTestBoard, openTestBoard, plantCard } from './support/workflow-board-fixture.js';
 
-// A delegate soft timeout settles the Agent Pool task as done while its worker process still runs. The run stays in
-// flight with a named live-worker wait until the late result arrives; it then completes normally.
+// After a delegate soft timeout Agent Pool keeps the task running until its one final result. The run stays in flight with
+// a named live-worker wait and ends as that result says.
 describe('a run whose delegate soft timeout left a live worker', () => {
   let tmpDir;
   let board;
@@ -70,10 +70,9 @@ describe('a run whose delegate soft timeout left a live worker', () => {
     plantRunningCard(id);
 
     await reconcileWith(id, {
-      status: 'done',
+      status: 'running',
       softTimeout: true,
       pid: process.pid,
-      completedAt: 990,
       lastEventAt: 995,
     });
 
@@ -88,10 +87,9 @@ describe('a run whose delegate soft timeout left a live worker', () => {
     let id = 'soft-late';
     plantRunningCard(id);
     await reconcileWith(id, {
-      status: 'done',
+      status: 'running',
       softTimeout: true,
       pid: process.pid,
-      completedAt: 990,
     });
 
     await reconcileWith(id, {
@@ -106,67 +104,48 @@ describe('a run whose delegate soft timeout left a live worker', () => {
     assert.equal(run.liveWorkerWait, null);
   });
 
-  it('takes the failure that follows the exit of the process, not the provisional end', async () => {
-    let id = 'soft-failed-late';
-    plantRunningCard(id);
-    let provisional = {
-      status: 'done',
-      softTimeout: true,
-      pid: 999999,
-      completedAt: 990,
-    };
-    await reconcileWith(id, provisional);
-    board.clock.now += 5_000;
-    await reconcileWith(id, provisional);
-    assert.equal(runOf(id).status, 'running', 'the late result can still arrive');
+  it('waits for the final result after the exit of the process, also for an audit', async () => {
+    for (let stage of ['execute', 'audit']) {
+      let id = `soft-exited-${stage}`;
+      plantRunningCard(id);
+      board.sg.set(`workflowRuns/run-${id}`, {
+        ...runOf(id),
+        roleRouting: {
+          stage,
+        },
+      });
+      let provisional = {
+        status: 'running',
+        softTimeout: true,
+        pid: 999999,
+        lastEventAt: board.clock.now,
+      };
+      await reconcileWith(id, provisional);
+      board.clock.now += 61_000;
+      await reconcileWith(id, provisional);
+      assert.equal(runOf(id).status, 'running', 'the output of the process can still be open');
 
+      await reconcileWith(id, {
+        status: 'error',
+        error: 'exit code 1',
+        softTimeout: false,
+        pid: null,
+        completedAt: board.clock.now,
+      });
+      assert.equal(runOf(id).status, 'error');
+    }
+  });
+
+  it('completes no run on the partial answer an earlier Agent Pool settled as done', async () => {
+    let id = 'soft-settled';
+    plantRunningCard(id);
     await reconcileWith(id, {
-      status: 'error',
-      error: 'exit code 1',
-      softTimeout: false,
-      pid: null,
-      completedAt: board.clock.now,
-    });
-    assert.equal(runOf(id).status, 'error');
-  });
-
-  it('never completes an audit that has no final result', async () => {
-    let id = 'soft-audit';
-    plantRunningCard(id);
-    board.sg.set(`workflowRuns/run-${id}`, {
-      ...runOf(id),
-      roleRouting: {
-        stage: 'audit',
-      },
-    });
-    let provisional = {
       status: 'done',
       softTimeout: true,
       pid: 999999,
       completedAt: 990,
-    };
-    await reconcileWith(id, provisional);
-    board.clock.now += 61_000;
-    await reconcileWith(id, provisional);
+    });
     assert.equal(runOf(id).status, 'error');
-  });
-
-  it('completes a soft-timed-out run whose worker process exited a while ago without a late result', async () => {
-    let id = 'soft-exited';
-    plantRunningCard(id);
-    let provisional = {
-      status: 'done',
-      softTimeout: true,
-      pid: 999999,
-      completedAt: 990,
-    };
-    await reconcileWith(id, provisional);
-    board.clock.now += 61_000;
-    await reconcileWith(id, provisional);
-
-    let run = runOf(id);
-    assert.equal(run.status, 'completed');
-    assert.equal(run.liveWorkerWait, null);
   });
 });
 

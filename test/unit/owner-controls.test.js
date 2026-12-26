@@ -281,7 +281,7 @@ describe('owner controls', () => {
     await command('a3', 'request_audit');
     let audit = () => harness.service.getCard('a3').metadata.independentAudit;
     let task = `tasks/${audit().taskId}`;
-    harness.sg.merge(task, { status: 'done', softTimeout: true, pid: process.pid, events: [{ text: 'So far good.\nCOMPLETION_PROOF: PASS' }] });
+    harness.sg.merge(task, { status: 'running', softTimeout: true, pid: process.pid, events: [{ text: 'So far good.\nCOMPLETION_PROOF: PASS' }] });
     await controls().reconcile({}, {});
     assert.equal(audit().status, 'running');
     harness.sg.merge(task, { status: 'done', softTimeout: false, pid: null });

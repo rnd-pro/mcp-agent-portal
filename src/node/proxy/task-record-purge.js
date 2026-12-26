@@ -1,4 +1,4 @@
-import { RUNNING_RUN_STATUSES, WORKER_ALIVE, taskWorkerState } from '../workflow-run-liveness.js';
+import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 
 export const TASK_RECORD_TTL_MS = 10 * 60 * 1000;
 const FINISHED = new Set(['done', 'completed', 'error', 'failed', 'cancelled', 'lost']);
@@ -22,8 +22,7 @@ function pendingTasks(sg) {
 
 /** @returns {boolean} */
 function keepTask(task, taskId, pending) {
-  return pending.has(taskId) || task.suspended
-    || (task.softTimeout === true && taskWorkerState(task) === WORKER_ALIVE);
+  return pending.has(taskId) || task.suspended;
 }
 
 /**

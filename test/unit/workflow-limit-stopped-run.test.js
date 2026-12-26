@@ -90,4 +90,23 @@ describe('a run that its own limit stopped', () => {
     assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
     assert.match(harness.pool.calls.at(-1).prompt, /Sandbox rejected the command[^]*RECOVERY_DECISION/);
   });
+
+  it('waits for the limit of the provider first, and diagnoses a failed resume only without a limit', async () => {
+    await execute();
+    let resumeFailure = { provider: 'claude', sessionId: '5f607182-0000-4000-8000-000000000003', evidence: 'uncertain' };
+    let until = harness.clock.value + 60 * MINUTE;
+    await end({ error: 'Usage limit reached', result: { providerLimit: { until }, resumeFailure } });
+    assert.equal(card().metadata.runRecovery, undefined);
+    await tick();
+    assert.deepEqual(stages(), ['orchestrate', 'execute'], 'the wait costs no turn');
+
+    harness.clock.value = until;
+    for (let pass = 0; pass < 4 && stages().length < 3; pass++) {
+      harness.clock.value += 20 * MINUTE;
+      await tick();
+    }
+    assert.equal(stages().length, 3, 'one ordinary turn takes the card on after the reset');
+    await end({ error: 'The conversation could not be resumed.', result: { resumeFailure } });
+    assert.deepEqual([card().metadata.runRecovery.phase, card().metadata.runRecovery.evidence], ['diagnose', 'uncertain']);
+  });
 });

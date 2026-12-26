@@ -157,8 +157,7 @@ export class TaskRouter {
 
     let sessionId = validSessionId(data?.sessionId);
     let previous = sg.get(`tasks/${taskId}`);
-    // The end by a soft timeout is provisional: the late result replaces it.
-    if (['completed', 'cancelled', 'error', 'done', 'failed'].includes(previous?.status) && !previous.softTimeout
+    if (['completed', 'cancelled', 'error', 'done', 'failed'].includes(previous?.status)
       && (type === 'session' || isTerminalTaskNotificationType(type))) return;
     let sessionReport = type === 'session' && sessionId;
     if ((meta || isTerminalTaskNotificationType(type) || sessionReport) && type !== 'event') {
