@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 
 import { clearLeftovers, packConversation } from '../../../packages/agent-pool-mcp/src/runner/conversation-archive.js';
-import { takeLock } from '../../../packages/agent-pool-mcp/src/runner/conversation-files.js';
+import { syncFile, takeLock } from '../../../packages/agent-pool-mcp/src/runner/conversation-files.js';
+import { listArchives } from '../../../packages/agent-pool-mcp/src/runner/conversation-records.js';
 
 // A process cannot give itself a higher priority than it was started with.
 if (os.getPriority() < os.constants.priority.PRIORITY_LOW) os.setPriority(os.constants.priority.PRIORITY_LOW);
@@ -28,9 +29,26 @@ function askOwner() {
   });
 }
 
+// The archive has its name and the original is still in its place: without this note it stays there.
+async function describeArchive({ archive }, sessionId, packedFor) {
+  let { record, manifest } = (await listArchives(archive, sessionId)).at(-1);
+  await fs.writeFile(`${record}.part`, JSON.stringify({
+    ...manifest,
+    packedFor,
+  }), { mode: 0o600 });
+  await syncFile(`${record}.part`);
+  await fs.rename(`${record}.part`, record);
+}
+
+async function mayRemove(folders, sessionId) {
+  let packedFor = await askOwner();
+  if (packedFor && typeof packedFor === 'object') await describeArchive(folders, sessionId, packedFor);
+  return Boolean(packedFor);
+}
+
 const JOBS = {
   clear: ({ folders }) => clearLeftovers(folders),
-  pack: ({ folders, conversation }) => packConversation(folders, conversation, askOwner),
+  pack: ({ folders, conversation }) => packConversation(folders, conversation, () => mayRemove(folders, conversation.sessionId)),
 };
 
 process.on('disconnect', () => process.exit());

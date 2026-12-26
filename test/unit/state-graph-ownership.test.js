@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { StateGraph } from '../../src/node/state-graph.js';
 
@@ -257,6 +259,29 @@ describe('state-graph single-writer ownership guard', () => {
     let reloaded = makeSG('C', { pid: 1003 });
     reloaded.load();
     assert.equal(reloaded._state.ui?.b, 'B', 'the new owner\'s commit is in the reloaded state');
+  });
+
+  it('runs the other exit handlers when another backend took the state just before the exit', () => {
+    let source = new URL('../../src/node/state-graph.js', import.meta.url).href;
+    let script = `
+      import fs from 'node:fs';
+      process.env.PORTAL_BACKEND = '1';
+      let { getStateGraph } = await import(${JSON.stringify(source)});
+      let sg = getStateGraph();
+      process.on('exit', () => fs.writeSync(1, 'cleaned'));
+      fs.writeFileSync(sg.snapshotPath + '.owner', JSON.stringify({ pid: process.ppid, token: 'other' }));
+      process.exit();
+    `;
+    let output = execFileSync(process.execPath, [
+      '--import',
+      fileURLToPath(new URL('../setup/isolated-home.js', import.meta.url)),
+      '--input-type=module',
+      '--eval',
+      script,
+    ], {
+      encoding: 'utf8',
+    });
+    assert.equal(output, 'cleaned');
   });
 
   it('with the guard OFF (default) writes always proceed and no owner file is created', () => {

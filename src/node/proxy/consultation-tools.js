@@ -14,6 +14,7 @@ import { consultationTarget } from '../../../packages/agent-pool-mcp/src/tools/c
 import { runCeilingSeconds } from '../../../packages/agent-pool-mcp/src/runner/config.js';
 
 import { taskHistory } from '../orchestration/task-history.js';
+import { savedSessionOf } from '../session-id.js';
 
 const activeConsultations = new Set();
 
@@ -29,7 +30,7 @@ async function consultantChatFor(proxyManager, parentTaskId, projectId, route, a
     [...(Array.isArray(args.resources) ? args.resources : [])].sort(), args.cwd ?? run?.workingDir]);
   let existing = sg.listChats().find(chat => chat.agent === 'consultant' && chat.workItemKey === workItemKey
     && chat.consultationScope === scope && !chat.archivedAt);
-  if (existing) return { sg, chatId: existing.id, sessionId: sg.getChat(existing.id)?.sessionId ?? null, grant: existing.consultationGrant };
+  if (existing) return { sg, chatId: existing.id, sessionId: savedSessionOf(sg.getChat(existing.id)), grant: existing.consultationGrant };
   let created = sg.createChat({
     name: 'Consultant',
     agent: 'consultant',

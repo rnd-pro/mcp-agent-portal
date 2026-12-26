@@ -10,6 +10,15 @@ export const DEFAULT_LIFECYCLE_SETTINGS = Object.freeze({
   reconcileMinutes: 15,
 });
 
+/** When and how much the cleanup packs of the saved conversations. */
+export const PACKING = Object.freeze({
+  // Since the last line of a conversation.
+  idleMs: 6 * 60 * 60 * 1000,
+  // A pass begins no further conversation after this time or this much.
+  passMs: 60_000,
+  passBytes: 1024 ** 3,
+});
+
 const ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LIFECYCLE_SETTINGS));
 const OVERRIDE_SCOPES = ['host', 'executor'];
 const DAY_MS = 24 * 60 * 60 * 1000;

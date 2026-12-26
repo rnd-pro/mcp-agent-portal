@@ -143,7 +143,7 @@ describe('the finish times of all cards', () => {
       });
       let seconds = (performance.now() - start) / 1000;
       delay.disable();
-      assert.equal(packed.length, openCards ? 0 : sessions.length);
+      assert.equal(packed.length, sessions.length);
       let longest = delay.max / 1e6;
       t.diagnostic(`longest block ${longest.toFixed(1)} ms, ${seconds.toFixed(2)} s in all`);
       assert.ok(longest < 50, `the longest block was ${longest.toFixed(1)} ms`);

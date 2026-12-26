@@ -1,7 +1,7 @@
 import { WebSocketServer } from 'ws';
 import path from 'node:path';
 import { getStateGraph } from '../state-graph.js';
-import { applyTaskSessionToChat } from '../session-id.js';
+import { applyTaskSessionToChat, savedSessionOf } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import { parsedMessage, reportSocketProblems } from './socket-problems.js';
 import { normalizeResourceGroup, prepareDelegateTaskCall, resolveChatCreationAgent } from './chat-delegate-routing.js';
@@ -191,7 +191,7 @@ export class ChatWsServer {
         if (!model && chatData.model) model = chatData.model;
         if (reasoningEffort == null && chatData.reasoningEffort != null) reasoningEffort = chatData.reasoningEffort;
         if (serviceTier == null && chatData.serviceTier != null) serviceTier = chatData.serviceTier;
-        if (!sessionId && chatData.sessionId) sessionId = chatData.sessionId;
+        if (!sessionId) sessionId = savedSessionOf(chatData);
         if (!approval_mode && chatData.approval_mode) approval_mode = chatData.approval_mode;
         if (!hasResourceGroupOverride && !resource_group && chatData.resource_group) {
           resource_group = normalizeResourceGroup(chatData.resource_group);

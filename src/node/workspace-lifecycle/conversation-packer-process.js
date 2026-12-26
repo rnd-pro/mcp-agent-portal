@@ -17,7 +17,7 @@ export function startPacker(folders, signal) {
     execArgv: [],
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
-  /** @type {{resolve: Function, reject: Function, mayRemove?: () => Promise<boolean>}|null} */
+  /** @type {{resolve: Function, reject: Function, mayRemove?: () => Promise<object|boolean|null>}|null} */
   let job = null;
   let ended = null;
 
@@ -49,7 +49,7 @@ export function startPacker(folders, signal) {
       });
       send({
         type: 'answer',
-        value: value === true,
+        value: value || false,
       });
       return;
     }
@@ -98,7 +98,7 @@ export function startPacker(folders, signal) {
     clear: () => run({ type: 'clear' }),
     /**
      * @param {import('../../../packages/agent-pool-mcp/src/runner/conversation-archive.js').Conversation} conversation
-     * @param {() => Promise<boolean>} mayRemove
+     * @param {() => Promise<object|boolean|null>} mayRemove an object goes into the record of the archive as `packedFor`
      * @returns {Promise<import('../../../packages/agent-pool-mcp/src/runner/conversation-archive.js').PackResult>}
      */
     pack: (conversation, mayRemove) => run({

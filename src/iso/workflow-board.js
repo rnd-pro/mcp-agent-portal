@@ -2137,6 +2137,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // A stop or cancel whose end Agent Pool did not confirm: the run is not stopped, the request is kept; null otherwise.
     stopRequest: normalizeRunStopRequest(input.stopRequest),
     criticalReason: textOrNull(input.criticalReason),
+    // Nothing was started, because the packed conversation of the run's chat could not be unpacked.
+    unpackFailed: input.unpackFailed === true,
     // The worker processes of the run's tasks, remembered when they were first seen: a silent run is proven
     // ended by these records even after its task record is gone.
     workerProcesses: normalizeStopProcesses(input.workerProcesses),
@@ -2263,6 +2265,8 @@ function normalizeReadOnlyCheck(value) {
     after: textOrNull(value.after),
     changed: typeof value.changed === 'boolean' ? value.changed : null,
     ...(Array.isArray(value.files) ? { files: textArray(value.files) } : {}),
+    ...(textOrNull(value.content) ? { content: textOrNull(value.content) } : {}),
+    ...(value.stagingOnly === true ? { stagingOnly: true } : {}),
   };
 }
 
