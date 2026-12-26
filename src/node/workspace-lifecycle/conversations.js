@@ -7,6 +7,7 @@ import { taskHistory } from '../orchestration/task-history.js';
 import { savedSessionOf } from '../session-id.js';
 import { packingRefusal } from './conversation-host.js';
 import { startPacker } from './conversation-packer-process.js';
+import { removeEmptyFolders } from './conversation-folders.js';
 import { readFinishTimes } from './finished-cards.js';
 import { PACKING } from './settings.js';
 import { createPacer } from './sliced.js';
@@ -361,6 +362,14 @@ export async function archiveFinishedConversations({
         });
       }
       if (result.stopped || packer.ended) break;
+    }
+    if (!result.stopped && !packer?.ended) {
+      let { byTask } = taskHistory(stateGraph);
+      await removeEmptyFolders(folders, {
+        isOver: id => FINAL_RUN_STATUSES.has(byTask.get(id)?.status),
+        before: start - limits.idleMs,
+        signal,
+      });
     }
   } catch (error) {
     if (!packer?.ended) throw error;

@@ -404,6 +404,47 @@ describe('packing the conversations nothing goes on with', () => {
     assert.equal(fs.readFileSync(fileOf(SESSION), 'utf8') === content, true);
   });
 
+  it('removes empty folders of ended runs and packed sessions, and nothing else', async () => {
+    let project = path.dirname(fileOf(SESSION));
+    let old = new Date(Date.now() - 30 * HOUR_MS);
+    let folder = (sessionId, time = old, file = null) => {
+      let inner = path.join(project, sessionId, 'tool-results');
+      fs.mkdirSync(inner, { recursive: true });
+      if (file) fs.writeFileSync(path.join(inner, file), 'x');
+      for (let dir of [inner, path.dirname(inner)]) fs.utimesSync(dir, time, time);
+    };
+    let runs = [10, 11, 12, 13].map(id);
+    state.workflowRuns.first.taskIds.push(...runs);
+    state.workflowRuns.active = {
+      id: 'active',
+      cardId: 'card',
+      status: 'running',
+      taskIds: [id(14)],
+    };
+    folder(id(10));
+    folder(id(11), new Date());
+    folder(id(12), old, 'result.txt');
+    save(id(13), HOUR_MS);
+    folder(id(13));
+    folder(id(14));
+    folder(id(15));
+    await pack();
+    assert.deepEqual(fs.readdirSync(project).filter(name => !name.endsWith('.jsonl')), [11, 12, 13, 14, 15].map(id));
+
+    for (let name of fs.readdirSync(project)) fs.rmSync(path.join(project, name), {
+      recursive: true,
+      force: true,
+    });
+    let unknown = path.join(folders.projects, '-tmp-unknown');
+    fs.mkdirSync(unknown);
+    fs.utimesSync(unknown, old, old);
+    await pack();
+    assert.equal(fs.existsSync(project), true, 'it changed a moment ago');
+    fs.utimesSync(project, old, old);
+    await pack();
+    assert.deepEqual(fs.readdirSync(folders.projects), ['-tmp-unknown']);
+  });
+
   it('does not count an event an orchestrator has handled', async () => {
     state.orchestratorInboxes = {
       main: {
