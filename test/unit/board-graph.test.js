@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
+import { createInspectorFactRows } from '../../web/panels/WorkflowBoard/workflow-card-inspector-facts.js';
 import {
   buildWorkflowBoardProjectionFromContext,
   createWorkflowBoardRenderContext,
@@ -113,6 +114,8 @@ describe('workflow board graph model', () => {
     let parent = board.cards.find(item => item.id === 'parent');
     assert.equal(parent.columnId, 'tasks', 'commands still address the stored lane');
     assert.equal(parent.displayColumnId, 'doing');
+    let tree = createInspectorFactRows({ id: 'root', childCardIds: ['parent'] }, board).find(row => row.key === 'treeNodes');
+    assert.match(tree.value, /Plugin.*doing/, 'the inspector names the column the board shows');
     let model = buildWorkflowBoardCanvasGraphModel(buildWorkflowBoardProjectionFromContext(context));
     let links = kind => model.edges.filter(edge => edge.kind === 'workflow.board.' + kind);
     assert.deepEqual(links('decomposition').map(edge => edge.to).sort(), ['card:install', 'card:route', 'card:verify']);
