@@ -10,6 +10,9 @@ import { DEFAULT_WORKFLOW_BOARD_ID, checkPassed } from '../../src/iso/workflow-b
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+
+// No process has this id on the test host, so a dead worker's recorded process is proven ended.
+const ENDED_PROCESS_PID = 2_147_483_000;
 import { auditSnapshot, initAuditRepository } from './support/audit-repository.js';
 
 // A delegate stub that mirrors the agent-pool slot ledger: it reserves a capacity slot keyed by
@@ -965,10 +968,10 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     let { cardId, runId, taskId } = plantRunningCard('resume-wip');
     assert.equal(service.getCard(cardId).columnId, 'in-progress');
 
-    // The worker was orphaned by a backend restart: its task ends `lost` (heartbeat timeout). That is a
-    // RESUMABLE interruption — workflowRunStatusFromRuntime surfaces it as run status `error`, but it must
-    // NOT be treated as finished-but-failed.
-    let runtimeTasks = new Map([[taskId, { id: taskId, status: 'lost', updatedAt: 1500 }]]);
+    // The worker was orphaned by a backend restart: its task ends `lost` (heartbeat timeout) and its process has
+    // ended. That is a RESUMABLE interruption — workflowRunStatusFromRuntime surfaces it as run status `error`, but it
+    // must NOT be treated as finished-but-failed.
+    let runtimeTasks = new Map([[taskId, { id: taskId, status: 'lost', updatedAt: 1500, pid: ENDED_PROCESS_PID }]]);
     await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
 
     let card = service.getCard(cardId);
@@ -984,12 +987,18 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
   });
 
   it('liveness watchdog: an active run whose runtime task is gone + stale self-heals (resumable re-queue)', async () => {
-    let { cardId, runId } = plantRunningCard('phantom-wip');
+    let { cardId, runId, taskId } = plantRunningCard('phantom-wip');
     assert.equal(service.getCard(cardId).columnId, 'in-progress');
 
-    // The worker died (e.g. killed externally) and its runtime task is gone (empty map); advance the
-    // clock past the staleness window. The run is still marked "running" — a phantom that would
-    // otherwise wedge the card forever.
+    // The worker died (e.g. killed externally) and its process has ended; the run remembers that process while the
+    // task is still reported. Then the runtime task is gone (empty map) and the clock passes the staleness window.
+    // The run is still marked "running" — a phantom that would otherwise wedge the card forever.
+    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map([[taskId, {
+      id: taskId,
+      status: 'running',
+      updatedAt: 900,
+      pid: ENDED_PROCESS_PID,
+    }]]));
     now = 901 + 16 * 60 * 1000;
     let result = await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map());
 

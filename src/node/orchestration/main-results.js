@@ -32,7 +32,7 @@ const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
  * @param {(card: object) => number|null} board.revisionOf the input revision the card's work must match
  * @param {(card: object) => Progress} board.progressOf
  */
-export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf, progressOf }) {
+export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf, progressOf, holdDueAt }) {
   function lastTurn(card) {
     return runsOf(card.id).filter(isOrchestratorRun).at(-1) ?? null;
   }
@@ -51,13 +51,16 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   }
 
   // When a card last closed, stopped or asked; null while its own orchestrator carries it on. A question counts from
-  // when it was asked: the later move into the decision lane is no news.
+  // when it was asked: the later move into the decision lane is no news. A held card counts from its hold time
+  // (holdDueAt, or null) and the later of the two wins, so an older hold never hides a newer question of the same child.
   function changedAt(card) {
     let { enteredColumnAt, orchestratorBlock, escalation } = card.metadata ?? {};
     if (closedAs(card)) return enteredColumnAt ?? card.updatedAt;
     let askedAt = hasActiveEscalation(card) && escalation.kind === 'needs_human' ? escalation.lastAt ?? card.updatedAt : null;
-    if (asksOwner(card)) return askedAt ?? enteredColumnAt ?? card.updatedAt;
-    return orchestratorBlock ? orchestratorBlock.at : askedAt;
+    let otherAt = asksOwner(card) ? askedAt ?? enteredColumnAt ?? card.updatedAt : orchestratorBlock ? orchestratorBlock.at : askedAt;
+    let heldAt = holdDueAt?.(card) ?? null;
+    if (heldAt === null) return otherAt;
+    return otherAt === null ? heldAt : Math.max(heldAt, otherAt);
   }
 
   function isRejected(child) {

@@ -20,8 +20,9 @@ import { DEAD_RUN_STATUSES } from './card-replies.js';
  * @param {(card: object) => 'done'|'rejected'|null} board.closedAs
  * @param {(card: object) => object[]} board.workBelow the cards that carry the work below a card
  * @param {(cardId: string) => object[]} board.childrenOf
+ * @param {(card: object) => {runId: string, at: number, reason: string}|null} board.heldRunOf
  */
-export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, childrenOf }) {
+export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, childrenOf, heldRunOf }) {
   let outcomeId = (child, outcome) => `${child.id}:${outcome.key}`;
 
   // A closed child whose decomposed work is still open closes with the last card below it.
@@ -46,6 +47,15 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
    */
   function outcomeOf(child) {
     if (closedAs(child)) return closing(child);
+    let held = heldRunOf(child);
+    if (held) {
+      return {
+        key: `held:${held.runId}`,
+        kind: 'discovered',
+        detail: `Card ${child.id} "${child.title}" is held: ${held.reason}`,
+        at: held.at,
+      };
+    }
     let { orchestratorBlock: stop, escalation } = child.metadata ?? {};
     // The convergence limit holds the parent too, and the restart limit is reported when it is reached.
     if (stop && !['root_convergence', RESTART_CAP].includes(stop.cause)) {

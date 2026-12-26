@@ -156,7 +156,7 @@ export function isStaleAuditRefusal(detail) {
  * @param {string} taskId
  * @returns {object|undefined}
  */
-function lookupTask(runtimeTasks, taskId) {
+export function lookupTask(runtimeTasks, taskId) {
   if (runtimeTasks instanceof Map) return runtimeTasks.get(taskId);
   return runtimeTasks?.[taskId];
 }
