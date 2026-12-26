@@ -54,6 +54,18 @@ describe('a run that its own limit stopped', () => {
     await harness.service.drainWorkflowQueue(harness.board.id, {});
   }
 
+  // MAIN reads the stop once before the owner is asked.
+  async function assertOnlyMainFollows(count) {
+    for (let pass = 0; pass < 3; pass++) {
+      harness.clock.value += 61 * MINUTE;
+      await tick();
+      if (harness.runOf('task').status === 'running') await harness.finish('task', 'Nothing to add.');
+    }
+    assert.equal(stages().length, count);
+    assert.equal(harness.runOf('task').projectOrchestrator, 'main');
+    assert.equal(card().metadata.escalation.kind, 'needs_human');
+  }
+
   for (let reason of ['ceiling', 'inactivity']) {
     it(`goes back to the orchestrator at once and only once (${reason})`, async () => {
       await execute();
@@ -63,9 +75,7 @@ describe('a run that its own limit stopped', () => {
       await tick();
       assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
       await harness.finish('task', 'Nothing to add.');
-      harness.clock.value += 60 * MINUTE;
-      await tick();
-      assert.equal(stages().length, 3);
+      await assertOnlyMainFollows(4);
     });
   }
 
@@ -76,8 +86,8 @@ describe('a run that its own limit stopped', () => {
       harness.clock.value += 20 * MINUTE;
       await tick();
     }
-    assert.deepEqual(stages(), ['orchestrate']);
-    assert.equal(card().metadata.orchestratorBlock.cause, 'undecided');
+    assert.deepEqual(stages(), ['orchestrate', 'orchestrate']);
+    await assertOnlyMainFollows(2);
   });
 
   it('asks the orchestrator for one diagnosis after a failure of the environment', async () => {

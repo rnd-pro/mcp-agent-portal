@@ -67,7 +67,7 @@ describe('the row of a card whose audit needs an order', () => {
         reason: 'test',
       });
       await tick();
-      assert.match(rowText(), /The audit was stopped\. A new audit needs an order/);
+      assert.match(rowText(), /The owner (stopped|cancelled) this card\. Only a person starts it again/);
       assert.doesNotMatch(rowText(), /Scheduler/);
     });
   }
@@ -104,9 +104,13 @@ describe('the row of a card whose audit needs an order', () => {
     await tick();
     assert.equal(harness.runOf('page').roleRouting.stage, 'orchestrate');
     assert.match(harness.pool.calls.at(-1).prompt, /did not complete: The run was stopped at its 2400s ceiling/);
-    await harness.finish('page', 'Nothing decided.');
-    harness.clock.value += 60 * 60_000;
-    await tick();
-    assert.equal(harness.pool.calls.length, turns + 1);
+    // The project orchestrator reads it once, then MAIN, and then the owner is asked.
+    for (let read of [1, 2, 2]) {
+      assert.equal(harness.pool.calls.length, turns + read);
+      if (harness.runOf('page').status === 'running') await harness.finish('page', 'Nothing decided.');
+      harness.clock.value += 61 * 60_000;
+      await tick();
+    }
+    assert.equal(harness.runOf('page').projectOrchestrator, 'main');
   });
 });

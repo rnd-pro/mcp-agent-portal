@@ -53,7 +53,7 @@ describe('a loop without progress', () => {
     });
   }
 
-  it('stops a failing execution after its diagnosis and one approved attempt, before the limit', async (t) => {
+  it('stops a failing execution after its diagnosis, one approved attempt and a turn of MAIN, before the limit', async (t) => {
     let board = createRunLimitBoard(t, LIMIT);
     let card = board.addCard();
     let work = alternating(board, {
@@ -63,7 +63,7 @@ describe('a loop without progress', () => {
         text: 'The build failed the same way.',
       },
     });
-    await board.settle((run, taskId) => (run.diagnostic ? {
+    await board.settle((run, taskId) => (run.projectOrchestrator === 'main' ? { text: 'Nothing to add.' } : run.diagnostic ? {
       text: 'Diagnosed.',
       recoveryFinal: `RECOVERY_DECISION: ${JSON.stringify({
         runId: run.recoveryFor,
@@ -80,8 +80,9 @@ describe('a loop without progress', () => {
       ['execute', false],
       ['orchestrate', true],
       ['execute', false],
+      ['orchestrate', false],
     ]);
-    assert.equal(board.service.getCard(card.id).metadata.orchestratorBlock.cause, 'run_recovery');
+    assert.equal(board.service.getCard(card.id).metadata.escalation.kind, 'needs_human');
   });
 
   it('leaves parts that work side by side their own runs', async (t) => {

@@ -246,9 +246,9 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     assert.match(start.prompt, /Half of the work[^]*Go on with the rest\./);
   });
 
-  function assertStopped(cardId, attempts) {
+  function assertStopped(cardId, attempts, cause = 'run_recovery') {
     let { orchestratorBlock } = harness.service.getCard(cardId).metadata;
-    assert.deepEqual([orchestratorBlock?.cause, resumes.length], ['run_recovery', attempts]);
+    assert.deepEqual([orchestratorBlock?.cause, resumes.length], [cause, attempts]);
     let report = cardReport(harness.service, harness.service.getCard(cardId));
     assert.deepEqual([report.state, report.kind], ['waiting', 'decision'], 'the tracker row waits for the owner');
     let [, reason] = orchestratorBlock.detail.match(/twice in a row\. (Nothing was started.*?)A busy lock.*Damaged archive.*Reply here/);
@@ -261,7 +261,11 @@ console.log(JSON.stringify({ type: 'result', result: 'Went on.\\nWORKFLOW_RESULT
     let chatId = await failedExecution();
     await harness.finish('work', decide());
     await tick(2);
-    assertStopped('work', 2);
+    // MAIN reads the stop and decides nothing. The question of the owner still names the reason.
+    assert.equal(latest('orchestrate').projectOrchestrator, 'main');
+    await harness.finish('work', 'Nothing to add.');
+    await tick(2);
+    assertStopped('work', 2, 'undecided');
     let turns = runs('work', 'orchestrate').length;
     await tick(6);
     assert.deepEqual([resumes.length, runs('work', 'orchestrate').length], [2, turns], 'no further paid turn');

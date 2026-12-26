@@ -320,9 +320,10 @@ describe('read-only stage worktree check', () => {
     };
     let wait = { down: 'WAIT_FOR: up | its audit\nWORKFLOW_RESULT: completed' };
     await changedByAudit('up');
-    // The upstream waits for its own decision all this time.
+    // The upstream waits for its own decision all this time. MAIN has read the stop.
     hold({
       cause: 'route_stopped',
+      actor: 'MAIN',
       at: harness.clock.value,
       detail: 'Held.',
     });
@@ -1125,6 +1126,7 @@ describe('read-only stage worktree check', () => {
           ...metadata,
           orchestratorBlock: {
             cause: 'route_stopped',
+            actor: 'MAIN',
             at: harness.clock.value,
             detail: 'Held.',
           },

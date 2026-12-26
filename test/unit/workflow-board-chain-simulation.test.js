@@ -302,8 +302,9 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     let verdict = assertLive(result, 'exhaustion');
     assert.notEqual(verdict.closeKind, 'success', 'a never-passing card must not ship');
     assert.equal(verdict.state, 'parked', 'no card is above it, so the owner is asked');
-    assert.equal(verdict.card.metadata.orchestratorBlock.cause, 'audit_rework');
-    assert.equal(verdict.card.metadata.ownerHoldQuestion.columnId, 'quality-audit');
+    // MAIN sent it back once more, at the limit.
+    assert.equal(verdict.card.metadata.orchestratorBlock.cause, 'return_cap');
+    assert.ok(verdict.card.metadata.ownerHoldQuestion);
   });
 
   it('lost-run chain: a resumable interruption re-orchestrates and still ships', async () => {

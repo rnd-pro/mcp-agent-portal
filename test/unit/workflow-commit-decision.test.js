@@ -103,7 +103,8 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
             };
           }
           if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text: 'ok' }] };
-          prompts.push(payload.arguments.prompt);
+          // Once an orchestrator stopped, MAIN reads why. These tests count the turns of the orchestrator.
+          if (!payload.arguments.prompt.includes('You are MAIN.')) prompts.push(payload.arguments.prompt);
           return { content: [{ type: 'text', text: 'ok' }], taskId: delegate?.() };
         },
         chatWsServer: { taskChatMap: new Map() },
@@ -1106,6 +1107,10 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
 
   // Every turn gets a task that runs until the test ends it.
   function createWorkingService(options) {
+    // MAIN decides on one stop at a time: what an earlier case of the same test left would take its session.
+    let left = ['workflowCards', 'workflowRuns', 'workflowLeases', 'workflowQueueEntries']
+      .flatMap(name => Object.keys(sg.get(name) ?? {}).map(id => ({ op: 'delete', path: `${name}/${id}` })));
+    if (left.length) sg.commit(left, 'test:clear');
     createService(options);
     delegate = () => `task-turn-${++idSeq}`;
   }
@@ -1679,6 +1684,12 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
         await ticks(2);
         assert.equal(prompts.length, 1, id);
         await end(id);
+        if (action === 'stop') {
+          now += 3_600_000;
+          await ticks(2);
+          assert.equal(prompts.length, 1, 'a stop of a person holds until a person writes again');
+          reply(id, 'REPLY-TWO');
+        }
         for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
           now += 3_600_000;
           await ticks(1);
@@ -1837,7 +1848,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
       assert.ok(prompts.length <= 7, `${ends}: ${prompts.length} turns`);
       assert.equal(service.getCard(id).metadata.orchestratorBlock?.cause, ends === 'never starts' ? 'reengagement_cap' : 'run_recovery', ends);
       if (ends === 'never starts') {
-        assert.equal(attempts, 6);
+        assert.equal(attempts, 12, 'the orchestrator, then MAIN');
         assert.match(service.getCard(id).metadata.orchestratorBlock.detail, /Unknown resource group\./);
       }
       // No card is above it: the owner is asked, and the answer takes it back.
@@ -1854,15 +1865,19 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
   });
 
-  it('starts one more turn after the owner cancels one, and none for a run without a record', async () => {
+  it('starts another turn after the owner cancelled one only for a new reply, and none for a run without a record', async () => {
     createWorkingService();
     await decideInOrchestrateColumn('cancelled');
     reply('cancelled', 'REPLY-ONE');
     await ticks(2);
     await service.controlWorkItem({ cardId: 'cancelled', action: 'cancel' });
     for (let pass = 0; pass < 5; pass++) await workOff('cancelled');
+    assert.equal(prompts.length, 1);
+    assert.notEqual(service.getCard('cancelled').columnId, 'done');
+    reply('cancelled', 'REPLY-TWO');
+    for (let pass = 0; pass < 5; pass++) await workOff('cancelled');
     assert.equal(prompts.length, 2);
-    assert.equal(count(prompts[1], 'REPLY-ONE'), 1);
+    assert.match(prompts[1], /REPLY-ONE[^]*REPLY-TWO/);
     assert.equal(service.getCard('cancelled').columnId, 'done');
 
     createWorkingService();

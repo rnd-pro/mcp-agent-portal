@@ -282,6 +282,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'workRevisedAt', 'enteredColumn', 'enteredColumnAt', 'plan', 'auditPlan',
   'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist', 'outputs', 'reportedOutcome',
   'runRecovery', 'readFolders', 'auditStoppedAt', 'executionChildren', 'splitEntry', 'processedIdeaVersion',
+  'mainStop', 'lostOperations',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -299,6 +300,9 @@ const COMMIT_WAKE_RUN_STAGES = new Set([
   'execute',
   'audit',
 ]);
+const MAIN_STOP_TURN = '\n\nYou are MAIN. The project orchestrator of this card stopped, and the outcome below says why. Decide once: name the '
+  + 'next stage with a full plan, change or replace the work, or ask the owner with `WORKFLOW_RESULT: needs_human`. If you '
+  + 'end without a decision, the owner is asked.';
 const STOP_UNCONFIRMED_BLOCKER = 'Stop requested, not confirmed by Agent Pool:';
 let isStopBlocker = blocker => blocker.startsWith(STOP_UNCONFIRMED_BLOCKER);
 const OWNER_REMEDY = 'Reply how to go on, or cancel the task.';
@@ -4997,6 +5001,10 @@ export function createWorkflowBoardService(opts = {}) {
         && (liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card))) continue;
       if (ownerDecides) {
         let hold = ownerHold(board, card);
+        if (hold && mainDecidesFirst(board, card)) {
+          orderMainTurn(board, card, stopLadder.stopOf(card), principal, currentNow);
+          continue;
+        }
         if (hold) {
           askOwnerAboutHold(board, card, hold, principal);
           escalated.push({ cardId: card.id, columnId: card.columnId, ageMs: currentNow - hold.at });
@@ -5030,7 +5038,12 @@ export function createWorkflowBoardService(opts = {}) {
       if (mainResults.childRest(card)) {
         // The orchestrator reads the news of its children first, and the level above it hears of a rest before the owner.
         if (!ownerDecides || childCardsForParent(card.id).some(child => dueOutcome(board, child))) continue;
-        askOwnerAboutStops(board, card, stopLadder.stopOf(card), principal);
+        let stop = stopLadder.stopOf(card);
+        if (mainDecidesFirst(board, card)) {
+          orderMainTurn(board, card, stop, principal, currentNow);
+          continue;
+        }
+        askOwnerAboutStops(board, card, stop, principal);
         escalated.push({ cardId: card.id, columnId: card.columnId, ageMs: age });
         continue;
       }
@@ -5095,8 +5108,41 @@ export function createWorkflowBoardService(opts = {}) {
     driveNeedsDecisionParking(board, principal, ts);
   }
 
+  // MAIN is the level above a project card without a card above it. It reads a stop there once, before the owner is asked.
+  // Missing credits need a person, and what MAIN itself decided or could not do is its own stop.
+  function mainDecidesFirst(board, card) {
+    if (isMainCard(card) || !['armed', 'autonomous'].includes(board.mode)) return false;
+    let { orchestratorBlock: block, mainStop } = card.metadata ?? {};
+    if (block?.code === 'provider_credits' || block?.missingSession || block?.actor === 'MAIN') return false;
+    if (storedRunsOf(card.id).filter(isOrchestratorRun).at(-1)?.projectOrchestrator === MAIN_SCOPE) return false;
+    // At the return limit another order of MAIN would only start the next round.
+    return !(mainStop?.atLimit && orchestratorReturnCount(card, returnCapFor(board)) > returnCapFor(board));
+  }
+
+  function orderMainTurn(board, card, stop, principal, ts) {
+    let { orchestratorBlock, escalation, ...metadata } = card.metadata;
+    let returns = metadata.orchestratorReturns ?? {};
+    let count = (Number(returns.count) || 0) + 1;
+    metadata.orchestratorReturns = {
+      ...returns,
+      count,
+      cause: 'main_stop',
+      at: ts,
+    };
+    metadata.mainStop = {
+      at: ts,
+      due: true,
+      reason: sentence(stop.detail),
+      atLimit: orchestratorReturnCount({ metadata }, returnCapFor(board)) > returnCapFor(board),
+    };
+    metadata.returns = metadata.returns?.filter(item => item.consumedAt || !item.eventId.startsWith('guard-'));
+    let next = cardWithMetadata(card, { metadata: withOrchestratorTurn(metadata, stop.detail, ts) }, ts, principal);
+    stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: next }], sourceForPrincipal(principal));
+    enqueueWorkItem(board, clone(next));
+  }
+
   // A block that only the owner can release, because no card is above. The orchestrator still orders an undecided card,
-  // so that cause waits for its column budget. Each block is asked once.
+  // so that cause waits for its column budget, unless MAIN has read it. Each block is asked once.
   function ownerHold(board, card) {
     let block = card.metadata?.orchestratorBlock;
     let stop = block && stopLadder.stopOf(card);
@@ -5109,7 +5155,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) return null;
     if (startedChanges(stateGraph, runs).pending) return null;
     if (allCardsBelow(card.id, { open: true }).some(child => progressOf(child).proof === 'works')) return null;
-    if (block.byControl || !['route_stopped', 'run_recovery'].includes(block.cause)) {
+    let readByMain = block.actor === 'MAIN' && !isMainCard(card);
+    if (block.byControl || !(readByMain || ['route_stopped', 'run_recovery'].includes(block.cause))) {
       let budget = resolveColumnStaleAgeMs(cardAutomation(board, card));
       if (!(budget > 0) || now() - lastWorkAt(card, runs) < budget) return null;
     }
@@ -8838,6 +8885,7 @@ export function createWorkflowBoardService(opts = {}) {
     let metadata = withoutCardWait({ ...asObject(card.metadata), orchestratorBlock: { ...marker, detail: reason, at: ts } });
     delete metadata.orchestratorTurn;
     delete metadata.runRecovery;
+    if (metadata.mainStop?.due) metadata.mainStop = { ...metadata.mainStop, due: false };
     if (notify) {
       let event = normalizeWorkflowReturnEvent(
         { kind: 'discovered', detail: reason, payload: marker },
@@ -9522,7 +9570,13 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function undecidedTurn(card, metadata, run, ts, { repeated = false, waiting, answer } = {}) {
-    let diagnostic = missingDecision({ waiting, main: isMainCard(card), answer });
+    let read = metadata.mainStop?.due ? metadata.mainStop.reason : null;
+    let diagnostic = missingDecision({
+      waiting,
+      main: isMainCard(card),
+      actor: read ? 'MAIN' : undefined,
+      answer,
+    });
     let detail = diagnostic.detail;
     let cause = 'undecided';
     if (repeated) {
@@ -9536,7 +9590,8 @@ export function createWorkflowBoardService(opts = {}) {
       cause = 'stage_request_outdated';
     }
     let undelivered = mainResults.undeliveredChild(card);
-    let gap = deadUpstreamOf(ensureBoard(card.boardId), card) ?? unfinishedPart(card)?.reason
+    // MAIN read this stop and left it as it is, so the owner has to hear of it.
+    let gap = read ?? deadUpstreamOf(ensureBoard(card.boardId), card) ?? unfinishedPart(card)?.reason
       ?? (undelivered ? `Child card ${undelivered.id} closed without a delivered result.` : null);
     if (gap && cause === 'undecided' && !waiting) detail = `${gap} ${detail}`;
     if (cause === 'undecided' && restartSpent(card)) {
@@ -11728,6 +11783,9 @@ export function createWorkflowBoardService(opts = {}) {
           if (resumableInterruption) resumeMeta.resumeCount = resumeCount + 1;
           else delete resumeMeta.resumeCount;
           if (isOrchestrateRun && !resumableInterruption) delete resumeMeta.dependencyDecision;
+          if (isOrchestrateRun && nextStatus === 'completed' && resumeMeta.mainStop?.due) {
+            resumeMeta.mainStop = { ...resumeMeta.mainStop, due: false };
+          }
           // The orchestrator continues past the run limit once, with its reason (rootDecisionOps).
           let { rootDecision } = resumeMeta;
           let continued = isOrchestratorRun(run) && !resumeMeta.orchestratorBlock && nextStatus === 'completed' && rootDecision && !rootDecision.continuedAt
@@ -14165,7 +14223,7 @@ export function createWorkflowBoardService(opts = {}) {
       isAudit && corrected ? '' : returnsBlock,
       realizationBlock,
       args.projectSession?.key === MAIN_SCOPE
-        ? 'MAIN triage and owner handoff. Requested project: ' + JSON.stringify(card.metadata.requestedProject)
+        ? mainTurnBlock(card)
         : args.projectSession ? orchestratorTurnBlock(args.projectSession,
           executionOptions(args.resourceGroup, 'execute', args.executionTarget),
           {
@@ -14984,11 +15042,15 @@ export function createWorkflowBoardService(opts = {}) {
       || heldByPause(card.id) || hasActiveEscalation(card)),
   });
 
+  function mainTurnBlock(card) {
+    return isMainCard(card) ? 'MAIN triage and owner handoff. Requested project: ' + JSON.stringify(card.metadata.requestedProject) : MAIN_STOP_TURN;
+  }
+
   // The execute column a finished orchestrator turn hands its card to, or null when the run is not a
   // project orchestrator orchestrate turn, the card was routed out of the orchestrate and execute stages
   // during the turn, or the board has no execute stage.
   function orchestratorHandoffColumnId(board, run, card) {
-    if (run.projectOrchestrator === MAIN_SCOPE || !run.projectOrchestrator || !isOrchestratorRun(run)) return null;
+    if ((run.projectOrchestrator === MAIN_SCOPE && isMainCard(card)) || !run.projectOrchestrator || !isOrchestratorRun(run)) return null;
     if (!card.metadata?.orchestratorTurn && !['orchestrate', 'execute'].includes(cardColumnAction(board, card))) return null;
     return executionTargetForCard(board, card);
   }
@@ -15310,7 +15372,7 @@ export function createWorkflowBoardService(opts = {}) {
   // MAIN also diagnoses the failed orchestrator of a project card.
   function isMainTurn(card) {
     let recovery = card.metadata?.runRecovery;
-    return isMainCard(card) || (recovery?.phase === 'diagnose' && recovery.owner === MAIN_SCOPE);
+    return isMainCard(card) || Boolean(card.metadata?.mainStop?.due) || (recovery?.phase === 'diagnose' && recovery.owner === MAIN_SCOPE);
   }
 
   // The session a turn of this card runs in: MAIN has one fixed session, a project card its project's session.

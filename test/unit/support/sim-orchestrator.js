@@ -14,8 +14,8 @@ export async function decideTurn(service, sg, taskId, nextOutcome = 'exec_ok') {
   if (run?.roleRouting?.stage !== 'orchestrate') return null;
   let card = service.getCard(run.cardId);
   // Interrupted and blocked turns are scripted directly. Other plans request their executor.
-  if (card.columnId === 'ready' && !card.recoveryFlags.includes('needs_resume')
-    && !['exec_block_human', 'exec_block_decision', 'exec_lost'].includes(nextOutcome)) {
+  let isScripted = ['exec_block_human', 'exec_block_decision', 'exec_lost'].includes(nextOutcome);
+  if (card.columnId === 'ready' && !card.recoveryFlags.includes('needs_resume') && !isScripted) {
     if (run.stageProtocol === 'tool') {
       let result = service.requestWorkflowStage({
         cardId: card.id, runId: run.id, stage: 'execute', plan: 'Implement the task.',
@@ -28,7 +28,7 @@ export async function decideTurn(service, sg, taskId, nextOutcome = 'exec_ok') {
     return 'Implement the task.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute';
   }
   // A turn re-picking an interrupted run does the work itself.
-  if (!card.metadata?.orchestratorTurn || card.recoveryFlags.includes('needs_resume')) return null;
+  if ((card.columnId === 'ready' && isScripted) || !card.metadata?.orchestratorTurn || card.recoveryFlags.includes('needs_resume')) return null;
   if (card.metadata.commitDecisionPending) {
     let decided = await service.commitCardForCard({
       cardId: card.id,
@@ -44,6 +44,7 @@ export async function decideTurn(service, sg, taskId, nextOutcome = 'exec_ok') {
       reason: 'The simulated orchestrator decides the next stage.',
     }, {
       principal: agentPrincipal({ slug: run.leaseOwner }),
+      verifiedTaskId: taskId,
     });
     if (moved.status !== 'accepted') {
       throw new Error(`The orchestrator could not move ${card.id} from ${card.columnId} to ${toColumnId}.`);

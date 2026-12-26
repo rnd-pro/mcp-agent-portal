@@ -62,8 +62,7 @@ export function declaredWait(answer, run, { cardTarget, operationTarget, at }) {
  * @param {object} input
  * @returns {object}
  */
-export function missingDecision({ waiting, main, answer }) {
-  let actor = main ? 'MAIN' : 'Project orchestrator';
+export function missingDecision({ waiting, main, actor = main ? 'MAIN' : 'Project orchestrator', answer }) {
   let nextAction = main
     ? 'Route the check or work to an authorized project child or link a real prerequisite.'
     : 'Request the next authorized stage or link a real prerequisite.';

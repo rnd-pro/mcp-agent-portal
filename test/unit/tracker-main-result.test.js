@@ -50,10 +50,12 @@ it('recovery decision follows the failed worker across restart and never repeats
   await again.service.reconcileWorkflowRuntimeTasks({ boardId: again.board.id }, stale, { drive: true });
   assert.equal(again.runOf(MAIN).id, resumed.id);
   await failedAttempt(again);
+  assert.equal(again.card().metadata.orchestratorBlock?.cause, 'run_recovery');
   await again.tick();
   await again.poll();
-  assert.equal(again.card().metadata.orchestratorBlock?.cause, 'run_recovery');
-  assert.equal(again.turns().length, 4);
+  // MAIN decides on the stop once, before the owner.
+  assert.equal(again.turns().length, 5);
+  assert.equal(again.runOf(MAIN).projectOrchestrator, 'main');
   assert.equal(again.readRows()[0].claim, claim);
 });
 
