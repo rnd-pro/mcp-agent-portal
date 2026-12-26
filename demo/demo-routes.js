@@ -21,6 +21,7 @@ import { agents, boardCard, boardProjection, moveBoardCard } from './mock-board.
 import { demoGitChanges, demoGitDiff } from './mock-git-changes.js';
 import {
   demoHost,
+  demoInterfaceThemes,
   demoModels,
   demoNetworkAccess,
   demoRuntimeServer,
@@ -48,6 +49,10 @@ function answer(data, status = 200) {
 /** @param {string} error */
 function notFound(error) {
   return answer({ error }, 404);
+}
+
+function unavailable() {
+  return notFound('Unavailable in public demo mode');
 }
 
 /** @param {any} value */
@@ -135,7 +140,18 @@ const ROUTES = {
   'GET /api/projects/tabs/summary': () => answer({ summary: {} }),
   'GET /api/ui': () => answer({}),
   'GET /api/theme-gallery': () => answer({}),
-  'GET /api/theme-gallery/picture': () => answer({ error: 'Unavailable in public demo mode' }, 404),
+  'GET /api/theme-gallery/picture': unavailable,
+  'GET /api/interface-themes': () => answer(demoInterfaceThemes()),
+  'POST /api/interface-themes/approve': unavailable,
+  'POST /api/interface-themes/revoke': unavailable,
+  'POST /api/interface-themes/attempts': unavailable,
+  'POST /api/interface-themes/attempts/confirm': unavailable,
+  'POST /api/interface-themes/attempts/abandon': unavailable,
+  // The demo always shows the standard interface: the way back has nothing to clear.
+  'POST /api/interface-themes/standard': () => answer({
+    ok: true,
+    clearedAttemptThemeId: null,
+  }),
   'GET /api/cli/config': () => answer(cliConfig),
   'GET /api/adapter/types': () => answer(adapterTypes),
   'GET /api/agents': () => answer({ agents }),

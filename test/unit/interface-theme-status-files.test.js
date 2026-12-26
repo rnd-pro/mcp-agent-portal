@@ -50,11 +50,11 @@ describe('an approved theme exposes the names the page needs to load it', () => 
   });
 });
 
-describe('the public demo refuses every interface theme path', () => {
+describe('the public demo offers no interface theme', () => {
   let isMcp = (pathname) => pathname.startsWith('/mcp');
 
-  it('refuses the status, approval and file routes', () => {
-    assert.equal(isDemoRefusedPath('/api/interface-themes', isMcp), true);
+  it('refuses the actions and the files, and leaves the list to the empty demo answer', () => {
+    assert.equal(isDemoRefusedPath('/api/interface-themes', isMcp), false);
     assert.equal(isDemoRefusedPath('/api/interface-themes/attempts', isMcp), true);
     assert.equal(isDemoRefusedPath('/interface-themes/sample-theme/digest/theme.js', isMcp), true);
   });

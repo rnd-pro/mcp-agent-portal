@@ -488,3 +488,17 @@ export function demoHost(percent) {
     },
   };
 }
+
+/** The demo has no installed interface themes, so the standard interface is the only one. */
+export function demoInterfaceThemes() {
+  return {
+    themes: [],
+    selection: {
+      selected: null,
+      selectedStatus: null,
+      attempt: null,
+      notice: null,
+    },
+    startupError: null,
+  };
+}
