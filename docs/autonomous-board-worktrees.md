@@ -324,8 +324,9 @@ a card, or be the plain merge of the base; others are named and stop the push, f
 example commits of a local base that is ahead of its remote. Added lines and messages
 are checked for the private content a preview may not hold, except loopback addresses
 with a port, dot folders of the home folder (`~/.config`) and paths or links with a
-plain placeholder for the user or ID. In a shared copy a commit that is stopped also stops the later ones on that branch. To clear it, a
-person checks the commit and pushes it by hand; the next push then goes on.
+plain placeholder for the user or ID. In a shared copy a commit that is stopped also
+stops the later ones on that branch. To clear it, a person checks the commit and pushes
+it by hand; the next push then goes on.
 Submodule commits go first and need their own permission.
 
 A remote that does not answer is asked again after 1, 5 and 30 minutes. A refusal by a
