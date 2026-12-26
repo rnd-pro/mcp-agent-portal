@@ -1,5 +1,6 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,12 +60,16 @@ require('node:fs').writeFileSync(process.env.STUB_RECORD, JSON.stringify({ args:
 
   it('Claude Code unsets the paths of the installation before each shell command', async () => {
     let { env } = await launch(createClaudeAdapter());
-    let script = fs.readFileSync(env.CLAUDE_ENV_FILE, 'utf8');
-    for (let name of NAMES) assert.match(script, new RegExp(`^unset .*\\b${name}\\b`, 'm'));
+    let shell = spawnSync('/bin/sh', ['-c', '. "$CLAUDE_ENV_FILE"; env'], {
+      env,
+      encoding: 'utf8',
+    });
+    assert.match(shell.stdout, /^AGENT_POOL_RUN_HOST=/m);
+    for (let name of NAMES) assert.doesNotMatch(shell.stdout, new RegExp(`^${name}=`, 'm'));
   });
 
-  it('Codex excludes the paths of the installation from its shell commands', async () => {
+  it('Codex empties the paths of the installation for its shell commands', async () => {
     let { args } = await launch(createCodexAdapter());
-    for (let name of NAMES) assert.ok(args.includes(`shell_environment_policy.filters.${name}="exclude"`));
+    for (let name of NAMES) assert.ok(args.includes(`shell_environment_policy.set.${name}=""`));
   });
 });
