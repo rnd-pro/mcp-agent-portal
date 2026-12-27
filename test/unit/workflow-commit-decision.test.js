@@ -1485,6 +1485,45 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
   });
 
+  // Only the authorized continuation can read the work inbox. MAIN sees a diagnosis request.
+  async function nextWorkTurn(id, { replyDuringDiagnosis = false } = {}) {
+    let failed = runsOf(id).findLast(run => run.status === 'running');
+    let before = prompts.length;
+    let diagnosis;
+    for (let pass = 0; pass < 6; pass++) {
+      now += 3_600_000;
+      await ticks(1);
+      assert.notEqual(service.getCard(id).columnId, 'done', id);
+      let turn = runsOf(id).findLast(run => run.status === 'running');
+      if (!turn || turn.id === failed.id) continue;
+      if (!turn.diagnostic) {
+        assert.equal(prompts.length, before + (diagnosis ? 2 : 1), id);
+        if (diagnosis) assert.equal(turn.recoveryDecision, diagnosis.id, id);
+        if (replyDuringDiagnosis) assert.equal(count(prompts.at(-1), 'REPLY-LATE'), 1, id);
+        return prompts.at(-1);
+      }
+      assert.equal(diagnosis, undefined, id);
+      diagnosis = turn;
+      assert.equal(turn.projectOrchestrator, 'main', id);
+      assert.equal(turn.recoveryFor, failed.id, id);
+      assert.doesNotMatch(prompts.at(-1), /CHILD-RESULT\.|REPLY-ONE/);
+      assert.ok(!service.getCard(id).metadata.returns.some(item => item.readBy === turn.id), id);
+      if (replyDuringDiagnosis) {
+        wakes = [];
+        reply(id, 'REPLY-LATE');
+        await ticks(1);
+        assert.deepEqual(wakes, [], 'a new reply waits for the authorized continuation');
+      }
+      let [taskId] = turn.taskIds;
+      let recoveryFinal = 'RECOVERY_DECISION: ' + JSON.stringify({
+        runId: failed.id, action: 'new_session', cause: 'Lost conversation', evidence: 'Checked transcript',
+        completed: 'Previous work saved', brief: 'Review remaining input on the same card.',
+      });
+      sg.merge(`tasks/${taskId}`, { id: taskId, status: 'done', completedAt: now++, recoveryFinal }, 'test:diagnosis');
+    }
+    assert.fail(`${id}: ${JSON.stringify(service.getCard(id).metadata.orchestratorBlock)}`);
+  }
+
   it('gives the results of child cards again when the turn that got them died, and only then', async () => {
     for (let column of ['ready', 'quality-audit']) {
       for (let status of ['error', 'lost', 'completed']) {
@@ -1510,18 +1549,15 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
         assert.equal(count(prompts[0], 'CHILD-RESULT.'), 1, id);
         endTurns(id, status);
         if (status === 'completed') reply(id, 'REPLY-ONE');
-        for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
-          now += 3_600_000;
-          await ticks(1);
-        }
-        assert.equal(prompts.length, 2, id);
-        assert.equal(count(prompts[1], 'CHILD-RESULT.'), status === 'completed' ? 0 : 1, id);
+        let next = await nextWorkTurn(id);
+        assert.equal(count(next, 'CHILD-RESULT.'), status === 'completed' ? 0 : 1, id);
+        let delivered = prompts.length;
         endTurns(id);
         await ticks(1);
         reply(id, 'REPLY-TWO');
         await ticks(2);
-        assert.equal(prompts.length, 3, id);
-        assert.equal(count(prompts[2], 'CHILD-RESULT.'), 0, `${id}: a turn has read it`);
+        assert.equal(prompts.length, delivered + 1, id);
+        assert.equal(count(prompts.at(-1), 'CHILD-RESULT.'), 0, `${id}: a turn has read it`);
         await workOff(id);
       }
     }
@@ -1559,14 +1595,11 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
           assert.equal(wakes.length, 1, id);
         }
         endTurns(id, status);
-        for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
-          now += 3_600_000;
-          await ticks(1);
-          assert.notEqual(service.getCard(id).columnId, 'done', id);
-        }
+        let next = await nextWorkTurn(id);
+        let delivered = prompts.length;
         await workOff(id);
-        assert.equal(prompts.length, 2, `${id}: one more turn`);
-        assert.equal(count(prompts[1], 'REPLY-ONE'), 1, id);
+        assert.equal(prompts.length, delivered, `${id}: no duplicate`);
+        assert.equal(count(next, 'REPLY-ONE'), 1, id);
         assert.equal(service.getCard(id).columnId, 'done', id);
       }
     }
@@ -1745,12 +1778,8 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
     sg.merge('workflowCards/full', { metadata: { ...metadata, returns } }, 'test:children');
     endTurns('full', 'error');
-    for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
-      now += 3_600_000;
-      await ticks(1);
-      assert.notEqual(service.getCard('full').columnId, 'done');
-    }
-    assert.equal(count(prompts[1] ?? '', 'REPLY-ONE'), 1);
+    let next = await nextWorkTurn('full', { replyDuringDiagnosis: true });
+    assert.equal(count(next, 'REPLY-ONE'), 1);
   });
 
   it('gives a reply again after a dead turn in the audit column, decided or not', async () => {
@@ -1765,12 +1794,9 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
       await ticks(2);
       assert.equal(prompts.length, 1, id);
       endTurns(id, 'error');
-      for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
-        now += 3_600_000;
-        await ticks(1);
-        assert.equal(service.getCard(id).columnId, 'quality-audit', id);
-      }
-      assert.equal(count(prompts[1], 'REPLY-ONE'), 1, id);
+      let next = await nextWorkTurn(id);
+      assert.equal(service.getCard(id).columnId, 'quality-audit', id);
+      assert.equal(count(next, 'REPLY-ONE'), 1, id);
       await workOff(id);
       assert.equal(service.getCard(id).columnId, decided ? 'done' : 'quality-audit', id);
     }
@@ -1796,7 +1822,13 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
         endTurns(id, 'error');
       }
       assert.ok(prompts.length <= 7, `${ends}: ${prompts.length} turns`);
-      assert.equal(service.getCard(id).metadata.orchestratorBlock?.cause, 'reengagement_cap', ends);
+      let stop = service.getCard(id).metadata.orchestratorBlock;
+      assert.equal(stop?.cause, ends === 'never starts' ? 'reengagement_cap' : 'run_recovery', ends);
+      if (ends === 'dies') {
+        assert.equal(prompts.length, 2);
+        assert.equal(runsOf(id).filter(run => run.diagnostic).length, 1);
+        assert.match(stop.detail, /MAIN failed/);
+      }
       if (ends === 'never starts') {
         assert.equal(attempts, 6);
         assert.match(service.getCard(id).metadata.orchestratorBlock.detail, /Unknown resource group\./);

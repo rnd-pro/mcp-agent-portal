@@ -105,7 +105,7 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
     if (!parent || closedAs(parent)) return null;
     let outcome = outcomeOf(child);
     if (!outcome || child.metadata?.reportedOutcome === outcome.key) return null;
-    let turn = runsOf(parent.id).filter(isOrchestratorRun).at(-1);
+    let turn = runsOf(parent.id).findLast(run => isOrchestratorRun(run) && !run.diagnostic);
     if (turn) return wasReadable(turn, child, outcome) ? null : outcome;
     // A parent no orchestrator ever ran for is not started by a child that a person closed without running it.
     return runsOf(child.id).length ? outcome : null;
@@ -126,7 +126,7 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
  * @returns {string}
  */
 export function lostResultsBlock(card, runs) {
-  let turns = runs.filter(isOrchestratorRun);
+  let turns = runs.filter(run => isOrchestratorRun(run) && !run.diagnostic);
   let isDead = run => DEAD_RUN_STATUSES.has(run.status);
   let lost = (card.metadata?.returns ?? []).filter(item => {
     if (!item.routed || !item.payload?.fromCardId || !item.consumedAt || !item.detail || isCardReply(item)) return false;

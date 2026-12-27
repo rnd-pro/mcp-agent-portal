@@ -3634,8 +3634,18 @@ export function createWorkflowBoardService(opts = {}) {
     return next;
   }
 
+  // Recovery uses the same stage policy on settlement, restart and actual admission.
+  function manualRecovery(board, card) {
+    if (!card.metadata?.runRecovery) return false;
+    let policy = normalizeWorkflowBoardAutomation(board.automation);
+    let stage = cardStageAutomation(board, card);
+    return policy.recovery !== 'auto' || policy.pickup !== 'auto'
+      || stage.enabled === false || stage.autoAdvance === false || stage.mode === 'manual' || stage.trigger === 'manual';
+  }
+
   function autoOrchestrationCandidate(board, card, args = {}) {
     let automation = cardStageAutomation(board, card);
+    if (manualRecovery(board, card)) return { ok: false, reason: 'manual_recovery', automation };
     // An answer of a person does not wait for it.
     if (ownChangeState(card) === 'pending' && args.humanReplyWake !== true && !unreadReplies(card, storedRunsOf(card.id)).length) {
       return { ok: false, reason: 'waits for the result of the restart or update it started', automation };
@@ -3782,6 +3792,7 @@ export function createWorkflowBoardService(opts = {}) {
   // immutable for a live entry. Returns { ok, entry, deduped?, reason? }.
   function enqueueWorkItem(board, card, opts = {}) {
     if (isSuccessfulClose(board, card.columnId)) return { ok: false, reason: 'terminal_card' };
+    if (manualRecovery(board, card)) return { ok: false, reason: 'manual_recovery' };
     let existing = liveQueueEntryForCard(board.id, card.id);
     if (existing) return { ok: true, entry: existing, deduped: true };
     if (cardStageAction(board, card) === 'execute' && card.metadata?.commitDecisionPending) {
@@ -6283,6 +6294,9 @@ export function createWorkflowBoardService(opts = {}) {
       return { admissionId: entry.admissionId, reason: 'card_missing' };
     }
     if (classifyWorkflowGraph(board).isTerminal(card.columnId)) return discardClosedCardAdmission(board, card, entry);
+    if (manualRecovery(board, card)) {
+      return { admissionId: entry.admissionId, cardId: card.id, reason: 'manual_recovery' };
+    }
     card = clone(card);
     // A stage the orchestrator sent the card to during its own turn starts when that turn ends. The entry that
     // produced a live run is older than the run.
@@ -10980,6 +10994,9 @@ export function createWorkflowBoardService(opts = {}) {
               eventId: 'recovery-' + run.id, raisedBy: ESCALATION_ACTOR,
             });
             nextMetadata.returns = coalesceReturnEvents(nextMetadata.returns, { ...event, consumedAt: currentNow });
+            if (settlement.wake && manualRecovery(board, { ...latestCard, metadata: nextMetadata })) {
+              routeReturnToParent(latestCard.parentCardId, event, currentNow, principal, ownerReturnDrafts);
+            }
           }
           if (settlement.wake && !heldByPause(card.id)) handoffs.push(card.id);
         }
@@ -15138,7 +15155,7 @@ export function createWorkflowBoardService(opts = {}) {
         : card.recoveryFlags,
       metadata: {
         ...asObject(card.metadata),
-        ...(delegated.ok && isOrchestratorRun(run) ? {
+        ...(delegated.ok && isOrchestratorRun(run) && !nextRun.diagnostic ? {
           orchestratorWait: undefined,
           returns: withRepliesRead(card, unread, run.id, ts),
           startOrderedByAgent: undefined,
@@ -16202,7 +16219,7 @@ export function createWorkflowBoardService(opts = {}) {
   // once Agent Pool reports the message delivered; a repeated call with the same wake id reports that state.
   async function deliverLiveWake(card, { reason, pm }) {
     let pending = (card.metadata?.returns ?? []).filter(item => isWakeDrivingReturn(item) && !item.consumedAt);
-    let running = getRunsForCard(card.id).filter(run => RUNNING_RUN_STATUSES.has(run.status));
+    let running = getRunsForCard(card.id).filter(run => !run.diagnostic && RUNNING_RUN_STATUSES.has(run.status));
     let taskIds = uniqueArray(running.flatMap(run => run.taskIds));
     if (!pending.length || !taskIds.length || !pm?.requestFromChild) return null;
     let unread = unreadReplies(card, getRunsForCard(card.id));

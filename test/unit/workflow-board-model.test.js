@@ -2200,6 +2200,7 @@ title: Good
 
   it('reconciles errored done runtime tasks and backfills run chat id', async () => {
     let taskId = '44444444-4444-4444-8444-444444444445';
+    let diagnosticId = '44444444-4444-4444-8444-444444444446';
     let chatId = 'chat-runtime-error';
     let calls = [];
     let proxyManager = {
@@ -2207,7 +2208,8 @@ title: Good
       requestFromChild: async (_server, _method, payload) => {
         calls.push(payload);
         if (payload.name === 'list_tasks') return { content: [{ type: 'text', text: '[]' }] };
-        return { content: [{ type: 'text', text: `Started task ${taskId}` }] };
+        let id = payload.arguments?.prompt?.includes('RECOVERY_DECISION:') ? diagnosticId : taskId;
+        return { content: [{ type: 'text', text: `Started task ${id}` }] };
       },
       chatWsServer: { taskChatMap: new Map() },
     };
@@ -2253,16 +2255,17 @@ title: Good
     let run = card.runs.find(item => item.id === started.run.id);
 
     assert.equal(card.columnId, 'ready');
-    assert.equal(card.recoveryFlags.includes('needs_audit'), true);
+    assert.equal(card.recoveryFlags.includes('needs_audit'), false);
     assert.equal(run.status, 'error');
     assert.equal(run.chatId, chatId);
-    assert.equal(card.lease, null);
+    let diagnosis = card.runs.find(item => item.recoveryFor === run.id);
+    assert.equal(diagnosis.projectOrchestrator, 'main');
+    assert.equal(diagnosis.diagnostic, true);
+    assert.equal(diagnosis.readOnly, true);
+    assert.deepEqual(diagnosis.taskIds, [diagnosticId]);
+    assert.equal(card.lease.runId, diagnosis.id);
     assert.deepEqual(reconciled.driven, [], 'an errored execution does not auto-launch a quality-audit run');
-    assert.equal(
-      calls.filter(payload => payload.name === 'delegate_task').length,
-      0,
-      'no follow-on agent is delegated for an errored execution',
-    );
+    assert.equal(calls.filter(payload => payload.name === 'delegate_task').length, 1);
   });
 
   it('creates a stage child chat when column routing chooses a different agent', async () => {
@@ -3052,7 +3055,7 @@ title: Good
     return chat.id;
   }
 
-  it('keeps the error text of a failed run and gives the attempt back while the environment fails', () => {
+  it('keeps the error text of a failed run for diagnosis without scheduling a blind retry', async () => {
     let { card } = service.createOrUpdateCard({
       title: 'Run ended on a provider error',
       columnId: 'in-progress',
@@ -3083,16 +3086,18 @@ title: Good
       },
     }], 'test');
 
-    service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-    let stored = service.getCard(card.id).metadata.escalation;
-
-    assert.equal(stored.detail, 'Sandbox rejected the command');
-    assert.equal(stored.attemptCount, 2, 'the attempt the failed run spent is given back');
-    assert.ok(stored.nextAttemptAt > now, 'the retry waits');
+    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+    let { metadata } = service.getCard(card.id);
+    assert.equal(metadata.runRecovery.error, 'Sandbox rejected the command');
+    assert.equal(metadata.runRecovery.phase, 'diagnose');
+    assert.equal(metadata.runRecovery.owner, 'project');
+    assert.equal(metadata.runRecovery.runId, 'run-env-1');
+    assert.equal(metadata.escalation, undefined);
+    assert.equal(metadata.returns.at(-1).kind, 'failed');
   });
 
-  it('counts a run that only quotes a limit towards the re-engagement cap, not one its provider limited', () => {
-    let settle = (id, detail, providerLimit = null, failures = 12) => {
+  it('distinguishes a quoted limit from a provider wait with bounded free attempts', async () => {
+    let settle = async (id, detail, providerLimit = null, failures = 12) => {
       let { card } = service.createOrUpdateCard({
         title: id,
         columnId: 'in-progress',
@@ -3112,25 +3117,34 @@ title: Good
         history: Array.from({ length: failures }, (_, index) => ({ kind: 'needs_decision', detail, runId: `run-${index}`, at: now - 1000 })),
       };
       sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: { ...stored, metadata: { ...stored.metadata, escalation } } }], 'test');
-      service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-      return service.getCard(card.id).metadata.escalation;
+      await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      return service.getCard(card.id).metadata;
     };
     let minutes = ({ nextAttemptAt }) => Math.round((nextAttemptAt - now) / 60_000);
-    let limited = settle('limited', 'usage limit', { until: now + 5 * 3_600_000 });
+    let { escalation: limited, runRecovery } = await settle('limited', 'usage limit', { until: now + 5 * 3_600_000 });
+    assert.equal(runRecovery, undefined);
     assert.equal(limited.attemptCount, 4, 'the attempt goes back');
     assert.equal(minutes(limited), 60);
-    let brief = [0, 1, 11, 12].map(failures => settle(`brief-${failures}`, 'usage limit', { until: now + 2000 }, failures));
+    let brief = [];
+    for (let failures of [0, 1, 11, 12]) {
+      let result = await settle(`brief-${failures}`, 'usage limit', { until: now + 2000 }, failures);
+      brief.push(result.escalation);
+    }
     assert.deepEqual(brief.map(minutes), [5, 10, 60, 60], 'repeated limits grow the wait');
     assert.deepEqual(brief.map(item => item.attemptCount), [4, 4, 4, 5], 'short waits spend attempts after the free ones');
-    for (let text of ['AssertionError: rate limit middleware should answer 429', 'expected usage limit banner, resets in 9h', 'npm ERR! HTTP 429']) {
-      let quoted = settle(`quoted-${text.length}`, text);
-      assert.equal(quoted.attemptCount, 5, text);
-      assert.ok(minutes(quoted) <= 15, text);
+    for (let text of ['AssertionError: rate limit middleware should answer 429', 'expected usage limit banner, resets in 9h']) {
+      let quoted = await settle(`quoted-${text.length}`, text);
+      assert.equal(quoted.escalation.attemptCount, 5, text);
+      assert.equal(minutes(quoted.escalation), 15, text);
     }
+    let tool = await settle('npm', 'npm ERR! HTTP 429');
+    assert.equal(tool.escalation, undefined);
+    assert.equal(tool.runRecovery.owner, 'project');
+    assert.equal(tool.runRecovery.error, 'npm ERR! HTTP 429');
   });
 
-  it('tells a parent about a failed run of a child only when nothing restarts the child', () => {
-    let returnsAfter = (id, providerLimit, automation = {}, column = {}) => {
+  it('tells a parent about a failed run of a child only when nothing restarts the child', async () => {
+    let returnsAfter = async (id, providerLimit, automation = {}, column = {}) => {
       service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', pickup: 'auto', ...automation } }, actor: 'test', reason: 'test' });
       service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: column }, actor: 'test', reason: 'test' });
       let make = (cardId, extra) => service.createOrUpdateCard({
@@ -3147,20 +3161,26 @@ title: Good
       let parent = make(`parent-${id}`);
       let child = make(`child-${id}`, { parentCardId: parent.id });
       seedTerminalRun({ card: child, runId: `run-${id}`, taskId: `task-${id}`, text: null, taskError: "You've hit your session limit", providerLimit });
-      service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      if (!providerLimit && id.endsWith('-error')) {
+        await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
+        let held = service.getCard(child.id);
+        assert.equal(held.lifecycle, 'idle', id);
+        assert.equal(held.metadata.runRecovery.phase, 'diagnose', id);
+      }
       return (service.getCard(parent.id).metadata.returns ?? []).map(item => item.kind);
     };
     let limit = { until: now + 3_600_000 };
-    assert.deepEqual(returnsAfter('limited', limit), []);
-    assert.deepEqual(returnsAfter('failed', null), [], 'its own orchestrator takes the failure');
+    assert.deepEqual(await returnsAfter('limited', limit), []);
+    assert.deepEqual(await returnsAfter('failed', null), [], 'its own orchestrator takes the failure');
     for (let [id, ...rules] of [
       ['recovery', { recovery: 'manual' }],
       ['pickup', { pickup: 'manual' }],
       ['advance', {}, { autoAdvance: false }],
       ['disabled', {}, { autoAdvance: true, enabled: false }],
     ]) {
-      assert.deepEqual(returnsAfter(id, limit, ...rules), ['failed'], `nothing restarts the child: ${id}`);
-      assert.deepEqual(returnsAfter(`${id}-error`, null, ...rules), ['failed'], `nothing restarts the child: ${id}`);
+      assert.deepEqual(await returnsAfter(id, limit, ...rules), ['failed'], `nothing restarts the child: ${id}`);
+      assert.deepEqual(await returnsAfter(`${id}-error`, null, ...rules), ['failed'], `nothing restarts the child: ${id}`);
     }
   });
 
