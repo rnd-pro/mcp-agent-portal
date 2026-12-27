@@ -403,6 +403,17 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.ok(!service.getCard(id).metadata.worktree);
   });
 
+  it('does not reopen a delivery decision from an earlier PASS while a fresh audit awaits admission', async () => {
+    createService();
+    await plantAuditedCard('fresh');
+    let card = service.getCard('fresh');
+    sg.merge('workflowCards/fresh', {
+      metadata: { ...card.metadata, auditRequestedAt: now },
+    }, 'test');
+    await drive();
+    assert.equal(service.getCard('fresh').metadata.commitDecisionPending, undefined);
+  });
+
   it('holds a code card with changes after its audit PASS for the orchestrator, which owns the named wait', async () => {
     createService();
     await plantAuditedCard('code');

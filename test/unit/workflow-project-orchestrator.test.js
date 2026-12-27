@@ -720,7 +720,7 @@ describe('project orchestrator sessions', () => {
   });
 
   async function reworkFromAudit(cardId, auditStatus, { blocker = false } = {}) {
-    await executedCardInReady(cardId);
+    await executedCardForReview(cardId);
     sg.merge(`workflowCards/${cardId}`, {
       columnId: 'quality-audit',
       ...(blocker ? { blockers: [{ id: 'blocker-1', reason: 'Open dependency' }] } : {}),
@@ -740,7 +740,7 @@ describe('project orchestrator sessions', () => {
     await settleTurn('reworked-plain');
     assert.equal(service.getCard('reworked-plain').columnId, 'in-progress');
 
-    await executedCardInReady('reworked-engineer');
+    await executedCardForReview('reworked-engineer');
     service.updateWorkItem({
       cardId: 'reworked-engineer',
       patch: { metadata: { roleChoice: { execute: { agent: 'ui-engineer', reason: 'CSS-only change' } } } },
@@ -756,7 +756,7 @@ describe('project orchestrator sessions', () => {
 
   it('a card resting in another execute column without an edge to the target continues there', async () => {
     addDesignStage();
-    await executedCardInReady('resting');
+    await executedCardForReview('resting');
     sg.merge('workflowCards/resting', { columnId: 'design' });
     let requested = requestStage('resting', 'execute');
     assert.equal(requested.ok, true, requested.message);
@@ -936,7 +936,7 @@ describe('project orchestrator sessions', () => {
     assert.ok(refused.failures.some(failure => failure.gate === 'no_active_blocker'), JSON.stringify(refused.failures));
   });
 
-  async function executedCardInReady(cardId) {
+  async function executedCardForReview(cardId, columnId = 'ready') {
     readyCard(cardId);
     await service.orchestrateWorkItem({ cardId, force: true });
     await finish(cardId, 'Implement it.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
@@ -944,7 +944,7 @@ describe('project orchestrator sessions', () => {
     await finish(cardId, 'Implemented.\nWORKFLOW_RESULT: completed');
     let card = service.getCard(cardId);
     sg.merge(`workflowCards/${cardId}`, {
-      columnId: 'ready', metadata: { ...card.metadata, orchestratorTurn: { at: clock } },
+      columnId, metadata: { ...card.metadata, orchestratorTurn: { at: clock } },
     }, 'test');
     await service.orchestrateWorkItem({ cardId, force: true });
   }
@@ -957,8 +957,19 @@ describe('project orchestrator sessions', () => {
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
   }
 
+  it('returns executed work from publication to independent audit on an explicit request', async () => {
+    await executedCardForReview('delivered', 'commit-publish');
+    let request = requestStage('delivered', 'audit');
+    assert.equal(request.ok, true, JSON.stringify(request));
+    await settleTurn('delivered');
+    let card = service.getCard('delivered');
+    assert.equal(card.columnId, 'quality-audit');
+    assert.equal(card.metadata.auditPlan.text, 'Review the finished change.');
+    assert.equal(card.metadata.commitDecision, undefined);
+  });
+
   it('audits an executed card that returned to the orchestrate stage', async () => {
-    await executedCardInReady('returned');
+    await executedCardForReview('returned');
     assert.equal(requestStage('returned', 'audit').ok, true);
     await settleTurn('returned');
     let card = service.getCard('returned');
@@ -1002,7 +1013,7 @@ describe('project orchestrator sessions', () => {
   });
 
   it('records why a stage request could not be applied at the end of the turn', async () => {
-    await executedCardInReady('paused');
+    await executedCardForReview('paused');
     assert.equal(requestStage('paused', 'audit').ok, true);
     sg.merge(`workflowBoards/${board.id}`, { mode: 'paused' }, 'test');
     await settleTurn('paused');

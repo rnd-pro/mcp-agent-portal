@@ -9713,7 +9713,9 @@ export function createWorkflowBoardService(opts = {}) {
         continue;
       }
       if (latestCard.columnId === auditColumnId && publishColumnId) {
+        let requestedAt = Number(latestCard.metadata?.auditRequestedAt) || 0;
         let finished = cardRuns
+          .filter(run => !requestedAt || Number(run.startedAt) >= requestedAt)
           .filter(run => TERMINAL_RUN_STATUSES.has(run.status))
           .filter(run => isAuditStageRun(run, board, auditColumnId, latestCard));
         let latestFinished = finished.sort(
@@ -14952,13 +14954,14 @@ export function createWorkflowBoardService(opts = {}) {
       let edge = { from: card.columnId, to: target, gates };
       return evaluateRequest(board, card, checks, { ...request, reworkAuthorized: true }, edge).failures;
     }
-    if (stage === 'audit' && !direct && cardColumnAction(board, card) === 'orchestrate') {
+    let fromPublication = board.id === DEFAULT_WORKFLOW_BOARD_ID && cardColumnAction(board, card) === 'publish';
+    if (stage === 'audit' && !direct && (cardColumnAction(board, card) === 'orchestrate' || fromPublication)) {
       if (!hasExecutedScope(card)) {
         return [createFailure('execution_required', 'The current scope has no completed execution to audit. Request the execute stage first.')];
       }
-      // A card back in the orchestrate stage may be audited again: its finished execution passes the gates
-      // of the declared execute-to-audit edge.
+      // A published artifact may need fresh proof. Reuse the same audit gates as the completed execution.
       let declared = getWorkflowTransition(board, executionTargetForCard(board, card), target);
+      if (fromPublication && !declared) return evaluateRequest(board, card, checks, request).failures;
       let edge = {
         from: card.columnId, to: target,
         gates: uniqueArray([...textArray(declared?.gates ?? declared?.gate), 'no_active_blocker']),
