@@ -1,7 +1,7 @@
 import { extractChatTitleFromAgentText } from 'symbiote-ui/chat/chat-title.js';
 import { portalCycleEnabled } from '../ops/isolation.js';
 import { getStateGraph } from '../state-graph.js';
-import { recoveryFinal, resumeEvidence } from '../orchestration/run-recovery.js';
+import { exitEvidence, recoveryFinal, resumeEvidence } from '../orchestration/run-recovery.js';
 import { validSessionId } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import { extractFinalAgentResponse } from './task-router-text.js';
@@ -173,6 +173,7 @@ export class TaskRouter {
         // A run that ended at its checkpoint is told apart from a finished one in the same way (runtime-continuity/drain.js).
         let result = data?.result ?? data;
         Object.assign(taskUpdate, resumeEvidence(result));
+        if (type === 'error') Object.assign(taskUpdate, exitEvidence(result, taskId));
         if (type === 'done') Object.assign(taskUpdate, { reviewFinal: null }, recoveryFinal(result, taskId));
         if (validSessionId(result?.sessionId)) taskUpdate.sessionId = result.sessionId;
         if (type === 'error' && typeof data?.error === 'string') taskUpdate.error = data.error.slice(0, 400);

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { lowDiskWatch } from './low-disk.js';
 import { validSessionId } from './session-id.js';
-import { continuationBrief, diagnosticPrompt, pinRecoveryRoute, recoveryDecision, recoveryRequest } from './orchestration/run-recovery.js';
+import { continuationBrief, diagnosticPrompt, mainDiagnosticCheckpoint, pinRecoveryRoute, recoveryDecision, recoveryRequest } from './orchestration/run-recovery.js';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -10208,6 +10208,12 @@ export function createWorkflowBoardService(opts = {}) {
     if (failed) {
       let request = recoveryRequest(run, task, card, scope);
       if (!request.owner || isMainCard(card)) {
+        let checkpoint = unavailable ? null : mainDiagnosticCheckpoint(run, task, request, recovery);
+        if (checkpoint && stateGraph.readWorkingChat(request.chatId)?.sessionId === checkpoint.checkpointSessionId) {
+          let detail = `MAIN must reconcile interrupted turn ${run.id} before continuing.`;
+          metadata.runRecovery = checkpoint;
+          return { detail, metadata: withOrchestratorTurn(metadata, detail, ts), wake: true };
+        }
         return stop(`MAIN failed on ${run.id}: ${request.error} Inspect its context and repair access before replying on this card.`);
       }
       if (retry || (diagnosing && recovery.owner === MAIN_SCOPE)) {
@@ -10219,6 +10225,10 @@ export function createWorkflowBoardService(opts = {}) {
       let detail = `${owner} must diagnose ${run.id} (${request.evidence}): ${request.error}`;
       return { detail, metadata: withOrchestratorTurn(metadata, detail, ts), wake: true };
     }
+    if (diagnosing && recovery.mainInterruption && (run.requestedSessionId !== recovery.checkpointSessionId
+      || (task?.sessionId && task.sessionId !== recovery.checkpointSessionId))) {
+      return stop('The MAIN diagnostic conversation changed. Verify its identity before accepting a decision.');
+    }
     let decision = task?.id === run.taskIds[0] && ['done', 'completed'].includes(task.status)
       ? recoveryDecision(recovery, run, task.recoveryFinal) : null;
     if (!decision) {
@@ -10226,6 +10236,10 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (decision.action === 'blocked') return stop(`${decision.cause} ${decision.brief}`);
     metadata.runRecovery = { ...recovery, phase: 'approved', decision };
+    if (recovery.mainInterruption) {
+      delete metadata.runRecovery.checkpointSessionId;
+      delete metadata.runRecovery.checkpointRoute;
+    }
     if (recovery.inPlace) metadata = withOrchestratorTurn(metadata, decision.brief, ts);
     return { metadata, wake: true, detail: decision.brief };
   }
@@ -10391,6 +10405,10 @@ export function createWorkflowBoardService(opts = {}) {
         let nextStatus = workflowRunStatusFromRuntime(run, runtimeTasks);
         // A projection can see done before the terminal notification or journal adoption. A recovered
         // decision can also arrive in the pool's reconnect summary. An audit never comes from a list.
+        // A list reports failure without the exit evidence used by MAIN. Let the terminal
+        // notification or journal adoption settle it instead of racing a board read.
+        if (!drive && nextStatus === 'error' && run.projectOrchestrator === MAIN_SCOPE
+          && run.taskIds.some(id => runtimeTasks.get(id)?.runtimeSource === 'agent_pool')) continue;
         let awaitsDecision = run.recoveryFor || (board.mode === 'armed' && run.roleRouting?.stage === 'audit');
         if (!drive && awaitsDecision && nextStatus === 'completed' && run.taskIds.some(id => {
           let task = runtimeTasks.get(id);
@@ -14028,7 +14046,7 @@ export function createWorkflowBoardService(opts = {}) {
     } : null;
     let fresh;
     try {
-      fresh = [diagnose ? diagnosticPrompt(card, recovery.interrupted ?? recovery) : routedStage === 'audit'
+      fresh = [diagnose ? diagnosticPrompt(card, approved?.interrupted ?? recovery) : routedStage === 'audit'
         ? buildWorkItemPrompt(card, {
           ...workItemArgs, auditRevision: auditRevision.artifactRevision, outputs: auditRevision.outputs,
         })
@@ -14194,7 +14212,8 @@ export function createWorkflowBoardService(opts = {}) {
         target = previous?.routing ?? chat;
         expected = existingSession;
       }
-      let mismatch = (inherited && session !== existingSession)
+      let mismatch = (!approved && diagnose && recovery.mainInterruption && recovery.mainInterruption.chatId !== chatId)
+        || (inherited && session !== existingSession)
         || ((resumed || inherited) && (prepared.args.session_id !== expected || !pinRecoveryRoute(prepared.args, target)))
         || (recovery.checkpointSessionId && session !== expected)
         || (approved && (approved.cwd && approved.cwd !== cwd || approved.chatId !== chatId

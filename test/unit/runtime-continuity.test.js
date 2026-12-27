@@ -181,6 +181,13 @@ describe('runtime continuity', () => {
       return load(id, { status: 'running' }).task;
     };
     assert.deepEqual(result('failed', { status: 'error', result: { resumeFailure } }).resumeFailure, resumeFailure);
+    let failure = { sessionId: 'main-original', outcome: { process: { code: 1 } } };
+    let adopted = entry => result('main-error', { status: 'error', result: { ...failure, ...entry } }).confirmedExit;
+    assert.deepEqual(adopted({}), { taskId: 'main-error', sessionId: 'main-original', code: 1 });
+    assert.equal(adopted({ taskId: 'other' }), undefined);
+    assert.equal(adopted({ softTimeout: true }), undefined);
+    assert.equal(adopted({ outcome: { process: { code: null, signal: 'SIGTERM' } } }), undefined);
+    assert.equal(adopted({ resumeFailure }), undefined);
     assert.equal(result('diagnosis', { status: 'done', result: { response } }).recoveryFinal, response);
     assert.equal(result('stale', { taskId: 'other', status: 'done', result: { response } }).recoveryFinal, undefined);
     assert.equal(result('partial', { status: 'done', result: { response, softTimeout: true } }).recoveryFinal, undefined);
