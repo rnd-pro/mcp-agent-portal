@@ -32,36 +32,162 @@ function validateLaunchOptions(options) {
 
 /**
  * @param {{
- *   withManagedLock: (operation: () => Promise<unknown>) => Promise<unknown>,
+ *   withManagedLock: (operation: () => Promise<any>, options?: {signal: AbortSignal}) => Promise<any>,
  *   getStatus: () => Record<string, unknown>,
  *   leases: {
- *     reserve: () => () => void,
- *     track: (browser: { once: (event: string, callback: () => void) => unknown }, release: () => void) => void,
+ *     reserve: (context: object) => Promise<ManagedSessionReservation>,
+ *     track: (browser: ManagedBrowser, signal: AbortSignal, idleTimeoutMs: number) => ManagedBrowserSession,
  *   },
  * }} dependencies
- * @returns {(entry: string, status: Record<string, unknown>, launchInputs: object, options: object) => Promise<unknown>}
+ * @returns {((
+ *   entry: string,
+ *   status: Record<string, unknown>,
+ *   launchInputs: object,
+ *   options?: object,
+ *   context?: ManagedSessionContext
+ * ) => Promise<ManagedBrowserSession>) & {closeAll: () => Promise<unknown[]>}}
  */
 export function createManagedPlaywrightLauncher({ withManagedLock, getStatus, leases }) {
-  return async (entry, status, launchInputs, options) => {
+  let pending = new Set();
+  let launch = async (entry, status, launchInputs, options = {}, context = {}) => {
     let safeOptions = validateLaunchOptions(options);
-    return withManagedLock(async () => {
-      let current = getStatus();
-      if (!current.available || current.version !== status.version) {
-        throw new Error('Managed Playwright changed before launch. Refresh health and retry.');
-      }
-      let releaseLease = leases.reserve();
-      try {
+    let controller = new AbortController();
+    let abort = () => controller.abort(context.signal.reason);
+    if (context.signal?.aborted) abort();
+    else context.signal?.addEventListener('abort', abort, { once: true });
+    pending.add(controller);
+    try {
+      let { reservation } = await withManagedLock(async () => {
+        throwIfAborted(controller.signal);
+        let current = getStatus();
+        if (!current.available || current.version !== status.version) {
+          throw new Error('Managed Playwright changed before launch. Refresh health and retry.');
+        }
+        return { reservation: leases.reserve({ ...context, signal: controller.signal }) };
+      }, { signal: controller.signal });
+      reservation = await reservation;
+      let resolveSession;
+      let rejectSession;
+      let sessionReady = new Promise((resolve, reject) => {
+        resolveSession = resolve;
+        rejectSession = reject;
+      });
+      let lifecycle = reservation.run(async signal => {
+        throwIfAborted(signal);
         let playwright = await import(pathToFileURL(entry).href);
-        let browser = await playwright.chromium.launch({
-          ...safeOptions,
+        throwIfAborted(signal);
+        let timeout = Math.min(safeOptions.timeout || 30_000, 30_000);
+        let launching = playwright.chromium.launch({
           ...launchInputs,
+          ...safeOptions,
+          headless: safeOptions.headless ?? true,
+          timeout,
         });
-        leases.track(browser, releaseLease);
-        return browser;
-      } catch (error) {
-        releaseLease();
+        let abandoned = false;
+        let abandon = reason => {
+          abandoned = true;
+          rejectSession(reason);
+        };
+        let onAbort = () => abandon(managedLaunchAbort(signal));
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) onAbort();
+        let timer = setTimeout(() => abandon(new Error('Managed browser launch timed out.')), timeout);
+        let browser;
+        try {
+          browser = await launching;
+        } finally {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', onAbort);
+        }
+        let idleTimeoutMs = context.idleTimeoutMs ?? 900_000;
+        let session = leases.track(browser, signal, idleTimeoutMs);
+        if (signal.aborted || abandoned) {
+          if (signal.aborted) rejectSession(managedLaunchAbort(signal));
+          try {
+            await session.close();
+          } catch {
+            // The tracked session retains its lease until disconnection.
+          }
+          await session.closed;
+          return;
+        }
+        resolveSession(sessionFacade(session, completion));
+        await session.closed;
+      });
+      let completion = lifecycle.then(result => {
+        context.signal?.removeEventListener('abort', abort);
+        if (result?.error) throw result.error;
+        if (result?.stop) rejectSession(new Error(`Managed browser session ${result.stop}.`));
+      }, error => {
+        context.signal?.removeEventListener('abort', abort);
         throw error;
-      }
-    });
+      });
+      completion.catch(rejectSession);
+      return await sessionReady;
+    } catch (error) {
+      context.signal?.removeEventListener('abort', abort);
+      throw error;
+    } finally {
+      pending.delete(controller);
+    }
   };
+  launch.closeAll = async () => {
+    for (let controller of pending) {
+      controller.abort(new DOMException('Managed browser server is shutting down.', 'AbortError'));
+    }
+    return leases.closeAll();
+  };
+  return launch;
+}
+
+/**
+ * @typedef {object} ManagedSessionContext
+ * @property {string} [project]
+ * @property {string|null} [taskId]
+ * @property {string|null} [runId]
+ * @property {AbortSignal} [signal]
+ * @property {number} [idleTimeoutMs]
+ */
+/**
+ * @typedef {object} ManagedBrowser
+ * @property {(event: string, callback: () => void) => unknown} once
+ * @property {() => Promise<void>} close
+ */
+/**
+ * @typedef {object} ManagedSessionReservation
+ * @property {(callback: (signal: AbortSignal) => Promise<void>) => Promise<void|object>} run
+ */
+/**
+ * @typedef {object} ManagedBrowserSession
+ * @property {ManagedBrowser} browser
+ * @property {AbortSignal} signal
+ * @property {() => Promise<void>} close
+ * @property {() => void} touch
+ * @property {Promise<void>} closed
+ */
+
+function throwIfAborted(signal) {
+  if (signal.aborted) throw managedLaunchAbort(signal);
+}
+
+function managedLaunchAbort(signal) {
+  return signal.reason || new DOMException('Managed browser launch was cancelled.', 'AbortError');
+}
+
+function sessionFacade(session, completion) {
+  let facade = {
+    ...session,
+    closed: completion,
+    close: async () => {
+      await session.close();
+      await completion;
+    },
+  };
+  return new Proxy(facade, {
+    get(target, property, receiver) {
+      if (Reflect.has(target, property)) return Reflect.get(target, property, receiver);
+      let value = session.browser[property];
+      return typeof value === 'function' ? value.bind(session.browser) : value;
+    },
+  });
 }
