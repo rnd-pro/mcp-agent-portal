@@ -1235,10 +1235,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // ── Per-card worktree isolation ──────────────────────────────────────────────────────────────────
-  // Isolation is an autonomous-mode feature: it is the mode whose audited cards are handed to the project
-  // orchestrator for an explicit commit, so the worktree lifecycle (provision → audit → commit → remove) is
-  // owned by the same autonomous policy. In any other mode the board keeps the shared-working-tree model
-  // (a human commits), so no worktree is provisioned. Opt out per board via automation.worktreeIsolation.
+  // The board setting controls new bindings. Existing cards keep their working directory.
   function worktreeIsolationEnabled(board) {
     if (board?.mode !== 'autonomous') return false;
     return normalizeWorkflowBoardAutomation(board?.automation).worktreeIsolation !== false;
@@ -1438,7 +1435,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   async function ensureCardWorktree(card, board, stage) {
     let existing = cardWorktree(card);
-    if (!worktreeIsolationEnabled(board) && !existing?.shared && !sharedCopies.isSharedProject(card.projectId)) return null;
+    if (!worktreeIsolationEnabled(board) && !existing && !sharedCopies.isSharedProject(card.projectId)) return null;
     // Provision for ANY execution-class stage (orchestrate/execute/audit/publish), not just the
     // pending-change ones: in the default board the work-doing run is dispatched while the card is still
     // in the `orchestrate` column (it moves the card to in-progress as a side effect), so gating on
@@ -1447,12 +1444,15 @@ export function createWorkflowBoardService(opts = {}) {
     if (!existing && !EXECUTION_COLUMN_ACTIONS.has(stage)
       && !EXECUTION_COLUMN_ACTIONS.has(cardColumnAction(board, card))) return null;
     let repoRoot = cardBaseRepo(card);
-    if (!(await repoIsGit(repoRoot))) return null;
     let refuse = reason => {
       persistCardMetadata(card, (m) => { m.worktreeError = { reason, at: now() }; });
       onReconcileTickError(new Error(`worktree provision failed for ${card.id}: ${reason}`), board?.id);
       throw new Error(`Cannot start workflow card ${card.id} without its required Git worktree. Check the reason, Git hooks and worktree permissions, then retry. Reason: ${reason}`);
     };
+    if (!(await repoIsGit(repoRoot))) {
+      if (existing) refuse('the base repository of the recorded working copy is unavailable');
+      return null;
+    }
     let shared = await sharedCopies.ensure(card, repoRoot);
     if (shared && 'error' in shared) refuse(shared.error);
     if (shared && 'record' in shared) {

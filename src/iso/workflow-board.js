@@ -1061,12 +1061,9 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   fallbackAgents: ['orchestrator'],
   // Only intake ideas can close on decomposition. Execution cards wait for audited delivery.
   decompositionClosesParent: true,
-  // Per-card git worktree isolation (autonomous mode). Each file-mutating card runs in its own worktree
-  // on a dedicated branch; after its audit the project orchestrator commits that branch through /commit. With isolation on,
-  // the file-scope blocker only reserves files for a RUNNING run, so independent cards run in parallel
-  // and real overlaps surface as merge conflicts the board escalates. Opt out per board to fall back to
-  // the shared-working-tree model (a finished-but-uncommitted card reserves its files until merge).
-  worktreeIsolation: true,
+  // Autonomous boards may opt into a branch per card. In the project directory,
+  // unfinished changes continue to reserve their files between runs.
+  worktreeIsolation: false,
 };
 
 const DEFAULT_WORKFLOW_TRANSITIONS = [

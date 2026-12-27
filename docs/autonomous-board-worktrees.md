@@ -1,6 +1,7 @@
 # Autonomous board: per-card worktree isolation
 
-In autonomous mode, each file-mutating card runs in its own Git worktree on
+By default, cards use the project directory. With autonomous isolation enabled,
+each file-mutating card runs in its own Git worktree on
 a dedicated branch. The board provisions the worktree and coordinates cleanup.
 The project orchestrator chooses the next stage and explicitly requests each
 reviewed commit. Closing a card does not merge or push its branch.
@@ -138,7 +139,8 @@ fully in parallel; any real overlap surfaces — serialized — at merge time.
 
 Isolation applies in autonomous mode on a git repo for mutating stages. A
 non-git repo or non-autonomous board works in the project tree, and
-a board can opt out via `automation.worktreeIsolation: false`.
+an autonomous board can opt in via `automation.worktreeIsolation: true`.
+Changing this setting preserves existing card bindings.
 Project orchestrator turns (orchestrate and scope stages run by the orchestrator
 role) never get a worktree: they resume the project's session in the base repo
 and do not edit files. A provision
