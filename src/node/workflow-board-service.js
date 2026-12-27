@@ -11072,7 +11072,11 @@ export function createWorkflowBoardService(opts = {}) {
         // A turn that names no stage moves nothing: its outcome goes back to the orchestrator.
         let stageFailures = [];
         let replacedWait = null;
-        let canRequestStage = !settlement && terminal && !unfinishedPart(latestCard) && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
+        // A child can need a fix from its parent before it can deliver. Only a verified plan can start it.
+        let requestedExecution = run.stageProtocol === 'tool' && run.stageIntent?.stage === 'execute'
+          && validStageIntent(run, latestCard);
+        let canRequestStage = !settlement && terminal && (requestedExecution || !unfinishedPart(latestCard))
+          && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
           && !revisionHold && escalationDelta?.status !== 'raised'
           && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks);
         let requestedStage = canRequestStage ? stageRequest(run, workerFinalAnswerText(run, runtimeTasks), stageFailures) : null;
@@ -14875,7 +14879,7 @@ export function createWorkflowBoardService(opts = {}) {
     let denied = stageCallerFailure(run, args, principal, context.verifiedTaskId)
       ?? stageAuthorityFailure(run, card) ?? stageTurnFailure(run);
     if (denied) return rejectWith('stage_authority_mismatch', [denied]);
-    let part = unfinishedPart(card);
+    let part = args.stage === 'audit' && unfinishedPart(card);
     if (part) return rejectWith('child_delivery_pending', [createFailure('execution_delivery', `Await child ${part}.`)]);
     let intent = {
       runId: run.id, leaseOwner: run.leaseOwner, revisions: stageDecisionRevisions(card),

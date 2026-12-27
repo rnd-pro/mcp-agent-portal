@@ -660,6 +660,26 @@ describe('project orchestrator sessions', () => {
     });
   }
 
+  it('allows an explicit parent fix during pending child delivery but keeps assembled review closed', async () => {
+    let parent = readyCard('backend', { files: ['backend.js'] });
+    let child = readyCard('server', { parentCardId: parent.id, files: ['server.js'] });
+    let ref = { id: child.id, createdAt: child.createdAt, projectId: child.projectId };
+    sg.merge('workflowCards/backend', {
+      columnId: 'in-progress',
+      metadata: { ...parent.metadata, executionChildren: [ref], orchestratorTurn: { at: clock } },
+    }, 'test');
+    await service.orchestrateWorkItem({ cardId: parent.id, force: true });
+    assert.equal(requestStage(parent.id, 'audit').reason, 'child_delivery_pending');
+    let request = requestStage(parent.id, 'execute');
+    assert.equal(request.ok, true, JSON.stringify(request));
+    await settleTurn(parent.id);
+    assert.equal(service.getCard(parent.id).columnId, 'in-progress');
+    assert.deepEqual(service.getCard(parent.id).metadata.executionChildren, [ref]);
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(runOf(parent.id).roleRouting.stage, 'execute');
+    assert.equal(runOf(child.id), null);
+  });
+
   it('refuses an audit of a card whose work was never executed, and records nothing', async () => {
     readyCard('unexecuted');
     await service.orchestrateWorkItem({ cardId: 'unexecuted', force: true });
