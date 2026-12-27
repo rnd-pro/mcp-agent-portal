@@ -53,6 +53,7 @@ import { runtimeSnapshot } from '../runtime-snapshot/index.js';
 import { workspaceView } from '../workspace-view.js';
 import { hostFeed } from '../host-feed.js';
 import { processFeed } from '../process-feed.js';
+import { closeManagedPlaywrightBrowsers } from '../browser/managed-playwright.js';
 import { createChatRunRoute } from './routes/chat-run.js';
 import { runHandler } from './routes/http.js';
 import { createServerDemoMode } from './demo-mode.js';
@@ -338,7 +339,7 @@ function proxyToBackend(req, res, url, proxyManager) {
  * @param {ReturnType<typeof import('../runtime-continuity/desktop-trial.js').beginDesktopTrial>}
  *   [options.desktopTrial]
  * @returns {{server: http.Server, proxyManager: MCPProxyManager, networkAccess: object,
- *   startBackgroundServices: () => void}}
+ *   startBackgroundServices: () => void, shutdown: () => Promise<void>}}
  */
 export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
   let webRoot = resolveWebRoot();
@@ -584,9 +585,19 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
   }
 
   let stopWorkspaceReconciler = () => {};
+  let disposeGateway = null;
   let servicesStarted = false;
   function startBackgroundServices() {
-    if (servicesStarted || desktopTrial?.held || !server.listening) return;
+    try {
+      initializeBackgroundServices();
+    } catch (error) {
+      void cleanup().catch(cleanupError => console.error('[portal] Startup cleanup failed:', cleanupError));
+      throw error;
+    }
+  }
+
+  function initializeBackgroundServices() {
+    if (cleanupPromise || servicesStarted || desktopTrial?.held || !server.listening) return;
     servicesStarted = true;
     let port = server.address().port;
     if (desktopTrial) projectTabsFor(getPortalStateGraph()).watchChildCards();
@@ -594,11 +605,14 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     let projectName = path.basename(projectRoot);
     Object.assign(networkAccessStatus, createNetworkAccessStatus(port, networkAccess));
     if (process.env.PORTAL_LOCAL_GATEWAY !== 'off') {
-      registerService('portal', port, {
+      let registration = registerService('portal', port, {
+        embedded: true,
         projectName,
         projectPath: projectRoot,
         host: networkAccessStatus.bindHost,
       });
+      disposeGateway = registration.cleanup;
+      process.once('exit', releaseGatewayOnExit);
     }
     stopWorkspaceReconciler = startWorkspaceReconciler(
       createPortalWorkspaceLifecycle(),
@@ -612,22 +626,104 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     server.once('close', stopRuntimeSnapshot);
     process.once('exit', stopRuntimeSnapshot);
   }
-  server.listen(requestedPort, networkAccess.bindHost, startBackgroundServices);
-
-  if (mux) server.on('close', () => mux.close());
-
-  function shutdown() {
-    stopWorkspaceReconciler();
-    if (mux) mux.close();
-    proxyManager.stopAll();
-    server.close();
-    process.exit(0);
+  let muxClosed = false;
+  function closeMux() {
+    if (!mux || muxClosed) return;
+    muxClosed = true;
+    mux.close();
   }
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  function releaseGateway() {
+    process.off('exit', releaseGatewayOnExit);
+    let dispose = disposeGateway;
+    disposeGateway = null;
+    return dispose?.();
+  }
 
-  return { server, proxyManager, networkAccess: networkAccessStatus, startBackgroundServices };
+  function releaseGatewayOnExit() {
+    try {
+      releaseGateway();
+    } catch (error) {
+      console.error('[portal] Gateway exit cleanup failed:', error);
+    }
+  }
+
+  let cleanupPromise = null;
+  function cleanup() {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = Promise.resolve().then(async () => {
+      let failures = [];
+      let settle = async (operation) => {
+        try {
+          return await operation();
+        } catch (error) {
+          failures.push(error);
+          return null;
+        }
+      };
+      await settle(stopWorkspaceReconciler);
+      await settle(closeMux);
+      let [, browserFailures] = await Promise.all([
+        settle(releaseGateway),
+        settle(closeManagedPlaywrightBrowsers),
+      ]);
+      if (browserFailures) failures.push(...browserFailures);
+      await settle(() => proxyManager.stopAll());
+      await settle(() => {
+        if (server.listening) server.close();
+      });
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      if (failures.length) throw new AggregateError(failures, 'Portal shutdown cleanup failed.');
+    });
+    return cleanupPromise;
+  }
+
+  let exitPromise = null;
+  function exitAfterCleanup(exitCode) {
+    if (exitPromise) return exitPromise;
+    exitPromise = cleanup().then(
+      () => process.exit(exitCode),
+      error => {
+        console.error('[portal] Shutdown cleanup failed:', error);
+        process.exit(1);
+      },
+    );
+    return exitPromise;
+  }
+
+  function onSignal() {
+    return exitAfterCleanup(0);
+  }
+
+  server.once('close', () => {
+    cleanup().catch(error => console.error('[portal] Server cleanup failed:', error));
+  });
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  function startServices() {
+    try {
+      startBackgroundServices();
+    } catch (error) {
+      console.error('[portal] Background service startup failed:', error);
+      void exitAfterCleanup(1);
+    }
+  }
+  try {
+    server.listen(requestedPort, networkAccess.bindHost, startServices);
+  } catch (error) {
+    void cleanup().catch(cleanupError => console.error('[portal] Startup cleanup failed:', cleanupError));
+    throw error;
+  }
+
+  return {
+    server,
+    proxyManager,
+    networkAccess: networkAccessStatus,
+    startBackgroundServices,
+    shutdown: cleanup,
+  };
 }
 
 export default startWebServer;
