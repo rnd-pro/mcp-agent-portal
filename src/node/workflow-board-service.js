@@ -511,6 +511,7 @@ const ROUTE_ARG_KEYS = Object.freeze([
   'provider',
   'model',
   'ownRoute',
+  'force',
 ]);
 
 function withoutRouteFields(args = {}) {
@@ -544,6 +545,7 @@ function routeFieldsOf(args = {}) {
     resource_group: textOrNull(args.resource_group) ?? textOrNull(args.resourceGroup),
     provider: textOrNull(args.provider),
     model: textOrNull(args.model),
+    force: args.force === true,
   };
 }
 
@@ -2739,6 +2741,15 @@ export function createWorkflowBoardService(opts = {}) {
 
   setVerifiedRunLookup(verifiedRunForTask);
 
+  // Control may pause a dispatch before Agent Pool returns its task IDs.
+  let pendingDispatches = new Set();
+
+  function holdsRunSlot(run) {
+    return RUNNING_RUN_STATUSES.has(run.status)
+      || pendingDispatches.has(run.id)
+      || (run.status === 'paused' && run.suspension && !run.suspension.reachedAt && !run.suspension.settledAt);
+  }
+
   function activeRunCountForColumn(boardId, columnId, excludeCardId = '') {
     let cards = workCards()
       .filter(card => card.boardId === boardId)
@@ -2747,7 +2758,7 @@ export function createWorkflowBoardService(opts = {}) {
     let activeCardIds = new Set(cards.map(card => card.id));
     return storedRuns()
       .filter(run => activeCardIds.has(run.cardId))
-      .filter(run => RUNNING_RUN_STATUSES.has(run.status))
+      .filter(holdsRunSlot)
       .length;
   }
 
@@ -2759,7 +2770,7 @@ export function createWorkflowBoardService(opts = {}) {
     let activeCardIds = new Set(cards.map(card => card.id));
     return storedRuns()
       .filter(run => activeCardIds.has(run.cardId))
-      .filter(run => RUNNING_RUN_STATUSES.has(run.status))
+      .filter(holdsRunSlot)
       .length;
   }
 
@@ -2782,7 +2793,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  // The refusal of an explicit stage or board limit, or null. Without a limit Agent Pool alone decides.
+  // The board defaults to one active run. A stage can further restrict parallel boards.
   function explicitLimitRefusal(capacity, boardCapacity) {
     let full = capacity.ok ? boardCapacity : capacity;
     if (full.ok) return null;
@@ -2836,8 +2847,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   function boardCapacityAvailable(board, card) {
     let automation = normalizeWorkflowBoardAutomation(board.automation);
-    let limit = Number(automation.globalParallelLimit);
-    if (!Number.isFinite(limit) || limit < 1) return { ok: true, limit: null, active: 0 };
+    let limit = automation.globalParallelLimit ?? 1;
     let active = activeRunCountForBoard(board.id, '', card.id);
     return {
       ok: active < limit,
@@ -6242,7 +6252,7 @@ export function createWorkflowBoardService(opts = {}) {
         }
         // A full explicit limit is known here: the entry waits without an attempt, so it cannot spend the
         // budget of the stages behind it.
-        let queuedCard = opts.force ? null : stateGraph.get(`workflowCards/${entry.cardId}`);
+        let queuedCard = stateGraph.get(`workflowCards/${entry.cardId}`);
         let limitRefusal = queuedCard && explicitLimitRefusal(
           stageCapacityAvailable(liveBoard, queuedCard, cardStageAutomation(liveBoard, queuedCard)),
           boardCapacityAvailable(liveBoard, queuedCard),
@@ -6787,7 +6797,7 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
     let automation = candidate.automation;
-    let limitRefusal = args.force ? null : explicitLimitRefusal(candidate.capacity, candidate.boardCapacity);
+    let limitRefusal = explicitLimitRefusal(candidate.capacity, candidate.boardCapacity);
     let enqueued = enqueueWorkItem(board, card, {
       launch: context.launch ?? { trigger: 'column', actor: resolvePrincipal(context).label },
       notBefore: args.notBefore ?? args.not_before,
@@ -6984,7 +6994,7 @@ export function createWorkflowBoardService(opts = {}) {
     ));
     return {
       boardMode: board.mode,
-      globalParallelLimit: finiteNumber(board.automation?.globalParallelLimit),
+      globalParallelLimit: board.automation?.globalParallelLimit ?? 1,
       activeCardCount: activeCards.length,
       blockedCardCount: cards.filter(card => (card.blockers || []).length > 0).length,
       activeRunCount: activeRuns.length,
@@ -7251,7 +7261,7 @@ export function createWorkflowBoardService(opts = {}) {
     let telemetry = asObject(projection.telemetry);
     return {
       boardMode: projection.board.mode,
-      globalParallelLimit: finiteNumber(projection.board.automation?.globalParallelLimit),
+      globalParallelLimit: projection.board.automation?.globalParallelLimit ?? 1,
       activeCardCount: activeCards.length,
       blockedCardCount: cards.filter(card => (card.blockers || []).length > 0).length,
       activeRunCount: activeRuns.length,
@@ -10332,16 +10342,21 @@ export function createWorkflowBoardService(opts = {}) {
       // still readable. Idempotent — only runs still missing a token total are touched.
       for (let run of allRuns) {
         if (RUNNING_RUN_STATUSES.has(run.status)) continue;
-        // A paused run records when its task reached the safe checkpoint (shown as suspended).
-        let reached = run.status === 'paused' && run.suspension && !run.suspension.reachedAt ? runtimeSuspension(run, runtimeTasks) : null;
-        if (reached) {
+        // A task may finish normally before acknowledging a pause. Keep the pause and the real outcome.
+        let pending = run.status === 'paused' && run.suspension && holdsRunSlot(run);
+        let settled = pending && run.taskIds.length && run.taskIds.every(id => {
+          let status = runtimeStatusForTaskId(runtimeTasks, id);
+          return runtimeTasks.get(id)?.suspended || RUNTIME_DONE_STATUSES.has(status)
+            || ['error', 'failed', 'cancelled'].includes(status);
+        }) && !hasLiveWorker([run], runtimeTasks);
+        if (settled) {
+          let reached = runtimeSuspension(run, runtimeTasks);
+          let evidence = reached
+            ? { reachedAt: reached.reachedAt ?? currentNow, sessionId: reached.sessionId }
+            : { settledAt: workflowRunCompletedAt(run, runtimeTasks, currentNow) };
           ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput({
             ...run,
-            suspension: {
-              ...run.suspension,
-              reachedAt: reached.reachedAt ?? currentNow,
-              sessionId: reached.sessionId,
-            },
+            suspension: { ...run.suspension, ...evidence },
           }, { id: run.id, now: currentNow, updatedAt: currentNow }) });
           let checkpointLease = stateGraph.get(`workflowLeases/${run.cardId}`);
           if (checkpointLease && (!checkpointLease.runId || checkpointLease.runId === run.id)) {
@@ -15076,7 +15091,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let capacity = stageCapacityAvailable(board, card, automation);
     let boardCapacity = boardCapacityAvailable(board, card);
-    let limitRefusal = args.force ? null : explicitLimitRefusal(capacity, boardCapacity);
+    let limitRefusal = explicitLimitRefusal(capacity, boardCapacity);
     if (limitRefusal && !activeRunForCard(card.id)) return waitForExplicitLimit(board, card, limitRefusal, args, principal);
     let occupancy = columnOccupancyAvailable(board, card, automation);
     if (!occupancy.ok && !args.force) {
@@ -15099,7 +15114,7 @@ export function createWorkflowBoardService(opts = {}) {
       throw transientAdmissionError(fileScopeConflictReason(fileConflicts));
     }
     let existingRun = activeRunForCard(card.id);
-    if (existingRun && !args.force) {
+    if (existingRun) {
       return {
         ok: true,
         card,
@@ -15125,18 +15140,20 @@ export function createWorkflowBoardService(opts = {}) {
     if (pause) throw transientAdmissionError(`Workflow card ${card.id} starts no work: card ${pause.cardId} is paused (${pause.reason})`);
     // Another caller may have created the run while the runtime task check was pending.
     existingRun = activeRunForCard(card.id);
-    if (existingRun && !args.force) {
+    if (existingRun) {
       return { ok: true, card, run: existingRun, idempotent: true, sideEffects: [] };
     }
-    // The replies are read as late as possible: the escalation pass may have consumed one since the card was loaded.
-    let { returns } = stateGraph.get(`workflowCards/${card.id}`).metadata ?? {};
-    card = {
-      ...card,
-      metadata: {
-        ...card.metadata,
-        returns,
-      },
-    };
+    // Preflight can yield to another card. Do not enqueue an obsolete snapshot or reserve a taken slot.
+    let liveBoard = ensureBoard(board.id);
+    let liveCard = getCard(card.id);
+    if (liveCard.version !== card.version || liveCard.columnId !== card.columnId || liveBoard.mode !== board.mode) {
+      throw transientAdmissionError(`Workflow card ${card.id} or its board changed during admission.`);
+    }
+    boardCapacity = boardCapacityAvailable(liveBoard, liveCard);
+    capacity = stageCapacityAvailable(liveBoard, liveCard, cardStageAutomation(liveBoard, liveCard));
+    limitRefusal = explicitLimitRefusal(capacity, boardCapacity);
+    if (limitRefusal) return waitForExplicitLimit(liveBoard, liveCard, limitRefusal, args, principal);
+    card = liveCard;
     let unread = unreadReplies(card, getRunsForCard(card.id));
     let ts = now();
     // A run id the caller passes names the caller's own run when it already exists; admission never
@@ -15171,6 +15188,7 @@ export function createWorkflowBoardService(opts = {}) {
       ? { ok: false, sideEffects: [], taskIds: [], chatId: card.entityRefs.chatId, goalId: card.entityRefs.goalId }
       : null;
     if (args.delegate !== false) {
+      pendingDispatches.add(run.id);
       try {
         delegated = await delegateWorkItem(card, run, effectiveArgs, context);
       } catch (error) {
@@ -15198,6 +15216,8 @@ export function createWorkflowBoardService(opts = {}) {
           chatId: runChatId,
           goalId: card.entityRefs.goalId,
         };
+      } finally {
+        pendingDispatches.delete(run.id);
       }
     }
     let delegationFailed = args.delegate !== false && !delegated.ok;
@@ -15537,7 +15557,7 @@ export function createWorkflowBoardService(opts = {}) {
       }, { id: item.id, now: ts, updatedAt: ts }),
     }));
     let heldLease = stateGraph.get(`workflowLeases/${card.id}`);
-    let leaseRunIds = pausedRuns.filter(item => item.suspension && !item.suspension.reachedAt).map(item => item.id);
+    let leaseRunIds = pausedRuns.filter(item => item.suspension && !item.suspension.reachedAt && !item.suspension.settledAt).map(item => item.id);
     let leaseRenewOps = heldLease && leaseRunIds.includes(heldLease.runId) ? [{
       op: 'set',
       path: `workflowLeases/${card.id}`,
@@ -15609,7 +15629,7 @@ export function createWorkflowBoardService(opts = {}) {
       { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
     ], sourceForPrincipal(principal));
     let pm = context.proxyManager ?? proxyManager;
-    let releaseTaskIds = uniqueArray(pausedRuns.filter(item => item.suspension && !item.suspension.reachedAt).flatMap(item => item.taskIds));
+    let releaseTaskIds = uniqueArray(pausedRuns.filter(item => item.suspension && !item.suspension.reachedAt && !item.suspension.settledAt).flatMap(item => item.taskIds));
     for (let releaseTaskId of pm?.requestFromChild ? releaseTaskIds : []) {
       pm.requestFromChild('agent-pool', 'tools/call', {
         name: 'suspend_task',

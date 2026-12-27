@@ -2239,6 +2239,7 @@ function normalizeRunSuspension(value) {
     requestedAt: value.requestedAt ?? null,
     taskIds: textArray(value.taskIds),
     reachedAt: value.reachedAt ?? null,
+    ...(value.settledAt ? { settledAt: value.settledAt } : {}),
     sessionId: textOrNull(value.sessionId),
   };
 }

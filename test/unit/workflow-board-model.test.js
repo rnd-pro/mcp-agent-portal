@@ -128,7 +128,7 @@ describe('workflow board model and service', () => {
     // The factory board is AUTONOMOUS: recovery defaults to auto so the escalation driver can
     // re-engage audit-fail rework and typed blocks out of the box (an explicit operator value wins).
     assert.equal(board.automation.recovery, 'auto');
-    assert.equal('globalParallelLimit' in board.automation, false, 'no fixed run count by default');
+    assert.equal('globalParallelLimit' in board.automation, false, 'no explicit parallel override by default');
     assert.deepEqual(board.automation.fallbackAgents, ['orchestrator']);
     assert.equal(
       board.transitions.find(item => item.from === 'ideas' && item.to === 'backlog')?.gate,
@@ -1912,7 +1912,7 @@ title: Good
     });
     // This test exercises the file-scope blocker, not the autonomy default; pin armed mode so the
     // on-enter orchestration is the only auto path under test.
-    service.updateWorkflowBoard({ mode: 'armed' }, { gatedBy: 'board.control' });
+    service.updateWorkflowBoard({ mode: 'armed', automation: { globalParallelLimit: 2 } }, { gatedBy: 'board.control' });
     let parent = service.createOrUpdateCard({
       title: 'Parent implementation',
       columnId: 'in-progress',

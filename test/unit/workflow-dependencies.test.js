@@ -604,12 +604,11 @@ describe('workflow board task dependencies', () => {
     assert.equal(join.parentCardId, 'sub-card', 'join card is owned by the orchestrating card');
     assert.deepEqual(join.dependsOn.map(d => d.cardId).sort(), ['m1', 'm2']);
 
-    // Idempotent: re-orchestrating the same owner reuses its join card, no duplicate. force:true
-    // bypasses the active-run early-return so the materialization guard is exercised on the second call.
+    // A later turn must reuse the join after the first turn has finished.
+    sg.merge(`workflowRuns/${result.run.id}`, { status: 'completed' });
     let again = await service.orchestrateWorkItem({
       cardId: 'sub-card',
       delegate: false,
-      force: true,
       subscription: { mode: 'join', members: ['m1', 'm2'], joinPolicy: { type: 'all' } },
     });
     assert.equal(again.joinCardId, result.joinCardId, 're-orchestrate reuses the join card (no duplicate)');
@@ -632,16 +631,18 @@ describe('workflow board task dependencies', () => {
     assert.equal(service.getCard(waveTwo.joinCardId).metadata.waveSeq, 2, 'subscription.wave keys the join waveSeq');
 
     // Re-orchestrating with the SAME wave reuses that wave's join (no duplicate).
+    sg.merge(`workflowRuns/${waveTwo.run.id}`, { status: 'completed' });
     let sameWave = await service.orchestrateWorkItem({
-      cardId: 'wv-owner', delegate: false, force: true,
+      cardId: 'wv-owner', delegate: false,
       subscription: { mode: 'join', members: ['wv-m1', 'wv-m2'], wave: 2, joinPolicy: { type: 'all' } },
     });
     assert.equal(sameWave.joinCardId, waveTwo.joinCardId, 'a same-wave re-orchestrate reuses the join');
 
     // A LATER wave mints a FRESH join — the reuse guard distinguishes the wave, so the owner is woken
     // once per wave instead of reusing the retired prior-wave join.
+    sg.merge(`workflowRuns/${sameWave.run.id}`, { status: 'completed' });
     let waveThree = await service.orchestrateWorkItem({
-      cardId: 'wv-owner', delegate: false, force: true,
+      cardId: 'wv-owner', delegate: false,
       subscription: { mode: 'join', members: ['wv-m1', 'wv-m2'], wave: 3, joinPolicy: { type: 'all' } },
     });
     assert.notEqual(waveThree.joinCardId, waveTwo.joinCardId, 'a later wave mints a fresh join');
