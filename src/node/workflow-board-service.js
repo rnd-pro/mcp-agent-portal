@@ -7693,7 +7693,8 @@ export function createWorkflowBoardService(opts = {}) {
       now: opts.now ?? now(),
       pausedAbove: Boolean(pauseOver(card)),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
-      inHoldColumn: Boolean(publishColumnId) && card.columnId === publishColumnId,
+      inHoldColumn: Boolean(publishColumnId) && card.columnId === publishColumnId
+        && !card.metadata?.commitDecisionPending?.resultOnly,
       isTerminal,
       hasActiveRun: Boolean(hasActiveRun),
       maxBlockedAgeMs: MAX_BLOCKED_AGE_MS,
@@ -9474,7 +9475,38 @@ export function createWorkflowBoardService(opts = {}) {
       && !(await cardDelivery.completionRefusal(card));
   }
 
-  async function driveAutonomousReleaseTail(board, principal, runtimeNow, runtimeTasks) {
+  function isResearchReport(card) {
+    return card.kind === 'research' && card.metadata?.deliverable === 'result';
+  }
+
+  // A report has no Git delivery. The execution and reviewer must have seen the
+  // same project snapshot. Custom delivery requirements still need their own route.
+  function armedReportReview(board, card, runs) {
+    let meta = card.metadata;
+    if (!isResearchReport(card) || cardFileScope(card).length
+      || cardWorktree(card) || meta.publication || meta.commitApproval || meta.awaitingHuman
+      || meta.orchestratorWait || hasActiveEscalation(card) || pauseOver(card) || hasPausedRun(card.id)
+      || liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card)
+      || !allDependenciesSatisfied(card, board, classifyWorkflowGraph(board), releasedEdgesFor(card))) return null;
+    let { auditColumnId, publishColumnId, closeColumnId } = releaseTailColumns(board);
+    if (![auditColumnId, publishColumnId].includes(card.columnId) || !closeColumnId
+      || !isSuccessfulClose(board, closeColumnId)) return null;
+    let auditEdge = getWorkflowTransition(board, auditColumnId, publishColumnId);
+    let closeEdge = getWorkflowTransition(board, publishColumnId, closeColumnId);
+    if (!auditEdge || !closeEdge || !textArray(auditEdge.gates ?? auditEdge.gate).every(gateIsAudit)
+      || !textArray(closeEdge.gates ?? closeEdge.gate).every(gateIsHygiene)) return null;
+    let proof = getChecks(card.id).audit;
+    if (proof?.source !== 'review_run' || !checkPassed(proof) || !proof.artifactRevision
+      || proof.scopeRevision !== scopeRevision(card)) return null;
+    let audit = runs.find(run => run.id === proof.runId);
+    let workers = runs.filter(run => run.roleRouting?.stage === 'execute');
+    if (!audit || !eligibleReview(board, card, audit) || !workers.length
+      || workers.some(run => run.status !== 'completed' || run.technicalContext?.revision !== proof.artifactRevision
+        || run.completedAt > audit.startedAt || run.workingDir !== audit.workingDir)) return null;
+    return proof;
+  }
+
+  async function driveReleaseTail(board, principal, runtimeNow, runtimeTasks, candidates) {
     let { auditColumnId, publishColumnId, closeColumnId } = releaseTailColumns(board);
     let advanced = [];
     let closed = [];
@@ -9501,13 +9533,16 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph.commit(cardOps, sourceForPrincipal(principal));
       return true;
     };
-    for (let cardRef of workCards()) {
+    for (let cardRef of candidates) {
       if (cardRef.boardId !== board.id) continue;
       // Re-read fresh: earlier iterations' awaits may have let this card move since the loop snapshot.
       let card = stateGraph.get(`workflowCards/${cardRef.id}`);
       // At a convergence limit a card starts nothing, but the verdict of its finished audit is recorded.
       let block = card?.metadata?.orchestratorBlock;
-      if (!card || card.boardId !== board.id || (block && block.cause !== 'root_convergence')) continue;
+      let armed = board.mode === 'armed';
+      if (!card || card.boardId !== board.id || (block && !(armed
+        ? block.cause === 'undecided' && block.code === 'missing_decision'
+        : block.cause === 'root_convergence'))) continue;
       let cardRuns = storedRunsOf(card.id);
       if (cardRuns.some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
       // Active recovery (blocked / lost lease / mid-recovery) means the card is not cleanly finished.
@@ -9518,6 +9553,34 @@ export function createWorkflowBoardService(opts = {}) {
       let cardOps = [];
       let latestCard = card;
       let checks = getChecks(card.id);
+
+      if (armed) {
+        let proof = armedReportReview(board, card, cardRuns);
+        if (!proof) continue;
+        let decision = card.metadata.commitDecision;
+        if (!decision) {
+          if (card.metadata.commitDecisionPending || (!block && !hasQueuedActionableReturn(card))) continue;
+          let actual = await auditArtifactRevision(card);
+          if (actual?.key !== proof.artifactRevision || !isDeepStrictEqual(checks, getChecks(card.id))) continue;
+          // Keep the original audit return. A lost close decision gets exactly one new wake.
+          let opened = block ? holdForCommitDecision(card, proof.runId, runtimeNow, principal, { changes: false }) : card;
+          let metadata = {
+            ...opened.metadata,
+            commitDecisionPending: { runId: proof.runId, at: runtimeNow, owner: 'orchestrator', resultOnly: true },
+            resultAudit: {
+              runId: proof.runId, artifactRevision: proof.artifactRevision,
+              scopeRevision: proof.scopeRevision, checkKey: resultAuditCheckKey(checks),
+            },
+          };
+          if (block) delete metadata.orchestratorBlock;
+          commitCardOps(card.id, baseVersion, [{
+            op: 'set', path: `workflowCards/${card.id}`,
+            value: cardWithMetadata(card, { metadata }, runtimeNow, principal),
+          }]);
+          continue;
+        }
+        if (block || decision.decision !== 'no_commit' || decision.runId !== proof.runId) continue;
+      }
 
       // The orchestrator's commit decision closes the card from whichever column it was returned to (the orchestrate
       // column when the orchestrator woke for it): the decision is the audit's hand-off, not a re-run of the audit.
@@ -9536,7 +9599,7 @@ export function createWorkflowBoardService(opts = {}) {
         latestCard = await releaseUnchangedWorktree(latestCard, runtimeNow);
         let decided = runtimeAdvanceCardOps(
           board, latestCard, closeColumnId, principal, runtimeNow,
-          `Autonomous release tail: closing ${card.id} to ${closeColumnId} after the orchestrator's commit decision: ${commitDecisionNote(latestCard.metadata.commitDecision)}.`,
+          `Workflow delivery: closing ${card.id} to ${closeColumnId} after the orchestrator's commit decision: ${commitDecisionNote(latestCard.metadata.commitDecision)}.`,
           'autonomous_release',
         );
         if (!decided) continue;
@@ -9544,7 +9607,7 @@ export function createWorkflowBoardService(opts = {}) {
         if (commitCardOps(card.id, baseVersion, cardOps)) closed.push(card.id);
         continue;
       }
-      if (flags.has('needs_resume')) continue;
+      if (armed || flags.has('needs_resume')) continue;
       // Audit stage — quality-audit → done. Proof-contract: completed != approved, AND separated
       // duty (inv 47). Advance ONLY when the audit floor is signed by a principal who did NOT execute
       // the card: either it is already signed independently (preferred — a human or qa/code-reviewer
@@ -11669,8 +11732,13 @@ export function createWorkflowBoardService(opts = {}) {
     // drive pass (not just when this pass committed) so a card parked from an earlier pass — its audit
     // already complete — is still picked up. Requires a real audit verdict (proof-contract).
     let releaseTail = null;
+    if (drive && board.mode === 'armed') {
+      let reports = workCards().filter(card => card.boardId === board.id && isResearchReport(card)
+        && ['audit', 'publish'].includes(cardColumnAction(board, card)));
+      if (reports.length) await driveReleaseTail(board, principal, now(), runtimeTasks, reports);
+    }
     if (drive && board.mode === 'autonomous') {
-      releaseTail = await driveAutonomousReleaseTail(board, principal, now(), runtimeTasks);
+      releaseTail = await driveReleaseTail(board, principal, now(), runtimeTasks, workCards());
       // Reclaim worktrees of terminal/deleted cards (reject path + orphan reaper). After the release tail
       // so a card that just merged + closed this pass is cleaned in the same pass.
       await reconcileWorktreeCleanup(board);
@@ -12008,6 +12076,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (refusal) return refusal;
     if (card.metadata?.commitDecision?.decision === 'committed' && !card.metadata?.commitDecisionPending) {
       return { ok: false, error: 'already_decided', cardId: card.id };
+    }
+    if (card.metadata?.commitDecisionPending?.resultOnly || card.metadata?.commitDecision?.resultOnly) {
+      return { ok: false, error: 'result_only', cardId: card.id };
     }
     let review = asObject(args.commitReview);
     let manifest = review.paths ?? null;
@@ -16901,7 +16972,11 @@ export function createWorkflowBoardService(opts = {}) {
         createdAt: card.createdAt,
         updatedAt: currentNow,
       });
-      stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: accruedCard }], sourceForPrincipal(principal));
+      // A new admission writes this card and its consumed returns in one queue transaction.
+      // Existing entries, escalation accrual and lane transitions own a separate durable write.
+      if (queued || escalated || repliedInLane) {
+        stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: accruedCard }], sourceForPrincipal(principal));
+      }
 
       // A completed stage can return fresh evidence immediately through normal admission.
       let sourceRun = accrued?.lastRunId && stateGraph.get(`workflowRuns/${accrued.lastRunId}`);

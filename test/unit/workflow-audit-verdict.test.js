@@ -9,8 +9,8 @@ import path from 'node:path';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
-import { humanPrincipal } from '../../src/node/server/principal.js';
-import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
+import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { workingContentRevision, workingRevision } from '../../src/node/project-graph/technical-context.js';
 import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import { recoveryFinal } from '../../src/node/orchestration/run-recovery.js';
 
@@ -148,7 +148,7 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     return sg.get(`workflowChecks/${id}`)?.checks?.audit;
   }
 
-  async function armedRun(id, { answer = 'COMPLETION_PROOF: PASS', producer = false, stale = false, forbidden = false, pending = false } = {}) {
+  async function armedRun(id, { answer = 'COMPLETION_PROOF: PASS', producer = false, stale = false, forbidden = false, pending = false, report = false } = {}) {
     createService('armed');
     let dir = await plantAuditedCard(id, answer);
     let file = forbidden ? 'scratch.log' : 'result.js';
@@ -159,8 +159,10 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     if (!pending) deliver();
     let card = service.getCard(id);
     let run = sg.get(`workflowRuns/run-${id}`);
-    let commit = pending ? null : headOf(dir);
-    let artifactRevision = pending ? await workingContentRevision(dir, headOf(dir)) : commit;
+    if (report) fs.writeFileSync(path.join(dir, 'unrelated.js'), 'already present');
+    let commit = pending || report ? null : headOf(dir);
+    let artifactRevision = report ? (await workingRevision(dir)).key
+      : pending ? await workingContentRevision(dir, headOf(dir)) : commit;
     sg.commit([
       { op: 'set', path: `workflowCards/${id}`, value: {
         ...card, cwd: dir, metadata: {
@@ -170,13 +172,88 @@ describe('the newest explicit audit verdict decides the audit check', () => {
       } },
       { op: 'set', path: `workflowRuns/run-${id}`, value: {
         ...run, status: 'running', completedAt: null,
-        roleRouting: { stage: 'audit', agent: run.leaseOwner, source: 'orchestrator' },
+        workingDir: dir, roleRouting: { stage: 'audit', agent: run.leaseOwner, source: 'orchestrator' },
         auditRevision: { artifactRevision, commit, scopeRevision: stale ? 'prior' : scopeRevision(card) },
       } },
     ], 'test:armed-run');
     let task = { id: `task-${id}`, status: 'done', updatedAt: 970, ...recoveryFinal({ response: answer }, `task-${id}`) };
     let reconcile = () => service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map([[task.id, task]]));
     return { dir, commit, reconcile, task, deliver, artifactRevision };
+  }
+
+  for (let legacy of [false, true]) {
+    it('hands the armed report to the orchestrator once ' + (legacy ? 'after a missed decision' : 'after PASS'), async () => {
+      let id = 'report';
+      let { dir, reconcile, artifactRevision } = await armedRun(id, { report: true });
+      await reconcile();
+      let card = service.getCard(id);
+      let metadata = { ...card.metadata, deliverable: 'result' };
+      if (legacy) {
+        metadata.orchestratorBlock = { cause: 'undecided', code: 'missing_decision' };
+        metadata.returns = metadata.returns.map(item => ({ ...item, consumedAt: now++ }));
+      }
+      let worker = {
+        id: 'report-worker', cardId: id, boardId: card.boardId, workingDir: dir, status: 'completed', startedAt: 700, completedAt: 800,
+        roleRouting: { stage: 'execute' }, leaseOwner: 'backend-engineer', technicalContext: { revision: artifactRevision },
+      };
+      sg.commit([
+        { op: 'set', path: 'workflowRuns/report-worker', value: worker },
+        { op: 'set', path: 'workflowCards/report', value: {
+          ...card, kind: 'research', columnId: legacy ? 'commit-publish' : 'quality-audit', metadata,
+        } },
+      ], 'test:report');
+      let tick = () => service.reconcileWorkflowRuntimeTasks({ boardId: card.boardId }, new Map(), { drive: true });
+      let current = () => service.getCard(id);
+      let args = { cardId: id, reason: 'Reviewed analysis delivered.' };
+      let drift = path.join(dir, 'later.js');
+      fs.writeFileSync(drift, 'changed');
+      await tick();
+      assert.ok(!current().metadata.commitDecisionPending);
+      fs.unlinkSync(drift);
+      await tick();
+      let pending = current().metadata.commitDecisionPending;
+      assert.equal(pending?.resultOnly, true, JSON.stringify(current().metadata));
+      assert.equal((await service.commitCardForCard(args)).error, 'result_only');
+      assert.equal((await service.reviewCardCommitForCard(args)).error, 'result_only');
+      createService('armed');
+      await tick();
+      assert.deepEqual(current().metadata.commitDecisionPending, pending);
+      assert.equal(current().metadata.returns.filter(event => !event.consumedAt).length, 1);
+      assert.deepEqual(Object.keys(sg.get('workflowChecks/report').checks), ['audit']);
+      service.updateWorkflowBoard({ patch: { mode: 'paused' }, reason: 'Hold.' });
+      await tick();
+      assert.notEqual(current().columnId, 'done');
+      service.updateWorkflowBoard({ patch: { mode: 'armed' }, reason: 'Resume.' });
+      let wake = () => service.reconcileWorkflowEscalations({ boardId: card.boardId, delegate: false });
+      let cas = sg.commitCAS.bind(sg);
+      let beforeQueue;
+      sg.commitCAS = (key, expected, ops, ...rest) => {
+        if (ops.some(op => op.path.startsWith('workflowQueueEntries/') && op.op === 'set') && !beforeQueue) {
+          beforeQueue = current();
+          return { ok: false, conflict: true };
+        }
+        return cas(key, expected, ops, ...rest);
+      };
+      await wake();
+      sg.commitCAS = cas;
+      assert.ok(beforeQueue?.metadata.returns.some(event => !event.consumedAt));
+      createService('armed');
+      let woken = await wake();
+      assert.equal(woken.reengaged.length, 1, JSON.stringify(woken));
+      assert.equal((await wake()).reengaged.length, 0);
+      let turn = Object.values(sg.get('workflowRuns')).find(run => run.launch?.trigger === 'return');
+      assert.equal(turn.roleRouting.stage, 'orchestrate');
+      let decision = await service.completeCard(args, { principal: agentPrincipal({ slug: 'orchestrator' }) });
+      assert.equal(decision.commitDecision?.decision, 'no_commit', JSON.stringify(decision));
+      assert.equal((await service.commitCardForCard(args)).error, 'result_only');
+      sg.commit([
+        { op: 'set', path: `workflowRuns/${turn.id}`, value: { ...turn, status: 'completed', completedAt: now++ } },
+        { op: 'delete', path: 'workflowLeases/report' },
+      ], 'test:turn-completed');
+      await tick();
+      assert.equal(current().columnId, 'done');
+      assert.equal((await service.completeCard(args)).idempotent, true);
+    });
   }
 
   it('registers one current armed review, returns it and waits for explicit transitions across restart', async () => {

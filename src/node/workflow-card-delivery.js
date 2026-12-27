@@ -303,6 +303,7 @@ export function createCardDelivery(deps) {
       delete metadata.commitDecisionPending;
       metadata.commitDecision = {
         ...decision, reason, runId: pending.runId, by: principal.label, at,
+        ...(pending.resultOnly ? { resultOnly: true } : {}),
         artifactRevision: args.artifactRevision ?? null,
         scopeRevision: scopeRevision(card),
       };
@@ -471,6 +472,9 @@ export function createCardDelivery(deps) {
     if (!verdict.ok) return verdict;
     let refusal = executorRefusal(card, principal);
     if (refusal) return refusal;
+    if (card.metadata?.commitDecisionPending?.resultOnly || card.metadata?.commitDecision?.resultOnly) {
+      return { ok: false, error: 'result_only', cardId: card.id };
+    }
     if (args.preview !== undefined && args.preview !== null) {
       return cardPreview.request(card, args.preview, { person: principal.kind === 'human' });
     }

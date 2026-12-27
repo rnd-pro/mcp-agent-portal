@@ -96,6 +96,9 @@ export function withOrchestratorTurn(metadata, outcome, at) {
 
 // The run guard admits the close commands, and the board accepts them, only after a passed audit opened the decision.
 function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
+  if (card.metadata?.commitDecisionPending?.resultOnly) {
+    return ['- This independently reviewed report needs only `complete_card` with a reason. No Git, publish or transition request.'];
+  }
   if (card.metadata?.commitDecisionPending) {
     return [
       '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
