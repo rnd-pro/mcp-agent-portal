@@ -9,6 +9,19 @@ reviewed commit. Closing a card does not merge or push its branch.
 Implemented in `src/node/workflow-worktree.js`; wired into the board by
 `src/node/workflow-board-service.js`.
 
+## Delivery in the project directory
+
+On a registered project, declare the exact files on the card. After an independent
+audit, the project orchestrator calls `commit_review` with all changed declared
+files in one manifest and a message, then `commit_card` and `complete_card`. Review accepts branches under
+`feat/`, `feature/`, `fix/`, `bugfix/`, `chore/`, `refactor/`, `test/`, `docs/`
+or `dev/`. Use a managed worktree for submodule updates.
+
+The commit uses a temporary Git index. Other files can stay staged. Changes
+already staged in the reviewed files require reconciliation first. Retrying
+after a lost response checks the landed commit and preserves the original
+approval. No step pushes, merges branches or removes the project directory.
+
 ## Who decides the next stage
 
 Starting a turn updates its lifecycle and keeps its current column. A task

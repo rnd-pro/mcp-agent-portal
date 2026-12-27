@@ -80,7 +80,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     sg.commit([{ op: 'set', path: 'workflowCards/' + id, value: { ...card, metadata } }], 'test:approved');
   }
 
-  function createService({ ahead = 1, reuseWorktree = false } = {}) {
+  function createService({ realGit = false, ahead = 1, reuseWorktree = false } = {}) {
     reviewCalls = [];
     prompts = [];
     wakes = null;
@@ -103,7 +103,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
         chatWsServer: { taskChatMap: new Map() },
       },
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
-      worktreeOps: {
+      worktreeOps: realGit ? undefined : {
         isGitRepo: async () => true,
         provisionWorktree: async ({ cardId, heldBaseSha }) => (reuseWorktree ? {
           ok: true,
@@ -255,6 +255,80 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     await sg.flushChatWrites();
     sg.flush();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('delivers once in the assigned checkout and preserves foreign staged and unstaged work', async () => {
+    let dir = path.join(tmpDir, 'project');
+    initRepo(dir);
+    let git = (...args) => gitIn(dir, args);
+    git('config', 'user.name', 'test');
+    git('config', 'user.email', 'test@example.invalid');
+    git('config', 'commit.gpgsign', 'false');
+    sg.commit([{ op: 'set', path: 'projects/agent-portal', value: { id: 'agent-portal', path: dir } }], 'test:project');
+    createService({ realGit: true });
+    let id = 'ordinary';
+    await plantAuditedCard(id, { worktree: false, signed: false });
+    sg.commit([{ op: 'set', path: `workflowCards/${id}/entityRefs/files`, value: ['change.js', 'extra.js'] }], 'test:scope');
+    fs.writeFileSync(path.join(dir, 'change.js'), 'export default 1;\n');
+    fs.writeFileSync(path.join(dir, 'foreign.txt'), 'staged');
+    git('add', 'foreign.txt');
+    fs.writeFileSync(path.join(dir, 'foreign.txt'), 'unstaged');
+    let files = ['change.js'];
+    assert.match((await reviewWith(id, files)).reason, /development branch/);
+    git('checkout', '-b', 'fix/ordinary');
+    assert.match((await reviewWith(id, ['foreign.txt'])).reason, /declared/);
+    git('add', 'change.js');
+    assert.match((await reviewWith(id, files)).reason, /already staged/);
+    git('reset', 'HEAD', '--', 'change.js');
+    fs.writeFileSync(path.join(dir, 'extra.js'), 'export default 2;\n');
+    assert.match((await reviewWith(id, files)).reason, /all changed files/);
+    fs.unlinkSync(path.join(dir, 'extra.js'));
+    plantBoardPass(id, (await workingRevision(dir)).key);
+    await drive();
+    assert.equal(service.getCard(id).metadata.commitDecisionPending.runId, 'run-ordinary');
+    assert.match(JSON.stringify(service.getCard(id).metadata.returns), /commit_review/);
+    let invoke = async (action, args = {}) => {
+      let response = await handleWorkflowBoardTool(null, 'workflow_board', { action, cardId: id, ...args }, 'mcp',
+        { workflowService: service, stateGraph: sg, context: { verifiedSlug: 'orchestrator' } });
+      let payload = JSON.parse(response.content[0].text);
+      return payload.result ?? payload;
+    };
+    let review = await invoke('commit_review', {
+      commitReview: { paths: files, message: { subject: 'feat(backend): add the change' } },
+    });
+    assert.equal(review.committable, true, JSON.stringify(review));
+    assert.equal((await reviewWith(id, files)).idempotent, true);
+    git('checkout', '-b', 'fix/other');
+    assert.equal((await service.commitCardForCard({ cardId: id })).ok, false);
+    git('checkout', 'fix/ordinary');
+    let mergeHead = path.join(dir, '.git', 'MERGE_HEAD');
+    fs.writeFileSync(mergeHead, headOf(dir) + '\n');
+    assert.match((await service.commitCardForCard({ cardId: id })).reason, /merge is in progress/);
+    assert.equal(git('rev-list', '--count', 'HEAD'), '1');
+    fs.unlinkSync(mergeHead);
+    let reviewed = structuredClone(service.getCard(id));
+    let result = await invoke('commit_card');
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(git('ls-tree', '--name-only', 'HEAD'), 'change.js');
+    assert.equal(git('show', ':foreign.txt'), 'staged');
+    assert.equal(fs.readFileSync(path.join(dir, 'foreign.txt'), 'utf8'), 'unstaged');
+    assert.equal(git('diff', '--cached', '--name-only'), 'foreign.txt');
+    createService({ realGit: true });
+    let retry = await invoke('commit_card');
+    assert.equal(retry.error, 'decision_required', JSON.stringify(retry));
+    assert.match((await reviewWith(id, files)).reason, /already landed/);
+    // Recreate a process death between the branch update and the index and publication receipts.
+    git('reset', 'HEAD^', '--', 'change.js');
+    sg.commit([{ op: 'set', path: `workflowCards/${id}`, value: reviewed }], 'test:lost-receipt');
+    createService({ realGit: true });
+    assert.match((await reviewWith(id, files)).reason, /already landed/);
+    let finished = await invoke('complete_card', { reason: 'Reviewed change delivered' });
+    assert.equal(finished.commitDecision?.decision, 'committed', JSON.stringify(finished));
+    assert.equal(git('diff', '--cached', '--name-only'), 'foreign.txt');
+    assert.equal(git('show', ':foreign.txt'), 'staged');
+    assert.equal(service.getCard(id).metadata.publication.commits.length, 1);
+    assert.equal(git('rev-list', '--count', 'HEAD'), '2');
+    assert.ok(!service.getCard(id).metadata.worktree);
   });
 
   it('holds a code card with changes after its audit PASS for the orchestrator, which owns the named wait', async () => {

@@ -79,7 +79,7 @@ const ACTIONS = {
   },
   commit_review: {
     method: 'reviewCardCommitForCard',
-    description: 'Run the /commit review of a card worktree. commitReview.paths is the reviewed manifest; it lists every changed file of a submodule as `<submodule>/<file>`, and a submodule path alone only when just its pin moves or it is removed. commitReview.message {subject, body} is written from the diff. Stores the approval the publish tail commits; needs an approved independent audit of the current revision.',
+    description: 'Review a card in its worktree or registered project directory. In the project directory use a development branch and one manifest covering all changed declared files with no staged edits to those files. commitReview.paths is the reviewed manifest; it lists every changed file of a submodule as `<submodule>/<file>`, and a submodule path alone only when just its pin moves or it is removed. commitReview.message {subject, body} is written from the diff. Stores the approval for commit_card; needs an approved independent audit of the current revision.',
     required: ['cardId', 'commitReview'],
     mutates: true,
   },
@@ -91,7 +91,7 @@ const ACTIONS = {
   },
   commit_card: {
     method: 'commitCardForCard',
-    description: 'Explicitly commit the reviewed manifest of a card worktree on its own branch, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A card may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits) or decision no_commit with a reason; the card then closes. The decision is a top-level argument of commit_card, never inside commitReview; a retry without it on a waiting card returns decision_required. With preview it commits nothing in the card worktree: the host publishes the audited preview folder to the configured site and returns its link; it needs a standing permission of the project, quoted from its context.md.',
+    description: 'Explicitly commit the reviewed manifest on the reviewed branch of the assigned directory or card worktree, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A managed worktree may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits) or decision no_commit with a reason; the card then closes. The decision is a top-level argument of commit_card, never inside commitReview; a retry without it on a waiting card returns decision_required. With preview it commits nothing in the card worktree: the host publishes the audited preview folder to the configured site and returns its link; it needs a standing permission of the project, quoted from its context.md.',
     required: ['cardId'],
     mutates: true,
   },

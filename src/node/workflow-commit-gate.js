@@ -39,12 +39,12 @@ export function manifestRefusal(manifest) {
 }
 
 // In a copy that several cards share the index is nobody's review: the commit is made on an index of its own.
-async function inspectManifest(worktreePath, manifest, { isShared = false } = {}) {
-  await excludeLocalArtifacts(worktreePath);
+async function inspectManifest(worktreePath, manifest, { isShared = false, assigned = false } = {}) {
+  if (!assigned) await excludeLocalArtifacts(worktreePath);
   let changed = await changedPaths(worktreePath);
   if (!changed.ok) return { ok: false, reason: `git status failed: ${changed.detail}` };
   let split = splitChangedPaths(changed.entries, manifest);
-  let staged = isShared ? { ok: true, paths: [] } : await stagedPaths(worktreePath);
+  let staged = isShared || assigned ? { ok: true, paths: [] } : await stagedPaths(worktreePath);
   if (!staged.ok) return { ok: false, reason: `git diff --cached failed: ${staged.detail}` };
   let listed = new Set(manifest);
   return {
@@ -257,17 +257,17 @@ async function readStagedManifest(worktreePath, paths, isShared) {
  * Review step: stages the manifest on a scratch index to read its exact tree; the real index is not changed. The returned approval
  * binds the review to the target branch, the card base, the staged tree, the file set and the audited
  * revision. Nothing to commit (a retry after a crash) is a benign result.
- * @param {{ worktreePath: string, repoRoot: string, targetBranch: string, manifest: string[], message: { subject: string, body?: string }, title?: string|null, audit?: object|null, revision?: string|null, reviewChecks?: Record<string, { ok: boolean, detail?: string }>, isShared?: boolean }} input
+ * @param {{ worktreePath: string, repoRoot: string, targetBranch: string, manifest: string[], message: { subject: string, body?: string }, title?: string|null, audit?: object|null, revision?: string|null, reviewChecks?: Record<string, { ok: boolean, detail?: string }>, isShared?: boolean, assigned?: boolean }} input
  *   `isShared`: the copy belongs to several cards (shared-copy/shared-commit.js)
  * @returns {Promise<{ ok: boolean, committable?: boolean, revalidate?: boolean, reason?: string, paths?: string[], leftOutside?: string[], approval?: object }>}
  */
-export async function reviewCardCommit({ worktreePath, repoRoot, targetBranch, manifest, message, title = null, audit = null, revision = null, reviewChecks = {}, isShared = false }) {
+export async function reviewCardCommit({ worktreePath, repoRoot, targetBranch, manifest, message, title = null, audit = null, revision = null, reviewChecks = {}, isShared = false, assigned = false }) {
   let refusal = manifestRefusal(manifest);
   if (refusal) return { ok: false, revalidate: true, reason: refusal };
   let listed = manifest ?? [];
   let split = await splitSubmoduleManifest(worktreePath, listed);
   if (!split.ok) return { ok: false, committable: false, revalidate: true, reason: split.reason };
-  let inspected = await inspectManifest(worktreePath, split.paths, { isShared });
+  let inspected = await inspectManifest(worktreePath, split.paths, { isShared, assigned });
   if (!inspected.ok) return { ok: false, reason: inspected.reason };
   if (inspected.unexpectedStaged.length) {
     return { ok: false, reason: `unexpected staged files: ${inspected.unexpectedStaged.join(', ')}` };
@@ -296,7 +296,7 @@ export async function reviewCardCommit({ worktreePath, repoRoot, targetBranch, m
   let submodules = await reviewSubmodules(worktreePath, paths, split.named, repoRoot);
   if (!submodules.ok) return { ok: false, committable: false, revalidate: true, reason: submodules.reason };
   let baseRes = await plainGit(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
-  let read = await readStagedManifest(worktreePath, paths, isShared);
+  let read = await readStagedManifest(worktreePath, paths, isShared || assigned);
   if (!read.staged.ok) return { ok: false, committable: false, revalidate: read.staged.revalidate, reason: read.staged.reason };
   let { staged, recorded, stat, stagedNames } = read;
   if (!recorded.ok) return { ok: false, committable: false, revalidate: true, reason: recorded.reason };

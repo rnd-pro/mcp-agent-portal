@@ -117,6 +117,9 @@ import {
   orchestratorReturnDetail,
   orchestratorBlockReason,
 } from './workflow-orchestrator-return.js';
+import { changedOf } from './shared-copy/copy-files.js';
+import { assignedReviewTarget, assignedRevision, reusableReview } from './workflow-assigned-checkout.js';
+import { sameFileSet } from './workflow-commit-changes.js';
 import { commitAuditOf, independentReviewer } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/principal.js';
 import { setVerifiedRunLookup, verifiedRunLimitsOf } from './server/agent-identity-resolver.js';
@@ -1339,8 +1342,28 @@ export function createWorkflowBoardService(opts = {}) {
     return textOrNull(card?.metadata?.worktree?.path) || cardBaseRepo(card);
   }
 
+  function registeredCheckout(card) {
+    let dir = resolveRepoForProject(card.projectId);
+    return dir && dir === cardBaseRepo(card) ? dir : null;
+  }
+
+  function deliveryCheckout(card) {
+    let managed = cardWorktree(card);
+    if (managed) return managed;
+    let approval = card.metadata?.commitApproval;
+    let dir = registeredCheckout(card);
+    if (!dir || approval?.assigned?.path !== dir || !sameFileSet(approval.assigned.scope, cardFileScope(card))) return null;
+    return {
+      assigned: true, path: dir, repoRoot: dir, baseSha: approval.baseSha,
+      branch: approval.targetBranch, baseRef: approval.targetBranch,
+    };
+  }
+
   async function cardArtifactRevision(card) {
     let worktree = cardWorktree(card);
+    if (!worktree && deliveryCheckout(card)) {
+      return assignedRevision(cardWorkingDir(card), card.metadata.commitApproval, card.id);
+    }
     if (worktree?.shared) return (await sharedRevision(card))?.key ?? null;
     let head = worktree ? await baseHead(cardBaseRepo(card), worktree.baseRef) : null;
     return workingContentRevision(cardWorkingDir(card), worktree?.baseSha ?? null, head);
@@ -1358,7 +1381,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (cardWorktree(card)?.shared) return sharedRevision(card);
     let revision = await workingRevision(cardWorkingDir(card));
     if (!revision) return null;
-    let key = cardWorktree(card) ? await cardArtifactRevision(card) : revision.key;
+    let key = deliveryCheckout(card) ? await cardArtifactRevision(card) : revision.key;
     // An audit names a commit only when the checkout holds nothing else.
     return key ? { ...revision, key, commit: revision.dirty ? null : revision.sha } : null;
   }
@@ -9008,10 +9031,11 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function holdForCommitDecision(card, runId, at, principal, { changes = true } = {}) {
+    let instruction = cardWorktree(card) ? 'the reviewed manifest' : 'all changed files declared on the card in one commit';
     let event = normalizeWorkflowReturnEvent({
       kind: 'discovered',
       detail: changes
-        ? `Audit PASSED for ${card.id}, which has uncommitted changes. Commit decision for the project orchestrator: commit the reviewed manifest through commit_review and commit_card (repeat as needed). Then use complete_card with a reason, including when no commit is needed.`
+        ? `Audit PASSED for ${card.id}, which has uncommitted changes. Commit decision for the project orchestrator: commit ${instruction} through commit_review and commit_card. Then use complete_card with a reason, including when no commit is needed.`
         : `Audit PASSED for ${card.id}, which has no changes to commit on a card branch. Close decision for the project orchestrator: use complete_card with a reason. This does not invoke Git.`,
     }, { now: at, correlationId: card.id, raisedBy: principal.label, eventId: `commit-decision-${runId}` });
     let returns = coalesceReturnEvents(card.metadata?.returns, event);
@@ -9608,6 +9632,10 @@ export function createWorkflowBoardService(opts = {}) {
             // The auditor runs the tests its verdict needs; the board adds no check of its own. Stages follow the
             // deliverable: a card without code changes has nothing to commit, so its decision is a close.
             let needsPublish = closeColumnId ? await cardNeedsPublish(latestCard) : true;
+            let assigned = registeredCheckout(latestCard);
+            let changes = cardWorktree(latestCard) ? needsPublish
+              : Boolean(assigned && cardFileScope(latestCard).length && await repoIsGit(assigned)
+                && (await changedOf(assigned, cardFileScope(latestCard))).length);
             if (auditorIndependent) {
               // Attribute the floor sign to the independent reviewer agent that ran the audit, so the
               // pass stays auditable and auditSignedIndependently honours it on later passes. The revision
@@ -9660,7 +9688,7 @@ export function createWorkflowBoardService(opts = {}) {
                 value: { ...latestFinished, auditRevision },
               });
             }
-            if (runVerdict === 'pass' && currentReview && (!cardWorktree(latestCard) || !needsPublish)) {
+            if (runVerdict === 'pass' && currentReview && !changes) {
               latestCard = {
                 ...latestCard,
                 metadata: {
@@ -9715,7 +9743,7 @@ export function createWorkflowBoardService(opts = {}) {
                 op: 'set',
                 path: `workflowCards/${latestCard.id}`,
                 value: holdForCommitDecision(latestCard, latestFinished.id, runtimeNow, principal, {
-                  changes: needsPublish && Boolean(cardWorktree(latestCard)),
+                  changes,
                 }),
               });
             }
@@ -11968,14 +11996,26 @@ export function createWorkflowBoardService(opts = {}) {
     if (card.metadata?.commitDecision?.decision === 'committed' && !card.metadata?.commitDecisionPending) {
       return { ok: false, error: 'already_decided', cardId: card.id };
     }
-    let wt = cardWorktree(card);
-    if (!wt) throw new Error(`Workflow card ${card.id} has no isolated worktree to review; run the card in autonomous mode first`);
     let review = asObject(args.commitReview);
     let manifest = review.paths ?? null;
+    let previous = card.metadata?.commitApproval;
+    let bound = deliveryCheckout(card);
+    if (bound?.assigned && previous.artifactRevision === await cardArtifactRevision(card)
+      && (await workingRevision(bound.path))?.sha !== previous.baseSha) {
+      return { ok: false, cardId: card.id, reason: 'the reviewed commit already landed; use complete_card to record delivery' };
+    }
+    let wt = cardWorktree(card) ?? await assignedReviewTarget(registeredCheckout(card), manifest, cardFileScope(card));
+    if (wt.reason) return { ok: false, cardId: card.id, reason: wt.reason };
+    if (bound?.assigned && card.metadata?.commitReview?.committable
+      && await reusableReview(wt, previous, manifest, review.message, commitAuditFor(card, wt.revision))
+      && getCard(card.id).version === card.version) {
+      return { ...card.metadata.commitReview, cardId: card.id, idempotent: true };
+    }
     let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
-    let reviewChecks = await worktreeOps.runCommitReviewChecks({ worktreePath: wt.path, manifest });
-    let revision = await cardArtifactRevision(card);
+    let reviewChecks = await worktreeOps.runCommitReviewChecks({ worktreePath: wt.path, manifest, assigned: wt.assigned });
+    let revision = wt.assigned ? wt.revision : await cardArtifactRevision(card);
     let reviewInput = {
+      assigned: Boolean(wt.assigned),
       worktreePath: wt.path,
       repoRoot,
       targetBranch: wt.baseRef ?? null,
@@ -11987,6 +12027,15 @@ export function createWorkflowBoardService(opts = {}) {
       reviewChecks,
     };
     let result = await (wt.shared ? sharedCopies.review(card, reviewInput) : worktreeOps.reviewCardCommit(reviewInput));
+    if (wt.assigned && result.approval) {
+      let contentKey = await workingContentRevision(wt.path, wt.baseSha);
+      if (!contentKey || result.approval.baseSha !== wt.baseSha || result.submodules?.length || result.pinMoves?.length
+        || !sameFileSet(result.paths, manifest) || (await workingRevision(wt.path))?.key !== revision
+        || getCard(card.id).version !== card.version) {
+        return { ok: false, cardId: card.id, reason: 'expected unchanged project files without submodule updates' };
+      }
+      result.approval.assigned = { path: wt.path, contentKey, scope: cardFileScope(card) };
+    }
     let record = {
       at: now(),
       ok: result.ok,
@@ -11999,6 +12048,7 @@ export function createWorkflowBoardService(opts = {}) {
       warnings: result.warnings ?? [],
       checks: reviewChecks,
     };
+    if (wt.assigned && previous && !result.approval) return { ...record, cardId: card.id };
     persistCardMetadata(card, metadata => {
       metadata.commitReview = record;
       if (result.approval) {
@@ -17613,6 +17663,7 @@ export function createWorkflowBoardService(opts = {}) {
       getCard,
       normalizeCardId,
       cardWorktree,
+      deliveryCheckout,
       cardBaseRepo,
       cardArtifactRevision,
       auditArtifactRevision,

@@ -20,7 +20,7 @@ const OPERATIONS = {
   'index.lock': 'another Git command',
 };
 
-async function openOperation(dir) {
+export async function openOperation(dir) {
   for (let [name, label] of Object.entries(OPERATIONS)) {
     let file = await plainGit(['rev-parse', '--git-path', name], dir);
     if (file.ok && await fs.access(path.resolve(dir, file.stdout.trim())).then(() => true, () => false)) return label;

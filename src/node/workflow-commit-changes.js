@@ -222,14 +222,17 @@ async function takeBack(dir, { before, after, branch, tree, message }) {
  * Commits the staged tree with the hooks of the repository and compares the finished commit with it. The staged tree holds
  * the audited bytes, so a commit with that tree does too; any other commit is taken back.
  * @param {string} dir
- * @param {{ message: string, tree: string, branch: string, exactMessage?: boolean, env?: Record<string, string>|null }} input
+ * @param {{ message: string, tree: string, branch: string, expectedParent?: string, exactMessage?: boolean, env?: Record<string, string>|null }} input
  *   `branch` starts the names of the branches that keep refused commits; `env` selects the index that holds the tree
  * @returns {Promise<{ ok: boolean, committed: boolean, sha?: string, revalidate?: boolean, reason?: string }>} `committed`
  *   tells whether the checkout is on a new commit
  */
-export async function commitStaged(dir, { message, tree, branch, exactMessage = false, env = null }) {
+export async function commitStaged(dir, { message, tree, branch, expectedParent, exactMessage = false, env = null }) {
   let before = await headState(dir);
   if (!before.ok) return { ok: false, committed: false, reason: 'cannot read the HEAD of the checkout' };
+  if (expectedParent && (before.sha !== expectedParent || before.branch !== `refs/heads/${branch}`)) {
+    return { ok: false, committed: false, reason: 'the reviewed branch or parent changed' };
+  }
   let commit = await git(['commit', '-m', message], dir, { env });
   let after = await headState(dir);
   if (!commit.ok && after.sha === before.sha) {
@@ -242,6 +245,10 @@ export async function commitStaged(dir, { message, tree, branch, exactMessage = 
   else if (after.tree !== tree) problem = 'does not hold the reviewed content';
   else if (exactMessage && after.body !== message.trim()) problem = 'does not carry the reviewed message';
   if (!problem) return { ok: true, committed: true, sha: after.sha };
+  // In the owner’s checkout a concurrent commit may be someone else's. Never rewind it.
+  if (expectedParent) {
+    return { ok: false, committed: true, revalidate: true, reason: `HEAD ${after.sha} ${problem}; inspect the branch before retrying` };
+  }
   let undone = await takeBack(dir, { before, after, branch, tree, message });
   return {
     ok: false,
