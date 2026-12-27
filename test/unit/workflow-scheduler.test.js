@@ -380,6 +380,33 @@ describe('workflow admission scheduler (WS-B1)', () => {
     return { board, card };
   }
 
+  it('drains an expired escalation once after restart without charging a second attempt', async () => {
+    let ledger = makeLedgerProxy();
+    let service = makeService(ledger.proxy);
+    let { board, card } = await queueEscalation(service);
+    let [entry] = service.listQueueEntries(board.id);
+    let episode = service.getCard(card.id).metadata.escalation;
+    assert.equal(episode.attemptCount, 1);
+    assert.equal(episode.nextAttemptAt, entry.notBefore);
+    await sg.flushChatWrites();
+    sg.flush();
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    sg.load();
+    service = makeService(ledger.proxy);
+    now = entry.notBefore + 1;
+    await service.reconcileWorkflowEscalations({ boardId: board.id });
+    assert.deepEqual(service.getCard(card.id).metadata.escalation, episode);
+    assert.equal(service.listQueueEntries(board.id)[0].admissionId, entry.admissionId);
+    let first = await service.drainWorkflowQueue(board.id, {});
+    assert.deepEqual(first.admitted.map(item => item.admissionId), [entry.admissionId]);
+    let second = await service.drainWorkflowQueue(board.id, {});
+    assert.equal(second.admitted.length, 0);
+  });
+
   it('wakes only the escalation delay after a reply and still honors a board hold', async () => {
     let ledger = makeLedgerProxy();
     let service = makeService(ledger.proxy);

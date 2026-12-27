@@ -4721,8 +4721,8 @@ export function createWorkflowBoardService(opts = {}) {
     // MAIN last: a child that this pass sends back to its orchestrator is no stop.
     for (let card of boardWorkCards(board.id).sort((a, b) => Number(isMainCard(a)) - Number(isMainCard(b)))) {
       if (classifier.isTerminal(card.columnId)) continue;
-      // A queued turn of MAIN reads the state itself.
-      if (isMainCard(card) && (liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card))) continue;
+      // A queued turn already has an admission owner, including when it just took a child result.
+      if (liveQueueEntryForCard(board.id, card.id) || (isMainCard(card) && hasRuntimeAdvanceOwner(card))) continue;
       // A live run is progress, not staleness; and a card never worked is intake, not a stalled run.
       if (activeRunForCard(card.id)) continue;
       let runs = storedRunsOf(card.id);
@@ -5108,9 +5108,17 @@ export function createWorkflowBoardService(opts = {}) {
     );
     if (!returnEvent) return null;
     let nextReturns = coalesceReturnEvents(owner.metadata?.returns, returnEvent);
+    let metadata = { ...asObject(owner.metadata), returns: nextReturns };
+    // A new child or join outcome can supply the missing evidence. A replay or progress cannot.
+    if (metadata.orchestratorBlock?.cause === 'insufficient_permission'
+      && isWakeDrivingReturn(returnEvent) && nextReturns.includes(returnEvent)
+      && !owner.metadata.returns?.some(item => item.eventId === eventId)) {
+      delete metadata.orchestratorBlock;
+      if (metadata.escalation?.kind === 'insufficient_permission') delete metadata.escalation;
+    }
     let ownerNext = normalizeWorkflowCardInput({
       ...owner,
-      metadata: { ...(owner.metadata && typeof owner.metadata === 'object' ? owner.metadata : {}), returns: nextReturns },
+      metadata,
       version: owner.version + 1,
       updatedAt: ts,
       updatedBy: principal.label,
@@ -10687,6 +10695,23 @@ export function createWorkflowBoardService(opts = {}) {
           nextMetadata = blockOrchestratorMetadata({ ...latestCard, metadata: nextMetadata },
             stageFailures.map(failure => `${failure.gate}: ${failure.reason}`).join(' '),
             { cause: 'stage_blocked', runId: run.id }, completedAt ?? currentNow);
+        } else if (isOrchestratorRun(run) && nextStatus === 'completed'
+          && escalationDelta?.status === 'raised' && escalationDelta.kind === 'insufficient_permission'
+          && !isStaleAuditEscalation(nextMetadata.escalation)
+          && !hasQueuedActionableReturn(latestCard) && !heldForHuman && !routeStop) {
+          let refusal = nextMetadata.escalation.lastEscalation;
+          let nextAction = refusal.suggestedResolution
+            ?? 'Reply with an authorized route or the missing verification result.';
+          let actor = run.projectOrchestrator === MAIN_SCOPE ? 'MAIN' : 'Orchestrator';
+          let reason = refusal.detail ?? 'The requested operation is not authorized.';
+          nextMetadata = blockOrchestratorMetadata({ ...latestCard, metadata: nextMetadata },
+            `${reason} ${actor}: ${nextAction}`, {
+              cause: refusal.kind,
+              code: refusal.kind,
+              actor,
+              nextAction,
+              runId: run.id,
+            }, completedAt ?? currentNow);
         } else if (followUpHeld && !commitWaitHeld && escalationDelta?.status !== 'raised'
           && turnLeftUndecided(board, { ...latestCard, metadata: nextMetadata })) {
           nextMetadata = undecidedTurn(latestCard, nextMetadata, run, completedAt ?? currentNow, {
@@ -13123,7 +13148,10 @@ export function createWorkflowBoardService(opts = {}) {
           ? `- Proposed lane (advisory only): ${escalationState.lastEscalation.proposedLane}`
           : '',
         '- Route by kind:',
-        '  - insufficient_permission: PROPOSE a capable lane (resource group / agent) and let the board gate or a human approve it. Never self-grant rights or approval.',
+        '  - insufficient_permission: check the grants of the proposed route. '
+          + 'Request a stage only through an authorized route. If none exists, report the missing '
+          + 'operation and remedy. A blocked permission result stops until new input. '
+          + 'Never self-grant rights or approval.',
         '  - insufficient_context: gather and attach the missing context, or decompose an investigation child card, then re-delegate.',
         '  - needs_decision: decide it yourself from the detail (another route or skill, a context fix, rework, the next stage, a dependency release, or reject); consult a stronger model on a technical stall; ask the owner (`WORKFLOW_RESULT: needs_human`) only for a genuine owner choice.',
         '  - rework (the common case): re-delegate the fix with the audit findings as acceptance criteria. If rework stalls on a technical issue, consult a stronger model first to diagnose the root cause before considering rejection or human escalation.',
@@ -13431,7 +13459,12 @@ export function createWorkflowBoardService(opts = {}) {
         + ' before choosing the next step.';
     return '\n\nReturn evidence. Findings with no matching artifact and scope are history only. '
       + 'Text parts with answerOffset refer to slices of latestExecutor.answer. '
-      + (Object.keys(files).length ? 'A report over ' + REPORT_LIMIT + ' characters is cut here: read the file in fullReport before you decide on it. ' : '')
+      + 'hostChecks lists recorded results for this execution and revision. '
+      + 'capability_list without arguments lists only your current task grants. Check the executor separately. '
+      + (Object.keys(files).length
+        ? 'For truncated evidence, read the file in fullReport only if available and permitted. '
+          + 'Otherwise use the scoped board evidence and identify any remaining gap. '
+        : '')
       + 'Verify current evidence independently.' + refresh + '\n'
       + [JSON.stringify(report).replace(/</g, '\\u003c'), unchangedRunsNotice(unchangedExecutorRuns(card, runs))]
         .filter(Boolean).join('\n\n');
@@ -16363,13 +16396,15 @@ export function createWorkflowBoardService(opts = {}) {
           continue;
         }
       }
+      let queued = liveQueueEntryForCard(board.id, card.id);
+      if (queued && !returnWake && !humanReplyWake && !hardInterruptWake) continue;
       // Anti-loop cap (checked BEFORE the backoff gate — an exhausted loop must not wait out an hours-long
       // backoff window). The return counters persist across the completed re-execution runs that reset
       // attemptCount, so an audit that never passes would otherwise loop forever. Past the board's
       // orchestrator return cap automatic retries stop until new input.
       let returnCap = returnCapFor(board);
       let returnsNow = orchestratorReturnCount(card, returnCap);
-      if (returnsNow > returnCap && !humanReplyWake && !hardInterruptWake) {
+      if (!queued && returnsNow > returnCap && !humanReplyWake && !hardInterruptWake) {
         let detail = textOrNull(state.detail) ?? `${card.id} keeps returning to the orchestrator.`;
         let reason = orchestratorBlockReason(card.id, detail, returnsNow, returnCap);
         let escalated = blockOrchestratorOps(card, reason, principal, currentNow, {
@@ -16386,9 +16421,6 @@ export function createWorkflowBoardService(opts = {}) {
         && state.nextAttemptAt !== null && currentNow < state.nextAttemptAt && !args.force) {
         continue;
       }
-      // After a provider limit the queued attempt starts by itself, once the reset and the owner's pause allow it.
-      if (!wake.actionableReturn && !args.force && storedRunsOf(card.id).at(-1)?.providerLimit
-        && liveQueueEntryForCard(board.id, card.id)) continue;
       // Self-feed guard: never re-engage while a run is still active for this card. The backoff
       // window plus this guard mean each round drives exactly one orchestration.
       if (activeRunForCard(card.id) && !args.force) {
@@ -16408,7 +16440,7 @@ export function createWorkflowBoardService(opts = {}) {
       // escalated card keeps RETURNING TO THE ORCHESTRATOR through the normal re-engage path below, so the
       // orchestrator decides (rework, another route, consult a stronger model, reject, or ask the owner).
       // Past the hard ceiling of re-engagements that never completed an orchestrator turn, automatic retries stop until new input.
-      if (state.attemptCount >= attemptLimit && !humanReplyWake && !hardInterruptWake) {
+      if (!queued && state.attemptCount >= attemptLimit && !humanReplyWake && !hardInterruptWake) {
         let detail = textOrNull(state.detail) ?? state.kind;
         let reason = `Automatic re-engagement of ${card.id} ended after ${state.attemptCount} attempts without a completed orchestrator turn; `
           + `automatic retries stopped. Last escalation: ${detail}`;
@@ -16443,7 +16475,7 @@ export function createWorkflowBoardService(opts = {}) {
       // a person's notes or a blocked child's question cannot climb an unrelated escalation counter
       // toward the reject backstop. The escalation itself is preserved, so if the orchestrator re-asks,
       // it re-parks.
-      let escalated = hasActiveEscalation(card) && !humanReplyWake && !hardInterruptWake;
+      let escalated = !queued && hasActiveEscalation(card) && !humanReplyWake && !hardInterruptWake;
       let attemptCount = escalated ? state.attemptCount + 1 : 0;
       let nextAttemptAt = escalated
         ? currentNow + Math.min((groupTolerances('orchestrate').backoffMs ?? DEFAULT_ESCALATION_BACKOFF_MS) * 2 ** (attemptCount - 1), groupTolerances('orchestrate').maxBackoffMs ?? MAX_ESCALATION_BACKOFF_MS)
@@ -16488,11 +16520,12 @@ export function createWorkflowBoardService(opts = {}) {
       });
       stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: accruedCard }], sourceForPrincipal(principal));
 
-      // New audit feedback or a stopped checklist is ready now. Keep the accrued cooldown on the card for repeat wakes
-      // and on the queue entry for provider failures. Both use ordinary admission and its limits.
-      let readyReturn = accrued?.kind === 'rework' && attemptCount === 1
-        && (cardColumnAction(board, card) === 'audit' || card.metadata.orchestratorReturns?.cause?.startsWith('checklist_'))
-        && stateGraph.get(`workflowRuns/${accrued.lastRunId}`)?.status === 'completed';
+      // A completed stage can return fresh evidence immediately through normal admission.
+      let sourceRun = accrued?.lastRunId && stateGraph.get(`workflowRuns/${accrued.lastRunId}`);
+      let readyReturn = attemptCount === 1 && sourceRun?.status === 'completed'
+        && ((accrued.kind === 'insufficient_permission' && !isOrchestratorRun(sourceRun))
+          || (accrued.kind === 'rework' && (cardColumnAction(board, card) === 'audit'
+            || card.metadata.orchestratorReturns?.cause?.startsWith('checklist_'))));
       // Batch queued returns in the reason so the orchestrator wakes once.
       let reengageReason = escalated
         ? `Escalation re-engagement #${attemptCount} (${accrued.kind}).`

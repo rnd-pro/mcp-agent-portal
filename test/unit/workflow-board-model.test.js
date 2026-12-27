@@ -26,6 +26,7 @@ import {
   normalizeWorkflowRunInput,
   validateWorkflowTransitionGraph,
 } from '../../src/iso/workflow-board.js';
+import { queueEntryDropOps } from '../../src/node/workflow-queue-drop.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
@@ -3281,28 +3282,31 @@ title: Good
     seedTerminalRun({ card, runId: 'run-cap', taskId: 'task-cap', text: 'Blocked.\nESCALATION_KIND: needs_context\nESCALATION_DETAIL: missing API spec\nWORKFLOW_RESULT: blocked' });
     service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
 
-    // Below the hard ceiling every round just RETURNS THE CARD TO THE ORCHESTRATOR — the board never
-    // fabricates a needs_human ask, never parks it in the decision lane, never auto-rejects it. Deciding
-    // to ask a human or reject is the orchestrator's job (WORKFLOW_RESULT), not the board's.
-    let counts = [];
-    for (let round = 0; round < 5; round++) {
-      now += 60 * 60 * 1000; // jump past the exponential backoff window
-      let res = await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-      let c = service.getCard(card.id);
-      counts.push(c.metadata.escalation.attemptCount);
-      assert.equal(res.escalatedToHuman.length, 0, `round ${round}: the board never fabricates a human park`);
-      assert.equal(res.terminated.length, 0, `round ${round}: below the hard ceiling nothing is terminated`);
-      assert.notEqual(c.metadata.escalation.kind, 'needs_human', `round ${round}: kind never flips to a board-fabricated needs_human`);
-      assert.notEqual(c.columnId, 'needs-decision', `round ${round}: never parked in the decision lane by the board`);
-      assert.notEqual(c.columnId, 'rejected', `round ${round}: not retired below the ceiling`);
+    let args = { boardId: DEFAULT_WORKFLOW_BOARD_ID };
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      now += 3_600_000;
+      let result = await service.reconcileWorkflowEscalations(args);
+      let current = service.getCard(card.id);
+      assert.equal(current.metadata.escalation.attemptCount, attempt);
+      assert.equal(result.escalatedToHuman.length, 0);
+      assert.equal(result.terminated.length, 0);
+      assert.notEqual(current.metadata.escalation.kind, 'needs_human');
+      assert.equal(current.columnId, card.columnId);
+      let [entry] = service.listQueueEntries(args.boardId);
+      now = entry.notBefore + 1;
+      await service.reconcileWorkflowEscalations(args);
+      assert.equal(service.listQueueEntries(args.boardId)[0].admissionId, entry.admissionId);
+      assert.equal(service.getCard(card.id).metadata.escalation.attemptCount, attempt);
+      sg.commit([
+        ...queueEntryDropOps(sg, card.id),
+        {
+          op: 'set',
+          path: `workflowCards/${card.id}`,
+          value: { ...current, lifecycle: 'idle' },
+        },
+      ], 'test:admission-ended-without-turn');
     }
-    assert.deepEqual(counts, [1, 2, 3, 4, 5], 'attempt counter is monotonic, one bump per round — no cap-conversion at the old limit');
-
-    // The hard ceiling bounds re-engagement even if no turn completes.
     let stuck = service.getCard(card.id);
-    sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: {
-      ...stuck, metadata: { ...stuck.metadata, escalation: { ...stuck.metadata.escalation, attemptCount: 6, nextAttemptAt: 0 } },
-    } }], 'test:seed-ceiling');
     now += 60 * 60 * 1000;
     let capped = await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
     let final = service.getCard(card.id);

@@ -465,7 +465,7 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   let recoveryFlags = normalizeRecoveryFlags(card.recoveryFlags);
   let interrupted = opts.auditPassed === true
     ? recoveryFlags.includes('recovering') || (opts.leaseExpired === true && recoveryFlags.includes('needs_resume'))
-    : recoveryFlags.length > 0;
+    : recoveryFlags.some(flag => flag !== 'needs_audit' || !opts.childWait);
   if (opts.auditPassed === true && !interrupted && card.blockers?.length) {
     return { ...waitingRecord('hold', null, null, 'owner', 'owner_action', wake), blockers: [...card.blockers] };
   }
