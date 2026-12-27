@@ -2337,11 +2337,12 @@ export function createWorkflowBoardService(opts = {}) {
     // edge is rejected if this card is already reachable from that upstream in the committed closure.
     // Rejected without committing — the link path enforces the same at edit time.
     for (let dep of card.dependsOn) {
-      if (wouldCreateDependencyCycle(board.id, card.id, dep.cardId)) {
+      let cycle = dependencyCycle(board, card.id, dep);
+      if (cycle) {
         return {
           ok: false,
           status: 'blocked',
-          failures: [{ gate: 'dependency_cycle', reason: `Dependency ${card.id} → ${dep.cardId} would create a cycle.` }],
+          failures: [{ gate: 'dependency_cycle', reason: cycleReason(cycle) }],
           board,
           card: current ? clone(current) : null,
           checks: getChecks(id),
@@ -4030,23 +4031,112 @@ export function createWorkflowBoardService(opts = {}) {
     return new Set(Array.isArray(block?.releasedEdges) ? block.releasedEdges : []);
   }
 
-  // Cycle check (inv 23). Linking `dependent → upstream` closes a cycle iff `dependent` is already
-  // reachable FROM `upstream` in the current dependency closure (transitive DFS, not depth-1). A
-  // self-link is trivially a cycle.
-  function wouldCreateDependencyCycle(boardId, dependentCardId, upstreamCardId) {
-    if (dependentCardId === upstreamCardId) return true;
-    let seen = new Set();
-    let stack = [upstreamCardId];
-    while (stack.length) {
-      let next = stack.pop();
-      if (next === dependentCardId) return true;
-      if (seen.has(next)) continue;
-      seen.add(next);
-      for (let dep of cardDependsOn(stateGraph.get(`workflowCards/${next}`))) {
-        stack.push(dep.cardId);
+  function cycleReason(path) {
+    return `Dependency cycle: ${path.join(' → ')}. Replan the prerequisites before waiting.`;
+  }
+
+  // Include a proposed wave before any of it is durable. The original explicit-edge check applies
+  // to every link. Only mandatory, still open card completions extend it through a parent.
+  function dependencyCycle(board, id, edge, proposed = null) {
+    let lookup = key => proposed?.get(key) ?? stateGraph.get(`workflowCards/${key}`);
+    let explicit = dependencyPath(edge.cardId, id, key => cardDependsOn(lookup(key)).map(dep => dep.cardId));
+    if (explicit) return [id, ...explicit];
+    if (edge.releaseWhen !== 'card_done') return null;
+    let classifier = classifyWorkflowGraph(board);
+    let path = dependencyPath(edge.cardId, id, key => {
+      let card = lookup(key);
+      if (!card || card.boardId !== board.id || classifier.isTerminal(card.columnId)) return [];
+      let released = releasedEdgesFor(card);
+      let policy = card.metadata?.joinPolicy;
+      let optional = policy?.type === 'any' || policy?.type === 'quorum' && policy.k < card.dependsOn.length;
+      let required = optional ? [] : cardDependsOn(card)
+        .filter(dep => dep.releaseWhen === 'card_done' && !released.has(dep.cardId))
+        .map(dep => dep.cardId);
+      let children = card.metadata?.executionChildren;
+      for (let ref of Array.isArray(children) ? children : []) {
+        if (!ref?.id) continue;
+        let child = lookup(ref.id);
+        if (child?.parentCardId === key && child.boardId === board.id && child.createdAt === ref.createdAt
+          && child.projectId === ref.projectId && !classifier.isTerminal(child.columnId)) required.push(ref.id);
       }
+      return required;
+    });
+    return path && [id, ...path];
+  }
+
+  function dependencyPath(start, target, prerequisites) {
+    let previous = new Map([[start, null]]);
+    for (let key of previous.keys()) {
+      if (key === target) {
+        let path = [];
+        for (let item = key; item; item = previous.get(item)) path.push(item);
+        return path.reverse();
+      }
+      for (let next of prerequisites(key)) if (!previous.has(next)) previous.set(next, key);
     }
-    return false;
+    return null;
+  }
+
+  // A prior WAIT_FOR on a parent can become impossible when a mandatory child needs the
+  // waiting card. Identify the original decision, not an arbitrary edge in the cycle.
+  function cycleWait(board, card, runId) {
+    if (!['armed', 'autonomous'].includes(board.mode)
+      || board.automation.recovery !== 'auto' || board.automation.pickup !== 'auto'
+      || !['orchestrate', 'execute'].includes(cardColumnAction(board, card))) return null;
+    let entry = executionEntry(board);
+    let stage = entry && cardAutomation(board, { ...card, columnId: entry });
+    if (!stage || stage.mode === 'manual' || stage.trigger !== 'on_enter' || stage.enabled === false) return null;
+    let [edge, other] = cardDependsOn(card);
+    if (other || edge?.releaseWhen !== 'card_done' || edge.onUpstreamFailure !== 'block_and_escalate'
+      || releasedEdgesFor(card).has(edge.cardId)) return null;
+    let target = stateGraph.get(`workflowCards/${edge.cardId}`);
+    if (!Array.isArray(target?.metadata?.executionChildren) || !target.metadata.executionChildren.length
+      || !allDependenciesSatisfied(target, board, classifyWorkflowGraph(board), releasedEdgesFor(target))
+      || unfinishedPart(card)) return null;
+    let path = dependencyCycle(board, card.id, edge);
+    if (!path || cardDependsOn(target).some(dep => dep.cardId === path[2])) return null;
+    let owner = stateGraph.get(`workflowRuns/${runId}`);
+    if (owner?.cardId !== card.id || owner.status !== 'completed' || !owner.completedAt || owner.diagnostic
+      || owner.stageProtocol !== 'tool' || !owner.projectOrchestrator || owner.projectOrchestrator === MAIN_SCOPE) return null;
+    let members = path.slice(0, -1).map(id => stateGraph.get(`workflowCards/${id}`));
+    if (members.some(item => !item || item.boardId !== board.id || orchestratorKeyOf(item) !== owner.projectOrchestrator
+      || closedAs(item) || heldByPause(item.id) || item.blockers?.length || hasOwnerQuestion(item)
+      || item.metadata?.orchestratorBlock || item.metadata?.runRecovery
+      || item.id !== card.id && (activeRunForCard(item.id) || liveQueueEntryForCard(board.id, item.id)))) return null;
+    let [event] = listEvents({ boardId: board.id, cardId: card.id, eventTypes: ['dependency'], limit: 1 });
+    let link = event?.sideEffects?.[0];
+    if (event?.actor !== daemonPrincipal().label || event.status !== 'accepted' || event.createdAt < owner.completedAt
+      || event.sideEffects?.length !== 1 || link?.relation !== 'depends_on' || link.from?.cardId !== card.id
+      || link.to?.cardId !== target.id || target.createdAt > event.createdAt) return null;
+    return { path, runId, eventId: event.id, created: members.map(item => item.createdAt) };
+  }
+
+  function returnCycleWait(board, card, principal, ts) {
+    let wait = card.metadata?.orchestratorWait;
+    if (!wait?.runId || wait.operation || wait.linkPending || card.lifecycle !== 'blocked'
+      || wait.waitingFor?.length !== 1 || wait.waitingFor[0] !== card.dependsOn[0]?.cardId
+      || card.metadata.dependencyDecision || activeRunForCard(card.id) || liveQueueEntryForCard(board.id, card.id)
+      || hasActiveEscalation(card)) return false;
+    let cycle = cycleWait(board, card, wait.runId);
+    if (!cycle || storedRunsOf(card.id).at(-1)?.id !== wait.runId) return false;
+    let requester = getCard(cycle.path.at(-2));
+    let detail = [
+      cycleReason(cycle.path), `Your earlier wait: ${wait.reason}`,
+      `${requester.id} needs your work: ${requester.metadata?.orchestratorWait?.reason ?? requester.title}`,
+      `Review the existing work in your scope (${card.files.join(', ')}). The prerequisite is still open.`,
+      'If safe, request execute on this card for the missing work. That decision replaces your earlier WAIT_FOR.',
+      'Preserve all other work and verification requirements. Otherwise report the specific blocker.',
+    ].join(' ');
+    let metadata = { ...card.metadata };
+    delete metadata.dependencyBlock;
+    delete metadata.orchestratorWait;
+    delete metadata.orchestratorTurn;
+    let returned = returnToOrchestratorOps(board, { ...card, metadata }, {
+      cause: 'dependency_cycle', detail, runId: wait.runId,
+      extraMetadata: { dependencyDecision: { detail, at: ts, cycle } },
+    }, principal, ts);
+    stateGraph.commit(returned.ops, sourceForPrincipal(principal), { durable: true });
+    return true;
   }
 
   // Does `card`'s current dependency closure contain a cycle (any card reachable from itself)? Used as
@@ -4664,6 +4754,10 @@ export function createWorkflowBoardService(opts = {}) {
         releasedEdges = releasedEdgesFor(live);
       }
       if (!live) continue;
+      if (returnCycleWait(board, live, principal, currentNow)) {
+        escalated.push({ cardId: card.id, resolution: 'dependency_cycle' });
+        continue;
+      }
       if (allDependenciesSatisfied(live, board, classifier, releasedEdges)) {
         // A satisfied JOIN card is not work to admit — it is a coordination barrier. Its release
         // wakes the owner through the return-loop (mint a `completed` return onto the owner) and
@@ -5056,7 +5150,7 @@ export function createWorkflowBoardService(opts = {}) {
     // Reject a self-referential or cyclic join before committing (a member equal to the join, or a
     // member that already reaches the join in the dependency closure).
     for (let dep of dependsOn) {
-      if (wouldCreateDependencyCycle(ensuredBoard.id, joinId, dep.cardId)) {
+      if (dependencyCycle(ensuredBoard, joinId, dep)) {
         return { ok: false, reason: 'dependency_cycle', upstreamCardId: dep.cardId };
       }
     }
@@ -5244,8 +5338,9 @@ export function createWorkflowBoardService(opts = {}) {
       if (!stateGraph.get(`workflowCards/${dep.cardId}`)) {
         return { ok: false, reason: 'upstream_not_found', upstreamCardId: dep.cardId, card };
       }
-      if (wouldCreateDependencyCycle(board.id, cardId, dep.cardId)) {
-        return { ok: false, reason: 'dependency_cycle', upstreamCardId: dep.cardId, card };
+      let cycle = dependencyCycle(board, cardId, dep);
+      if (cycle) {
+        return { ok: false, reason: 'dependency_cycle', upstreamCardId: dep.cardId, detail: cycleReason(cycle), card };
       }
     }
     let byCardId = new Map(cardDependsOn(card).map(dep => [dep.cardId, dep]));
@@ -5724,12 +5819,17 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (upstream.length) {
       let run = stateGraph.get(`workflowRuns/${waiting.runId}`);
-      let invalid = upstream.find(id => !run || !waitCardTarget(card, run, id)?.ok);
+      let refusal;
+      let invalid = upstream.find(id => {
+        let target = run && waitCardTarget(card, run, id);
+        refusal = target?.reason;
+        return !target?.ok;
+      });
       let linked = !invalid && linkDependency({
         cardId, dependsOn: upstream.map(id => ({ cardId: id })),
       }, { principal, waitRunId: waiting.runId });
       if (!linked?.ok) {
-        let rejected = [`Prerequisite ${invalid || upstream.join(', ')} no longer applies.`];
+        let rejected = [refusal || linked?.detail || `Prerequisite ${invalid || upstream.join(', ')} no longer applies.`];
         let stop = missingDecision({ waiting: { ...waiting, rejected }, main: isMainCard(card) });
         let marker = { ...stop, cause: 'undecided', runId: waiting.runId };
         let blocked = blockOrchestratorOps(getCard(cardId), stop.detail, principal, now(), marker);
@@ -5753,9 +5853,8 @@ export function createWorkflowBoardService(opts = {}) {
     let justDone = isSuccessfulClose(board, other.columnId)
       && other.metadata?.enteredColumnAt >= run.startedAt;
     if (closed && !justDone) return { reason: 'The card is already closed.' };
-    if (wouldCreateDependencyCycle(board.id, card.id, id)) {
-      return { reason: 'That dependency would form a cycle.' };
-    }
+    let cycle = dependencyCycle(board, card.id, { cardId: id, releaseWhen: 'card_done' });
+    if (cycle) return { reason: cycleReason(cycle) };
     return { ok: true };
   }
 
@@ -10659,6 +10758,7 @@ export function createWorkflowBoardService(opts = {}) {
         // card there with the plan, and an executor role runs it; the card is not complete, so no return is minted.
         // A turn that names no stage moves nothing: its outcome goes back to the orchestrator.
         let stageFailures = [];
+        let replacedWait = null;
         let canRequestStage = !settlement && terminal && !unfinishedPart(latestCard) && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
           && !revisionHold && escalationDelta?.status !== 'raised'
           && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks);
@@ -10692,6 +10792,12 @@ export function createWorkflowBoardService(opts = {}) {
               operationTarget: id => waitOperation(latestCard, run, id, runtimeTasks),
             });
           }
+        }
+        let cycle = latestCard.metadata?.dependencyDecision?.cycle;
+        if (cycle && canRequestStage && isOrchestratorRun(run) && !stage && !stageFailures.length) {
+          let reason = missingDecision({ waiting, answer: workerDecisionText(run, runtimeTasks) });
+          stageFailures.push(createFailure('dependency_cycle', `${cycleReason(cycle.path)} ${reason.detail}`));
+          waiting = null;
         }
         // An orchestrate turn that is not handed off holds its card in place: a needs_follow_up turn that does not
         // ask for execute awaits new input, and a turn on a card awaiting its commit decision waits there.
@@ -10739,6 +10845,10 @@ export function createWorkflowBoardService(opts = {}) {
           });
         }
         if (handoffColumnId) {
+          if (cycle && run.stageProtocol === 'tool' && run.stageIntent?.stage === 'execute') {
+            replacedWait = cycle;
+            latestCard = { ...latestCard, dependsOn: latestCard.dependsOn.filter(edge => edge.cardId !== cycle.path[1]) };
+          }
           nextColumnId = handoffColumnId;
           nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
           nextMetadata = {
@@ -11148,6 +11258,7 @@ export function createWorkflowBoardService(opts = {}) {
             taskIds: uniqueArray(run.taskIds),
             status: nextStatus,
             ...(settledByDecomposition ? { settledBy: 'decomposition' } : {}),
+            ...(replacedWait ? { replacedWait } : {}),
             ...(readOnlyResult?.changed ? {
               readOnlyChanged: {
                 before: run.readOnlyCheck.before,
@@ -12122,6 +12233,14 @@ export function createWorkflowBoardService(opts = {}) {
     if (intake && (parentCloses || terminal)) parentMetadata.processedIdeaVersion = parent.version + 1;
     if (!intake && !mainParent) {
       parentMetadata.executionChildren = executionChildren(parent, children);
+      let proposed = new Map(children.map(child => [child.id, child]));
+      proposed.set(parent.id, { ...parent, metadata: parentMetadata });
+      for (let child of children) {
+        for (let edge of cardDependsOn(child)) {
+          let cycle = dependencyCycle(board, child.id, edge, proposed);
+          if (cycle) return { ok: false, reason: 'dependency_cycle', cardId: child.id, detail: cycleReason(cycle) };
+        }
+      }
       let checks = getChecks(parent.id);
       if (checkPassed(checks.audit)) {
         parentOps.push(checksSetOp(parent.id, withStaleAudit(checks, 'New child work requires a fresh audit.', ts), ts, principal));
@@ -14430,6 +14549,14 @@ export function createWorkflowBoardService(opts = {}) {
   // with the same failures the end of the turn would meet, so a request is never dropped without a reason.
   function stageRequestFailures(run, card, stage) {
     let board = ensureBoard(card.boardId);
+    let cycle = card.metadata?.dependencyDecision?.cycle;
+    if (cycle && board.mode === 'paused') {
+      return [createFailure('board_mode', 'Board is paused. The dependency cycle still needs a decision.')];
+    }
+    if (cycle && (stage !== 'execute' || run.projectOrchestrator !== orchestratorKeyOf(card)
+      || !isDeepStrictEqual(cycle, cycleWait(board, card, cycle.runId)))) {
+      return [createFailure('dependency_cycle', 'Review the current cycle. Only a verified execution plan may replace this wait.')];
+    }
     let target = stage === 'execute'
       ? orchestratorHandoffColumnId(board, run, card) : columnIdByAction(board, 'audit');
     if (!target) return [createFailure('stage_column', `The card has no ${stage} stage to enter from "${card.columnId}".`)];
@@ -16542,7 +16669,7 @@ export function createWorkflowBoardService(opts = {}) {
       let readyReturn = attemptCount === 1 && sourceRun?.status === 'completed'
         && ((accrued.kind === 'insufficient_permission' && !isOrchestratorRun(sourceRun))
           || (accrued.kind === 'rework' && (cardColumnAction(board, card) === 'audit'
-            || card.metadata.orchestratorReturns?.cause?.startsWith('checklist_'))));
+            || card.metadata.dependencyDecision?.cycle || card.metadata.orchestratorReturns?.cause?.startsWith('checklist_'))));
       // Batch queued returns in the reason so the orchestrator wakes once.
       let reengageReason = escalated
         ? `Escalation re-engagement #${attemptCount} (${accrued.kind}).`
