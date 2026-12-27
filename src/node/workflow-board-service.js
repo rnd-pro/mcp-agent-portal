@@ -5248,7 +5248,7 @@ export function createWorkflowBoardService(opts = {}) {
     // `fromCardId` names the card that raised it, so the owner's face can say whose result it is.
     let returnEvent = normalizeWorkflowReturnEvent(
       { kind: sourceEvent.kind, detail: sourceEvent.detail, payload: { ...(sourceEvent.payload ?? {}), fromCardId: sourceEvent.correlationId ?? null } },
-      { now: ts, correlationId: ownerId, raisedBy: ESCALATION_ACTOR, eventId, routed: true },
+      { now: ts, correlationId: ownerId, runId: sourceEvent.runId, raisedBy: ESCALATION_ACTOR, eventId, routed: true },
     );
     if (!returnEvent) return null;
     let nextReturns = coalesceReturnEvents(owner.metadata?.returns, returnEvent);
@@ -8192,7 +8192,11 @@ export function createWorkflowBoardService(opts = {}) {
       // Only the orchestrator asks a person: a worker's needs_human return is a decision for the orchestrator.
       if (kind === 'needs_human' && !isOrchestratorRun(run)) kind = 'needs_decision';
       return normalizeWorkflowReturnEvent(
-        { ...(parsed && typeof parsed === 'object' ? parsed : {}), kind },
+        {
+          kind, detail: parsed?.detail, payload: parsed?.payload, seq: parsed?.seq,
+          supersedes: parsed?.supersedes ?? parsed?.supersedes_id,
+          needsResponse: parsed?.needsResponse ?? parsed?.needs_response,
+        },
         { now: currentNow, correlationId: card.id, runId: run.id, taskId: uniqueArray(run.taskIds)[0] ?? null, raisedBy: ESCALATION_ACTOR, eventId },
       );
     } catch {
@@ -8751,6 +8755,7 @@ export function createWorkflowBoardService(opts = {}) {
         kind: outcome.kind,
         detail: outcome.detail,
         payload: outcome.payload,
+        runId: outcome.payload?.runId,
         raisedAt: outcome.at,
         correlationId: child.id,
       }, ts, principal);
@@ -9037,7 +9042,7 @@ export function createWorkflowBoardService(opts = {}) {
       detail: changes
         ? `Audit PASSED for ${card.id}, which has uncommitted changes. Commit decision for the project orchestrator: commit ${instruction} through commit_review and commit_card. Then use complete_card with a reason, including when no commit is needed.`
         : `Audit PASSED for ${card.id}, which has no changes to commit on a card branch. Close decision for the project orchestrator: use complete_card with a reason. This does not invoke Git.`,
-    }, { now: at, correlationId: card.id, raisedBy: principal.label, eventId: `commit-decision-${runId}` });
+    }, { now: at, correlationId: card.id, raisedBy: principal.label, runId, eventId: `commit-decision-${runId}` });
     let returns = coalesceReturnEvents(card.metadata?.returns, event);
     return normalizeWorkflowCardInput({
       ...card,
@@ -9074,6 +9079,7 @@ export function createWorkflowBoardService(opts = {}) {
       now: at,
       correlationId: card.id,
       raisedBy: principal.label,
+      runId: run.id,
       eventId: `commit-wait-${run.id}`,
     });
     let returns = coalesceReturnEvents(card.metadata?.returns, event);
@@ -9095,6 +9101,7 @@ export function createWorkflowBoardService(opts = {}) {
       now: at,
       correlationId: card.id,
       raisedBy: principal.label,
+      runId: run.id,
       eventId: `stage-outcome-${run.id}`,
     });
   }
@@ -10092,7 +10099,13 @@ export function createWorkflowBoardService(opts = {}) {
         {
           op: 'set',
           path: `workflowQueueEntries/${entry.admissionId}`,
-          value: { ...entry, notBefore: null },
+          value: {
+            ...entry, notBefore: null,
+            launch: {
+              ...entry.launch, wakeActor: principal.label,
+              eventIds: uniqueArray([...(entry.launch?.eventIds ?? []), eventId]),
+            },
+          },
         },
       ], sourceForPrincipal(principal), { durable: true });
       if (!updated.ok) return { ok: false, error: 'queue_contended' };
@@ -16901,7 +16914,16 @@ export function createWorkflowBoardService(opts = {}) {
         ? `Escalation re-engagement #${attemptCount} (${accrued.kind}).`
         : 'Return re-engagement.';
       let trigger = humanReplyWake ? 'reply' : escalated ? 'escalation' : 'return';
-      let wakeContext = { ...daemonContext, launch: { trigger, actor: principal.label } };
+      // This admission consumes one batch. Never choose a source by timestamp.
+      let pending = (card.metadata?.returns ?? []).filter(isWakeDrivingReturn);
+      let runIds = uniqueArray([accrued?.lastRunId, ...pending.map(item => item.runId)]);
+      let launch = {
+        trigger, actor: principal.label,
+        runId: runIds.length === 1 ? runIds[0] : null,
+        ...(runIds.length > 1 ? { runIds } : {}),
+        ...(pending.length ? { eventIds: uniqueArray(pending.map(item => item.eventId)) } : {}),
+      };
+      let wakeContext = { ...daemonContext, launch };
       let reengageArgs = {
         boardId: board.id,
         cardId: card.id,

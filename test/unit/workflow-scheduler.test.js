@@ -430,6 +430,9 @@ describe('workflow admission scheduler (WS-B1)', () => {
     let live = service.listQueueEntries(board.id).find(item => item.cardId === card.id);
     assert.equal(live.admissionId, entry.admissionId);
     assert.equal(live.notBefore, null);
+    assert.equal(live.launch.trigger, entry.launch.trigger);
+    assert.ok(live.launch.wakeActor);
+    assert.ok(live.launch.eventIds.includes(reply.returnEventId));
     await sg.flushChatWrites();
     sg.flush();
     sg = new StateGraph({

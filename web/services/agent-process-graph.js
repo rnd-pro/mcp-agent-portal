@@ -995,20 +995,22 @@ export function buildHistoryGraph(history, frame, { level, live, from }) {
       node(run.id, label, 'agent', run.status, params);
       if (details) toolCount += tools.length;
     }
-    // A chronological neighbour need not have launched this run. Link only recorded causes.
-    for (let run of visible) {
-      let source = run.launch?.runId ?? run.recoveryDecision ?? run.recoveryFor;
-      if (details && source && source !== run.id && nodes.has(source)) {
-        link(source, run.id, run.launch?.trigger ?? 'recovery');
-      } else {
-        link(card.id, run.id, run.launch?.trigger ?? run.stage ?? 'run');
-      }
-    }
     if (details && frame.events.length) {
       toolCount += frame.events.filter(event => event.type === 'tool').length;
       let id = 'events:' + card.id;
       node(id, 'Chat events × ' + frame.events.length, 'hint', 'idle', { cardId: card.id });
       link(card.id, id, 'events');
+    }
+  }
+  // A child can be drawn after the parent it wakes. Resolve causes once all visible runs exist.
+  for (let run of frame.runs) {
+    if (!nodes.has(run.id)) continue;
+    let source = run.launch?.runId ?? run.recoveryDecision ?? run.recoveryFor;
+    let sources = (run.launch?.runIds ?? [source]).filter(id => id && id !== run.id && nodes.get(id)?.params?.runId === id);
+    if (details && sources.length) {
+      for (let id of sources) link(id, run.id, run.launch?.trigger ?? 'recovery');
+    } else {
+      link(run.cardId, run.id, run.launch?.trigger ?? run.stage ?? 'run');
     }
   }
   for (let card of history.cards) {

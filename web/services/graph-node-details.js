@@ -44,6 +44,9 @@ export function nodeDetailLines(node) {
     lines.push('Trigger: ' + (TRIGGERS[trigger] ?? trigger));
     if (actor) lines.push('Initiator: ' + actor);
     if (runId) lines.push('Source run: ' + runId);
+    if (params.launch.wakeActor) lines.push('Woken by: ' + params.launch.wakeActor);
+    if (params.launch.runIds?.length) lines.push('Source runs: ' + params.launch.runIds.join(', '));
+    if (params.launch.eventIds?.length) lines.push('Returns: ' + params.launch.eventIds.join(', '));
   }
   if (params.recoveryFor) lines.push('Recovering: ' + params.recoveryFor);
   if (params.admissionId) lines.push('Admission: ' + params.admissionId);

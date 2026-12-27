@@ -445,4 +445,10 @@ it('does not turn historical neighbours into retries or serial dependencies', ()
   let history = { cards: [{ id: 'work', title: 'Work', createdAt: 0, dependsOn: [] }] };
   let model = buildHistoryGraph(history, { at: 10, runs, events: [] }, { level: 'task', live: true });
   assert.deepEqual(model.edges.map(edge => edge.source.nodeId), ['work', 'work']);
+  history.cards.push({ id: 'child', title: 'Child', createdAt: 0, dependsOn: [], parentCardId: 'work' });
+  runs[1].cardId = 'child';
+  runs.push({ ...runs[0], id: 'next', start: 4, launch: { trigger: 'return', runIds: ['run-0', 'run-1'] } });
+  let batch = buildHistoryGraph(history, { at: 10, runs, events: [] }, { level: 'task', live: true });
+  assert.deepEqual(batch.edges.filter(edge => edge.target.nodeId === 'next').map(edge => edge.source.nodeId).sort(),
+    ['run-0', 'run-1']);
 });

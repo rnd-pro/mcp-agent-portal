@@ -168,6 +168,7 @@ describe('an orchestrator restarts a card once', () => {
     let parent = harness.card('task');
     assert.equal(parent.metadata.orchestratorBlock?.cause, refusal.cause);
     assert.equal(parent.metadata.returns.filter(entry => entry.payload?.runId === 'run-old').length, 1);
+    assert.ok(parent.metadata.returns.some(entry => entry.runId === 'run-old'));
     assert.equal(harness.turns('task').length, 1);
   });
 

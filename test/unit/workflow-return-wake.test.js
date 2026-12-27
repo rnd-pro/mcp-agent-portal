@@ -421,11 +421,15 @@ describe('workflow escalation driver — return wake (S9–S10)', () => {
     let card = makeReadyCard(service, { title: 'batch', resourceGroup: 'impl' });
     seedReturns(card, [
       returnEvent({ kind: 'discovered', detail: 'first finding', correlationId: card.id }),
-      returnEvent({ kind: 'needs_context', detail: 'which schema version?', correlationId: card.id }),
+      { ...returnEvent({ kind: 'needs_context', detail: 'which schema version?', correlationId: card.id }), runId: 'run-other' },
     ]);
 
     let result = await service.reconcileWorkflowEscalations({ boardId: board.id }, { proxyManager: ledger.proxy });
     assert.equal(result.reengaged.length, 1, 'the card with queued returns re-engaged');
+    let runs = Object.values(sg.get('workflowRuns')).filter(run => run.cardId === card.id);
+    assert.equal(runs.length, 1);
+    assert.deepEqual(runs[0].launch.runIds.sort(), [`run-${card.id}`, 'run-other'].sort());
+    assert.equal(runs[0].launch.eventIds.length, 2);
 
     let delegateCall = ledger.calls.find(call => call.server === 'agent-pool' && call.payload?.name === 'delegate_task');
     assert.ok(delegateCall, 'the re-engagement reached the agent-pool delegate');
