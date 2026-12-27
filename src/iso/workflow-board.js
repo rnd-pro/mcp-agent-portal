@@ -2088,6 +2088,7 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
       ...(input.launch.eventIds?.length ? { eventIds: textArray(input.launch.eventIds) } : {}),
     } : null,
     leaseOwner: textOrNull(input.leaseOwner ?? input.lease_owner),
+    dispatchPrincipal: textOrNull(input.dispatchPrincipal),
     taskIds: textArray(input.taskIds ?? input.task_ids),
     status: textOrNull(input.status) ?? 'running',
     startedAt: input.startedAt ?? input.started_at ?? now,

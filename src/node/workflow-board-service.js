@@ -8352,7 +8352,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // Agent Pool records the slot before replying. Chat and project identity cannot identify a dispatch.
-  function pausedDispatch(run, runtimeTasks, ops, at) {
+  function linkedDispatch(run, runtimeTasks, ops, at) {
     let linked = runWithLinkedRuntimeTasks(run, runtimeTasks);
     if (!run.admissionId) return linked;
     let dir = opts.ledgerDir ?? process.env.AGENT_POOL_LEDGER_DIR ?? path.join(portalStateDir(), 'agent-pool-ledger');
@@ -8364,7 +8364,7 @@ export function createWorkflowBoardService(opts = {}) {
       try {
         slot = readLedgerFile(dir).slots[run.admissionId];
       } catch (error) {
-        console.error('[workflow-board] Cannot confirm paused dispatch:', error.code ?? 'invalid ledger');
+        console.error('[workflow-board] Cannot confirm dispatch:', error.code ?? 'invalid ledger');
         return run;
       }
       if (slot?.status !== 'running' || slot.admissionId !== run.admissionId) return run;
@@ -8387,22 +8387,45 @@ export function createWorkflowBoardService(opts = {}) {
     return linked.taskIds.length ? linked : { ...run, taskIds: [taskId] };
   }
 
+  // Keep separated duty identical whether the callback or the persisted receipt wins.
+  function dispatchAttribution(card, run) {
+    let stage = run.roleRouting?.stage;
+    let agent = run.leaseOwner;
+    let add = (field, id) => uniqueArray([...textArray(card.metadata?.[field]), id]);
+    return {
+      ...(run.dispatchPrincipal ? { executedBy: add('executedBy', run.dispatchPrincipal) } : {}),
+      ...(agent && WORK_PRODUCING_ACTIONS.has(stage) ? { executedByAgents: add('executedByAgents', agent) } : {}),
+      ...(agent && stage === 'execute' ? { implementedByAgents: add('implementedByAgents', agent) } : {}),
+    };
+  }
+
   // Finish the original admission before terminal handling can mistake it for a queued next stage.
   // No awaits between reading the records and committing the task, run and admission together.
-  function recoverPausedDispatches(board, runtimeTasks, principal, at) {
+  function recoverDispatches(board, runtimeTasks, principal, at) {
     if (!gate('daemon.bookkeeping', principal, { boardId: board.id }).ok) return;
     for (let run of storedRuns()) {
-      if (run.boardId !== board.id || !run.suspension || pendingDispatches.has(run.id)) continue;
+      if (run.boardId !== board.id || pendingDispatches.has(run.id)) continue;
       if (run.status !== 'paused' && !RUNNING_RUN_STATUSES.has(run.status)) continue;
+      if (!run.suspension) {
+        if (!run.admissionId || run.status === 'paused') continue;
+        // A slot may identify the task before its result is durable or its callback reaches this process.
+        if (run.taskIds.length && run.taskIds.every(id => stateGraph.get(`tasks/${id}`))
+          && !stateGraph.get(`workflowAdmissions/${run.admissionId}`)
+          && !stateGraph.get(`workflowQueueEntries/${run.admissionId}`)) continue;
+      }
       let card = stateGraph.get(`workflowCards/${run.cardId}`);
       if (!card || card.boardId !== board.id) continue;
       let ops = [];
-      let linked = pausedDispatch(run, runtimeTasks, ops, at);
+      let linked = linkedDispatch(run, runtimeTasks, ops, at);
       if (!linked.taskIds.length) continue;
       let attached = !run.taskIds.length;
       if (attached) {
-        let suspension = { ...run.suspension, taskIds: linked.taskIds, pendingRequest: run.status === 'paused' };
-        ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: { ...linked, suspension } });
+        if (run.suspension) {
+          linked.suspension = { ...run.suspension, taskIds: linked.taskIds, pendingRequest: run.status === 'paused' };
+        } else {
+          linked.status = 'running';
+        }
+        ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: linked });
       }
       let key = run.admissionId;
       let admission = key && stateGraph.get(`workflowAdmissions/${key}`);
@@ -8421,6 +8444,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (attached || owned) {
         ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: {
           ...card,
+          metadata: { ...card.metadata, ...dispatchAttribution(card, run) },
           lifecycle: owned ? (run.status === 'paused' ? 'idle' : 'running') : card.lifecycle,
           entityRefs: { ...card.entityRefs, taskIds: uniqueArray([...card.entityRefs.taskIds, ...linked.taskIds]) },
           version: card.version + 1,
@@ -10480,7 +10504,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (drive) settleOperations(board, principal, currentNow);
     let ops = [];
     let pendingPauses = [];
-    if (drive) recoverPausedDispatches(board, runtimeTasks, principal, currentNow);
+    if (drive) recoverDispatches(board, runtimeTasks, principal, currentNow);
     let ownershipChecks = [];
     let abortOwnershipPass = () => {
       for (let check of ownershipChecks) check.preserveAcknowledgments();
@@ -14522,10 +14546,15 @@ export function createWorkflowBoardService(opts = {}) {
     if (recovery && (heldByPause(card.id) || !RUNNING_RUN_STATUSES.has(stateGraph.get(`workflowRuns/${run.id}`)?.status))) {
       return refuseRecovery('The recovery was interrupted before delegation.');
     }
-    stateGraph.merge(`workflowRuns/${run.id}`, {
+    let checkpoint = stateGraph.get(`workflowRuns/${run.id}`);
+    stateGraph.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: {
+      ...checkpoint,
       diagnostic: diagnose, routedStage, readOnly, approvalMode: prepared.args.approval_mode ?? approvalMode,
       requestedSessionId: prepared.args.session_id ?? null,
-    }, WORKFLOW_SOURCE);
+      auditRevision, readOnlyCheck, folderCheck, workingDir: cwd,
+      projectOrchestrator: projectSession?.record.key ?? null,
+      technicalContext: technicalContextSummary(prepared.technicalContext) ?? checkpoint.technicalContext,
+    } }], WORKFLOW_SOURCE, { durable: true });
     let result = contextRefused ? {
       isError: true,
       content: [{ type: 'text', text: prepared.args.route.message }],
@@ -15419,6 +15448,7 @@ export function createWorkflowBoardService(opts = {}) {
       cardId,
       status: 'requested',
       leaseOwner: lease.leaseOwner,
+      dispatchPrincipal: principal.id,
       launch: context.launch ?? { trigger: 'direct', actor },
       admissionId: effectiveArgs.admission_id ?? effectiveArgs.admissionId
         ?? (args.delegate === false ? null : computeAdmissionId(board.id, card.id, directIdentity.enqueuedAt, directIdentity.queueEpoch)),
@@ -15564,24 +15594,6 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
     let nextColumnId = card.columnId;
-    // Execution attribution (inv 47): the principal that drove this run is recorded durably on
-    // card.metadata.executedBy (dedup). A floor-check write later checks this list — an executor
-    // cannot sign the audit/hygiene of a card it executed (separated duty).
-    let nextExecutedBy = uniqueArray([...textArray(card.metadata?.executedBy), principal.id]);
-    // Agent-level separated duty (inv 47, AU01): record the AGENT SLUG that ran a work-producing stage
-    // (orchestrate/execute), so the autonomous release gate can verify the auditor did not also produce
-    // the work. `executedBy` above is the daemon PRINCIPAL in autonomous mode (all runs delegated by the
-    // daemon), which cannot distinguish agents; leaseOwner is the stage agent slug (effectiveArgs sets it
-    // to chooseStageRole). Audit/publish stages are excluded so a legitimate reviewer is never recorded.
-    let executingAgent = WORK_PRODUCING_ACTIONS.has(stageAction) ? textOrNull(lease.leaseOwner) : null;
-    let nextExecutedByAgents = executingAgent
-      ? uniqueArray([...textArray(card.metadata?.executedByAgents), executingAgent])
-      : textArray(card.metadata?.executedByAgents);
-    // The agents that implemented the card (execute stages only). Separated duty for commit and commit review.
-    let implementingAgent = stageAction === 'execute' ? textOrNull(lease.leaseOwner) : null;
-    let nextImplementedByAgents = implementingAgent
-      ? uniqueArray([...textArray(card.metadata?.implementedByAgents), implementingAgent])
-      : textArray(card.metadata?.implementedByAgents);
     // A delegated card may carry an orchestrator-return subscription (S5). Persist the NORMALIZED
     // record on metadata.subscription beside the entityRefs merge; this only records the subscription
     // (a memberless join normalizes to null and is dropped) — join materialization is an explicit
@@ -15607,9 +15619,7 @@ export function createWorkflowBoardService(opts = {}) {
           startOrderedByAgent: undefined,
         } : {}),
         ...(delegationFailed && !parkForRoute && !card.recoveryFlags?.includes('needs_audit') ? { startFailureFlag: true } : {}),
-        executedBy: nextExecutedBy,
-        ...(nextExecutedByAgents.length ? { executedByAgents: nextExecutedByAgents } : {}),
-        ...(nextImplementedByAgents.length ? { implementedByAgents: nextImplementedByAgents } : {}),
+        ...dispatchAttribution(card, run),
         ...(normalizedSubscription ? { subscription: normalizedSubscription } : {}),
         ...(delegated.technicalContext ? {
           technicalContext: {
@@ -17133,9 +17143,10 @@ export function createWorkflowBoardService(opts = {}) {
     let phase = resolution.phase ?? 'admitting';
     let card = stateGraph.get(`workflowCards/${cardId}`);
     let board = ensureBoard(boardId);
-    // A paused dispatch is still owned by its run. Never release or retry the same admission on timeout.
-    let paused = getRunsForCard(cardId).find(run => run.admissionId === admissionId && run.suspension);
-    if (phase === 'admitting' && paused) {
+    // A pending call or paused dispatch still owns its admission across the timeout.
+    let pending = getRunsForCard(cardId).some(run => run.admissionId === admissionId
+      && (run.suspension || pendingDispatches.has(run.id)));
+    if (phase === 'admitting' && pending) {
       return { cardId, admissionId, phase, reason: 'awaiting_dispatch_identity' };
     }
     if (card && isSuccessfulClose(board, card.columnId)
@@ -17237,6 +17248,11 @@ export function createWorkflowBoardService(opts = {}) {
     let board = ensureBoard(args.boardId ?? args.board_id ?? DEFAULT_WORKFLOW_BOARD_ID);
     let resolved = [];
     let kept = [];
+
+    // The daemon may reconcile admissions before runtime tasks after restart.
+    if (Object.keys(collectionView(stateGraph, 'workflowAdmissions')).length) {
+      recoverDispatches(board, readStateGraphRuntimeTasks(), daemonPrincipal(), now());
+    }
 
     // 1. Re-drive any in-progress resolution record from its persisted phase (second-crash safe).
     let inflight = Object.values(collectionView(stateGraph, 'workflowAdmissionResolution'))

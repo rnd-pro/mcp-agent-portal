@@ -349,8 +349,8 @@ describe('dynamic board concurrency', () => {
     assert.equal([...pool.tasks.values()][0].admissionId, key);
   });
 
-  async function reloadPausedDispatch(direct = false) {
-    let [first, second] = queueCards(2);
+  async function reloadDispatch(direct = false, pause = true, overrides = {}) {
+    let [first, second] = queueCards(2, overrides);
     let request = pool.proxy.requestFromChild;
     let suspended = [];
     let ledger = new SlotLedger({ dir });
@@ -364,7 +364,7 @@ describe('dynamic board concurrency', () => {
       }
       if (payload.name === 'delegate_task' && !interrupted) {
         interrupted = true;
-        await service.controlWorkItem({ cardId: first, action: 'pause', reason: 'Hold dispatch' });
+        if (pause) await service.controlWorkItem({ cardId: first, action: 'pause', reason: 'Hold dispatch' });
         await sg.flushChatWrites();
         sg.flush();
         fs.copyFileSync(path.join(dir, 'state.json'), path.join(dir, 'reload.json'));
@@ -390,8 +390,8 @@ describe('dynamic board concurrency', () => {
     let attempt = await service.orchestrateWorkItem({ cardId: second });
     assert.equal(attempt.waiting, true);
     suspended.length = 0;
-    clock += 3_600_000;
-    await service.reconcileWorkflowAdmissions({ boardId: BOARD });
+    clock += pause ? 3_600_000 : 660_000;
+    if (pause) await service.reconcileWorkflowAdmissions({ boardId: BOARD });
     assert.equal(Boolean(sg.get(`workflowAdmissions/${run.admissionId}`)), !direct);
     await ledger.acquire({ admissionId: task.admissionId, groupKey: 'test', limit: 1 });
     await ledger.redeem({ admissionId: task.admissionId, taskId: task.id, pid: process.pid });
@@ -399,7 +399,7 @@ describe('dynamic board concurrency', () => {
   }
 
   it('keeps the original dispatch when the owner resumes before its task is identified', async () => {
-    let { first, run, task, suspended } = await reloadPausedDispatch();
+    let { first, run, task, suspended } = await reloadDispatch();
     service.resumeWorkItem({ cardId: first, reason: 'Hold dispatch' });
     sg.commit([{ op: 'set', path: `tasks/${task.id}`, value: { id: task.id, status: 'running' } }], 'test');
     await service.reconcileTick.tickOnce();
@@ -411,7 +411,7 @@ describe('dynamic board concurrency', () => {
   });
 
   async function checkEarlyCompletion(resumeEarly, direct = false) {
-    let { first, run, task, ledger, suspended } = await reloadPausedDispatch(direct);
+    let { first, run, task, ledger, suspended } = await reloadDispatch(direct);
     task.status = 'completed';
     persistTaskResult({
       taskId: task.id, admissionId: task.admissionId, status: 'done', completedAt: clock++, result: { response: 'Done' },
@@ -436,12 +436,77 @@ describe('dynamic board concurrency', () => {
     assert.equal(service.getCard('card-01').lifecycle, 'running');
   }
 
+  it('pins the audit inputs before an unpaused dispatch can lose its callback', async () => {
+    let { run, task } = await reloadDispatch(false, false, { columnId: 'quality-audit' });
+    assert.equal(run.roleRouting.stage, 'audit');
+    assert.ok(run.auditRevision?.scopeRevision);
+    await service.reconcileWorkflowAdmissions({ boardId: BOARD });
+    let recovered = sg.get(`workflowRuns/${run.id}`);
+    assert.deepEqual(recovered.taskIds, [task.id]);
+    assert.deepEqual(recovered.auditRevision, run.auditRevision);
+    assert.ok(!service.getCard(run.cardId).metadata.executedByAgents?.includes(run.leaseOwner));
+  });
+
+  it('preserves an acknowledged unpaused run after restart before queue promotion', async () => {
+    let { first, run, task } = await reloadDispatch(false, false);
+    // The run and task were persisted, but the queue promotion did not commit.
+    sg.commit([
+      { op: 'set', path: `workflowRuns/${run.id}`, value: { ...run, status: 'running', taskIds: [task.id] } },
+      { op: 'set', path: `tasks/${task.id}`, value: { id: task.id, workflowRunId: run.id, status: 'running' } },
+    ], 'test');
+    await service.reconcileWorkflowAdmissions({ boardId: BOARD });
+    assert.equal(sg.get(`workflowRuns/${run.id}`).status, 'running');
+    assert.equal(service.getCard(first).lifecycle, 'running');
+    assert.ok(!sg.get(`workflowAdmissions/${run.admissionId}`));
+    assert.equal(entryOf(first), null);
+    assert.equal(pool.asked, 1);
+  });
+
+  it('links an unpaused running slot and later adopts its receipt without a callback', async () => {
+    let { run, task, ledger } = await reloadDispatch(false, false);
+    await service.reconcileWorkflowAdmissions({ boardId: BOARD });
+    assert.deepEqual(sg.get(`workflowRuns/${run.id}`).taskIds, [task.id]);
+    assert.equal(pool.asked, 1);
+    pool.tasks.delete(task.id);
+    persistTaskResult({
+      taskId: task.id, admissionId: task.admissionId, status: 'done', completedAt: clock++, result: { response: 'Done' },
+    }, { dir });
+    await ledger.release({ admissionId: task.admissionId });
+    await service.reconcileTick.tickOnce();
+    assert.equal(sg.get(`workflowRuns/${run.id}`).status, 'completed');
+  });
+
+  for (let direct of [false, true]) {
+    it('recovers an unpaused ' + (direct ? 'direct' : 'queued') + ' completion before retry after restart', async () => {
+      let { first, run, task, ledger, suspended } = await reloadDispatch(direct, false);
+      task.status = 'completed';
+      persistTaskResult({
+        taskId: task.id, admissionId: task.admissionId, status: 'done', completedAt: clock++, result: { response: 'Done' },
+      }, { dir });
+      await ledger.release({ admissionId: task.admissionId });
+      await service.reconcileWorkflowAdmissions({ boardId: BOARD });
+      await service.reconcileTick.tickOnce();
+      await service.reconcileTick.tickOnce();
+      let settled = sg.get(`workflowRuns/${run.id}`);
+      assert.equal(settled.status, 'completed');
+      assert.deepEqual(settled.taskIds, [task.id]);
+      assert.ok(!settled.suspension);
+      let metadata = service.getCard(first).metadata;
+      assert.ok(run.dispatchPrincipal && metadata.executedBy.includes(run.dispatchPrincipal));
+      assert.ok(metadata.executedByAgents.includes(run.leaseOwner));
+      assert.ok(metadata.implementedByAgents.includes(run.leaseOwner));
+      assert.deepEqual(suspended, []);
+      assert.ok(!sg.get(`workflowQueueEntries/${run.admissionId}`));
+      assert.equal(service.getRunsForCard(first).filter(item => item.admissionId === task.admissionId).length, 1);
+    });
+  }
+
   it('adopts completion after a direct start of an already queued card', () => checkEarlyCompletion(true, true));
   it('adopts completion after release while the card remains paused', () => checkEarlyCompletion(false));
   it('adopts completion after release when resumed before the first poll', () => checkEarlyCompletion(true));
 
   it('reloads a pause before dispatch acknowledgement and links only the original task', async () => {
-    let { first, run, task, ledger, suspended } = await reloadPausedDispatch();
+    let { first, run, task, ledger, suspended } = await reloadDispatch();
     sg.commit([{ op: 'set', path: `tasks/${task.id}`, value: { id: task.id, status: 'running' } }], 'test');
     await service.reconcileTick.tickOnce();
     await service.reconcileTick.tickOnce();
