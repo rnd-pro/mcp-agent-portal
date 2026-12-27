@@ -1,4 +1,4 @@
-// Boards run sequentially until parallel work is explicitly enabled. Pool capacity, stage limits,
+// Independent work proceeds as resources allow. Pool capacity, explicit stage limits,
 // dependencies and the queue still hold. The pool is a stub with a switchable host limit; no CLI is spawned.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -160,7 +160,6 @@ describe('dynamic board concurrency', () => {
   }
 
   it('starts every eligible card while the host admits, beyond the former limits of 4, 8 and one pass', async () => {
-    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, reason: 'Allow parallel work' });
     let cards = queueCards(40);
     await service.reconcileTick.tickOnce();
     assert.deepEqual(lifecycles(cards), { running: 40 });
@@ -168,7 +167,6 @@ describe('dynamic board concurrency', () => {
   });
 
   it('queues the excess with the host reason, asks once per pass while full, and resumes by itself', async () => {
-    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, reason: 'Allow parallel work' });
     pool.limit = 5;
     pool.reason = 'host_cpu';
     let cards = queueCards(14);
@@ -193,7 +191,6 @@ describe('dynamic board concurrency', () => {
   });
 
   it('asks the next card when Agent Pool ranks another waiter ahead', async () => {
-    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, reason: 'Allow parallel work' });
     let cards = queueCards(3);
     let ahead = entryOf(cards[2]).admissionId;
     pool.limit = 1;
@@ -203,8 +200,16 @@ describe('dynamic board concurrency', () => {
     assert.equal(entryOf(cards[0]).capacityWait.reason, 'queued');
   });
 
+  it('does not turn an unknown local admission refusal into a host outage', async () => {
+    let [one, two] = queueCards(2);
+    let key = entryOf(one).admissionId;
+    pool.refuse = args => args.admission_id === key ? refusal('tool_busy', 'Tool is busy.') : null;
+    await service.drainWorkflowQueue(BOARD, {});
+    assert.equal(entryOf(one).capacityWait.reason, 'tool_busy');
+    assert.equal(service.getCard(two).lifecycle, 'running');
+  });
+
   it('honours an explicit stage limit: the rest waits with a reason, asks nothing and starts as runs end', async () => {
-    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, reason: 'Allow parallel work' });
     let cards = queueCards(6);
     limitStage('in-progress', 2);
     await service.reconcileTick.tickOnce();
@@ -232,11 +237,74 @@ describe('dynamic board concurrency', () => {
     assert.deepEqual(lifecycles(cards), { running: 8, queued: 4 });
     service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: null } }, reason: 'test' });
     await service.reconcileTick.tickOnce();
-    assert.deepEqual(lifecycles(cards), { running: 8, queued: 4 });
-    assert.equal(pool.asked, 8);
+    assert.deepEqual(lifecycles(cards), { running: 12 });
+    assert.equal(pool.asked, 12);
   });
 
-  it('defaults to one live run across restart and wakes exactly one waiter on completion', async () => {
+  it('admits independent projects without a board override and never duplicates them on restart', async () => {
+    let [one] = queueCards(1);
+    let [two] = queueCards(1, { projectId: 'other' }, 'other');
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(lifecycles([one, two]), { running: 2 });
+    service = makeService();
+    await service.reconcileTick.tickOnce();
+    assert.equal(pool.asked, 2);
+  });
+
+  it('protects a file through a pending pause across project aliases without blocking a separate directory', async () => {
+    let base = fs.mkdtempSync(path.join(dir, 'base-'));
+    let alias = path.join(dir, 'alias');
+    fs.symlinkSync(base, alias, 'dir');
+    let other = fs.mkdtempSync(path.join(dir, 'other-'));
+    let files = ['src/new.js'];
+    let [first] = queueCards(1, { cwd: base, files });
+    addCard('alias', { projectId: 'second', cwd: alias, files });
+    addCard('independent', { cwd: other, files });
+    await service.orchestrateWorkItem({ cardId: first });
+    await assert.rejects(service.orchestrateWorkItem({ cardId: 'alias' }), /file scope overlaps/);
+    await service.controlWorkItem({ cardId: first, action: 'pause', reason: 'Pause at checkpoint' });
+    await assert.rejects(service.orchestrateWorkItem({ cardId: 'alias' }), /file scope overlaps/);
+    await service.orchestrateWorkItem({ cardId: 'independent' });
+    assert.equal(pool.asked, 2);
+  });
+
+  it('sees a competing writer that started during the runtime check', async () => {
+    let [one, two] = queueCards(2, { files: ['src/shared.js'] });
+    sg.commit([{ op: 'set', path: 'workflowRuns/prior', value: {
+      id: 'prior', boardId: BOARD, cardId: one, status: 'completed', taskIds: [], roleRouting: { stage: 'execute' },
+    } }], 'test');
+    let request = pool.proxy.requestFromChild;
+    pool.proxy.requestFromChild = async (...args) => {
+      if (args[2].name === 'list_tasks') {
+        sg.commit([{ op: 'set', path: 'workflowRuns/peer', value: {
+          id: 'peer', boardId: BOARD, cardId: two, status: 'running', taskIds: ['peer-task'],
+        } }], 'test');
+      }
+      return request(...args);
+    };
+    await assert.rejects(service.orchestrateWorkItem({ cardId: one }), /file scope overlaps/);
+    assert.equal(pool.asked, 0);
+  });
+
+  it('serializes publishing to the same repository without holding another project', async () => {
+    let base = fs.mkdtempSync(path.join(dir, 'base-'));
+    let alias = path.join(dir, 'alias');
+    fs.symlinkSync(base, alias, 'dir');
+    let [one] = queueCards(1, { cwd: base, columnId: 'commit-publish' });
+    let [two] = queueCards(1, { projectId: 'alias', cwd: alias, columnId: 'commit-publish' }, 'alias');
+    let other = fs.mkdtempSync(path.join(dir, 'other-'));
+    let [three] = queueCards(1, { projectId: 'other', cwd: other, columnId: 'commit-publish' }, 'other');
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(lifecycles([one, two]), { running: 1, queued: 1 });
+    assert.equal(service.getCard(three).lifecycle, 'running');
+  });
+
+  function setSingleSlot() {
+    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 1 } }, reason: 'Explicit single slot' });
+  }
+
+  it('retains an explicit single slot across restart and wakes exactly one waiter on completion', async () => {
+    setSingleSlot();
     let cards = queueCards(3);
     await service.reconcileTick.tickOnce();
     assert.deepEqual(lifecycles(cards), { running: 1, queued: 2 });
@@ -254,7 +322,7 @@ describe('dynamic board concurrency', () => {
     let { promise, resolve } = Promise.withResolvers();
     service = makeService({ isGitRepo: () => promise });
     service.updateWorkflowBoard({
-      patch: { mode: 'autonomous', automation: { worktreeIsolation: true } }, reason: 'Check admission race',
+      patch: { mode: 'autonomous', automation: { worktreeIsolation: true, globalParallelLimit: 1 } }, reason: 'Check admission race',
     });
     addCard('one');
     addCard('two');
@@ -270,6 +338,7 @@ describe('dynamic board concurrency', () => {
   });
 
   it('keeps a live slot through a pause request and scopes force to the requested card', async () => {
+    setSingleSlot();
     let [first, second] = queueCards(2);
     await service.drainWorkflowQueue(BOARD, { force: true });
     assert.equal(pool.asked, 1);
@@ -292,6 +361,7 @@ describe('dynamic board concurrency', () => {
   });
 
   it('keeps the slot while a paused dispatch is still waiting for its task ID', async () => {
+    setSingleSlot();
     let [first, second] = queueCards(2);
     let request = pool.proxy.requestFromChild;
     let waiting;
@@ -350,6 +420,7 @@ describe('dynamic board concurrency', () => {
   });
 
   async function reloadDispatch(direct = false, pause = true, overrides = {}) {
+    setSingleSlot();
     let [first, second] = queueCards(2, overrides);
     let request = pool.proxy.requestFromChild;
     let suspended = [];
@@ -527,7 +598,8 @@ describe('dynamic board concurrency', () => {
     assert.equal(sg.get(`workflowRuns/${run.id}`).status, 'completed');
   });
 
-  it('queues a direct start over the default board limit instead of failing it', async () => {
+  it('queues a direct start over an explicit board limit instead of failing it', async () => {
+    setSingleSlot();
     let [first, second] = queueCards(1).concat(addCard('direct').id);
     await service.drainWorkflowQueue(BOARD, {});
     assert.equal(service.getCard(first).lifecycle, 'running');
@@ -538,7 +610,6 @@ describe('dynamic board concurrency', () => {
   });
 
   it('does not lose an audit that entered its stage while an explicit limit was full', async () => {
-    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, reason: 'Allow parallel work' });
     service.updateWorkflowBoard({ patch: { mode: 'armed' }, reason: 'test' });
     limitStage('quality-audit', 1);
     let cards = ['audit-a', 'audit-b', 'audit-c'];
@@ -559,7 +630,6 @@ describe('dynamic board concurrency', () => {
   });
 
   it('lets a card start behind more waiting cards than one pass takes', async () => {
-    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, reason: 'Allow parallel work' });
     let limited = queueCards(40, {}, 'limited');
     limitStage('in-progress', 1);
     let [audit] = queueCards(1, { columnId: 'quality-audit' }, 'audit');

@@ -8,6 +8,7 @@ import { lowDiskWatch } from './low-disk.js';
 import { validSessionId } from './session-id.js';
 import { continuationBrief, diagnosticPrompt, mainDiagnosticCheckpoint, pinRecoveryRoute, recoveryDecision, recoveryRequest } from './orchestration/run-recovery.js';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
+import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -897,6 +898,22 @@ function normalizeScopePath(value) {
   if (!text) return null;
   let normalized = text.replace(/\\/g, '/').replace(/\/+$/g, '');
   return normalized.replace(/^\.\//, '');
+}
+
+// A declared output may not exist yet. Resolve aliases through its nearest existing parent.
+function fileScopePath(root, file) {
+  let absolute = path.resolve(root, normalizeScopePath(file) ?? '.');
+  let current = absolute;
+  while (true) {
+    try {
+      return path.resolve(realpathSync(current), path.relative(current, absolute));
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      let parent = path.dirname(current);
+      if (parent === current) return absolute;
+      current = parent;
+    }
+  }
 }
 
 function fileScopesOverlap(left = '', right = '') {
@@ -2777,16 +2794,25 @@ export function createWorkflowBoardService(opts = {}) {
       || (run.status === 'paused' && run.suspension && !run.suspension.reachedAt && !run.suspension.settledAt);
   }
 
-  function activeRunCountForColumn(boardId, columnId, excludeCardId = '') {
-    let cards = workCards()
-      .filter(card => card.boardId === boardId)
-      .filter(card => card.columnId === columnId)
-      .filter(card => card.id !== excludeCardId);
-    let activeCardIds = new Set(cards.map(card => card.id));
-    return storedRuns()
-      .filter(run => activeCardIds.has(run.cardId))
-      .filter(holdsRunSlot)
-      .length;
+  function activeRunCountForStage(board, card, publishing) {
+    let column = stageColumnId(board, card);
+    let registry = projectTabsFor(stateGraph);
+    let roots;
+    return storedRuns().filter(run => {
+      if (run.cardId === card.id || !holdsRunSlot(run)) return false;
+      let other = stateGraph.get(`workflowCards/${run.cardId}`);
+      if (!other || isInternalOperationCard(other) || isDiscussionCard(other)) return false;
+      let action = run.routedStage ?? run.roleRouting?.stage;
+      if (!publishing) {
+        if (other.boardId !== board.id) return false;
+        let activeColumn = action === 'orchestrate' ? columnIdByAction(board, action) : other.columnId;
+        return activeColumn === column;
+      }
+      if ((action ?? cardColumnAction(ensureBoard(other.boardId), other)) !== 'publish') return false;
+      roots ??= registry.checkoutsOf(cardBaseRepo(card));
+      let otherRoots = registry.checkoutsOf(cardBaseRepo(other));
+      return [...roots].some(root => otherRoots.has(root));
+    }).length;
   }
 
   function activeRunCountForBoard(boardId, projectId = '', excludeCardId = '') {
@@ -2809,18 +2835,20 @@ export function createWorkflowBoardService(opts = {}) {
   function stageCapacityAvailable(board, card, automation = {}) {
     let limit = stageParallelLimit(automation);
     if (!limit) return { ok: true, limit: null, active: 0 };
-    let active = activeRunCountForColumn(board.id, card.columnId, card.id);
+    let publishing = automation.action === 'publish' && limit === 1;
+    let active = activeRunCountForStage(board, card, publishing);
     return {
       ok: active < limit,
       limit,
       active,
       reason: active < limit
         ? ''
-        : `Column ${card.columnId} has ${active} active run${active === 1 ? '' : 's'} and capacity ${limit}.`,
+        : publishing ? 'Another card is publishing to this repository.'
+          : `Column ${card.columnId} has ${active} active run${active === 1 ? '' : 's'} and capacity ${limit}.`,
     };
   }
 
-  // The board defaults to one active run. A stage can further restrict parallel boards.
+  // Only configured limits add a wait to the resource and dependency checks.
   function explicitLimitRefusal(capacity, boardCapacity) {
     let full = capacity.ok ? boardCapacity : capacity;
     if (full.ok) return null;
@@ -2874,7 +2902,8 @@ export function createWorkflowBoardService(opts = {}) {
 
   function boardCapacityAvailable(board, card) {
     let automation = normalizeWorkflowBoardAutomation(board.automation);
-    let limit = automation.globalParallelLimit ?? 1;
+    let limit = automation.globalParallelLimit ?? null;
+    if (!limit) return { ok: true, limit: null, active: 0 };
     let active = activeRunCountForBoard(board.id, '', card.id);
     return {
       ok: active < limit,
@@ -3348,10 +3377,10 @@ export function createWorkflowBoardService(opts = {}) {
       && (cardIsIsolated(card) || EXECUTION_COLUMN_ACTIONS.has(cardColumnAction(board, card)));
     if (cardWillIsolate) return [];
     let activeColumnIds = new Set(activeRecoveryColumnIds(board));
+    let targets;
     return workCards()
       .filter(candidate => candidate.id !== card.id)
       .filter(candidate => candidate.boardId === board.id)
-      .filter(candidate => !card.projectId || candidate.projectId === card.projectId)
       .filter(candidate => activeColumnIds.has(candidate.columnId))
       // Scope-hold semantics. An ISOLATED candidate edits its own worktree and reserves nothing. For a
       // shared-tree candidate: a RUNNING run is actively editing and always holds its file scope; a merely
@@ -3364,7 +3393,7 @@ export function createWorkflowBoardService(opts = {}) {
       .filter((candidate) => {
         if (cardIsIsolated(candidate)) return false;
         let runs = storedRunsOf(candidate.id);
-        if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) return true;
+        if (runs.some(holdsRunSlot)) return true;
         let action = textOrNull(
           (Array.isArray(board?.columns) ? board.columns : []).find(col => col.id === candidate.columnId)?.automation?.action,
         );
@@ -3373,7 +3402,10 @@ export function createWorkflowBoardService(opts = {}) {
       })
       .map((candidate) => {
         let candidateFiles = cardFileScope(candidate);
-        let overlappingFiles = files.filter(file => candidateFiles.some(candidateFile => fileScopesOverlap(file, candidateFile)));
+        if (!candidateFiles.length) return null;
+        targets ??= files.map(file => fileScopePath(cardBaseRepo(card), file));
+        let held = candidateFiles.map(file => fileScopePath(cardBaseRepo(candidate), file));
+        let overlappingFiles = files.filter((file, index) => held.some(other => fileScopesOverlap(targets[index], other)));
         return overlappingFiles.length
           ? {
             cardId: candidate.id,
@@ -7022,7 +7054,7 @@ export function createWorkflowBoardService(opts = {}) {
     ));
     return {
       boardMode: board.mode,
-      globalParallelLimit: board.automation?.globalParallelLimit ?? 1,
+      globalParallelLimit: board.automation?.globalParallelLimit ?? null,
       activeCardCount: activeCards.length,
       blockedCardCount: cards.filter(card => (card.blockers || []).length > 0).length,
       activeRunCount: activeRuns.length,
@@ -7289,7 +7321,7 @@ export function createWorkflowBoardService(opts = {}) {
     let telemetry = asObject(projection.telemetry);
     return {
       boardMode: projection.board.mode,
-      globalParallelLimit: projection.board.automation?.globalParallelLimit ?? 1,
+      globalParallelLimit: projection.board.automation?.globalParallelLimit ?? null,
       activeCardCount: activeCards.length,
       blockedCardCount: cards.filter(card => (card.blockers || []).length > 0).length,
       activeRunCount: activeRuns.length,
@@ -15378,18 +15410,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (!boardBudget.ok && !args.force) {
       throw transientAdmissionError(boardBudget.reason);
     }
-    let fileConflicts = inPlace ? [] : activeFileScopeConflicts(board, card, effectiveArgs);
-    // The sync blocker above trusts the "will isolate" prediction. Falsify it here (the one pre-run
-    // async seam): a non-git repo can never isolate, so such a card runs in the SHARED tree and must
-    // serialize on file overlap like any shared-tree card — otherwise two "predicted isolated" cards
-    // clobber each other's uncommitted edits in the same directory.
-    if (!inPlace && !fileConflicts.length && worktreeIsolationEnabled(board) && !cardIsIsolated(card)
-      && !(await repoIsGit(cardBaseRepo(card)))) {
-      fileConflicts = activeFileScopeConflicts(board, card, effectiveArgs, { assumeSharedTree: true });
-    }
-    if (fileConflicts.length && !args.force) {
-      throw transientAdmissionError(fileScopeConflictReason(fileConflicts));
-    }
+    let assumeSharedTree = !inPlace && worktreeIsolationEnabled(board) && !cardIsIsolated(card)
+      && !(await repoIsGit(cardBaseRepo(card)));
     let existingRun = activeRunForCard(card.id);
     if (existingRun) {
       return {
@@ -15430,6 +15452,11 @@ export function createWorkflowBoardService(opts = {}) {
     capacity = stageCapacityAvailable(liveBoard, liveCard, cardStageAutomation(liveBoard, liveCard));
     limitRefusal = explicitLimitRefusal(capacity, boardCapacity);
     if (limitRefusal) return waitForExplicitLimit(liveBoard, liveCard, limitRefusal, args, principal);
+    // Resolve the scope after every async check, immediately before reserving this run.
+    if (!inPlace && !args.force) {
+      let conflicts = activeFileScopeConflicts(liveBoard, liveCard, effectiveArgs, { assumeSharedTree });
+      if (conflicts.length) throw transientAdmissionError(fileScopeConflictReason(conflicts));
+    }
     card = liveCard;
     let unread = unreadReplies(card, getRunsForCard(card.id));
     let ts = now();

@@ -1355,7 +1355,7 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardPickupSelect.value = automation.pickup || 'auto';
     this.ref.boardRecoverySelect.value = automation.recovery || 'manual';
     this.ref.boardApprovalSelect.value = automation.defaultApprovalMode || '';
-    this.ref.boardParallelInput.placeholder = '1';
+    this.ref.boardParallelInput.placeholder = tPortal('workflow.settings.parallelLimitAuto');
     this.ref.boardParallelInput.value = automation.globalParallelLimit || '';
     this.ref.boardAgentsInput.value = asArray(automation.fallbackAgents).join(', ');
     let checklistLoop = normalizeChecklistLoop(automation.checklistLoop ?? {});
@@ -1397,7 +1397,9 @@ export class WorkflowBoard extends Symbiote {
       scope.chatId ? tPortal('workflow.readout.chat', { id: scope.chatId.slice(0, 8) }) : '',
       counters.active ? tPortal('workflow.readout.active', { count: counters.active }) : '',
       automation.pickup ? tPortal('workflow.readout.pickup', { pickup: tEnum(automation.pickup) }) : '',
-      tPortal('workflow.readout.limit', { limit: automation.globalParallelLimit ?? 1 }),
+      automation.globalParallelLimit
+        ? tPortal('workflow.readout.limit', { limit: automation.globalParallelLimit })
+        : tPortal('workflow.settings.parallelLimitAuto'),
       lastEvent ? tPortal('workflow.readout.lastEvent', { event: formatLabel(lastEvent.eventType) }) : '',
       updated ? tPortal('workflow.readout.updated', { time: updated }) : '',
     ].filter(Boolean).join(' · ');
