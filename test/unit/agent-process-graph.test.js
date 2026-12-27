@@ -8,6 +8,7 @@ const ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
 const {
   buildAgentProcessCanvasGraphModel,
   buildAgentProcessGraphModel,
+  buildHistoryGraph,
   summarizeAgentProcessGraphModel,
 } = await import('../../web/services/agent-process-graph.js?agent-process-graph-test');
 
@@ -434,4 +435,14 @@ describe('agent process graph model', () => {
     assert.match(globalCss, /chat-message-item\[data-process-sync-active\]/);
     assert.match(globalCss, /process-sync-message-pulse/);
   });
+});
+
+it('does not turn historical neighbours into retries or serial dependencies', () => {
+  let runs = ['error', 'completed'].map((status, index) => ({
+    id: 'run-' + index, cardId: 'work', stage: 'execute', role: 'engineer',
+    start: 1 + index, status, events: [], inputRevision: 1,
+  }));
+  let history = { cards: [{ id: 'work', title: 'Work', createdAt: 0, dependsOn: [] }] };
+  let model = buildHistoryGraph(history, { at: 10, runs, events: [] }, { level: 'task', live: true });
+  assert.deepEqual(model.edges.map(edge => edge.source.nodeId), ['work', 'work']);
 });

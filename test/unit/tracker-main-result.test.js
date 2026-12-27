@@ -1,5 +1,9 @@
 // The result of a tracker task that MAIN split into child cards: when it reaches the row, who closes the card, and
 // which events wake MAIN meanwhile.
+import { processHistory } from '../../src/node/orchestration/process-history.js';
+import { processFrame } from '../../web/services/graph-time-window.js';
+import { buildHistoryGraph } from '../../web/services/agent-process-graph.js';
+import { nodeDetailLines } from '../../web/services/graph-node-details.js';
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -244,6 +248,27 @@ it('recovery decision follows the failed worker across restart and never repeats
   assert.equal(again.readRows()[0].claim, claim);
 });
 
+it('keeps the launch cause from the tracker through admission, journal and process graph', async () => {
+  let h = await recoveringProject();
+  let project = h.runOf(MAIN);
+  await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+  await h.tick();
+  let worker = h.runOf(MAIN);
+  assert.equal(worker.launch.trigger, 'stage');
+  assert.equal(worker.launch.runId, project.id);
+  assert.ok(worker.admissionId);
+  let event = h.sg.get('workflowTransitions/' + worker.transitionId);
+  assert.ok(event.sideEffects.some(effect => effect.runId === worker.id));
+  let history = processHistory(h.sg, { projectId: 'shop' });
+  let graph = buildHistoryGraph(history, processFrame(history, { live: true }), { level: 'task', live: true });
+  let node = graph.nodes.find(item => item.id === worker.id);
+  let details = nodeDetailLines(node);
+  assert.ok(details.includes('Trigger: Stage decision'));
+  assert.ok(details.includes('Source run: ' + project.id));
+  assert.ok(details.includes('Journal: ' + event.id));
+  assert.ok(graph.edges.some(edge => edge.source.nodeId === project.id && edge.target.nodeId === worker.id));
+});
+
 it('recovery decision for a project orchestrator is made by MAIN on that card', async () => {
   let h = await recoveringProject();
   let project = h.runOf(MAIN);
@@ -474,6 +499,8 @@ it('blocks a failed MAIN itself through repeated tracker passes and an agent rep
   assert.equal(h.card().metadata.orchestratorBlock?.cause, 'run_recovery');
   assert.match(h.card().metadata.orchestratorBlock.detail, /Temporary access failure/);
   assert.match(h.readRows()[0].stage, /Temporary access failure/);
+  let history = processHistory(h.sg, { cardWaiting: h.service.cardWaiting });
+  assert.equal(history.cards.find(item => item.id === MAIN).waiting.owner, 'Portal operator');
   await h.service.replyToCard({ cardId: MAIN, body: 'Try again' }, AGENT);
   await h.tick();
   assert.equal(h.turns().length, 1);
@@ -706,6 +733,16 @@ it('runs a project tracker split in dependency order and keeps the same claim th
   assert.equal(displayedParent(h, 'in-progress').waiting.cause, 'child_cards');
   assert.deepEqual(ids.map(id => h.turns(id).length), [1, 0, 0]);
   for (let id of ids.slice(1)) assert.equal(h.service.cardWaiting(id)?.reason, 'dependency');
+  let version = h.sg.version;
+  let history = processHistory(h.sg, { projectId: 'shop', cardWaiting: h.service.cardWaiting });
+  let graph = buildHistoryGraph(history, processFrame(history, { live: true }), { level: 'project', live: true });
+  let links = graph.edges.filter(edge => edge.label === 'dependency').map(edge => [edge.source.nodeId, edge.target.nodeId]);
+  assert.deepEqual(links, [['provision', 'routing'], ['routing', 'acceptance']]);
+  let detailsOf = id => nodeDetailLines(graph.nodes.find(node => node.id === id));
+  assert.ok(detailsOf(MAIN).includes('Waiting: child_cards'));
+  assert.ok(detailsOf('routing').includes('Waiting: dependency'));
+  assert.ok(!detailsOf('provision').some(line => line.startsWith('Waiting:')));
+  assert.equal(h.sg.version, version);
   let row = h.readRows()[0];
   assert.equal(row.status, 'In progress');
   assert.match(row.stage, /Step provision/);

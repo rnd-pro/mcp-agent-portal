@@ -2,10 +2,10 @@ import { taskHistory, taskPresentation } from './task-history.js';
 
 /**
  * @param {object} graph
- * @param {{projectId?: string, cardId?: string}} scope
+ * @param {{projectId?: string, cardId?: string, cardWaiting?: Function}} scope
  * @returns {object}
  */
-export function processHistory(graph, { projectId, cardId } = {}) {
+export function processHistory(graph, { projectId, cardId, cardWaiting } = {}) {
   let history = taskHistory(graph);
   let projects = new Map(Object.values(graph.get('projectOrchestrators') ?? {})
     .filter(record => record.projectId).flatMap(record =>
@@ -27,6 +27,8 @@ export function processHistory(graph, { projectId, cardId } = {}) {
       stage: run.roleRouting?.stage ?? run.routing?.stage, role: run.roleRouting?.agent ?? run.routing?.role,
       start: run.startedAt, end: run.completedAt ?? (['clear', 'recovery_detected'].includes(run.status) ? run.startedAt : null),
       status: run.status, inputRevision: run.inputRevision, recordedAt: run.updatedAt,
+      launch: run.launch, admissionId: run.admissionId, transitionId: run.transitionId,
+      recoveryFor: run.recoveryFor, recoveryDecision: run.recoveryDecision,
       model: run.routing?.model, effort: run.effortCheck?.effective ?? run.routing?.reasoningEffort,
       usage: run.usage, events: [],
     };
@@ -53,15 +55,24 @@ export function processHistory(graph, { projectId, cardId } = {}) {
       }
     }
   }
-  let waiting = new Map();
-  for (let inbox of Object.values(graph.get('orchestratorInboxes') ?? {})) {
-    for (let id of inbox.waiting?.waitingFor ?? []) waiting.set(id, inbox.waiting);
-  }
+  // Inbox targets name upstream work, not the card that is waiting.
+  let queue = new Map(Object.values(graph.get('workflowQueueEntries') ?? {}).map(entry => [entry.cardId, entry]));
+  let waitOf = card => {
+    if (history.closed(card)) return null;
+    let wait = cardWaiting?.(card.id);
+    let entry = card.lifecycle === 'queued' ? queue.get(card.id) : null;
+    if (!wait && !entry) return null;
+    return {
+      reason: wait?.reason ?? 'queued', cause: wait?.cause, since: wait?.since ?? entry?.enqueuedAt,
+      owner: wait?.actor ?? wait?.owner, wakeOn: wait?.wakeOn,
+      launch: entry?.launch, admissionId: entry?.admissionId,
+    };
+  };
   return {
     runs, events, at: Date.now(),
     cards: cards.map(card => ({
       id: card.id, ...taskPresentation(card), projectId: card.projectId, parentCardId: card.parentCardId,
-      waiting: waiting.get(card.id), closed: history.closed(card), createdAt: card.createdAt, updatedAt: card.updatedAt,
+      waiting: waitOf(card), closed: history.closed(card), createdAt: card.createdAt, updatedAt: card.updatedAt,
       blocked: Boolean(card.blockers?.length), needsOwner: Boolean(card.metadata?.awaitingHuman),
       dependsOn: card.dependsOn ?? [],
     })),

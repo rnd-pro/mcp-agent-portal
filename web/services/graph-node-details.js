@@ -1,6 +1,16 @@
 // Hover details of a process graph node: who it is, what it does now, how long it ran or waited and what
 // it cost. Only values the node carries are listed; nothing is requested from a model.
 
+const TRIGGERS = {
+  intake: 'Card created', edit: 'Card updated', dependency: 'Dependencies satisfied',
+  enqueue: 'Queue request', queue: 'Queue admission', column: 'Column entry', runtime: 'Runtime notification',
+  stage: 'Stage decision', resume: 'Checkpoint resume', recovery: 'Recovery', audit: 'Audit request',
+  interruption: 'Run interrupted', revision: 'Inputs changed', result: 'Stage result', reconcile: 'Board reconciliation',
+  audit_retry: 'Audit start retry', split: 'Decomposition', transition: 'Card transition',
+  replan: 'Plan revision', reply: 'Owner reply', escalation: 'Escalation', return: 'Result returned',
+  capacity: 'Capacity wait', direct: 'Direct request',
+};
+
 function duration(ms) {
   let value = Number(ms);
   if (!Number.isFinite(value) || value <= 0) return '';
@@ -27,7 +37,17 @@ export function nodeDetailLines(node) {
   if (model || params.resource_group) lines.push(`Model: ${model || params.resource_group}`);
   if (node?.state?.status) lines.push(`State: ${node.state.status}`);
   if (params.waitingReason) lines.push(`Waiting: ${params.waitingReason}`);
-  if (params.waitingReason) lines.push('Waiting: ' + params.waitingReason);
+  if (params.waitOwner) lines.push('Responsible: ' + params.waitOwner);
+  if (params.wakeOn) lines.push('Wake on: ' + params.wakeOn);
+  if (params.launch?.trigger) {
+    let { trigger, actor, runId } = params.launch;
+    lines.push('Trigger: ' + (TRIGGERS[trigger] ?? trigger));
+    if (actor) lines.push('Initiator: ' + actor);
+    if (runId) lines.push('Source run: ' + runId);
+  }
+  if (params.recoveryFor) lines.push('Recovering: ' + params.recoveryFor);
+  if (params.admissionId) lines.push('Admission: ' + params.admissionId);
+  if (params.transitionId) lines.push('Journal: ' + params.transitionId);
   let operation = params.currentOperation ?? params.latestTool;
   if (operation) lines.push(`Operation: ${operation}`);
   let worked = duration(params.totalElapsedMs);

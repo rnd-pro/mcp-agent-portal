@@ -3817,6 +3817,7 @@ export function createWorkflowBoardService(opts = {}) {
     // so a dependent linked AFTER enqueue still lifts the frozen value (effectiveAdmissionPrioritiesFor).
     let entry = {
       schema: 'workflow-queue-entry/v1',
+      launch: opts.launch ?? { trigger: 'queue', actor: principal.label },
       admissionId,
       cardId: card.id,
       boardId: board.id,
@@ -4768,7 +4769,7 @@ export function createWorkflowBoardService(opts = {}) {
           continue;
         }
         let idle = commitDependencyUnblock(live, principal);
-        let enqueued = enqueueWorkItem(board, idle);
+        let enqueued = enqueueWorkItem(board, idle, { launch: { trigger: 'dependency', actor: principal.label } });
         if (enqueued.ok) released.push({ cardId: card.id, admissionId: enqueued.entry?.admissionId });
         continue;
       }
@@ -5765,7 +5766,7 @@ export function createWorkflowBoardService(opts = {}) {
     let card = getCard(cardId);
     let board = ensureBoard(card.boardId);
     let notBefore = args.notBefore ?? args.not_before;
-    let enqueued = enqueueWorkItem(board, card, { notBefore });
+    let enqueued = enqueueWorkItem(board, card, { notBefore, launch: { trigger: 'enqueue', actor: principal.label } });
     if (!enqueued.ok) return { ok: false, reason: enqueued.reason, ...(enqueued.gate ? { gate: enqueued.gate } : {}) };
     let nextCard = enqueued.card ?? getCard(cardId);
     return {
@@ -5798,7 +5799,7 @@ export function createWorkflowBoardService(opts = {}) {
     // All edges satisfied. If it was blocked, clear to idle; then enqueue when the column auto-admits.
     let cleared = lifecycle === 'blocked' ? commitDependencyUnblock(card, principal) : card;
     if (columnAutoAdmits(board, cleared.columnId) || inPlaceTurnDue(board, cleared)) {
-      let enqueued = enqueueWorkItem(board, cleared);
+      let enqueued = enqueueWorkItem(board, cleared, { launch: { trigger: 'dependency', actor: principal.label } });
       if (enqueued.ok) {
         return { card: enqueued.card ?? getCard(cleared.id), extra: { enqueued: true, admissionId: enqueued.entry?.admissionId } };
       }
@@ -6561,7 +6562,7 @@ export function createWorkflowBoardService(opts = {}) {
         approval_mode: own.approval_mode ?? automation.approvalMode,
         resource_group: own.resource_group ?? automation.resourceGroup,
         reason: textOrNull(opts.reason) ?? `Admission of card ${card.id}.`,
-      }, { ...context, principal, stageRole: role });
+      }, { ...context, principal, stageRole: role, launch: entry.launch ?? { trigger: 'queue', actor: principal.label } });
     } catch (error) {
       // AU02: classify the thrown pre-delegate error. A TRANSIENT throw (capacity/occupancy/budget/
       // file-conflict/board-not-accepting — tagged admissionTransient) re-queues and admits when the
@@ -6788,6 +6789,7 @@ export function createWorkflowBoardService(opts = {}) {
     let automation = candidate.automation;
     let limitRefusal = args.force ? null : explicitLimitRefusal(candidate.capacity, candidate.boardCapacity);
     let enqueued = enqueueWorkItem(board, card, {
+      launch: context.launch ?? { trigger: 'column', actor: resolvePrincipal(context).label },
       notBefore: args.notBefore ?? args.not_before,
       ...(limitRefusal ? { capacityWait: capacityWaitRecord(null, limitRefusal) } : {}),
     });
@@ -6898,7 +6900,7 @@ export function createWorkflowBoardService(opts = {}) {
       let role = chooseStageRole(automation, card);
       if (role.refused || !isOrchestratorAgent(role.agent)) continue;
       if (!autoOrchestrationCandidate(board, card).ok) continue;
-      enqueueWorkItem(board, card);
+      enqueueWorkItem(board, card, { launch: { trigger: 'runtime', actor: 'daemon' } });
       return;
     }
   }
@@ -7858,7 +7860,8 @@ export function createWorkflowBoardService(opts = {}) {
   // rests: the same derived fact the board shows, for callers that report a card's state elsewhere.
   function cardWaiting(cardId, { hasActiveRun = undefined } = {}) {
     let card = getCard(cardId);
-    return boardOf(card) ? deriveCardWaiting(ensureBoard(card.boardId), card, { hasActiveRun }) : null;
+    let board = boardOf(card);
+    return board ? deriveCardWaiting(board, card, { hasActiveRun }) : null;
   }
 
   function getWorkflowCardDetail(filter = {}) {
@@ -10610,7 +10613,7 @@ export function createWorkflowBoardService(opts = {}) {
               status: 'stopped',
             }],
           }, { id: suspendedEventId, now: currentNow }) });
-          if (!latestCard.metadata?.orchestratorBlock) suspendedResumes.push(latestCard.id);
+          if (!latestCard.metadata?.orchestratorBlock) suspendedResumes.push({ cardId: latestCard.id, trigger: 'resume', runId: run.id });
           cardChanged = true;
           continue;
         }
@@ -10896,7 +10899,7 @@ export function createWorkflowBoardService(opts = {}) {
               completedAt ?? currentNow,
             ), currentNow, principal));
           }
-          if (!heldForHuman) handoffs.push(latestCard.id);
+          if (!heldForHuman) handoffs.push({ cardId: latestCard.id, trigger: 'stage', runId: run.id });
         }
         if (auditRequested) {
           nextColumnId = columnIdByAction(board, 'audit');
@@ -10912,7 +10915,7 @@ export function createWorkflowBoardService(opts = {}) {
             'The orchestrator asked for a new audit.',
             completedAt ?? currentNow,
           ), currentNow, principal));
-          if (nextColumnId === latestCard.columnId) turns.push(latestCard.id);
+          if (nextColumnId === latestCard.columnId) turns.push({ cardId: latestCard.id, trigger: 'audit', runId: run.id });
         }
         if ((handoffColumnId || auditRequested) && run.stageProtocol === 'tool'
           && run.stageIntent?.testingMode !== undefined) {
@@ -11112,7 +11115,7 @@ export function createWorkflowBoardService(opts = {}) {
               ? `Run ${run.id} was interrupted (${nextStatus}); resume it.`
               : `Run ${run.id} ended on an input revision the orchestrator has not read; decide on its result.`, completedAt ?? currentNow);
           }
-          turns.push(latestCard.id);
+          turns.push({ cardId: latestCard.id, trigger: resumableInterruption ? 'interruption' : 'revision', runId: run.id });
         }
         if (settlement) {
           nextMetadata = settlement.metadata;
@@ -11130,7 +11133,7 @@ export function createWorkflowBoardService(opts = {}) {
               routeReturnToParent(latestCard.parentCardId, event, currentNow, principal, ownerReturnDrafts);
             }
           }
-          if (settlement.wake && !heldByPause(card.id)) handoffs.push(card.id);
+          if (settlement.wake && !heldByPause(card.id)) handoffs.push({ cardId: card.id, trigger: 'recovery', runId: run.id });
         }
         let waitsForWork = Boolean(waiting?.waitingFor.length) && cardStays && !commitWaitHeld
           && !heldForHuman && !humanAsk && !routeStop
@@ -11196,7 +11199,7 @@ export function createWorkflowBoardService(opts = {}) {
         if (needsCardUpdate) {
           // Record an auto-advance so on_enter automation can be driven post-commit (inv: drive).
           if (nextColumnId !== latestCard.columnId && !routeStop) {
-            advanced.push({ cardId: latestCard.id, toColumnId: nextColumnId, runStatus: nextStatus });
+            advanced.push({ runId: run.id, cardId: latestCard.id, toColumnId: nextColumnId, runStatus: nextStatus });
           }
           latestCard = normalizeWorkflowCardInput({
             ...latestCard,
@@ -11410,18 +11413,20 @@ export function createWorkflowBoardService(opts = {}) {
       chatLifecycle.syncCard(card, textOrNull(column?.automation?.action) === 'close', participants);
     }
     if (committed) {
-      for (let cardId of [...handoffs, ...suspendedResumes]) {
+      for (let { cardId, trigger, runId } of [...handoffs, ...suspendedResumes]) {
         let card = stateGraph.get(`workflowCards/${cardId}`);
-        if (card) enqueueWorkItem(board, clone(card));
+        if (card) enqueueWorkItem(board, clone(card), { launch: { trigger, actor: principal.label, runId } });
       }
     }
     let driven = [];
     if (drive && committed) {
-      for (let cardId of turns) {
+      for (let { cardId, trigger, runId } of turns) {
         let card = stateGraph.get(`workflowCards/${cardId}`);
         if (!card || activeRunForCard(cardId)) continue;
         try {
-          await maybeAutoOrchestrateCard(board, clone(card), {}, { principal });
+          await maybeAutoOrchestrateCard(board, clone(card), {}, { principal,
+            launch: { trigger, runId, actor: principal.label },
+          });
         } catch {
           // best-effort autonomous drive — a failed re-pickup must not abort the reconcile pass.
         }
@@ -11435,7 +11440,9 @@ export function createWorkflowBoardService(opts = {}) {
         if (storedRunsOf(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
         let outcome = null;
         try {
-          outcome = await maybeAutoOrchestrateCard(board, clone(card), {}, { principal });
+          outcome = await maybeAutoOrchestrateCard(board, clone(card), {}, { principal,
+            launch: { trigger: 'result', runId: entry.runId, actor: principal.label },
+          });
         } catch {
           // best-effort autonomous drive — a failed on_enter must not abort the reconcile pass.
         }
@@ -11475,7 +11482,9 @@ export function createWorkflowBoardService(opts = {}) {
         if (!card) continue;
         if (storedRunsOf(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
         try {
-          await maybeAutoOrchestrateCard(board, clone(card), {}, { principal });
+          await maybeAutoOrchestrateCard(board, clone(card), {}, { principal,
+            launch: { trigger: 'reconcile', actor: principal.label },
+          });
         } catch {
           // best-effort — a failed intake drive must not abort the reconcile pass.
         }
@@ -11503,7 +11512,9 @@ export function createWorkflowBoardService(opts = {}) {
           || card.metadata.orchestratorBlock || hasActiveEscalation(card)
           || activeRunForCard(card.id) || liveQueueEntryForCard(board.id, card.id)
           || request.columnId !== card.columnId || request.scope !== stageScopeRevision(card)) continue;
-        enqueueWorkItem(board, clone(card));
+        enqueueWorkItem(board, clone(card), {
+          launch: { trigger: 'recovery', actor: principal.label, runId: request.decision?.decisionRunId ?? request.mainInterruption?.runId ?? request.runId },
+        });
       }
     }
     if (drive) wakeMainForHandover(board);
@@ -11552,7 +11563,9 @@ export function createWorkflowBoardService(opts = {}) {
       if (requestedAt && !hasActiveEscalation(card)
         && !runs.some(run => !isOrchestratorRun(run) && Number(run.startedAt) >= requestedAt)) {
         try {
-          await maybeAutoOrchestrateCard(board, clone(card), {}, { principal });
+          await maybeAutoOrchestrateCard(board, clone(card), {}, { principal,
+            launch: { trigger: 'audit', actor: principal.label },
+          });
         } catch {
           // best-effort — the next pass starts the requested audit.
         }
@@ -11578,7 +11591,9 @@ export function createWorkflowBoardService(opts = {}) {
         continue;
       }
       try {
-        await maybeAutoOrchestrateCard(board, clone(card), {}, { principal });
+        await maybeAutoOrchestrateCard(board, clone(card), {}, { principal,
+          launch: { trigger: 'audit_retry', runId: latest.id, actor: principal.label },
+        });
       } catch {
         // best-effort — a refused re-drive must not abort the reconcile pass.
       }
@@ -11824,7 +11839,9 @@ export function createWorkflowBoardService(opts = {}) {
     });
     if (result.ok === false) return result;
     let routeArgs = principal.kind === 'agent' ? withoutRouteFields(args) : args;
-    let orchestration = await maybeAutoOrchestrateCard(result.board, result.card, routeArgs, { ...context, principal });
+    let orchestration = await maybeAutoOrchestrateCard(result.board, result.card, routeArgs, {
+      ...context, principal, launch: { trigger: stored ? 'edit' : 'intake', actor: principal.label },
+    });
     return {
       ok: true,
       ...result,
@@ -12485,7 +12502,9 @@ export function createWorkflowBoardService(opts = {}) {
       if (automation.trigger !== 'on_enter' || !['orchestrate', 'audit'].includes(automation.action)) continue;
       let outcome = null;
       try {
-        outcome = await maybeAutoOrchestrateCard(board, clone(current), {}, { ...context, principal: daemon });
+        outcome = await maybeAutoOrchestrateCard(board, clone(current), {}, {
+          ...context, principal: daemon, launch: { trigger: 'split', actor: resolvePrincipal(context).label },
+        });
       } catch (error) {
         outcome = { ok: false, error: error?.message ?? String(error) };
       }
@@ -12868,7 +12887,9 @@ export function createWorkflowBoardService(opts = {}) {
       return { ok: true, ...transition, orchestration: null, sideEffects: [] };
     }
     let board = ensureBoard(transition.boardId);
-    let orchestration = await maybeAutoOrchestrateCard(board, transition.card, args, { ...context, principal });
+    let orchestration = await maybeAutoOrchestrateCard(board, transition.card, args, {
+      ...context, principal, launch: context.launch ?? { trigger: 'transition', actor: principal.label },
+    });
     return {
       ok: true,
       ...transition,
@@ -14791,6 +14812,7 @@ export function createWorkflowBoardService(opts = {}) {
     let queued = null;
     if (!textOrNull(args.admission_id ?? args.admissionId)) {
       let enqueued = enqueueWorkItem(board, waitingCard, {
+        launch: { trigger: 'capacity', actor: principal.label },
         capacityWait: capacityWaitRecord(null, refusal),
       });
       queued = enqueued.ok ? enqueued.entry : null;
@@ -14809,10 +14831,10 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // An explicit limit is full: nothing started. The admission pass keeps its entry; a direct call queues the card.
-  function waitForExplicitLimit(board, card, refusal, args) {
+  function waitForExplicitLimit(board, card, refusal, args, principal) {
     let enqueued = textOrNull(args.admission_id ?? args.admissionId)
       ? null
-      : enqueueWorkItem(board, card, { capacityWait: capacityWaitRecord(null, refusal) });
+      : enqueueWorkItem(board, card, { launch: { trigger: 'capacity', actor: principal.label }, capacityWait: capacityWaitRecord(null, refusal) });
     return {
       ok: false,
       card: getCard(card.id),
@@ -15055,7 +15077,7 @@ export function createWorkflowBoardService(opts = {}) {
     let capacity = stageCapacityAvailable(board, card, automation);
     let boardCapacity = boardCapacityAvailable(board, card);
     let limitRefusal = args.force ? null : explicitLimitRefusal(capacity, boardCapacity);
-    if (limitRefusal && !activeRunForCard(card.id)) return waitForExplicitLimit(board, card, limitRefusal, args);
+    if (limitRefusal && !activeRunForCard(card.id)) return waitForExplicitLimit(board, card, limitRefusal, args, principal);
     let occupancy = columnOccupancyAvailable(board, card, automation);
     if (!occupancy.ok && !args.force) {
       throw transientAdmissionError(occupancy.reason);
@@ -15130,6 +15152,7 @@ export function createWorkflowBoardService(opts = {}) {
       cardId,
       status: 'requested',
       leaseOwner: lease.leaseOwner,
+      launch: context.launch ?? { trigger: 'direct', actor },
       admissionId: effectiveArgs.admission_id ?? effectiveArgs.admissionId,
       taskIds: effectiveArgs.taskIds ?? effectiveArgs.task_ids,
       inputRevision: workRevisionOf(card),
@@ -15384,6 +15407,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (nextColumnId !== card.columnId || delegated.sideEffects.length > 0) {
       let eventId = nextId(makeId, 'orchestration');
+      nextRun.transitionId = eventId;
       let event = normalizeWorkflowTransitionEvent({
         id: eventId,
         eventType: 'orchestration',
@@ -15798,7 +15822,7 @@ export function createWorkflowBoardService(opts = {}) {
       ...(staleChecks.length ? [checksSetOp(card.id, checks, ts, principal)] : []),
       ...(affectsWork ? answeredBelowOps(card, principal, ts) : []),
     ], sourceForPrincipal(principal));
-    let orchestrationResult = replan ? await maybeAutoOrchestrateCard(board, nextCard, {}, { ...context, principal }) : null;
+    let orchestrationResult = replan ? await maybeAutoOrchestrateCard(board, nextCard, {}, { ...context, principal, launch: { trigger: 'replan', actor: principal.label } }) : null;
     return {
       ok: true,
       outcome: event.sideEffects[0].outcome,
@@ -16695,6 +16719,8 @@ export function createWorkflowBoardService(opts = {}) {
       let reengageReason = escalated
         ? `Escalation re-engagement #${attemptCount} (${accrued.kind}).`
         : 'Return re-engagement.';
+      let trigger = humanReplyWake ? 'reply' : escalated ? 'escalation' : 'return';
+      let wakeContext = { ...daemonContext, launch: { trigger, actor: principal.label } };
       let reengageArgs = {
         boardId: board.id,
         cardId: card.id,
@@ -16716,9 +16742,9 @@ export function createWorkflowBoardService(opts = {}) {
       let outcome = null;
       try {
         if (!repliedInLane) {
-          outcome = await maybeAutoOrchestrateCard(board, accruedCard, reengageArgs, daemonContext);
+          outcome = await maybeAutoOrchestrateCard(board, accruedCard, reengageArgs, wakeContext);
         } else {
-          outcome = await requestWorkflowTransition({ ...reengageArgs, toColumnId: orchestrateStageId }, daemonContext);
+          outcome = await requestWorkflowTransition({ ...reengageArgs, toColumnId: orchestrateStageId }, wakeContext);
         }
       } catch (error) {
         outcome = { ok: false, error: error.message };
