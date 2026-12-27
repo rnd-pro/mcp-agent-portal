@@ -2,7 +2,7 @@
 // stage run is progress of a child that its own orchestrator carries on; it is never reported.
 import { hasActiveEscalation, isCardReply, isWakeDrivingReturn } from '../../iso/workflow-board.js';
 import { isOrchestratorRun } from '../workflow-orchestrator-return.js';
-import { RESTART_CAP } from '../workflow-card-ordering.js';
+import { RESTART_CAP, restartCapAdvice } from '../workflow-card-ordering.js';
 import { DEAD_RUN_STATUSES } from './card-replies.js';
 
 /**
@@ -10,6 +10,9 @@ import { DEAD_RUN_STATUSES } from './card-replies.js';
  * @property {string} key names the outcome of the child: the same closing is reported once, a later one again
  * @property {'completed'|'failed'|'discovered'} kind
  * @property {string} detail
+ * @property {string} [eventId] original guard event for a restart stop
+ * @property {boolean} [delivered] only the child receipt is missing
+ * @property {object} [payload] original reason and source run
  * @property {number} at
  */
 
@@ -47,8 +50,20 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
   function outcomeOf(child) {
     if (closedAs(child)) return closing(child);
     let { orchestratorBlock: stop, escalation } = child.metadata ?? {};
-    // The convergence limit holds the parent too, and the restart limit is reported when it is reached.
-    if (stop && !['root_convergence', 'run_recovery', RESTART_CAP].includes(stop.cause)) {
+    // Older boards routed some restart stops directly. Keep their event identity on replay.
+    if (stop?.cause === RESTART_CAP) {
+      let guard = child.metadata.returns?.findLast(item => item.payload?.cause === RESTART_CAP
+        && item.payload.runId === stop.runId && item.raisedAt === stop.at);
+      return {
+        key: `stopped:${stop.at}`,
+        eventId: guard?.eventId,
+        payload: { cause: stop.cause, runId: stop.runId },
+        kind: 'discovered',
+        detail: `${stop.detail} ${restartCapAdvice(child.id)}`,
+        at: Number(stop.at),
+      };
+    }
+    if (stop && !['root_convergence', 'run_recovery'].includes(stop.cause)) {
       return {
         key: `stopped:${stop.at}`,
         kind: 'discovered',
@@ -105,6 +120,10 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
     if (!parent || closedAs(parent)) return null;
     let outcome = outcomeOf(child);
     if (!outcome || child.metadata?.reportedOutcome === outcome.key) return null;
+    // Direct delivery on an older board left no reportedOutcome. The child history may have rotated.
+    let runId = outcome.payload?.runId;
+    if (runId && parent.metadata?.returns?.some(item => item.payload?.fromCardId === child.id
+      && item.payload.cause === RESTART_CAP && item.payload.runId === runId)) return { ...outcome, delivered: true };
     let turn = runsOf(parent.id).findLast(run => isOrchestratorRun(run) && !run.diagnostic);
     if (turn) return wasReadable(turn, child, outcome) ? null : outcome;
     // A parent no orchestrator ever ran for is not started by a child that a person closed without running it.

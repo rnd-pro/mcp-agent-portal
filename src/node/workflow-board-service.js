@@ -121,7 +121,7 @@ import { recordCallerAction } from './server/caller-audit.js';
 import { recordIdOf } from './server/caller-actions.js';
 import { callerStamp, nextCallerStamps } from './orchestration/caller-stamp.js';
 import { getStateGraph } from './state-graph.js';
-import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
+import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal } from './workflow-card-ordering.js';
 import { cleanCapacityWait, continueCapacityWait, phaseCount } from '../../packages/agent-pool-mcp/src/runner/capacity-wait.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from './admission-refusal.js';
@@ -5216,6 +5216,7 @@ export function createWorkflowBoardService(opts = {}) {
     let metadata = { ...asObject(owner.metadata), returns: nextReturns };
     // A new child or join outcome can supply the missing evidence. A replay or progress cannot.
     if (metadata.orchestratorBlock?.cause === 'insufficient_permission'
+      && (sourceEvent.raisedAt ?? ts) > (metadata.orchestratorBlock.at ?? 0)
       && isWakeDrivingReturn(returnEvent) && nextReturns.includes(returnEvent)
       && !owner.metadata.returns?.some(item => item.eventId === eventId)) {
       delete metadata.orchestratorBlock;
@@ -8616,22 +8617,25 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // The one return a parent gets for each closing, stop or question of a child, whatever path the child took there.
-  function reportChildOutcomes(board, principal, ts) {
-    for (let child of workCards()) {
+  function reportChildOutcomes(board, principal, ts, children = workCards()) {
+    for (let child of children) {
       if (child.boardId !== board.id) continue;
       let outcome = childOutcomes.unreportedOutcome(child);
       // The next sibling owns progress. Coalesce successes into the last return, never a failure or question.
       if (outcome?.kind === 'completed' && stateGraph.get(`workflowCards/${child.parentCardId}`)?.metadata?.executionChildren
         && childCardsForParent(child.parentCardId).some(mainResults.isOpen)) continue;
-      let routed = outcome && routeReturnToParent(child.parentCardId, {
-        eventId: `outcome-${child.id}:${outcome.key}`,
+      if (!outcome) continue;
+      let routed = !outcome.delivered && routeReturnToParent(child.parentCardId, {
+        eventId: outcome.eventId ?? `outcome-${child.id}:${outcome.key}`,
         kind: outcome.kind,
         detail: outcome.detail,
+        payload: outcome.payload,
+        raisedAt: outcome.at,
         correlationId: child.id,
       }, ts, principal);
-      if (!routed) continue;
+      if (!routed && !outcome.delivered) continue;
       stateGraph.commit([
-        routed,
+        ...(routed ? [routed] : []),
         {
           op: 'set',
           path: `workflowCards/${child.id}`,
@@ -11135,12 +11139,6 @@ export function createWorkflowBoardService(opts = {}) {
             : undecidedTurn(latestCard, nextMetadata, run, completedAt ?? currentNow, {
               waiting, answer: workerDecisionText(run, runtimeTasks),
             });
-          if (nextMetadata.orchestratorBlock?.cause === RESTART_CAP) {
-            routeReturnToParent(latestCard.parentCardId, {
-              ...nextMetadata.returns.at(-1),
-              detail: `${nextMetadata.orchestratorBlock.detail} ${restartCapAdvice(latestCard.id)}`,
-            }, currentNow, principal, ownerReturnDrafts);
-          }
         }
         // A terminated run leaves no live lifecycle; normalize stale `running` back to `idle`
         // (valid per WORKFLOW_CARD_LIFECYCLE_STATES) so bookkeeping reflects the ended run. A card already
@@ -11349,6 +11347,10 @@ export function createWorkflowBoardService(opts = {}) {
         stateGraph.commit(ops, sourceForPrincipal(principal), { durable });
         committed = true;
         for (let turn of settledTurns.values()) applyTurnDependencies(board, turn, principal);
+        // Publish before releasing dependencies can admit the parent on this pass.
+        let stopped = [...settledTurns.values()].map(turn => stateGraph.get(`workflowCards/${turn.cardId}`))
+          .filter(child => child?.metadata?.orchestratorBlock?.cause === RESTART_CAP);
+        if (stopped.length) reportChildOutcomes(board, principal, currentNow, stopped);
       }
     }
     // on_enter drive (opt-in): an auto-advanced card (e.g. into quality-audit) only fires its
