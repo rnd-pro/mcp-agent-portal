@@ -14003,18 +14003,39 @@ export function createWorkflowBoardService(opts = {}) {
   // Rework resumes the previous executor session only when it is compatible; the record says why not.
   // An unpinned route resolves through the same policy, so it keeps the model the executor ran with,
   // unless that run fell back to another provider.
-  function executorContinuity(previous, { agent, cwd, model }) {
+  function executorContinuity(previous, { agent, cwd, routes, resumeTasks }) {
     let previousChat = stateGraph.readWorkingChat(previous.sessionChatId ?? previous.chatId) ?? null;
-    let previousModel = previous.routing?.model ?? previousChat?.model ?? null;
-    return reworkContinuity({
-      previous: {
-        agent: previous.roleRouting?.agent ?? previous.leaseOwner ?? null,
-        model: previousModel,
-        cwd: previous.workingDir ?? null,
-        sessionId: previousChat?.sessionId ?? null,
-      },
-      current: { agent, model: model ?? (previous.routing?.fallback ? null : previousModel), cwd },
-    });
+    // An unsuccessful resume does not transfer ownership of the previous provider's session.
+    let owner = previous.status === 'error' && previousChat?.sessionId
+      ? getRunsForCard(previous.cardId).filter(item => item.status === 'completed'
+        && item.sessionChatId === previous.sessionChatId && item.requestedSessionId === previousChat.sessionId).at(-1)
+      : null;
+    let unconfirmed = previous.requestedSessionId === previousChat?.sessionId
+      || (previous.sessionContinuity?.resume === false
+        && !previous.taskIds.some(id => resumeTasks.get(id)?.sessionId === previousChat?.sessionId));
+    if (previous.status === 'error' && previousChat?.sessionId && unconfirmed && !owner?.routing?.provider) {
+      return { resume: false, sessionId: null, reason: 'unconfirmed_session_owner' };
+    }
+    let routing = owner?.routing ?? previous.routing;
+    let previousModel = routing?.model ?? previousChat?.model ?? null;
+    let provider = routing?.provider ?? previousChat?.provider;
+    let prior = {
+      agent: previous.roleRouting?.agent ?? previous.leaseOwner ?? null,
+      model: previousModel,
+      cwd: previous.workingDir ?? null,
+      sessionId: previousChat?.sessionId ?? null,
+    };
+    // A native id is sent before the pool selects a fallback. Every eligible route must accept it.
+    let result;
+    for (let route of routes.length ? routes : [{}]) {
+      if (provider && route.provider && provider !== route.provider) {
+        return { resume: false, sessionId: null, reason: 'different_provider' };
+      }
+      let model = route.model ?? (routing?.fallback ? null : previousModel);
+      result = reworkContinuity({ previous: prior, current: { agent, model, cwd } });
+      if (!result.resume) return result;
+    }
+    return result;
   }
 
   // The delegate call waits for the run's whole turn, so its limit is an inactivity limit: a run whose chat or task
@@ -14300,10 +14321,13 @@ export function createWorkflowBoardService(opts = {}) {
     }, WORKFLOW_SOURCE);
     let cwd = projectSession?.record.cwd ?? (worktree?.path || textOrNull(args.cwd) || cardWorkingDir(card));
     let previousExecutor = !approved && routedStage === 'execute' ? await previousExecutorRun(card, run.id, context) : null;
-    let continuity = previousExecutor
-      ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: modelChoice?.model ?? route.model ?? null })
-      : null;
     let resumeTasks = previousExecutor ? await readRuntimeTasks(context) : null;
+    let continuity = null;
+    if (previousExecutor) {
+      let routes = modelChoice ? [modelChoice]
+        : resourceGroup ? executionOptions(resourceGroup, 'execute', groupColumn, desiredAgent) : [route];
+      continuity = executorContinuity(previousExecutor, { agent: desiredAgent, cwd, routes, resumeTasks });
+    }
     let contextTokens = previousExecutor
       ? (previousExecutor.usage ?? runtimeTaskUsage(previousExecutor, resumeTasks))?.contextTokens ?? null
       : null;
