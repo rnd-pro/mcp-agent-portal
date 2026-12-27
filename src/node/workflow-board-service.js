@@ -7942,6 +7942,28 @@ export function createWorkflowBoardService(opts = {}) {
     return relatedCards.length ? { ...card, relatedCards } : card;
   }
 
+  function recoveryEvidence(card, diagnosticId, targetId) {
+    let runs = storedRunsOf(card.id).filter(item => item.id !== diagnosticId);
+    let target = runs.find(item => item.id === targetId);
+    let active = runs.filter(item => RUNNING_RUN_STATUSES.has(item.status));
+    let children = childCardsForParent(card.id).filter(mainResults.isOpen);
+    let audit = getChecks(card.id).audit;
+    let { resultDelivery, commitDecision } = card.metadata;
+    let reference = item => ({
+      id: item.id, status: item.status, stage: item.routedStage ?? item.roleRouting?.stage,
+      taskIds: item.taskIds, recoveryDecision: item.recoveryDecision,
+    });
+    return {
+      requestedStage: target?.stageIntent?.stage ?? null,
+      recentRuns: runs.sort((a, b) => b.startedAt - a.startedAt).slice(0, 5).map(reference),
+      activeCount: active.length, active: active.slice(0, 10).map(reference),
+      openChildCount: children.length, openChildren: children.slice(0, 10).map(child => child.id),
+      review: audit && { runId: audit.runId, status: audit.status, artifactRevision: audit.artifactRevision },
+      delivery: resultDelivery?.status, commitDecision: commitDecision?.decision,
+      releasedArtifactRevision: card.metadata.releasedArtifactRevision,
+    };
+  }
+
   function getRunsForCard(cardId) {
     return storedRunsOf(cardId).map(clone);
   }
@@ -14305,7 +14327,8 @@ export function createWorkflowBoardService(opts = {}) {
     } : null;
     let fresh;
     try {
-      fresh = [diagnose ? diagnosticPrompt(card, approved?.interrupted ?? recovery) : routedStage === 'audit'
+      let target = approved?.interrupted ?? recovery;
+      fresh = [diagnose ? diagnosticPrompt(card, target, recoveryEvidence(card, run.id, target.runId)) : routedStage === 'audit'
         ? buildWorkItemPrompt(card, {
           ...workItemArgs, auditRevision: auditRevision.artifactRevision, outputs: auditRevision.outputs,
         })

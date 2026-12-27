@@ -342,6 +342,11 @@ it('restores a MAIN diagnosis once on the same conversation across restart and a
   assert.equal(call.session_id, 'same-main-session');
   assert.equal(call.read_only, true);
   assert.ok(call.prompt.includes(first.id));
+  let record = call.prompt.split('\n').find(line => line.startsWith('{"cardId":'));
+  let { snapshot } = JSON.parse(record);
+  assert.deepEqual(snapshot.recentRuns.map(item => item.id), [first.id, project.id]);
+  assert.equal(snapshot.activeCount, 0);
+  assert.equal(snapshot.requestedStage, null);
   await h.close();
   harnesses.pop();
   let again = open({ dir: h.dir, projectBoard: true });
