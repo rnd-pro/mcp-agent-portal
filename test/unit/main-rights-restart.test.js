@@ -1,12 +1,44 @@
-import { afterEach, beforeEach, describe, it, mock } from 'node:test';
+import { after, afterEach, beforeEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createRightsHarness } from './fixtures/main-rights.js';
-import { createOperationRoutes } from '../../src/node/server/routes/operation-routes.js';
-import { scheduleBackendRestart } from '../../src/node/server/restart-backend.js';
+let previousGateway = process.env.PORTAL_LOCAL_GATEWAY_DIR;
+let gatewayDir = fs.mkdtempSync(path.join(os.tmpdir(), 'restart-backend-'));
+after(cleanupGateway);
+
+function cleanupGateway() {
+  if (previousGateway === undefined) delete process.env.PORTAL_LOCAL_GATEWAY_DIR;
+  else process.env.PORTAL_LOCAL_GATEWAY_DIR = previousGateway;
+  fs.rmSync(gatewayDir, {
+    recursive: true,
+    force: true,
+  });
+}
+
+process.env.PORTAL_LOCAL_GATEWAY_DIR = gatewayDir;
+let createRightsHarness;
+let createOperationRoutes;
+let scheduleBackendRestart;
+let removeOwnedGatewayPid;
+try {
+  ({
+    createRightsHarness,
+  } = await import('./fixtures/main-rights.js'));
+  ({
+    createOperationRoutes,
+  } = await import('../../src/node/server/routes/operation-routes.js'));
+  ({
+    scheduleBackendRestart,
+    removeOwnedGatewayPid,
+  } = await import('../../src/node/server/restart-backend.js'));
+} catch (error) {
+  cleanupGateway();
+  throw error;
+}
 
 const RESTART = Object.freeze({ right: 'restart' });
 
@@ -112,42 +144,279 @@ describe('restart right', () => {
 });
 
 describe('the restart of the owner route', () => {
+  let gateDirectories = () => fs.readdirSync(gatewayDir, {
+    withFileTypes: true,
+  })
+    .filter(entry => entry.isDirectory() && entry.name.startsWith('restart-'))
+    .map(entry => path.join(gatewayDir, entry.name));
+  let gateCommitted = () => gateDirectories().some(dir => fs.existsSync(path.join(dir, 'commit')));
+
+  let observeCommit = (calls, portFile) => {
+    let mkdir = fs.mkdirSync;
+    fs.mkdirSync = (target, ...args) => {
+      let isCommit = typeof target === 'string' && path.basename(target) === 'commit'
+        && path.dirname(path.dirname(target)) === gatewayDir;
+      if (!isCommit) return mkdir(target, ...args);
+      let observation = {
+        commit: true,
+        portExists: fs.existsSync(portFile),
+        committedBefore: gateCommitted(),
+      };
+      let result = mkdir(target, ...args);
+      observation.committedAfter = fs.existsSync(target);
+      calls.push(observation);
+      return result;
+    };
+    syncBuiltinESMExports();
+    return () => {
+      fs.mkdirSync = mkdir;
+      syncBuiltinESMExports();
+    };
+  };
+
+  afterEach(() => {
+    for (let dir of gateDirectories()) {
+      fs.rmSync(dir, {
+        recursive: true,
+        force: true,
+      });
+    }
+  });
+
+  let createRestartFixture = (pid = process.pid) => {
+    let calls = [];
+    let child = new EventEmitter();
+    let portFile = path.join(gatewayDir, 'backends', 'portal.json');
+    let pidFile = path.join(gatewayDir, 'gateway.pid');
+    fs.mkdirSync(path.dirname(portFile), {
+      recursive: true,
+    });
+    fs.writeFileSync(portFile, 'isolated port');
+    let pidContents = JSON.stringify({
+      pid,
+    });
+    fs.writeFileSync(pidFile, pidContents);
+    child.unref = () => calls.push('unref');
+    let system = {
+      spawn: (command, args, options) => {
+        calls.push({
+          command,
+          script: args[1],
+          options,
+          gateCommitted: gateCommitted(),
+          gates: gateDirectories(),
+        });
+        setImmediate(() => {
+          calls.push('child event');
+          child.emit('spawn');
+        });
+        return child;
+      },
+      exit: code => {
+        let committed = gateCommitted();
+        let pidBefore = fs.existsSync(pidFile) ? fs.readFileSync(pidFile, 'utf8') : null;
+        assert.equal(pidBefore, pidContents, 'the PID file must survive until backend exit');
+        removeOwnedGatewayPid(gatewayDir);
+        calls.push({
+          exit: code,
+          portExists: fs.existsSync(portFile),
+          pidExists: fs.existsSync(pidFile),
+          pidBefore,
+          committed,
+        });
+      },
+    };
+    let proxyManager = {
+      stopAll: () => calls.push({
+        stopAll: true,
+        portExists: fs.existsSync(portFile),
+        pidExists: fs.existsSync(pidFile),
+        committed: gateCommitted(),
+      }),
+    };
+    return {
+      calls,
+      child,
+      system,
+      proxyManager,
+      portFile,
+      pidFile,
+      pidContents,
+    };
+  };
+
   it('starts the backend script on the same port and then exits', async () => {
-    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'restart-backend-'));
-    let previous = process.env.PORTAL_LOCAL_GATEWAY_DIR;
-    process.env.PORTAL_LOCAL_GATEWAY_DIR = path.join(dir, 'gateway');
+    let previousGeneration = process.env.PORTAL_RUNTIME_GENERATION;
+    let previousActivation = process.env.PORTAL_RUNTIME_ACTIVATION;
     process.env.PORTAL_RUNTIME_GENERATION = '7';
     process.env.PORTAL_RUNTIME_ACTIVATION = 'activation-7';
+    let restoreCommit;
     try {
-      let calls = [];
-      let code = await new Promise((resolve, reject) => scheduleBackendRestart({
-        proxyManager: { stopAll: () => calls.push('stopAll') },
-        projectRoot: dir,
-        getPort: () => 4321,
-        onError: reject,
-        system: {
-          spawn: (_command, args, options) => {
-            calls.push({ script: args[1], port: options.env.AGENT_PORTAL_PORT, backend: options.env.PORTAL_BACKEND, env: options.env });
-            return { unref() {} };
+      let fixture = createRestartFixture();
+      restoreCommit = observeCommit(fixture.calls, fixture.portFile);
+      let {
+        calls,
+        system,
+        proxyManager,
+      } = fixture;
+      await new Promise((resolve, reject) => {
+        scheduleBackendRestart({
+          proxyManager,
+          projectRoot: gatewayDir,
+          getPort: () => 4321,
+          onError: reject,
+          system: {
+            spawn: system.spawn,
+            exit: code => {
+              try {
+                system.exit(code);
+                resolve();
+              } catch (error) {
+                reject(error);
+              }
+            },
           },
-          exit: resolve,
+        });
+        assert.deepEqual(calls, [], 'nothing happens before the answer delay');
+      });
+      assert.equal(calls.length, 6);
+      assert.deepEqual(calls.slice(1), [
+        'child event',
+        'unref',
+        {
+          stopAll: true,
+          portExists: true,
+          pidExists: true,
+          committed: false,
         },
-      }));
-      assert.equal(code, 0);
-      assert.equal(calls[0], 'stopAll');
-      assert.deepEqual([calls[1].port, calls[1].backend], ['4321', '1']);
-      assert.equal(calls[1].env.PORTAL_RUNTIME_GENERATION, undefined, 'the successor claims the next generation');
-      assert.equal(calls[1].env.PORTAL_RUNTIME_ACTIVATION, undefined);
-      let backend = JSON.parse(calls[1].script.split(' ').find(part => part.includes('backend.js')));
+        {
+          commit: true,
+          portExists: false,
+          committedBefore: false,
+          committedAfter: true,
+        },
+        {
+          exit: 0,
+          portExists: false,
+          pidExists: false,
+          pidBefore: JSON.stringify({
+            pid: process.pid,
+          }),
+          committed: true,
+        },
+      ]);
+      let {
+        command,
+        script,
+        options,
+        gates,
+        gateCommitted: committedAtSpawn,
+      } = calls[0];
+      assert.equal(command, '/bin/sh');
+      assert.equal(options.detached, true);
+      assert.equal(committedAtSpawn, false);
+      assert.equal(gates.length, 1);
+      let gate = path.join(gates[0], 'commit');
+      let quote = value => '\'' + value.replaceAll('\'', '\'\\\'\'') + '\'';
+      assert.ok(script.includes('[ -d ' + quote(gate) + ' ]'));
+      assert.ok(script.includes('rmdir ' + quote(gate) + ' && rmdir ' + quote(gates[0]) + ' && exec'));
+      assert.deepEqual([
+        options.env.AGENT_PORTAL_PORT,
+        options.env.PORTAL_BACKEND,
+      ], [
+        '4321',
+        '1',
+      ]);
+      assert.equal(
+        options.env.PORTAL_RUNTIME_GENERATION,
+        undefined,
+        'the successor claims the next generation',
+      );
+      assert.equal(options.env.PORTAL_RUNTIME_ACTIVATION, undefined);
+      let backend = JSON.parse(script.split(' ').find(part => part.includes('backend.js')));
       assert.equal(backend, path.resolve('src/node/server/backend.js'));
       assert.ok(fs.existsSync(backend));
     } finally {
-      delete process.env.PORTAL_RUNTIME_GENERATION;
-      delete process.env.PORTAL_RUNTIME_ACTIVATION;
-      if (previous === undefined) delete process.env.PORTAL_LOCAL_GATEWAY_DIR;
-      else process.env.PORTAL_LOCAL_GATEWAY_DIR = previous;
-      fs.rmSync(dir, { recursive: true, force: true });
+      restoreCommit?.();
+      if (previousGeneration === undefined) delete process.env.PORTAL_RUNTIME_GENERATION;
+      else process.env.PORTAL_RUNTIME_GENERATION = previousGeneration;
+      if (previousActivation === undefined) delete process.env.PORTAL_RUNTIME_ACTIVATION;
+      else process.env.PORTAL_RUNTIME_ACTIVATION = previousActivation;
     }
+  });
+
+  it('reports a spawn error without cleaning up or exiting', async () => {
+    let {
+      calls,
+      child,
+      system,
+      proxyManager,
+      portFile,
+      pidFile,
+    } = createRestartFixture();
+    let failure = new Error('Spawn failed');
+    system.spawn = () => {
+      calls.push('spawn');
+      setImmediate(() => {
+        calls.push('child error');
+        child.emit('error', failure);
+      });
+      return child;
+    };
+    let observed = await new Promise(resolve => scheduleBackendRestart({
+      proxyManager,
+      projectRoot: gatewayDir,
+      getPort: () => 4321,
+      onError: resolve,
+      system,
+    }));
+    await new Promise(resolve => setTimeout(resolve, 350));
+    assert.equal(observed, failure);
+    assert.deepEqual(calls, [
+      'spawn',
+      'child error',
+    ]);
+    assert.equal(child.listenerCount('spawn'), 0);
+    assert.equal(fs.readFileSync(portFile, 'utf8'), 'isolated port');
+    assert.equal(fs.readFileSync(pidFile, 'utf8'), JSON.stringify({
+      pid: process.pid,
+    }));
+    assert.deepEqual(gateDirectories(), []);
+  });
+
+  it('preserves a foreign PID when the backend exits', async () => {
+    let {
+      calls,
+      system,
+      proxyManager,
+      pidFile,
+      pidContents,
+    } = createRestartFixture(process.pid + 1);
+    await new Promise((resolve, reject) => scheduleBackendRestart({
+      proxyManager,
+      projectRoot: gatewayDir,
+      getPort: () => 4321,
+      onError: reject,
+      system: {
+        spawn: system.spawn,
+        exit: code => {
+          try {
+            system.exit(code);
+            resolve();
+          } catch (error) {
+            reject(error);
+          }
+        },
+      },
+    }));
+    assert.equal(fs.readFileSync(pidFile, 'utf8'), pidContents);
+    assert.deepEqual(calls.at(-1), {
+      exit: 0,
+      portExists: false,
+      pidExists: true,
+      pidBefore: pidContents,
+      committed: true,
+    });
   });
 
   it('starts nothing itself under the desktop app', () => {
