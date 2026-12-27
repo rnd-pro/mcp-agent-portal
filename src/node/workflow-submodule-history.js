@@ -20,8 +20,8 @@ function firstLine(result) {
   return line.replace(/\/\/[^/@\s]*@/g, '//');
 }
 
-async function recordedUrl(repoRoot, linkPath) {
-  let read = args => plainGit(['config', '--blob', 'HEAD:.gitmodules', ...args], repoRoot);
+async function recordedUrl(repoRoot, linkPath, base = 'HEAD') {
+  let read = args => plainGit(['config', '--blob', `${base}:.gitmodules`, ...args], repoRoot);
   let paths = await read(['-z', '--get-regexp', '^submodule\\..*\\.path$']);
   let names = paths.stdout.split('\0').map(entry => entry.split('\n'))
     .filter(([, value]) => value === linkPath).map(([key]) => key.slice('submodule.'.length, -'.path'.length));
@@ -74,13 +74,43 @@ async function sshEnv(history) {
   return { GIT_SSH_COMMAND: `${configured || program} -o BatchMode=yes` };
 }
 
-async function unpublishedPaths(history, { repoRoot, linkPath, from, to }) {
-  let recorded = await recordedUrl(repoRoot, linkPath);
+async function publishedTips(history, repoRoot, linkPath, base) {
+  let recorded = await recordedUrl(repoRoot, linkPath, base);
   if (!recorded.ok) return recorded;
   let env = await sshEnv(history);
   let listed = await history(['ls-remote', '--heads', '--tags', '--', recorded.url], { timeout: REMOTE_TIMEOUT, env });
   if (!listed.ok) return { ok: false, detail: firstLine(listed) };
   let tips = [...new Set(lines(listed, '\n').map(line => line.split('\t')[0]))];
+  return { ok: true, tips, env, url: recorded.url };
+}
+
+// An assigned checkout may advance an existing link, never publish a nested working copy.
+export async function publishedPinRefusal(repoRoot, { baseSha, stagedTree, pinMoves = [] }) {
+  if (!pinMoves.length) return null;
+  let same = await plainGit(['diff', '--quiet', baseSha, stagedTree, '--', '.gitmodules'], repoRoot);
+  if (!same.ok) return 'pin updates require unchanged .gitmodules';
+  for (let move of pinMoves) {
+    if (!move.from || move.rewind) return `expected a forward pin update for ${move.path}`;
+    let pin = await plainGit(['rev-parse', `${stagedTree}:${move.path}`], repoRoot);
+    if (!pin.ok || pin.stdout.trim() !== move.to) return `reviewed pin changed for ${move.path}`;
+    let result = await withHistory(path.join(repoRoot, move.path), async history => {
+      let forward = await history(['merge-base', '--is-ancestor', move.from, move.to]);
+      if (!forward.ok) return { ok: false };
+      let remote = await publishedTips(history, repoRoot, move.path, baseSha);
+      if (!remote.ok) return remote;
+      if (remote.tips.includes(move.to)) return { ok: true };
+      let remaining = await history(['rev-list', '--ignore-missing', '--max-count=1', move.to, '--not', ...remote.tips, '--']);
+      return { ok: remaining.ok && !remaining.stdout.trim() };
+    });
+    if (!result.ok) return `cannot verify published commit ${move.to} for ${move.path}`;
+  }
+  return null;
+}
+
+async function unpublishedPaths(history, { repoRoot, linkPath, from, to }) {
+  let recorded = await publishedTips(history, repoRoot, linkPath);
+  if (!recorded.ok) return recorded;
+  let { tips, env } = recorded;
   let known = await writtenPaths(history, [`${from}..${to}`, '--not', ...tips]);
   if (!known.ok || !known.paths.some(isCommitForbiddenPath)) return known;
   // The clone may lack a published tip, and then does not know what that tip contains.

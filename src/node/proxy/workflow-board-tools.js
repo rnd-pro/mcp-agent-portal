@@ -79,7 +79,7 @@ const ACTIONS = {
   },
   commit_review: {
     method: 'reviewCardCommitForCard',
-    description: 'Review a card in its worktree or registered project directory. In the project directory use a development branch and one manifest covering all changed declared files with no staged edits to those files. commitReview.paths is the reviewed manifest; it lists every changed file of a submodule as `<submodule>/<file>`, and a submodule path alone only when just its pin moves or it is removed. commitReview.message {subject, body} is written from the diff. Stores the approval for commit_card; needs an approved independent audit of the current revision.',
+    description: 'Review a card in its worktree or registered project directory. In the project directory use a development branch and one manifest covering all changed declared files with no staged edits to those files. For a submodule in this directory, advance only a clean checkout to a published descendant and list its path. commitReview.paths is the reviewed manifest; it lists every changed file of a submodule as `<submodule>/<file>`, and a submodule path alone only when just its pin moves or it is removed. commitReview.message {subject, body} is written from the diff. Stores the approval for commit_card; needs an approved independent audit of the current revision.',
     required: ['cardId', 'commitReview'],
     mutates: true,
   },

@@ -4,6 +4,7 @@ import { plainGit, plainGitOver } from './git-command.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
 import { commitStaged, sameFileSet, withScratchIndex } from './workflow-commit-changes.js';
 import { missingCommitChecks, reviewedCommitMessage, verifyStoredCommitApproval } from './workflow-commit-gate.js';
+import { publishedPinRefusal } from './workflow-submodule-history.js';
 import { openOperation } from './shared-copy/copies-report.js';
 import { changedOf, stageOnly, withCopyLock } from './shared-copy/copy-files.js';
 
@@ -40,7 +41,8 @@ export async function reusableReview(target, approval, manifest, message, audit)
   if (approval?.assigned?.path !== target.path || approval.targetBranch !== target.branch
     || approval.baseSha !== target.baseSha || approval.committedSha || missingCommitChecks(approval).length
     || String(message?.subject ?? '').trim() !== approval.message.subject || String(message.body ?? '').trim() !== approval.message.body) return false;
-  return !await verifyStoredCommitApproval({ worktreePath: target.path, approval, manifest, audit, revision: target.revision });
+  return !await verifyStoredCommitApproval({ worktreePath: target.path, approval, manifest, audit, revision: target.revision })
+    && !await publishedPinRefusal(target.path, approval);
 }
 
 export async function assignedRevision(dir, approval, cardId) {
@@ -71,6 +73,8 @@ export async function reconcileAssignedIndex(dir, approval, sha) {
 export async function commitAssigned(target, approval, cardId, stillCurrent) {
   let { path: dir, branch } = target;
   let { paths, baseSha } = approval;
+  let refusal = await publishedPinRefusal(dir, approval);
+  if (refusal) return { ok: false, reason: refusal };
   return withCopyLock(dir, async () => {
     let scratch = await withScratchIndex(dir, async env => {
       let staged = await stageOnly(dir, paths, env);

@@ -119,6 +119,7 @@ import {
   orchestratorBlockReason,
 } from './workflow-orchestrator-return.js';
 import { changedOf } from './shared-copy/copy-files.js';
+import { publishedPinRefusal } from './workflow-submodule-history.js';
 import { assignedReviewTarget, assignedRevision, reusableReview } from './workflow-assigned-checkout.js';
 import { sameFileSet } from './workflow-commit-changes.js';
 import { commitAuditOf, independentReviewer } from './workflow-commit-gate.js';
@@ -12190,11 +12191,15 @@ export function createWorkflowBoardService(opts = {}) {
     };
     let result = await (wt.shared ? sharedCopies.review(card, reviewInput) : worktreeOps.reviewCardCommit(reviewInput));
     if (wt.assigned && result.approval) {
+      if (result.submodules?.length) return { ok: false, cardId: card.id, reason: 'commit nested edits in their own repository first' };
+      if (result.pinMoves?.length) result.approval.pinMoves = result.pinMoves.map(({ path, from, to, rewind }) => ({ path, from, to, rewind }));
+      let refusal = await publishedPinRefusal(wt.path, result.approval);
+      if (refusal) return { ok: false, cardId: card.id, reason: refusal };
       let contentKey = await workingContentRevision(wt.path, wt.baseSha);
-      if (!contentKey || result.approval.baseSha !== wt.baseSha || result.submodules?.length || result.pinMoves?.length
+      if (!contentKey || result.approval.baseSha !== wt.baseSha
         || !sameFileSet(result.paths, manifest) || (await workingRevision(wt.path))?.key !== revision
         || getCard(card.id).version !== card.version) {
-        return { ok: false, cardId: card.id, reason: 'expected unchanged project files without submodule updates' };
+        return { ok: false, cardId: card.id, reason: 'project files or card changed during review' };
       }
       result.approval.assigned = { path: wt.path, contentKey, scope: cardFileScope(card) };
     }
