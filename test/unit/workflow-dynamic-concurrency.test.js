@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { cardEvidence } from '../../src/iso/workflow-card-facts.js';
+import { persistTaskResult } from '../../packages/agent-pool-mcp/src/runner/result-store.js';
+import { SlotLedger } from '../../packages/agent-pool-mcp/src/runner/slot-ledger.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
@@ -82,6 +84,7 @@ describe('dynamic board concurrency', () => {
   function makeService(worktreeOps) {
     return createWorkflowBoardService({
       stateGraph: sg,
+      ledgerDir: dir,
       worktreeOps,
       now: () => clock++,
       makeId: prefix => `${prefix}-${++ids}`,
@@ -303,6 +306,160 @@ describe('dynamic board concurrency', () => {
     await service.orchestrateWorkItem({ cardId: first });
     assert.equal(waiting, true);
     assert.equal(pool.asked, 1);
+  });
+
+  it('retries a lost pause request after late acknowledgement without delegating again', async () => {
+    let [first] = queueCards(1);
+    let request = pool.proxy.requestFromChild;
+    let calls = 0;
+    pool.proxy.requestFromChild = async (...args) => {
+      if (args[2].name === 'delegate_task') {
+        await service.controlWorkItem({ cardId: first, action: 'pause', reason: 'Pause during dispatch' });
+      }
+      if (args[2].name === 'suspend_task') {
+        if (++calls === 1) throw new Error('Connection closed');
+        return { content: [{ type: 'text', text: JSON.stringify({ requested: true }) }] };
+      }
+      return request(...args);
+    };
+    let { run } = await service.orchestrateWorkItem({ cardId: first });
+    assert.equal(sg.get(`workflowRuns/${run.id}`).suspension.pendingRequest, true);
+    await service.reconcileTick.tickOnce();
+    await service.reconcileTick.tickOnce();
+    assert.equal(calls, 2);
+    assert.equal(pool.asked, 1);
+    assert.equal(sg.get(`workflowRuns/${run.id}`).suspension.pendingRequest, undefined);
+  });
+
+  it('keeps the same admission when a direct start waits for resources', async () => {
+    service.updateWorkflowBoard({ patch: { mode: 'armed' }, reason: 'test' });
+    let card = addCard('direct');
+    let key;
+    pool.refuse = args => {
+      key = args.admission_id;
+      let peer = addCard('peer');
+      service.enqueueWorkItem(service.ensureBoard(), peer, { notBefore: clock + 60_000 });
+      return refusal('host_processes', 'No free slot');
+    };
+    await service.orchestrateWorkItem({ cardId: card.id });
+    assert.ok(key);
+    assert.equal(entryOf(card.id).admissionId, key);
+    pool.refuse = null;
+    await service.reconcileTick.tickOnce();
+    assert.equal([...pool.tasks.values()][0].admissionId, key);
+  });
+
+  async function reloadPausedDispatch(direct = false) {
+    let [first, second] = queueCards(2);
+    let request = pool.proxy.requestFromChild;
+    let suspended = [];
+    let ledger = new SlotLedger({ dir });
+    let original = sg;
+    let interrupted = false;
+    pool.proxy.requestFromChild = async (...args) => {
+      let payload = args[2];
+      if (payload.name === 'suspend_task') {
+        suspended.push(payload.arguments.task_id);
+        return { content: [{ type: 'text', text: JSON.stringify({ requested: true }) }] };
+      }
+      if (payload.name === 'delegate_task' && !interrupted) {
+        interrupted = true;
+        await service.controlWorkItem({ cardId: first, action: 'pause', reason: 'Hold dispatch' });
+        await sg.flushChatWrites();
+        sg.flush();
+        fs.copyFileSync(path.join(dir, 'state.json'), path.join(dir, 'reload.json'));
+        sg = new StateGraph({
+          snapshotPath: path.join(dir, 'reload.json'),
+          walPath: path.join(dir, 'reload.wal'),
+          chatsDir: path.join(dir, 'reloaded-chats'),
+        });
+        sg.load();
+        service = makeService();
+      }
+      return request(...args);
+    };
+    if (direct) await service.orchestrateWorkItem({ cardId: first });
+    else await service.drainWorkflowQueue(BOARD, { maxAdmissions: 1 });
+    await original.flushChatWrites();
+    original.flush();
+    let run = Object.values(sg.get('workflowRuns')).find(item => item.cardId === first);
+    assert.equal(run.taskIds.length, 0);
+    let task = [...pool.tasks.values()][0];
+    assert.ok(task.admissionId);
+    assert.equal(run.admissionId, task.admissionId);
+    let attempt = await service.orchestrateWorkItem({ cardId: second });
+    assert.equal(attempt.waiting, true);
+    suspended.length = 0;
+    clock += 3_600_000;
+    await service.reconcileWorkflowAdmissions({ boardId: BOARD });
+    assert.equal(Boolean(sg.get(`workflowAdmissions/${run.admissionId}`)), !direct);
+    await ledger.acquire({ admissionId: task.admissionId, groupKey: 'test', limit: 1 });
+    await ledger.redeem({ admissionId: task.admissionId, taskId: task.id, pid: process.pid });
+    return { first, run, task, ledger, suspended };
+  }
+
+  it('keeps the original dispatch when the owner resumes before its task is identified', async () => {
+    let { first, run, task, suspended } = await reloadPausedDispatch();
+    service.resumeWorkItem({ cardId: first, reason: 'Hold dispatch' });
+    sg.commit([{ op: 'set', path: `tasks/${task.id}`, value: { id: task.id, status: 'running' } }], 'test');
+    await service.reconcileTick.tickOnce();
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(suspended, []);
+    assert.deepEqual(sg.get(`workflowRuns/${run.id}`).taskIds, [task.id]);
+    assert.equal(pool.asked, 1);
+    assert.equal(entryOf(first), null);
+  });
+
+  async function checkEarlyCompletion(resumeEarly, direct = false) {
+    let { first, run, task, ledger, suspended } = await reloadPausedDispatch(direct);
+    task.status = 'completed';
+    persistTaskResult({
+      taskId: task.id, admissionId: task.admissionId, status: 'done', completedAt: clock++, result: { response: 'Done' },
+    }, { dir });
+    await ledger.release({ admissionId: task.admissionId });
+    if (resumeEarly) service.resumeWorkItem({ cardId: first, reason: 'Hold dispatch' });
+    await service.reconcileTick.tickOnce();
+    assert.equal(sg.get(`tasks/${task.id}`).continuity.outcome, 'adopted');
+    assert.deepEqual(suspended, []);
+    // A fresh return to the orchestrator may already be queued, but the dispatch itself must be retired.
+    assert.ok(!sg.get(`workflowQueueEntries/${run.admissionId}`));
+    if (entryOf(first)) assert.equal(entryOf(first).launch.trigger, 'return');
+    assert.ok(!sg.get(`workflowAdmissions/${run.admissionId}`));
+    assert.ok(!sg.get(`workflowAdmissionResolution/${first}`));
+    if (!resumeEarly) {
+      assert.ok(sg.get(`workflowRuns/${run.id}`).suspension.settledAt);
+      service.resumeWorkItem({ cardId: first, reason: 'Hold dispatch' });
+    }
+    await service.reconcileTick.tickOnce();
+    assert.equal(sg.get(`workflowRuns/${run.id}`).status, 'completed');
+    assert.equal(pool.asked, 2);
+    assert.equal(service.getCard('card-01').lifecycle, 'running');
+  }
+
+  it('adopts completion after a direct start of an already queued card', () => checkEarlyCompletion(true, true));
+  it('adopts completion after release while the card remains paused', () => checkEarlyCompletion(false));
+  it('adopts completion after release when resumed before the first poll', () => checkEarlyCompletion(true));
+
+  it('reloads a pause before dispatch acknowledgement and links only the original task', async () => {
+    let { first, run, task, ledger, suspended } = await reloadPausedDispatch();
+    sg.commit([{ op: 'set', path: `tasks/${task.id}`, value: { id: task.id, status: 'running' } }], 'test');
+    await service.reconcileTick.tickOnce();
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(suspended, [task.id]);
+    assert.deepEqual(sg.get(`workflowRuns/${run.id}`).taskIds, [task.id]);
+    assert.equal(pool.asked, 1);
+    assert.equal(entryOf(first), null);
+    assert.ok(!sg.get(`workflowAdmissions/${run.admissionId}`));
+    await ledger.release({ admissionId: task.admissionId });
+    finishOne();
+    await service.reconcileTick.tickOnce();
+    assert.equal(sg.get(`workflowRuns/${run.id}`).status, 'paused');
+    assert.ok(sg.get(`workflowRuns/${run.id}`).suspension.settledAt);
+    assert.equal(pool.asked, 2);
+    service.resumeWorkItem({ cardId: first, reason: 'Hold dispatch' });
+    await service.reconcileTick.tickOnce();
+    assert.equal(pool.asked, 2);
+    assert.equal(sg.get(`workflowRuns/${run.id}`).status, 'completed');
   });
 
   it('queues a direct start over the default board limit instead of failing it', async () => {
