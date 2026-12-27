@@ -500,7 +500,7 @@ export function createCardDelivery(deps) {
         if (recovery.commit) {
           return {
             ok: false, error: 'decision_required', cardId: card.id,
-            reason: 'the approved commit already landed; call complete_card to recover its record',
+            reason: 'the approved commit already landed; verify any required delivery evidence before calling complete_card to recover its record',
           };
         }
       }
@@ -525,7 +525,7 @@ export function createCardDelivery(deps) {
         ok: false,
         error: 'decision_required',
         cardId: card.id,
-        reason: 'the commit is recorded and the card waits for the commit decision: call commit_card again with '
+        reason: 'the commit is recorded and the card waits for the commit decision: verify any required delivery evidence, then call commit_card again with '
           + 'decision finish or no_commit as a top-level argument, not inside commitReview',
       };
     }

@@ -577,6 +577,9 @@ describe('project orchestrator sessions', () => {
     let auditPrompt = service.buildWorkItemPrompt(service.getCard('testing-decision'), { stage: 'audit' });
     assert.match(auditPrompt, /Testing decision: tests are required/);
     assert.match(auditPrompt, /Quality audit task:/);
+    assert.match(auditPrompt, /before it can commit or publish.*pending for the orchestrator/);
+    assert.match(auditPrompt, /final delivery review require actual delivery evidence/);
+    assert.doesNotMatch(auditPrompt, /when the work meets every acceptance criterion/);
   });
 
   it('binds a stage intent to its verified task and settles it once', async () => {

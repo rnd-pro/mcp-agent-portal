@@ -29,7 +29,8 @@ it('offers the close commands only while the close decision of the card is open'
     ...position,
   });
   let open = block({ commitDecisionPending: { runId: 'audit-run' } });
-  assert.match(open, /immediately call `complete_card` with a reason/);
+  assert.match(open, /remote delivery only when required, before calling `complete_card`/);
+  assert.match(open, /verify outstanding delivery evidence before retrying `complete_card`/);
   assert.match(open, /`complete_card` also closes a no-commit result/);
   assert.doesNotMatch(open, /not open/);
 

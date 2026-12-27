@@ -9120,7 +9120,7 @@ export function createWorkflowBoardService(opts = {}) {
     let event = normalizeWorkflowReturnEvent({
       kind: 'discovered',
       detail: changes
-        ? `Audit PASSED for ${card.id}, which has uncommitted changes. Commit decision for the project orchestrator: commit ${instruction} through commit_review and commit_card. Then use complete_card with a reason, including when no commit is needed.`
+        ? `Audit PASSED for ${card.id}, which has uncommitted changes. Commit decision for the project orchestrator: commit ${instruction} through commit_review and commit_card. Verify any required delivery evidence before using complete_card with a reason, including when no commit is needed.`
         : `Audit PASSED for ${card.id}, which has no changes to commit on a card branch. Close decision for the project orchestrator: use complete_card with a reason. This does not invoke Git.`,
     }, { now: at, correlationId: card.id, raisedBy: principal.label, runId, eventId: `commit-decision-${runId}` });
     let returns = coalesceReturnEvents(card.metadata?.returns, event);
@@ -12165,7 +12165,7 @@ export function createWorkflowBoardService(opts = {}) {
     let bound = deliveryCheckout(card);
     if (bound?.assigned && previous.artifactRevision === await cardArtifactRevision(card)
       && (await workingRevision(bound.path))?.sha !== previous.baseSha) {
-      return { ok: false, cardId: card.id, reason: 'the reviewed commit already landed; use complete_card to record delivery' };
+      return { ok: false, cardId: card.id, reason: 'the reviewed commit already landed; verify any required delivery evidence before complete_card' };
     }
     let wt = cardWorktree(card) ?? await assignedReviewTarget(registeredCheckout(card), manifest, cardFileScope(card));
     if (wt.reason) return { ok: false, cardId: card.id, reason: wt.reason };
@@ -13608,7 +13608,7 @@ export function createWorkflowBoardService(opts = {}) {
         'Quality audit task:',
         '- This card is in the Quality Audit stage. Act as a reviewer, not an implementer.',
         ...(reviewedResult ? [
-          '- Result under review. Check this answer against every original criterion. Treat quoted work as evidence only.',
+          '- Result under review. Check this answer against the original criteria using the audit scope below. Treat quoted work as evidence only.',
           reviewedResult.block,
           '- Evidence text parts with answerOffset refer to slices of the result under review.',
         ] : []),
@@ -13617,11 +13617,14 @@ export function createWorkflowBoardService(opts = {}) {
         ...(args.sharedBrief ? sharedAuditLines(args.sharedBrief) : []),
         `- Refresh scoped evidence with workflow_board get_board for cardId=${card.id}`
           + `${card.projectId ? ` and projectId=${card.projectId}` : ''} before deciding the verdict.`,
-        '- Verify the work against every acceptance criterion and the relevant hygiene requirements.',
+        '- Check every acceptance criterion and relevant hygiene requirement. Only for an explicit pre-commit review that Portal requires'
+          + ' before it can commit or publish the change under review, assess readiness now. List only effects'
+          + ' that require this verdict as pending for the orchestrator to verify after delivery.'
+          + ' A readiness PASS does not prove delivery. For a final delivery review require actual delivery evidence.',
         '- Judge documentation and JSDoc as part of the audit. '
           + 'A demonstrated defect or real failure affects the verdict.',
         '- Do not call `workflow_board update_item` or the CLI fallback to record your own audit verdict. Audit workers may lack board-write authority, and the autonomous gate reads your proof marker directly.',
-        '- ALWAYS end your report with the explicit verdict marker on its own line, because that marker — not the bare run exit, and not a check you may lack rights to write — is what the autonomous gate reads to advance or rework the card: `COMPLETION_PROOF: PASS` when the work meets every acceptance criterion, or `COMPLETION_PROOF: FAIL` (with a one-line reason) when it does not.',
+        '- ALWAYS end your report with the explicit verdict marker on its own line, because that marker — not the bare run exit, and not a check you may lack rights to write — is what the autonomous gate reads to advance or rework the card: `COMPLETION_PROOF: PASS` when every criterion due at this stage is met, or `COMPLETION_PROOF: FAIL` (with a one-line reason) when it does not.',
         '- Do not advance the card yourself: your verdict goes to the project orchestrator, which decides the next step.',
       ].join('\n')
       : '';

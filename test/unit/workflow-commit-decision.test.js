@@ -387,6 +387,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     createService({ realGit: true });
     let retry = await invoke('commit_card');
     assert.equal(retry.error, 'decision_required', JSON.stringify(retry));
+    assert.match(retry.reason, /verify any required delivery evidence/);
     assert.match((await reviewWith(id, files)).reason, /already landed/);
     // Recreate a process death between the branch update and the index and publication receipts.
     git('reset', 'HEAD^', '--', 'change.js');

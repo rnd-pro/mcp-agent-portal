@@ -102,9 +102,9 @@ function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
   if (card.metadata?.commitDecisionPending) {
     return [
       '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
-      '- after the authorized commit, immediately call `complete_card` with a reason;',
+      '- verify any remaining acceptance criteria, including remote delivery only when required, before calling `complete_card` with a reason;',
       '- `complete_card` also closes a no-commit result;',
-      '- if interrupted after committing, retry `complete_card` on this card. Do not repeat Git operations;',
+      '- if interrupted after committing, verify outstanding delivery evidence before retrying `complete_card` on this card. Do not repeat Git operations;',
     ];
   }
   if (isMain) return [];
