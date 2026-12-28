@@ -285,6 +285,25 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     assert.equal(service.getCard(id).columnId, 'done');
   });
 
+  it('keeps an armed review across recovery summaries but not a newer execution', async () => {
+    for (let status of ['recovery_detected', 'clear', 'completed']) {
+      let id = 'review-' + status;
+      let { reconcile } = await armedRun(id);
+      let review = sg.get(`workflowRuns/run-${id}`);
+      let execution = status === 'completed';
+      let otherId = execution ? 'run-newer' : `recovery-${id}`;
+      sg.commit([{ op: 'set', path: `workflowRuns/${otherId}`, value: {
+        ...review, id: otherId, status, startedAt: review.startedAt + 1,
+        taskIds: execution ? ['task-newer'] : review.taskIds,
+        leaseOwner: execution ? 'backend-engineer' : null,
+        roleRouting: execution ? { stage: 'execute', agent: 'backend-engineer' } : null,
+        auditRevision: null,
+      } }], 'test:later-record');
+      await reconcile();
+      assert.equal(auditOf(id)?.runId, execution ? undefined : review.id, status);
+    }
+  });
+
   it('does not reuse a conflicted, stale or self-issued review or turn a FAIL into approval', async () => {
     for (let [id, options] of [
       ['self-review', { producer: true }],

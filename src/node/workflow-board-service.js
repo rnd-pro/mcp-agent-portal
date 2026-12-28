@@ -9289,7 +9289,7 @@ export function createWorkflowBoardService(opts = {}) {
       || run.roleRouting?.stage !== 'audit' || run.roleRouting.agent !== reviewer
       || isOrchestratorRun(run) || run.readOnlyCheck?.changed || !independentReviewer(card, reviewer)
       || !auditStageAgents(board, columnIdByAction(board, 'audit')).includes(reviewer)) return false;
-    return !storedRunsOf(card.id).some(other => other.id !== run.id && !isOrchestratorRun(other)
+    return !storedRunsOf(card.id).some(other => other.id !== run.id && !isRecoveryRecord(other) && !isOrchestratorRun(other)
       && (RUNNING_RUN_STATUSES.has(other.status) || (other.startedAt >= run.startedAt
         && !(other.roleRouting?.stage === 'publish' && other.status === 'completed'))));
   }
