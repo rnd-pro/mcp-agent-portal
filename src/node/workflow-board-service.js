@@ -8897,6 +8897,11 @@ export function createWorkflowBoardService(opts = {}) {
   // A safety stop is a durable outcome for the orchestrator. Preserve the stage, evidence and
   // counters. New input or a changed root limit resumes automatic work; an undecided card also resumes by one order.
   function blockOrchestratorMetadata(card, reason, marker, ts, notify = true) {
+    // MAIN failed on the turn that was to decide on a stop: the owner hears of that stop first.
+    let { mainStop } = card.metadata ?? {};
+    if (mainStop?.due && marker.cause !== PERSON_STOP && !reason.includes(mainStop.reason)) {
+      reason = `${mainStop.reason} MAIN could not decide on it: ${reason}`;
+    }
     let metadata = withoutCardWait({ ...asObject(card.metadata), orchestratorBlock: { ...marker, detail: reason, at: ts } });
     delete metadata.orchestratorTurn;
     delete metadata.runRecovery;
@@ -11805,8 +11810,13 @@ export function createWorkflowBoardService(opts = {}) {
           if (resumableInterruption) resumeMeta.resumeCount = resumeCount + 1;
           else delete resumeMeta.resumeCount;
           if (isOrchestrateRun && !resumableInterruption) delete resumeMeta.dependencyDecision;
-          if (isOrchestrateRun && nextStatus === 'completed' && resumeMeta.mainStop?.due) {
-            resumeMeta.mainStop = { ...resumeMeta.mainStop, due: false };
+          if (isOrchestrateRun && nextStatus === 'completed') {
+            if (resumeMeta.mainStop?.due) resumeMeta.mainStop = { ...resumeMeta.mainStop, due: false };
+            // The turn in place of a recovery has decided. A later turn waits for its prerequisites like any other.
+            if (resumeMeta.orchestratorReturns?.cause === REPLACED) {
+              let { cause, ...returnsLeft } = resumeMeta.orchestratorReturns;
+              resumeMeta.orchestratorReturns = returnsLeft;
+            }
           }
           // The orchestrator continues past the run limit once, with its reason (rootDecisionOps).
           let { rootDecision } = resumeMeta;
