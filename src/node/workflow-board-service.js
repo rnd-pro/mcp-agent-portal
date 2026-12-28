@@ -123,7 +123,7 @@ import {
 } from './workflow-orchestrator-return.js';
 import { changedOf } from './shared-copy/copy-files.js';
 import { publishedPinRefusal } from './workflow-submodule-history.js';
-import { assignedReviewTarget, assignedRevision, reusableReview } from './workflow-assigned-checkout.js';
+import { assignedReviewTarget, assignedRevision, linkedCheckout, matchesCheckout, reusableReview } from './workflow-assigned-checkout.js';
 import { sameFileSet } from './workflow-commit-changes.js';
 import { commitAuditOf, independentReviewer } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/principal.js';
@@ -261,7 +261,7 @@ const WORKFLOW_SOURCE = 'workflow-board';
 // caller could write would close a held card. The orchestrator return counters and markers are the anti-loop
 // cap's state: a card update cannot reset them.
 const SERVICE_OWNED_CARD_METADATA = [
-  'callerStamps', 'worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff', 'pauseReasons',
+  'callerStamps', 'assignedCheckout', 'worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff', 'pauseReasons',
   'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending',
   'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock', 'orchestratorWait',
   'rootConvergenceBreached', 'rootDecision', 'countedUnder', 'dependencyDecision', 'humanAnswer',
@@ -1352,6 +1352,10 @@ export function createWorkflowBoardService(opts = {}) {
 
   function registeredCheckout(card) {
     let dir = resolveRepoForProject(card.projectId);
+    let link = card.metadata?.assignedCheckout;
+    if (link) {
+      return dir && link.root === dir && link.projectId === card.projectId && link.path === cardBaseRepo(card) ? link.path : null;
+    }
     return dir && dir === cardBaseRepo(card) ? dir : null;
   }
 
@@ -1362,7 +1366,7 @@ export function createWorkflowBoardService(opts = {}) {
     let dir = registeredCheckout(card);
     if (!dir || approval?.assigned?.path !== dir || !sameFileSet(approval.assigned.scope, cardFileScope(card))) return null;
     return {
-      assigned: true, path: dir, repoRoot: dir, baseSha: approval.baseSha,
+      assigned: true, path: dir, repoRoot: dir, baseSha: approval.baseSha, link: card.metadata.assignedCheckout,
       branch: approval.targetBranch, baseRef: approval.targetBranch,
     };
   }
@@ -1370,7 +1374,7 @@ export function createWorkflowBoardService(opts = {}) {
   async function cardArtifactRevision(card) {
     let worktree = cardWorktree(card);
     if (!worktree && deliveryCheckout(card)) {
-      return assignedRevision(cardWorkingDir(card), card.metadata.commitApproval, card.id);
+      return assignedRevision(cardWorkingDir(card), card.metadata.commitApproval, card.id, card.metadata.assignedCheckout);
     }
     if (worktree?.shared) return (await sharedRevision(card))?.key ?? null;
     let head = worktree ? await baseHead(cardBaseRepo(card), worktree.baseRef) : null;
@@ -2324,6 +2328,12 @@ export function createWorkflowBoardService(opts = {}) {
       createdAt: current?.createdAt ?? ts,
       updatedAt: ts,
     });
+    if (write.assignment && principal.kind === 'human') card.metadata.assignedCheckout = write.assignment;
+    let link = card.metadata.assignedCheckout;
+    if (link && (link.path !== card.cwd || link.projectId !== card.projectId)) {
+      if (principal.kind !== 'human') return { ok: false, error: 'checkout_assigned', cardId: id, reason: 'Use the owner-assigned checkout.' };
+      delete card.metadata.assignedCheckout;
+    }
     let stamps = withLinkedFiles(card.metadata.callerStamps, {
       ...write,
       current,
@@ -2629,7 +2639,7 @@ export function createWorkflowBoardService(opts = {}) {
     // a caller-supplied flag from a human/agent transition is ignored, so the rework edge stays governed.
     let reworkAuthorized = isDaemonPrincipal(principal)
       && (input.reworkAuthorized === true || input.rework_authorized === true);
-    // The restart of an undecided card in its own column passes no column gate.
+    // An authorized restart in place crosses no column gate.
     let restart = ordered && request.toColumnId === card.columnId;
     let edge = getWorkflowTransition(board, card.columnId, request.toColumnId);
     let gates = textArray(edge?.gates ?? edge?.gate);
@@ -2671,7 +2681,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (isSuccessfulClose(board, request.toColumnId)) {
         movedFrom = settledDeliveryCard(movedFrom, ts, { closing: true });
       }
-      if (ordered) movedFrom = withOrderedRestart(movedFrom);
+      if (ordered) movedFrom = withOrderedRestart(movedFrom, restart ? request : null);
       if (restart) movedFrom = withTurnDue(board, movedFrom, 'The orchestrator restarted this card. Continue it.');
       nextCard = normalizeWorkflowCardInput({
         ...movedFrom,
@@ -6070,10 +6080,10 @@ export function createWorkflowBoardService(opts = {}) {
     return ['\n\nCards below that wait for the owner; only the owner\'s answer lets them go on:', ...asking.map(item => `- ${item.id}: ${item.title}`)].join('\n');
   }
 
-  // An order lifts the undecided hold once: the restart counts as a return of the card. The order answers the notice of
-  // the hold, so the notice wakes no further turn.
-  function withOrderedRestart(card) {
-    if (!isUndecided(card)) return card;
+  // Only a verified order in place can answer a permission stop. A link or a move between columns cannot.
+  function withOrderedRestart(card, request = null) {
+    let technical = request && card.metadata?.orchestratorBlock?.cause === 'insufficient_permission';
+    if (!isUndecided(card) && !technical) return card;
     let { orchestratorBlock, ...metadata } = card.metadata;
     let at = now();
     metadata.orchestratorReturns = {
@@ -6085,6 +6095,19 @@ export function createWorkflowBoardService(opts = {}) {
     metadata.returns = (metadata.returns ?? []).map(item =>
       isWakeDrivingReturn(item) && item.eventId?.startsWith(`guard-${card.id}-`)
         ? { ...item, consumedAt: at } : item);
+    if (technical) {
+      delete metadata.escalation;
+      // The transition already starts the turn. Deliver the evidence with it, without scheduling another wake.
+      let event = normalizeWorkflowReturnEvent({
+        kind: 'discovered',
+        detail: `Previous stop: ${orchestratorBlock.detail}\nChanged condition: ${request.reason}`,
+        payload: { cause: orchestratorBlock.cause, runId: orchestratorBlock.runId },
+      }, {
+        correlationId: card.id, raisedBy: request.actor, now: at, routed: true,
+        eventId: `restart-${card.id}-${orchestratorBlock.runId}`,
+      });
+      metadata.returns = coalesceReturnEvents(metadata.returns, { ...event, consumedAt: at, awaitingTurn: true });
+    }
     return { ...card, metadata };
   }
 
@@ -9183,14 +9206,33 @@ export function createWorkflowBoardService(opts = {}) {
     return card?.metadata?.commitDecisionPending?.runId === runId;
   }
 
+  // Only a verified checkout can establish that the declared files have no changes.
+  async function assignedChanges(card) {
+    let scope = cardFileScope(card);
+    let dir = registeredCheckout(card);
+    let link = card.metadata.assignedCheckout;
+    if (!scope.length && (reportScope(card) || !card.cwd)) return false;
+    try {
+      if (!dir || !await repoIsGit(dir) || !await matchesCheckout(link, link?.baseSha)) return null;
+      if (!scope.length) return (await workingRevision(dir))?.dirty === false ? false : null;
+      return (await changedOf(dir, scope)).length > 0;
+    } catch (error) {
+      console.warn(`[workflow-board] Cannot verify the changed paths of ${card.id}: ${error.message}`);
+      return null;
+    }
+  }
+
   function holdForCommitDecision(card, runId, at, principal, { changes = true } = {}) {
     let instruction = cardWorktree(card) ? 'the reviewed manifest' : 'all changed files declared on the card in one commit';
-    let event = normalizeWorkflowReturnEvent({
-      kind: 'discovered',
-      detail: changes
-        ? `Audit PASSED for ${card.id}, which has uncommitted changes. Commit decision for the project orchestrator: commit ${instruction} through commit_review and commit_card. Verify any required delivery evidence before using complete_card with a reason, including when no commit is needed.`
-        : `Audit PASSED for ${card.id}, which has no changes to commit on a card branch. Close decision for the project orchestrator: use complete_card with a reason. This does not invoke Git.`,
-    }, { now: at, correlationId: card.id, raisedBy: principal.label, runId, eventId: `commit-decision-${runId}` });
+    let detail = changes
+      ? `Audit PASSED for ${card.id}, which has uncommitted changes. Commit decision for the project orchestrator: commit ${instruction} through commit_review and commit_card. Verify any required delivery evidence before using complete_card with a reason, including when no commit is needed.`
+      : `Audit PASSED for ${card.id}, which has no changes to commit on a card branch. Close decision for the project orchestrator: use complete_card with a reason. This does not invoke Git.`;
+    if (changes === null) {
+      detail = `Audit PASSED for ${card.id}. Changes could not be determined. Verify the assigned checkout and declare the reviewed files before commit_review. Use complete_card without Git only for a verified report.`;
+    }
+    let event = normalizeWorkflowReturnEvent({ kind: 'discovered', detail }, {
+      now: at, correlationId: card.id, raisedBy: principal.label, runId, eventId: `commit-decision-${runId}`,
+    });
     let returns = coalesceReturnEvents(card.metadata?.returns, event);
     return normalizeWorkflowCardInput({
       ...card,
@@ -9849,10 +9891,7 @@ export function createWorkflowBoardService(opts = {}) {
             // The auditor runs the tests its verdict needs; the board adds no check of its own. Stages follow the
             // deliverable: a card without code changes has nothing to commit, so its decision is a close.
             let needsPublish = closeColumnId ? await cardNeedsPublish(latestCard) : true;
-            let assigned = registeredCheckout(latestCard);
-            let changes = cardWorktree(latestCard) ? needsPublish
-              : Boolean(assigned && cardFileScope(latestCard).length && await repoIsGit(assigned)
-                && (await changedOf(assigned, cardFileScope(latestCard))).length);
+            let changes = cardWorktree(latestCard) ? needsPublish : await assignedChanges(latestCard);
             if (auditorIndependent) {
               // Attribute the floor sign to the independent reviewer agent that ran the audit, so the
               // pass stays auditable and auditSignedIndependently honours it on later passes. The revision
@@ -9905,7 +9944,7 @@ export function createWorkflowBoardService(opts = {}) {
                 value: { ...latestFinished, auditRevision },
               });
             }
-            if (runVerdict === 'pass' && currentReview && !changes) {
+            if (runVerdict === 'pass' && currentReview && changes === false) {
               latestCard = {
                 ...latestCard,
                 metadata: {
@@ -11451,7 +11490,17 @@ export function createWorkflowBoardService(opts = {}) {
               recoveryChecks.push({ id: card.id, version: card.version, runId: run.id, status: run.status, prior });
               ops.push(checksSetOp(card.id, recorded, currentNow, principal));
               reviewDetail = recorded.audit.reason;
-              if (checkPassed(recorded.audit)) nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
+              if (checkPassed(recorded.audit)) {
+                nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
+                // One review return also grants access to the existing Git decision. Armed transitions remain explicit.
+                if (!recorded.audit.commit && !reportScope(latestCard) && !cardWorktree(latestCard)
+                  && registeredCheckout(latestCard) && cardFileScope(latestCard).length) {
+                  nextMetadata = {
+                    ...nextMetadata,
+                    commitDecisionPending: { runId: run.id, at: currentNow, owner: 'orchestrator' },
+                  };
+                }
+              }
             }
           }
           nextMetadata = {
@@ -12251,7 +12300,9 @@ export function createWorkflowBoardService(opts = {}) {
       && (await workingRevision(bound.path))?.sha !== previous.baseSha) {
       return { ok: false, cardId: card.id, reason: 'the reviewed commit already landed; verify any required delivery evidence before complete_card' };
     }
-    let wt = cardWorktree(card) ?? await assignedReviewTarget(registeredCheckout(card), manifest, cardFileScope(card));
+    let wt = cardWorktree(card) ?? await assignedReviewTarget(
+      registeredCheckout(card), manifest, cardFileScope(card), card.metadata.assignedCheckout,
+    );
     if (wt.reason) return { ok: false, cardId: card.id, reason: wt.reason };
     if (bound?.assigned && card.metadata?.commitReview?.committable
       && await reusableReview(wt, previous, manifest, review.message, commitAuditFor(card, wt.revision))
@@ -12340,7 +12391,7 @@ export function createWorkflowBoardService(opts = {}) {
    * @param {string[]|null} [handedFolders] the checked `readFolders` of the patch
    * @returns {any} the result, or a promise of it when the patch hands folders over: their check waits for the file system
    */
-  function updateWorkItem(args = {}, context = {}, handedFolders = null) {
+  function updateWorkItem(args = {}, context = {}, handedFolders = null, assignment = undefined) {
     let principal = resolvePrincipal(context);
     args = withoutPrototypeKeys(args);
     let cardId = normalizeCardId(args);
@@ -12370,6 +12421,19 @@ export function createWorkflowBoardService(opts = {}) {
     if (!handedFolders && handsFolders(patch, caller)) {
       return checkedFolders(patch.readFolders, cardArtifactsFolder({ ...current, ...fieldPatch }))
         .then(folders => updateWorkItem(args, context, folders));
+    }
+    // The card update already authenticates the owner. Save its verified assignment in the same versioned write.
+    let dir = textOrNull(fieldPatch.cwd);
+    let root = resolveRepoForProject(current.projectId);
+    if (assignment === undefined && principal.kind === 'human' && root && dir && dir !== root
+      && !cardWorktree(current) && !current.metadata.commitApproval && !activeRunForCard(cardId)
+      && (!current.metadata.assignedCheckout || current.cwd !== dir)) {
+      let runs = getRunsForCard(cardId).filter(run => ['execute', 'audit'].includes(run.roleRouting?.stage ?? run.routing?.stage));
+      if (runs.every(run => run.workingDir === dir)) {
+        let expectedVersion = args.expectedVersion ?? args.expected_version ?? current.version;
+        return linkedCheckout(current.projectId, root, dir)
+          .then(link => updateWorkItem({ ...args, expectedVersion }, context, handedFolders, link));
+      }
     }
     let patchesExecuteRole = Boolean(fieldPatch.metadata?.roleChoice?.execute);
     if (fieldPatch.metadata?.roleChoice !== undefined) {
@@ -12422,6 +12486,7 @@ export function createWorkflowBoardService(opts = {}) {
       stamp: true,
       caller,
       handedFolders,
+      assignment,
       textSource: context.textSource,
       input: patch,
       rolePatch: patch.metadata?.roleChoice,
@@ -14401,7 +14466,8 @@ export function createWorkflowBoardService(opts = {}) {
     stateGraph.merge(`workflowRuns/${run.id}`, {
       sessionChatId: chatId,
     }, WORKFLOW_SOURCE);
-    let cwd = projectSession?.record.cwd ?? (worktree?.path || textOrNull(args.cwd) || cardWorkingDir(card));
+    let assignment = card.metadata?.assignedCheckout;
+    let cwd = projectSession?.record.cwd ?? (worktree?.path || assignment?.path || textOrNull(args.cwd) || cardWorkingDir(card));
     let previousExecutor = !approved && routedStage === 'execute' ? await previousExecutorRun(card, run.id, context) : null;
     let resumeTasks = previousExecutor ? await readRuntimeTasks(context) : null;
     let continuity = null;
@@ -14561,7 +14627,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
     // The orchestrator runs in the project checkout and reviews the files earlier runs left in the card worktree.
     // It may only read them: include_dirs would also load skills and agents a worker wrote there.
-    let reviewDir = routedStage === 'orchestrate' ? cardWorktree(card)?.path : null;
+    let reviewDir = routedStage === 'orchestrate' ? cardWorktree(card)?.path ?? assignment?.path : null;
     let readDirs = [];
     let reportFolders = workItemArgs.reports?.folders ?? [];
     for (let dir of [reviewDir, ...reportFolders, ...cardsWithOutputs(card).flatMap(item => item.metadata.outputs?.dir ?? [])]) {
@@ -14824,6 +14890,9 @@ export function createWorkflowBoardService(opts = {}) {
     orchestratorKeyOf,
     columnAction: (card, columnId) => cardColumnAction(ensureBoard(card.boardId), { columnId }),
     waitsForOwner,
+    restartSpent,
+    restartHeld: card => ensureBoard(card.boardId).mode === 'paused' || hasRuntimeAdvanceOwner(card)
+      || Boolean(liveQueueEntryForCard(card.boardId, card.id)),
     endedBySplit: run => run.status === 'completed' && storedRunsOf(run.cardId).at(-1)?.id === run.id
       && Object.values(collectionView(stateGraph, 'workflowTransitions')).some(event => event.eventType === 'decomposition'
         && event.cardId === run.cardId && event.fromColumnId !== event.toColumnId && event.createdAt === run.completedAt),
@@ -18119,6 +18188,8 @@ export function createWorkflowBoardService(opts = {}) {
       normalizeCardId,
       cardWorktree,
       reportScope,
+      assignedChanges,
+      cardFileScope,
       deliveryCheckout,
       cardBaseRepo,
       cardArtifactRevision,

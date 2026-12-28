@@ -329,14 +329,46 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.match((await reviewWith(id, files)).reason, /already landed/);
   });
 
-  it('delivers once in the assigned checkout and preserves foreign staged and unstaged work', async () => {
-    let dir = path.join(tmpDir, 'project');
+  it('keeps an unverified checkout visible to the orchestrator and rejects a forged assignment', async () => {
+    let root = path.join(tmpDir, 'registered');
+    let dir = path.join(tmpDir, 'foreign');
+    initRepo(root);
     initRepo(dir);
+    gitIn(dir, ['checkout', '-b', 'fix/foreign']);
+    sg.commit([{ op: 'set', path: 'projects/agent-portal', value: { id: 'agent-portal', path: root } }], 'test:project');
+    createService({ realGit: true });
+    let cardId = 'foreign';
+    await plantAuditedCard(cardId, { worktree: false, signed: false });
+    let files = ['change.js'];
+    fs.writeFileSync(path.join(dir, files[0]), 'export default 1;\n');
+    let assignedCheckout = { path: dir, root, projectId: 'agent-portal', baseSha: headOf(dir), branch: 'fix/foreign' };
+    await service.updateWorkItem({ cardId, patch: { cwd: dir, files, metadata: { assignedCheckout } } });
+    assert.equal(service.getCard(cardId).metadata.assignedCheckout, undefined);
+    plantBoardPass(cardId, (await workingRevision(dir)).key);
+    await drive();
+    assert.match(JSON.stringify(service.getCard(cardId).metadata.returns), /Changes could not be determined/);
+    assert.match((await reviewWith(cardId, files)).reason, /registered project/);
+    let close = await service.completeCard({ cardId, reason: 'No Git work' });
+    assert.equal(close.error, 'checkout_unverified', JSON.stringify(close));
+    assert.equal(service.getCard(cardId).metadata.commitDecision, undefined);
+    assert.equal(headOf(dir), assignedCheckout.baseSha);
+  });
+
+  for (let linked of [false, true]) {
+    let checkout = linked ? 'linked' : 'registered';
+    it(`delivers once in the ${checkout} checkout and preserves foreign staged and unstaged work`, () => deliverAssigned(linked));
+  }
+
+  async function deliverAssigned(linked) {
+    let root = path.join(fs.realpathSync(tmpDir), 'project');
+    initRepo(root);
+    let dir = linked ? path.join(fs.realpathSync(tmpDir), 'linked') : root;
+    if (linked) gitIn(root, ['worktree', 'add', '-b', 'fix/ordinary', dir]);
     let git = (...args) => gitIn(dir, args);
     git('config', 'user.name', 'test');
     git('config', 'user.email', 'test@example.invalid');
     git('config', 'commit.gpgsign', 'false');
-    sg.commit([{ op: 'set', path: 'projects/agent-portal', value: { id: 'agent-portal', path: dir } }], 'test:project');
+    sg.commit([{ op: 'set', path: 'projects/agent-portal', value: { id: 'agent-portal', path: root } }], 'test:project');
     createService({ realGit: true });
     let id = 'ordinary';
     await plantAuditedCard(id, { worktree: false, signed: false });
@@ -346,8 +378,29 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     git('add', 'foreign.txt');
     fs.writeFileSync(path.join(dir, 'foreign.txt'), 'unstaged');
     let files = ['change.js'];
-    assert.match((await reviewWith(id, files)).reason, /development branch/);
-    git('checkout', '-b', 'fix/ordinary');
+    if (linked) {
+      let patch = { cwd: dir };
+      let before = service.getCard(id);
+      let principal = agentPrincipal({ slug: 'orchestrator' });
+      await service.updateWorkItem({ cardId: id, patch }, { principal });
+      assert.equal(service.getCard(id).metadata.assignedCheckout, undefined);
+      await service.updateWorkItem({ cardId: id, patch, expectedVersion: service.getCard(id).version });
+      let link = service.getCard(id).metadata.assignedCheckout;
+      assert.equal(link?.baseSha, headOf(root));
+      assert.equal(link?.path, dir);
+      assert.equal(link?.projectId, before.projectId);
+      let edit = await service.updateWorkItem({ cardId: id, patch: { cwd: root } }, { principal });
+      assert.equal(edit.ok, false);
+      assert.equal(service.createOrUpdateCard({ id, projectId: 'other', cwd: root }, principal).ok, false);
+      assert.equal(service.getCard(id).cwd, dir);
+      assert.deepEqual(service.getCard(id).metadata.assignedCheckout, link);
+      git('checkout', '-b', 'fix/moved');
+      assert.match((await reviewWith(id, files)).reason, /changed since assignment/);
+      git('checkout', 'fix/ordinary');
+    } else {
+      assert.match((await reviewWith(id, files)).reason, /development branch/);
+      git('checkout', '-b', 'fix/ordinary');
+    }
     assert.match((await reviewWith(id, ['foreign.txt'])).reason, /declared/);
     git('add', 'change.js');
     assert.match((await reviewWith(id, files)).reason, /already staged/);
@@ -365,6 +418,8 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
       let payload = JSON.parse(response.content[0].text);
       return payload.result ?? payload;
     };
+    let early = await invoke('complete_card', { reason: 'No prior commit' });
+    assert.equal(early.error, 'decision_required', JSON.stringify(early));
     let review = await invoke('commit_review', {
       commitReview: { paths: files, message: { subject: 'feat(backend): add the change' } },
     });
@@ -373,7 +428,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     git('checkout', '-b', 'fix/other');
     assert.equal((await service.commitCardForCard({ cardId: id })).ok, false);
     git('checkout', 'fix/ordinary');
-    let mergeHead = path.join(dir, '.git', 'MERGE_HEAD');
+    let mergeHead = path.join(git('rev-parse', '--absolute-git-dir'), 'MERGE_HEAD');
     fs.writeFileSync(mergeHead, headOf(dir) + '\n');
     assert.match((await service.commitCardForCard({ cardId: id })).reason, /merge is in progress/);
     assert.equal(git('rev-list', '--count', 'HEAD'), '1');
@@ -402,7 +457,8 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(service.getCard(id).metadata.publication.commits.length, 1);
     assert.equal(git('rev-list', '--count', 'HEAD'), '2');
     assert.ok(!service.getCard(id).metadata.worktree);
-  });
+    if (linked) assert.equal(headOf(root), git('rev-parse', 'HEAD^'));
+  }
 
   it('does not reopen a delivery decision from an earlier PASS while a fresh audit awaits admission', async () => {
     createService();

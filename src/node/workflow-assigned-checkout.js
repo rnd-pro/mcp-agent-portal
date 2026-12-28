@@ -1,5 +1,7 @@
-// Delivery in the registered project directory. Never register this directory for worktree cleanup.
+// Owner-assigned project checkouts are never registered for managed worktree cleanup.
 import { realpath } from 'node:fs/promises';
+import { commonGitDir } from './card-worktree-location.js';
+import { copiesOf } from './shared-copy/copy-limit.js';
 import { plainGit, plainGitOver } from './git-command.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
 import { commitStaged, sameFileSet, withScratchIndex } from './workflow-commit-changes.js';
@@ -14,14 +16,48 @@ async function branchOf(dir) {
     ? ref.stdout.trim() : null;
 }
 
+/**
+ * An existing Git worktree assigned by the owner. A remote URL alone has no authority.
+ * @param {string} projectId
+ * @param {string} root registered checkout
+ * @param {string} dir assigned checkout
+ * @returns {Promise<object|null>}
+ */
+export async function linkedCheckout(projectId, root, dir) {
+  if (!projectId || !root || !dir || root === dir) return null;
+  let path = await realpath(dir).catch(() => null);
+  if (!path || path !== dir) return null;
+  let copies = await copiesOf(root).catch(() => []);
+  let copy = copies.slice(1).find(item => item.path === path);
+  if (!copy?.head || !copy.branch || copy.branch !== await branchOf(dir)) return null;
+  let common = await commonGitDir(root);
+  if (!common || common !== await commonGitDir(dir)) return null;
+  return { projectId, root, path, common, branch: copy.branch, baseSha: copy.head };
+}
+
+/**
+ * The branch may have advanced by the reviewed commit during receipt recovery.
+ * @param {object} link
+ * @param {string} head
+ * @returns {Promise<boolean>}
+ */
+export async function matchesCheckout(link, head) {
+  if (!link) return true;
+  let current = await linkedCheckout(link.projectId, link.root, link.path);
+  return Boolean(current && current.common === link.common && current.branch === link.branch && current.baseSha === head);
+}
+
 async function indexClear(dir, paths, base) {
   let result = await plainGitOver(['diff', '--cached', '--quiet', base], paths, dir, { env: { GIT_LITERAL_PATHSPECS: '1' } });
   return result.ok;
 }
 
-export async function assignedReviewTarget(dir, paths, scope) {
+export async function assignedReviewTarget(dir, paths, scope, link) {
   if (!dir || !Array.isArray(paths) || !paths.length || paths.some(file => !scope.includes(file))) {
     return { reason: 'review requires the registered project and exact files declared on this card' };
+  }
+  if (link && (link.path !== dir || !await matchesCheckout(link, link.baseSha))) {
+    return { reason: 'the assigned project worktree, branch or base changed since assignment' };
   }
   let root = await plainGit(['rev-parse', '--show-toplevel'], dir);
   if (!root.ok || await realpath(root.stdout.trim()) !== await realpath(dir)) return { reason: 'expected a Git project root' };
@@ -30,6 +66,7 @@ export async function assignedReviewTarget(dir, paths, scope) {
   let branch = await branchOf(dir);
   if (!branch) return { reason: 'check out a development branch before review' };
   let revision = await workingRevision(dir);
+  if (link && (branch !== link.branch || revision?.sha !== link.baseSha)) return { reason: 'the assigned checkout changed' };
   if (!revision || !await indexClear(dir, paths, revision.sha)) return { reason: 'reviewed paths already staged or unreadable' };
   if (!sameFileSet(paths, await changedOf(dir, scope))) {
     return { reason: 'include all changed files declared on the card in one review' };
@@ -45,8 +82,10 @@ export async function reusableReview(target, approval, manifest, message, audit)
     && !await publishedPinRefusal(target.path, approval);
 }
 
-export async function assignedRevision(dir, approval, cardId) {
+export async function assignedRevision(dir, approval, cardId, link) {
   let current = await workingRevision(dir);
+  if (link && (link.baseSha !== approval.baseSha || link.branch !== approval.targetBranch
+    || !await matchesCheckout(link, current?.sha))) return null;
   if (!current || current.sha === approval.baseSha) return current?.key ?? null;
   let log = await plainGit(['log', '-1', '--format=%P%x00%T%x00%B'], dir);
   let [parent, tree, body] = log.stdout.split('\0');
@@ -73,6 +112,9 @@ export async function reconcileAssignedIndex(dir, approval, sha) {
 export async function commitAssigned(target, approval, cardId, stillCurrent) {
   let { path: dir, branch } = target;
   let { paths, baseSha } = approval;
+  if (target.link && (target.link.path !== dir || target.link.baseSha !== baseSha || target.link.branch !== branch)) {
+    return { ok: false, reason: 'the reviewed worktree no longer matches the assignment' };
+  }
   let refusal = await publishedPinRefusal(dir, approval);
   if (refusal) return { ok: false, reason: refusal };
   return withCopyLock(dir, async () => {
@@ -83,6 +125,7 @@ export async function commitAssigned(target, approval, cardId, stillCurrent) {
       if (operation) return { ok: false, reason: `${operation} is in progress in the project directory` };
       if (staged.tree !== approval.stagedTree || await branchOf(dir) !== branch
         || (await workingRevision(dir))?.key !== approval.artifactRevision
+        || !await matchesCheckout(target.link, baseSha)
         || !await indexClear(dir, paths, baseSha) || !stillCurrent()) {
         return { ok: false, reason: 'the card, checkout or index changed after review' };
       }

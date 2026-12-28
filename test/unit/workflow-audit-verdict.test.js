@@ -10,6 +10,7 @@ import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { workingContentRevision, workingRevision } from '../../src/node/project-graph/technical-context.js';
 import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
@@ -357,6 +358,96 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     fs.unlinkSync(path.join(dir, 'later.js'));
     assert.equal((await move('done')).status, 'accepted');
     assert.equal(service.getCard(id).columnId, 'done');
+  });
+
+  it('hands one armed review of uncommitted files to the orchestrator and closes on the linked checkout commit', async () => {
+    let cardId = 'linked-versions';
+    let root = path.join(fs.realpathSync(tmpDir), 'project');
+    let dir = path.join(fs.realpathSync(tmpDir), 'versions');
+    initRepo(root);
+    let base = headOf(root);
+    let git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+    git('config', 'user.name', 'test');
+    git('config', 'user.email', 'test@example.invalid');
+    git('config', 'commit.gpgsign', 'false');
+    git('worktree', 'add', '-q', '-b', 'feat/versions', dir);
+    sg.set('projects/agent-portal', { id: 'agent-portal', path: root }, 'test:project');
+    let owner = humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' });
+    // Use the real commit and release checks on both sides of the service restart.
+    let open = () => createWorkflowBoardService({
+      stateGraph: sg, projectRoot: tmpDir, defaultPrincipal: owner,
+      now: () => now++, makeId: prefix => `${prefix}-${++idSeq}`,
+    });
+    service = open();
+    service.updateWorkflowBoard({ mode: 'armed' });
+    await createTestCard(cardId);
+    let files = ['result.js'];
+    await service.updateWorkItem({ cardId, patch: { cwd: dir, files } }, { principal: owner });
+    let current = () => service.getCard(cardId);
+    let card = current();
+    assert.equal(card.metadata.assignedCheckout?.branch, 'feat/versions');
+    assert.equal(card.metadata.assignedCheckout.path, dir);
+    assert.ok(!card.metadata.worktree);
+    fs.writeFileSync(path.join(dir, files[0]), 'export default true;\n');
+    let revision = await workingRevision(dir);
+    assert.equal(revision.dirty, true);
+    let taskId = 'task-linked-review';
+    let runId = 'run-linked-review';
+    sg.commit([
+      { op: 'set', path: `workflowCards/${cardId}`, value: {
+        ...card, columnId: 'quality-audit', metadata: { ...card.metadata, implementedByAgents: ['backend-engineer'] },
+      } },
+      { op: 'set', path: `workflowRuns/${runId}`, value: {
+        schema: 'workflow-run/v1', id: runId, boardId: card.boardId, cardId, status: 'running',
+        taskIds: [taskId], startedAt: 900, updatedAt: 950, workingDir: dir, leaseOwner: 'code-reviewer',
+        roleRouting: { stage: 'audit', agent: 'code-reviewer', source: 'orchestrator' },
+        auditRevision: { artifactRevision: revision.key, scopeRevision: scopeRevision(card), commit: null },
+      } },
+    ], 'test:linked-review');
+    let task = { id: taskId, status: 'done', updatedAt: 970, ...recoveryFinal({ response: 'COMPLETION_PROOF: PASS' }, taskId) };
+    let reconcile = () => service.reconcileWorkflowRuntimeTasks({ boardId: card.boardId }, new Map([[taskId, task]]));
+    await reconcile();
+    let checks = () => sg.get(`workflowChecks/${cardId}`).checks;
+    assert.equal(checks().audit.artifactRevision, revision.key);
+    assert.equal(checks().audit.commit, null);
+    assert.equal(checks().cleanDiff, undefined);
+    assert.equal(checks().hygiene, undefined);
+    let pending = current().metadata.commitDecisionPending;
+    assert.equal(pending?.runId, runId);
+    assert.ok(!pending.resultOnly);
+    service = open();
+    await reconcile();
+    assert.deepEqual(current().metadata.commitDecisionPending, pending);
+    assert.equal(current().metadata.returns.filter(item => item.routed && !item.consumedAt).length, 1);
+    let invoke = async (action, args = {}) => {
+      let response = await handleWorkflowBoardTool(null, 'workflow_board', { action, cardId, ...args }, 'mcp',
+        { workflowService: service, stateGraph: sg, context: { verifiedSlug: 'orchestrator' } });
+      let payload = JSON.parse(response.content[0].text);
+      return payload.result ?? payload;
+    };
+    let review = await invoke('commit_review', {
+      commitReview: { paths: files, message: { subject: 'feat(backend): report runtime versions' } },
+    });
+    assert.equal(review.committable, true, JSON.stringify(review));
+    let committed = await invoke('commit_card');
+    assert.equal(committed.ok, true, JSON.stringify(committed));
+    let sha = headOf(dir);
+    assert.equal(git('-C', dir, 'rev-parse', 'HEAD^'), base);
+    assert.equal(headOf(root), base);
+    assert.equal(git('-C', dir, 'status', '--porcelain'), '');
+    let finish = await invoke('complete_card', { reason: 'Verified the reviewed commit on feat/versions.' });
+    assert.deepEqual(finish.commitDecision?.commits, [sha], JSON.stringify(finish));
+    assert.equal(current().columnId, 'quality-audit');
+    for (let toColumnId of ['commit-publish', 'done']) {
+      let move = await invoke('transition', { toColumnId, reason: 'Deliver the reviewed commit.' });
+      assert.equal(move.status, 'accepted', JSON.stringify(move));
+    }
+    assert.equal(current().columnId, 'done');
+    for (let check of [checks().cleanDiff, checks().hygiene]) {
+      assert.equal(check.source, 'reviewed_git');
+      assert.equal(check.commit, sha);
+      assert.equal(check.runId, runId);
+    }
   });
 
   it('keeps an armed review across recovery summaries but not a newer execution', async () => {

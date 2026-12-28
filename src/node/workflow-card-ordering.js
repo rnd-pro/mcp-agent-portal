@@ -21,6 +21,8 @@ export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is 
   + '`link_dependency` with cardId and dependsOn lets a card start by itself when the other cards are done; '
   + '`transition` with cardId and toColumnId starts a card in an orchestrate column such as ready, and with the column '
   + 'the card rests in it restarts, once, a card that stopped without a stage decision. '
+  + 'If a project orchestrator below your task stopped for insufficient_permission, first verify what changed. '
+  + 'Only then use transition to its current column with boardId, cardId, expectedVersion and reason stating the new evidence or authorized route. This grants no permission. '
   + 'Do not repeat an accepted call. A refusal says what to do instead.';
 
 /**
@@ -34,6 +36,8 @@ export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is 
  * @property {(card: object) => string} orchestratorKeyOf the project orchestrator of a card
  * @property {(card: object, columnId: string) => string|null} columnAction
  * @property {(card: object) => boolean} waitsForOwner
+ * @property {(card: object) => boolean} restartSpent a previous order has not led to a stage yet
+ * @property {(card: object) => boolean} restartHeld the board is paused or the card already has work pending
  * @property {(run: object) => boolean} endedBySplit the newest run of its card, ended by the decompose call that closed the card
  * @property {(taskId: string) => boolean} isRunTask a task of a workflow run, or one that such a task delegated
  * @property {() => number} now
@@ -101,12 +105,35 @@ function prerequisiteRefusal({ run, card, upstreamIds }, deps) {
   return null;
 }
 
+// A technical stop belongs to the turn that raised it. Only its own chain can supply a changed condition.
+function permissionRestartRefusal(run, card, args, deps) {
+  let { orchestratorBlock: block, escalation, runRecovery } = card.metadata;
+  let parent = parentsOf(card, deps.getCard).find(item => item.id === run.cardId);
+  if (!parent || deps.waitsForOwner(parent)) return `Only the responsible parent can restart ${card.id} after any owner decision.`;
+  if (args.boardId !== card.boardId || args.expectedVersion !== card.version) {
+    return `Read the current boardId and expectedVersion of ${card.id} before ordering a restart.`;
+  }
+  let source = deps.runs().find(item => item.id === block.runId);
+  if (block.actor !== 'Orchestrator' || !isOrchestratorRun(source) || source.cardId !== card.id || source.status !== 'completed'
+    || runRecovery || (escalation && (escalation.kind !== block.cause || escalation.humanEscalated || escalation.lastRunId !== block.runId))) {
+    return `The stop on ${card.id} does not match a completed project orchestrator refusal. Check its current state.`;
+  }
+  if (deps.restartHeld(card)) return `Card ${card.id} is held or already scheduled. Do not repeat the order.`;
+  if (deps.restartSpent(card)) return `Card ${card.id} already restarted without advancing. Resolve the refusal before continuing.`;
+  let reason = typeof args.reason === 'string' && args.reason.trim();
+  if (!reason || reason === block.detail || reason === escalation?.detail) {
+    return `Give a reason stating what changed for ${card.id}: new evidence or an authorized route.`;
+  }
+  return null;
+}
+
 /**
  * Why a run may not order a card, or null. On its own card a run only adds prerequisites. The scope comes from the run
  * and the board.
  *
  * @param {object} order
  * @param {object} order.run the orchestrate run that gives the order
+ * @param {object} [order.args] board, version and changed condition for a technical restart
  * @param {string} order.cardId the card to link or to move
  * @param {string[]} [order.upstreamIds] the prerequisites of a link
  * @param {string|null} [order.toColumnId] the target of a move; the card's own column restarts an undecided card
@@ -115,6 +142,7 @@ function prerequisiteRefusal({ run, card, upstreamIds }, deps) {
  */
 export function orderingRefusal({
   run,
+  args = {},
   cardId,
   upstreamIds = [],
   toColumnId = null,
@@ -125,8 +153,12 @@ export function orderingRefusal({
     if (unavailable) return unavailable;
     if (card.metadata?.orchestratorBlock?.cause === RESTART_CAP) return restartCapAdvice(cardId);
     let action = deps.columnAction(card, card.columnId);
-    let restartable = isUndecided(card) && (PLANNING_ACTIONS.has(action) || STAGE_ACTIONS.has(action));
+    let stage = PLANNING_ACTIONS.has(action) || STAGE_ACTIONS.has(action);
+    let restartable = isUndecided(card) && stage;
     let restart = toColumnId === card.columnId;
+    if (restart && stage && card.metadata?.orchestratorBlock?.cause === 'insufficient_permission') {
+      return permissionRestartRefusal(run, card, args, deps);
+    }
     if (restart && !restartable) return `Card ${cardId} already rests in ${toColumnId}. Do not repeat the move; the board starts it when it can.`;
     if (!restart && !PLANNING_ACTIONS.has(action) && (toColumnId || !restartable)) {
       return `Card ${cardId} is past planning in column ${card.columnId}. ${restartable
@@ -228,6 +260,7 @@ export function cardOrdering({
     children,
   }, deps) : orderingRefusal({
     run,
+    args,
     cardId,
     upstreamIds,
     toColumnId,

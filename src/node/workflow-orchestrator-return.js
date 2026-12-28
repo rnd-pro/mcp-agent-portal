@@ -98,7 +98,7 @@ function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
   if (card.metadata?.commitDecisionPending?.resultOnly) {
     return ['- This independently reviewed report needs only `complete_card` with a reason. No Git, publish or transition request.'];
   }
-  if (card.metadata?.commitDecisionPending) {
+  if (card.metadata?.commitDecisionPending && !armedDelivery) {
     return [
       '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
       '- verify any remaining acceptance criteria, including remote delivery only when required, before calling `complete_card` with a reason;',
@@ -111,7 +111,9 @@ function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
   if (armedDelivery) {
     let { publishColumnId, closeColumnId } = armedDelivery;
     return [
-      closed,
+      card.metadata?.commitDecisionPending
+        ? '- Use `commit_review` and `commit_card` for the reviewed files before moving. Reuse a recorded commit. Verify required delivery, record it with `complete_card`, then finish by the board transitions below.'
+        : closed,
       '- This board is armed. Reuse a current PASS on unchanged work. Read the recorded checks before requesting more work.',
       '- Do not ask the owner to repeat a recorded review. Resolve missing evidence with the responsible role. Never sign your own checks.',
       publishColumnId && closeColumnId
