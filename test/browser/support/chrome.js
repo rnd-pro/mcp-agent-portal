@@ -1,12 +1,8 @@
-// Dependency-free browser driver for the browser checks: a local headless Chrome (muted, temporary profile)
-// over the DevTools protocol through the existing `ws` dependency. CHROME_PATH selects the browser binary,
-// otherwise a test browser from the Puppeteer cache comes before an installed browser;
-// the debugging port is always a free one.
-import { spawn } from 'node:child_process';
+// Browser checks use the provisioned Playwright Chromium and its CDP session.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import WebSocket from 'ws';
+import { managedPlaywrightStatus, resolveManagedPlaywright } from '../../../src/node/browser/managed-playwright.js';
 
 const CHROME_CANDIDATES = [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -60,7 +56,7 @@ function findTestingChrome(env, target) {
 }
 
 /**
- * CHROME_PATH, then the test browser, then an installed browser.
+ * The managed browser for runs, or the supplied discovery candidates for explicit environments.
  * @param {object} [options]
  * @param {NodeJS.ProcessEnv} [options.env]
  * @param {string} [options.target] `<platform>-<arch>`
@@ -73,137 +69,95 @@ export function findChrome({
   candidates = CHROME_CANDIDATES,
 } = {}) {
   if (env.CHROME_PATH && fs.existsSync(env.CHROME_PATH)) return env.CHROME_PATH;
+  if (env === process.env) {
+    let managed = managedPlaywrightStatus();
+    if (managed.available) return managed.browserExecutable;
+    if (env.PORTAL_BROWSER_GATE_HANDOFF) return resolveManagedPlaywright().browserExecutable;
+    return null;
+  }
   return findTestingChrome(env, target) ?? candidates.find((file) => fs.existsSync(file)) ?? null;
 }
 
 let delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitFor(read, timeoutMs, label) {
-  let started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    let value = await read();
-    if (value) return value;
-    await delay(100);
-  }
-  throw new Error(`timed out waiting for ${label}`);
-}
-
-/**
- * The debugging port once Chrome answers on it: the free port Chrome chose and wrote to its profile.
- * @param {string} profile
- */
-async function readDebugPort(profile) {
-  let portFile = path.join(profile, 'DevToolsActivePort');
-  let port = fs.existsSync(portFile) && fs.readFileSync(portFile, 'utf8').split('\n')[0];
-  if (!port) return null;
-  try {
-    let response = await fetch(`http://127.0.0.1:${port}/json/version`);
-    return response.ok ? port : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * @param {string} executable
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal]
  */
-export async function launchChrome(executable) {
-  let profile = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-browser-check-'));
-  let chrome = spawn(executable, [
-    '--remote-debugging-port=0',
-    `--user-data-dir=${profile}`,
-    '--headless=new',
-    '--disable-gpu',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--mute-audio',
-    '--use-mock-keychain',
-    '--password-store=basic',
-    'about:blank',
-  ], {
-    stdio: [
-      'ignore',
-      'ignore',
-      'pipe',
-    ],
-    // The test preload moves HOME to a temporary folder; Chrome on macOS does not start its debugging endpoint
-    // without the account home, and it only writes into the temporary profile given above.
-    env: {
-      ...process.env,
-      HOME: os.userInfo().homedir,
-    },
+export async function launchChrome(executable, {
+  signal,
+} = {}) {
+  let managed = resolveManagedPlaywright();
+  if (executable !== managed.browserExecutable) {
+    throw new Error('The regression harness requires the provisioned Playwright Chromium executable.');
+  }
+  let session = await managed.launch({
+    headless: true,
+  }, {
+    signal,
   });
-  let stderr = '';
-  chrome.stderr.on('data', (chunk) => {
-    stderr = `${stderr}${chunk}`.slice(-2000);
-  });
-  let close = async () => {
-    if (chrome.exitCode === null && chrome.signalCode === null) {
-      chrome.kill();
-      await new Promise((resolve) => chrome.once('exit', resolve));
-    }
-    fs.rmSync(profile, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-    });
+  let closing;
+  let close = () => {
+    closing ??= session.close();
+    return closing;
   };
   try {
-    let port = await waitFor(() => readDebugPort(profile), 30000, 'Chrome');
-    let targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    let pageTarget = targets.find((target) => target.type === 'page');
-    let page = await connectPage(pageTarget.webSocketDebuggerUrl);
+    session.signal.throwIfAborted();
+    let context = await session.browser.newContext();
+    let target = await context.newPage();
+    let cdp = await context.newCDPSession(target);
+    let page = await connectPage(cdp, session.touch);
+    session.signal.throwIfAborted();
     return {
-      pid: chrome.pid,
       page,
-      async close() {
-        page.close();
-        await close();
-      },
+      close,
     };
   } catch (error) {
-    let exit = chrome.exitCode ?? chrome.signalCode;
-    await close();
-    throw new Error(`${error.message}${exit === null ? '' : ` (Chrome exited: ${exit})`}\n${stderr}`);
+    try {
+      await close();
+    } catch (cleanupError) {
+      throw new AggregateError([
+        error,
+        cleanupError,
+      ], 'Managed browser initialization and cleanup failed.');
+    }
+    throw error;
   }
 }
 
 /**
  * One page over the DevTools protocol: commands, page evaluation, viewport and request interception.
- * @param {string} url
+ * @param {{
+ *   on: (method: string, listener: (params: any) => void) => unknown,
+ *   send: (method: string, params: object) => Promise<any>,
+ *   detach: () => Promise<void>,
+ * }} cdp
+ * @param {() => void} touch
  */
-async function connectPage(url) {
-  let socket = new WebSocket(url);
-  await new Promise((resolve, reject) => {
-    socket.once('open', resolve);
-    socket.once('error', reject);
-  });
-  let nextId = 0;
-  let pending = new Map();
+async function connectPage(cdp, touch) {
   let listeners = new Map();
   let watchers = new Map();
-  socket.on('message', (raw) => {
-    let message = JSON.parse(String(raw));
-    if (message.id && pending.has(message.id)) {
-      let { resolve, reject } = pending.get(message.id);
-      pending.delete(message.id);
-      if (message.error) reject(new Error(message.error.message));
-      else resolve(message.result);
-    } else if (message.method) {
-      listeners.get(message.method)?.(message.params);
-      for (let watcher of watchers.get(message.method) ?? []) watcher(message.params);
-    }
-  });
-  let send = (method, params = {}) => new Promise((resolve, reject) => {
-    nextId += 1;
-    pending.set(nextId, { resolve, reject });
-    socket.send(JSON.stringify({ id: nextId, method, params }));
-  });
+  let subscribed = new Set();
+  let subscribe = (method) => {
+    if (subscribed.has(method)) return;
+    subscribed.add(method);
+    cdp.on(method, (params) => {
+      touch();
+      listeners.get(method)?.(params);
+      for (let watcher of watchers.get(method) ?? []) watcher(params);
+    });
+  };
+  let send = (method, params = {}) => {
+    touch();
+    return cdp.send(method, params);
+  };
   /** @type {(request: { url: string, method: string }) => 'continue' | 'hold' | 'fail'} */
   let route = () => 'continue';
   /** @type {Set<string>} network IDs of the requests kept open and of those answered with 500 */
   let held = new Set();
   let failed = new Set();
+  subscribe('Fetch.requestPaused');
   listeners.set('Fetch.requestPaused', ({ requestId, networkId, request }) => {
     let decision = route(request);
     if (decision === 'hold') held.add(networkId);
@@ -231,6 +185,7 @@ async function connectPage(url) {
      * @param {(params: any) => void} listener
      */
     on(method, listener) {
+      subscribe(method);
       listeners.set(method, listener);
     },
     /**
@@ -238,6 +193,7 @@ async function connectPage(url) {
      * @param {(params: any) => void} watcher
      */
     watch(method, watcher) {
+      subscribe(method);
       watchers.set(method, [...(watchers.get(method) ?? []), watcher]);
     },
     async evaluate(expression) {
@@ -268,7 +224,7 @@ async function connectPage(url) {
       await send('Fetch.disable');
     },
     close() {
-      socket.close();
+      return cdp.detach();
     },
   };
 }
