@@ -2253,6 +2253,9 @@ export function createWorkflowBoardService(opts = {}) {
       ...asObject(merged.metadata),
       executedBy: textArray(current?.metadata?.executedBy),
     };
+    if (!write.checkedChoice && !isDeepStrictEqual(merged.metadata.modelChoice, current?.metadata?.modelChoice)) {
+      stripModelOrigin(merged.metadata);
+    }
     // The worktree pointer is service-owned too, written only via ensureCardWorktree/the publish tail
     // (persistCardMetadata). Carrying it from the committed record here means a caller replacing
     // `metadata` wholesale can neither WIPE it (a dropped pointer makes the publish tail skip
@@ -11218,7 +11221,10 @@ export function createWorkflowBoardService(opts = {}) {
           : boundedPlanText(workerFinalAnswerText(run, runtimeTasks));
         let executionKey = handoffColumnId
           ? executionHandoffKey(latestCard, handoffPlan ?? '', run.stageIntent?.testingMode) : null;
-        let repeatedPlan = Boolean(inPlaceRun && executionKey && executionKey === latestCard.metadata?.plan?.executionKey);
+        let priorPlan = latestCard.metadata?.plan;
+        let correctedRoute = priorPlan?.refusedModel && latestCard.metadata.modelChoice?.execute
+          && priorPlan.refusedModel !== executeModelKey(latestCard);
+        let repeatedPlan = Boolean(inPlaceRun && executionKey && executionKey === priorPlan?.executionKey && !correctedRoute);
         if (repeatedPlan) handoffColumnId = null;
         let loop = terminal && nextStatus === 'completed' && !isOrchestratorRun(run) && !settledByDecomposition
           && !revisionHold && !routeStop && !heldForHuman && !commitWake
@@ -12469,15 +12475,18 @@ export function createWorkflowBoardService(opts = {}) {
     if (choosesModel || (patchesExecuteRole && current.metadata?.modelChoice?.execute)) {
       let choice = choosesModel ? patch.metadata.modelChoice : current.metadata.modelChoice;
       if (!choice || Object.keys(choice).some(key => key !== 'execute')) throw new Error('Only the execute model can be chosen.');
-      let group = fieldPatch.resourceGroup ?? current.resourceGroup ?? activeGroup();
       let board = ensureBoard(current.boardId);
       let metadata = { ...asObject(current.metadata), ...fieldPatch.metadata };
       let chosen = { ...current, ...fieldPatch, metadata };
       let target = executionTargetForCard(board, chosen);
+      let pinned = textOrNull(chosen.resourceGroup) ?? textOrNull(cardAutomation(board, { ...chosen, columnId: target }).resourceGroup);
+      let group = pinned ?? activeGroup();
       let agentOf = card => chooseStageRole(columnAutomation(board, target), card).agent;
       // A stored choice is checked again only when the new role brings another binding.
-      if (choosesModel || executeBinding(group, target, agentOf(chosen)) !== executeBinding(group, target, agentOf(current))) {
-        metadata.modelChoice = { execute: checkedModelChoice(choice.execute, group, target, agentOf(chosen)) };
+      if (choosesModel || ((pinned || appliesToGroup(chosen, group))
+        && executeBinding(group, target, agentOf(chosen)) !== executeBinding(group, target, agentOf(current)))) {
+        let execute = checkedModelChoice(choice.execute, group, target, agentOf(chosen));
+        metadata.modelChoice = { execute: pinned ? execute : { ...execute, hostGroup: group } };
       }
       fieldPatch.metadata = metadata;
     }
@@ -12506,6 +12515,7 @@ export function createWorkflowBoardService(opts = {}) {
       textSource: context.textSource,
       input: patch,
       rolePatch: patch.metadata?.roleChoice,
+      checkedChoice: choosesModel,
     });
     if (result.ok === false) return result;
     return { ok: true, ...result };
@@ -12685,6 +12695,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
       for (let field of [...SERVICE_OWNED_CARD_METADATA, 'executedBy', 'mainRequest', 'tracker']) delete metadata[field];
+      stripModelOrigin(metadata);
       let handOver = projectId === parent.projectId ? parent.metadata?.callerStamps?.readFolders : null;
       if (handOver) metadata.readFolders = clone(parent.metadata.readFolders);
       if (principal.kind === 'agent') delete metadata.returns;
@@ -14286,6 +14297,7 @@ export function createWorkflowBoardService(opts = {}) {
     let resourceGroup = textOrNull(card.resourceGroup ?? args.resource_group)
       ?? (choice || !explicitRoute ? activeGroup() : null);
     let recovery = card.metadata?.runRecovery;
+    if (choice && !explicitRoute && !args.resource_group && !recovery && !appliesToGroup(card, resourceGroup)) choice = null;
     let diagnose = recovery?.phase === 'diagnose' || Boolean(recovery?.interrupted);
     let approved = recovery?.phase === 'approved' ? recovery : null;
     let mainTurn = isMainCard(card) || (recovery?.phase === 'diagnose' && recovery.owner === MAIN_SCOPE);
@@ -15180,6 +15192,20 @@ export function createWorkflowBoardService(opts = {}) {
     return failures.length ? null : run.stageIntent.stage;
   }
 
+  // Only the checked update path knows which group supplied a choice.
+  function stripModelOrigin(metadata) {
+    if (metadata.modelChoice?.execute?.hostGroup === undefined) return;
+    metadata.modelChoice = clone(metadata.modelChoice);
+    delete metadata.modelChoice.execute.hostGroup;
+  }
+
+  // An inherited override is local to the host profile in which it was chosen.
+  // Pinned cards and selections from before group provenance still require validation.
+  function appliesToGroup(card, group) {
+    let origin = card.metadata?.modelChoice?.execute?.hostGroup;
+    return !origin || !group || Boolean(card.resourceGroup) || origin === group;
+  }
+
   // What a card's own fields contribute to the start of its turn.
   function startInputOf({ metadata, ...card }) {
     let { roleChoice, modelChoice, skillSelections } = asObject(metadata);
@@ -15188,6 +15214,11 @@ export function createWorkflowBoardService(opts = {}) {
       card.assignedAgent, card.resourceGroup, card.provider, card.model, card.complexity, card.modelAuthorization,
       card.approvalMode, roleChoice, modelChoice, skillSelections,
     ]);
+  }
+
+  function executeModelKey(card) {
+    let choice = card.metadata.modelChoice.execute;
+    return JSON.stringify([choice.provider, choice.model, choice.reasoningEffort]);
   }
 
   function executionHandoffKey(card, answer, testingMode) {
@@ -15764,6 +15795,7 @@ export function createWorkflowBoardService(opts = {}) {
       { op: 'set', path: `workflowLeases/${card.id}`, value: lease },
     ], sourceForPrincipal(principal), { durable: true });
 
+    let requestedCard = card;
     let delegated = args.delegate === false
       ? { ok: false, sideEffects: [], taskIds: [], chatId: card.entityRefs.chatId, goalId: card.entityRefs.goalId }
       : null;
@@ -15929,6 +15961,8 @@ export function createWorkflowBoardService(opts = {}) {
         : card.recoveryFlags,
       metadata: {
         ...asObject(card.metadata),
+        ...(stageAction === 'execute' && taskIds.length && card.metadata?.plan?.refusedModel
+          ? { plan: { ...card.metadata.plan, refusedModel: undefined } } : {}),
         ...(delegated.ok && isOrchestratorRun(run) && !nextRun.diagnostic ? {
           orchestratorWait: undefined,
           returns: withTurnRead(card, unread, run, ts),
@@ -15992,6 +16026,12 @@ export function createWorkflowBoardService(opts = {}) {
           at: now(),
         },
       };
+      // Keep the exact plan eligible once the orchestrator has corrected the refused route.
+      if (routeRefusal.kind === 'model_choice' && !nextRun.taskIds.length && !nextRun.deliveryUnknown
+        && nextRun.launch?.trigger === 'stage' && nextRun.launch.runId === nextCard.metadata.plan?.runId
+        && nextCard.metadata.plan?.executionKey && requestedCard.metadata.modelChoice?.execute) {
+        refusalRecord.plan = { ...nextCard.metadata.plan, refusedModel: executeModelKey(requestedCard) };
+      }
       let settled = asksOwner ? startQuestionOps(board, nextCard, reason, refusalRecord, principal)
         : stageAction === 'orchestrate' ? blockOrchestratorOps(nextCard, reason, principal, now(), {
           cause: routeRefusal.kind === 'start' ? 'reengagement_cap' : 'orchestrator_route_refused',
@@ -17403,12 +17443,16 @@ export function createWorkflowBoardService(opts = {}) {
         createdAt: card.createdAt,
         updatedAt: currentNow,
       });
-      // A completed stage can return fresh evidence immediately through normal admission.
+      // A settled result or a definitive refusal can reach the orchestrator without retrying a worker.
       let sourceRun = accrued?.lastRunId && stateGraph.get(`workflowRuns/${accrued.lastRunId}`);
-      let readyReturn = attemptCount === 1 && sourceRun?.status === 'completed'
+      let refusedBeforeStart = sourceRun?.status === 'failed' && sourceRun.cardId === card.id
+        && sourceRun.routing?.refused && !sourceRun.taskIds?.length && !sourceRun.deliveryUnknown
+        && card.metadata.routeRefusal?.runId === sourceRun.id && card.metadata.orchestratorReturns?.cause === 'route_refused';
+      let completedReturn = sourceRun?.status === 'completed'
         && ((accrued.kind === 'insufficient_permission' && !isOrchestratorRun(sourceRun))
           || (accrued.kind === 'rework' && (cardColumnAction(board, card) === 'audit'
             || card.metadata.dependencyDecision?.cycle || card.metadata.orchestratorReturns?.cause?.startsWith('checklist_'))));
+      let readyReturn = attemptCount === 1 && (refusedBeforeStart || completedReturn);
       let reengageReason = escalated
         ? `Escalation re-engagement #${attemptCount} (${accrued.kind}).`
         : 'Return re-engagement.';

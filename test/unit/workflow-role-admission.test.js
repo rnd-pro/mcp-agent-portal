@@ -98,7 +98,7 @@ describe('stage role admission', () => {
     });
   }
 
-  function makeExecuteCard(service, title, roleChoice = null, columnId = 'in-progress') {
+  function makeExecuteCard(service, title, roleChoice = null, columnId = 'in-progress', resourceGroup = 'impl') {
     let card = service.createOrUpdateCard({
       title,
       body: 'Execute stage work item.',
@@ -107,7 +107,7 @@ describe('stage role admission', () => {
       domain: 'backend',
       owner: 'backend-engineer',
       assignedAgent: 'backend-engineer',
-      resourceGroup: 'impl',
+      resourceGroup,
       acceptanceCriteria: ['Admitted by the scheduler'],
       actor: 'test',
     }).card;
@@ -246,6 +246,63 @@ describe('stage role admission', () => {
       assert.equal(requests.at(-1).resource_group_choice.model, 'design-spare');
     });
 
+    it('uses the new host group for an unbound card and keeps the explicit group of another card', async t => {
+      let config = path.join(tmpDir, 'agent-portal.json');
+      for (let [key, value] of Object.entries({ PORTAL_CONFIG_PATH: config, AGENT_PORTAL_CONFIG_DIR: tmpDir })) {
+        let previous = process.env[key];
+        t.after(() => {
+          if (previous === undefined) delete process.env[key];
+          else process.env[key] = previous;
+        });
+        process.env[key] = value;
+      }
+      let activate = activeResourceGroup => fs.writeFileSync(config, JSON.stringify({ agentPortal: { activeResourceGroup } }));
+      bindGroup();
+      createGroup(tmpDir, { name: 'alternate', roles: { 'ui-engineer': { profiles: [spare] } } });
+      activate('impl');
+      let requests = [];
+      let service = makeService(requests);
+      let board = service.ensureBoard();
+      let host = makeExecuteCard(service, 'host-choice', { execute: designRole }, 'in-progress', null);
+      let fixed = makeExecuteCard(service, 'fixed-choice', { execute: designRole });
+      let execute = { ...design, reason: 'Design concept' };
+      for (let id of [host, fixed]) {
+        patch(service, id, { modelChoice: { execute } });
+        assert.equal(service.getCard(id).metadata.modelChoice.execute.model, design.model);
+      }
+      assert.equal(service.getCard(host).resourceGroup, null);
+      assert.equal(service.getCard(fixed).resourceGroup, 'impl');
+      assert.equal(service.getCard(host).metadata.modelChoice.execute.hostGroup, 'impl');
+      let forged = { ...execute, hostGroup: 'alternate' };
+      let raw = service.createOrUpdateCard({
+        title: 'Unverified choice', columnId: 'in-progress', metadata: { modelChoice: { execute: forged } },
+      }).card;
+      assert.equal(raw.metadata.modelChoice.execute.hostGroup, undefined);
+      activate('alternate');
+      for (let id of [host, fixed]) {
+        service.enqueueWorkItem(board, service.getCard(id), {});
+        await service.drainWorkflowQueue(board.id, {});
+      }
+      assert.deepEqual(requests.map(request => request.stage), ['execute', 'execute']);
+      assert.equal(requests[0].resource_group, 'alternate');
+      assert.deepEqual(requests[0].resource_group_routes.map(route => route.model), [spare.model]);
+      assert.equal(requests[0].resource_group_choice, undefined);
+      assert.equal(requests[1].resource_group, 'impl');
+      assert.deepEqual(requests[1].resource_group_choice, execute);
+
+      let delegated = makeExecuteCard(service, 'column-choice', { execute: designRole }, 'in-progress', null);
+      service.updateWorkflowColumn({
+        columnId: 'in-progress', patch: { automation: { resourceGroup: 'impl' } }, actor: 'test', reason: 'Column group',
+      });
+      patch(service, delegated, { modelChoice: { execute } });
+      assert.equal(service.getCard(delegated).metadata.modelChoice.execute.hostGroup, undefined);
+      service.enqueueWorkItem(service.ensureBoard(), service.getCard(delegated), {});
+      await service.drainWorkflowQueue(board.id, {});
+      assert.equal(requests.at(-1).resource_group, 'impl');
+      assert.deepEqual(requests.at(-1).resource_group_choice, execute);
+      assert.equal(requests.length, 3);
+    });
+
     it('returns a stored model the group no longer allows to the orchestrator with the reason', async () => {
       let requests = [];
       let service = makeService(requests);
@@ -261,7 +318,58 @@ describe('stage role admission', () => {
       assert.equal(metadata.orchestratorReturns.cause, 'route_refused');
       assert.match(metadata.routeRefusal.message, /"ui-engineer" binding: .*design-spare/);
       assert.match(metadata.escalation.lastEscalation.detail, /choose the model again/);
+      let wake = async () => {
+        await service.reconcileWorkflowEscalations({ boardId: board.id });
+        await service.drainWorkflowQueue(board.id, {});
+      };
+      await wake();
+      assert.equal(requests.length, 1, 'the refusal reaches the orchestrator without advancing the clock');
+      assert.equal(requests[0].stage, 'orchestrate');
+      assert.match(requests[0].prompt, /choose the model again/);
+      await wake();
+      assert.equal(requests.length, 1, 'another poll does not repeat the handoff');
+      assert.deepEqual(queueEntriesFor(cardId), []);
     });
+
+    for (let changed of [true, false]) {
+      it(`reuses an unstarted plan only for a corrected route (changed: ${changed})`, async () => {
+        let requests = [];
+        let service = makeService(requests);
+        let board = service.ensureBoard();
+        bindGroup();
+        let cardId = makeExecuteCard(service, 'same-plan', { execute: designRole }, 'ready');
+        patch(service, cardId, { modelChoice: { execute: { ...design, reason: 'Layout' } } });
+        let latest = () => Object.values(sg.get('workflowRuns')).filter(run => run.cardId === cardId).at(-1);
+        let handoff = async () => {
+          let run = latest();
+          assert.equal(run.roleRouting.stage, 'orchestrate');
+          let id = run.taskIds[0];
+          let answer = 'Correct the layout.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute';
+          let task = { id, status: 'completed', completedAt: now++, events: [{ text: answer }] };
+          await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map([[id, task]]));
+          await service.drainWorkflowQueue(board.id, {});
+        };
+        service.enqueueWorkItem(board, service.getCard(cardId), {});
+        await service.drainWorkflowQueue(board.id, {});
+        bindGroup([spare]);
+        await handoff();
+        assert.equal(latest().routing?.kind, 'model_choice');
+        assert.ok(service.getCard(cardId).metadata.plan.refusedModel);
+        await service.reconcileWorkflowEscalations({ boardId: board.id });
+        await service.drainWorkflowQueue(board.id, {});
+        bindGroup();
+        let execute = { ...(changed ? spare : design), reason: 'New explanation' };
+        patch(service, cardId, { modelChoice: { execute } });
+        await handoff();
+        if (!changed) {
+          assert.deepEqual(requests.map(item => item.stage), ['orchestrate', 'orchestrate']);
+          return;
+        }
+        assert.deepEqual(requests.map(item => item.stage), ['orchestrate', 'orchestrate', 'execute']);
+        assert.equal(requests.at(-1).resource_group_choice.model, spare.model);
+        assert.equal(service.getCard(cardId).metadata.plan.refusedModel, undefined);
+      });
+    }
 
     it('is shown to the orchestrator with its role, and only when the group has one', async () => {
       for (let profiles of [[design], null]) {
