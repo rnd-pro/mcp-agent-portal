@@ -336,9 +336,9 @@ describe('a card that changes while its recovery is open', () => {
     assert.equal(h.card().metadata.runRecovery, undefined);
   });
 
-  it('names who acts after a cancel, and rests idle', async () => {
+  it('names who acts after a stop, and rests idle', async () => {
     let h = await approved();
-    await h.service.controlWorkItem({ cardId: MAIN, action: 'cancel', reason: 'Owner control' }, HUMAN);
+    await h.service.controlWorkItem({ cardId: MAIN, action: 'stop', reason: 'Owner control' }, HUMAN);
     let { lifecycle, metadata } = h.card();
     assert.equal(lifecycle, 'idle');
     assert.equal(metadata.orchestratorBlock.actor, 'Owner');
@@ -543,6 +543,24 @@ describe('a missing conversation of MAIN', () => {
       assert.equal(choosesNewMain({ relayed: true, body: `${relayed}\n\n${NEW_LINES}${lines}\n\nThese cards wait.` }), starts);
     });
   }
+
+  it('judges each edit of the row alone and shows the question as long as it is open', async () => {
+    let h = await lostMain({ rows: [{ ...LAYOUT, context: '' }], contextFields: ['context'] });
+    let answer = async text => {
+      await writeOnRow(h, `${h.row('T-1').context}\n${text}`);
+    };
+    let turns = h.turns().length;
+    for (let text of ['What is this?', 'Do nothing yet', 'Not sure.']) {
+      await answer(text);
+      let { status, notification } = h.row('T-1');
+      assert.equal(status, 'Waiting for user');
+      assert.match(notification, /Start a new MAIN conversation with the present state/, text);
+      assert.equal(h.turns().length, turns);
+    }
+    await answer(LABEL);
+    assert.equal(h.turns().length, turns + 1, 'an earlier line does not cancel the choice');
+    assert.equal(h.pool.calls.at(-1).session_id, undefined);
+  });
 
   it('keeps a reply beside a finished answer, and one choice frees every task', async () => {
     let h = await lostMain();

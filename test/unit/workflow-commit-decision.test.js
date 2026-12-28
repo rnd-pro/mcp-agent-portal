@@ -1865,20 +1865,20 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
   });
 
-  it('starts another turn after the owner cancelled one only for a new reply, and none for a run without a record', async () => {
+  it('starts another turn after the owner stopped one only for a new reply, and none for a run without a record', async () => {
     createWorkingService();
-    await decideInOrchestrateColumn('cancelled');
-    reply('cancelled', 'REPLY-ONE');
+    await decideInOrchestrateColumn('stopped');
+    reply('stopped', 'REPLY-ONE');
     await ticks(2);
-    await service.controlWorkItem({ cardId: 'cancelled', action: 'cancel' });
-    for (let pass = 0; pass < 5; pass++) await workOff('cancelled');
+    await service.controlWorkItem({ cardId: 'stopped', action: 'stop' });
+    for (let pass = 0; pass < 5; pass++) await workOff('stopped');
     assert.equal(prompts.length, 1);
-    assert.notEqual(service.getCard('cancelled').columnId, 'done');
-    reply('cancelled', 'REPLY-TWO');
-    for (let pass = 0; pass < 5; pass++) await workOff('cancelled');
+    assert.notEqual(service.getCard('stopped').columnId, 'done');
+    reply('stopped', 'REPLY-TWO');
+    for (let pass = 0; pass < 5; pass++) await workOff('stopped');
     assert.equal(prompts.length, 2);
     assert.match(prompts[1], /REPLY-ONE[^]*REPLY-TWO/);
-    assert.equal(service.getCard('cancelled').columnId, 'done');
+    assert.equal(service.getCard('stopped').columnId, 'done');
 
     createWorkingService();
     let wtPath = await decideInOrchestrateColumn('forgotten');

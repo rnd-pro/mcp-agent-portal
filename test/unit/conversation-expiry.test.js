@@ -261,7 +261,15 @@ describe('removing packed conversations of finished work', () => {
       leaf: 'middle',
     };
     let write = {
-      reply: (cardId, context) => harness.service.replyToCard({ cardId, body: 'Please show me how this was done.' }, context),
+      // A closed card takes no reply now; earlier versions stored one there.
+      reply(cardId, context) {
+        let { sg, service } = harness;
+        let { columnId } = service.getCard(cardId);
+        sg.merge(`workflowCards/${cardId}`, { columnId: 'ready' }, 'test');
+        let result = service.replyToCard({ cardId, body: 'Please show me how this was done.' }, context);
+        sg.merge(`workflowCards/${cardId}`, { columnId }, 'test');
+        return result;
+      },
       comment: (cardId, context) => harness.service.addCardComment({ cardId, body: 'I want to look at this again.' }, context),
     };
     let ofAgent = {

@@ -59,18 +59,27 @@ describe('the row of a card whose audit needs an order', () => {
     return cardStatus(harness.service, card, column).report.reason;
   }
 
-  for (let action of ['stop', 'cancel']) {
-    it(`promises no recovery after a person's ${action}`, async () => {
-      await harness.service.controlWorkItem({
-        cardId: 'page',
-        action,
-        reason: 'test',
-      });
-      await tick();
-      assert.match(rowText(), /The owner (stopped|cancelled) this card\. Only a person starts it again/);
-      assert.doesNotMatch(rowText(), /Scheduler/);
+  it('promises no recovery after a person stopped it', async () => {
+    await harness.service.controlWorkItem({
+      cardId: 'page',
+      action: 'stop',
+      reason: 'test',
     });
-  }
+    await tick();
+    assert.match(rowText(), /The owner stopped this card\. Only a person starts it again/);
+    assert.doesNotMatch(rowText(), /Scheduler/);
+  });
+
+  it('promises no recovery after a person cancelled it', async () => {
+    await harness.service.controlWorkItem({
+      cardId: 'page',
+      action: 'cancel',
+      reason: 'test',
+    });
+    await tick();
+    assert.equal(harness.service.getCard('page').columnId, 'rejected');
+    assert.doesNotMatch(rowText() ?? '', /Scheduler/);
+  });
 
   it('names the cause and the orchestrator, without the answer of the ended audit', async () => {
     let run = harness.runOf('page');

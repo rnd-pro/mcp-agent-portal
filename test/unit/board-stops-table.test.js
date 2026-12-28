@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { isWakeDrivingReturn } from '../../src/iso/workflow-board.js';
 import { unreadReplies } from '../../src/node/orchestration/card-replies.js';
 import {
-  BETWEEN, CAUSES, PARENTS, allRuns, asks, hasMainCard, interrupt, openQuestions, reopen, rest,
+  BETWEEN, CAUSES, NOTHING, PARENTS, allRuns, asks, execute, fail, hasMainCard, interrupt, openQuestions, reopen, rest,
 } from './fixtures/board-stops.js';
 import { DAY, HOUR, HUMAN, MAIN, closeTasks, projectSplit, splitIntoSteps, started } from './fixtures/tracker-task-board.js';
 
@@ -19,6 +19,7 @@ const TITLES = {
   nested: 'a split below another split above it',
   deep: 'a split below MAIN above it',
   closed: 'a closed card above it, below MAIN',
+  earlier: 'the task card above it closed by an earlier version',
 };
 
 afterEach(closeTasks);
@@ -30,11 +31,12 @@ function expectedTurns({ parent, cause, when, id }) {
   let onStopped = when === 'after, on the stopped card';
   let isProject = !hasMainCard(parent);
   let between = BETWEEN[parent];
+  let isTop = parent === 'none' || parent === 'earlier';
   if (cause.silent) {
     // Its question asks for a check that no turn can make. Only the reply on the card itself releases it.
     let belowMain = parent === 'main' || parent === 'closed';
-    let released = !belowMain && (when === 'after' || (onStopped && parent === 'none'));
-    if (parent === 'none') return { [MAIN]: { own: Number(released), main: Number(released) } };
+    let released = !belowMain && (when === 'after' || (onStopped && isTop));
+    if (isTop) return { [id]: { own: Number(released), main: Number(released) } };
     if (!belowMain) {
       // Both cards above read the held run and what came of it, as soon as their conversation is free.
       let above = released ? 2 : 0;
@@ -48,11 +50,11 @@ function expectedTurns({ parent, cause, when, id }) {
   }
   let restarts = Number(Boolean(cause.restarts));
   let read = Number(when.startsWith('before') || when === 'during');
-  let own = after ? restarts + Number(onStopped || parent === 'none') : Math.max(restarts, read);
-  if (parent === 'none') {
+  let own = after ? restarts + Number(onStopped || isTop) : Math.max(restarts, read);
+  if (isTop) {
     // MAIN diagnosed the failure of an orchestrator itself, so another turn of it follows only new work.
     let main = cause.byMain ? Number(after || read) : after ? 2 : 1;
-    return { [MAIN]: { own, main } };
+    return { [id]: { own, main } };
   }
   if (parent === 'deep' && cause.reopens && when === 'after') {
     // The answer on the task allows one more restart. The card between reads that, and MAIN what came of it.
@@ -165,6 +167,74 @@ describe('a split card whose orchestrator was interrupted', () => {
         }
       }
     }
+  }
+});
+
+// A reply during the recovery replaces it with one deciding turn. After that turn the card waits like any other.
+describe('a deciding turn in place of a recovery', () => {
+  const ENDS = {
+    'waits for a card': {
+      text: 'WAIT_FOR: upstream | its result\nWORKFLOW_RESULT: completed',
+      link: false,
+    },
+    'ends without a decision on a new prerequisite': {
+      text: NOTHING,
+      link: true,
+    },
+    'ends with a follow-up on a new prerequisite': {
+      text: 'More to do.\nWORKFLOW_RESULT: needs_follow_up',
+      link: true,
+    },
+  };
+  for (let [parent, start] of Object.entries(PARENTS)) {
+    for (let [name, { text, link }] of Object.entries(ENDS)) {
+      it(`${name}, parent: ${parent}`, async () => {
+        let { h, id } = await start();
+        h.readyCard('upstream', { projectId: 'shop', columnId: 'backlog' });
+        // Held apart from the turn that names it, so nothing starts it and it stays open.
+        let hold = blockers => h.patchCard('upstream', {}, { blockers });
+        hold(['Held by the test.']);
+        await execute(h, id);
+        await fail(h, h.runOf(id));
+        assert.ok(h.card(id).metadata.runRecovery);
+        if (link) h.service.linkDependency({ cardId: id, dependsOn: [{ cardId: 'upstream' }] }, HUMAN);
+        h.service.replyToCard({ cardId: id, body: 'Wait for the upstream card first.' }, HUMAN);
+        await h.tick();
+        assert.equal(h.runOf(id).roleRouting.stage, 'orchestrate');
+        hold([]);
+        await h.finish(id, text);
+        hold(['Held by the test.']);
+        let turns = h.turns(id).length;
+        for (let pass = 0; pass < 40; pass++) {
+          h.clock.value += 60_000;
+          await h.tick();
+          if (h.runOf(id).status === 'running') await h.finish(id, text);
+        }
+        assert.ok(h.turns(id).length <= turns + 1, `turns: ${h.turns(id).length - turns}`);
+        assert.equal(h.service.cardWaiting(id)?.reason, 'dependency');
+      });
+    }
+  }
+});
+
+describe('a turn of MAIN that was to decide on a stop', () => {
+  for (let parent of ['none', 'split', 'earlier']) {
+    it(`names that stop first when the turn itself fails, parent: ${parent}`, async () => {
+      let { h, id } = await PARENTS[parent]();
+      let top = parent === 'split' ? MAIN : id;
+      await h.finish(id, NOTHING);
+      for (let hour = 0; hour < 30 && !openQuestions(h).length; hour++) {
+        h.clock.value += HOUR;
+        await h.tick();
+        await h.service.reconcileWorkflowRecovery({ boardId: h.board.id });
+        for (let run of allRuns(h).filter(item => item.status === 'running')) {
+          if (run.projectOrchestrator === 'main') await fail(h, run);
+          else await h.finish(run.cardId, NOTHING);
+        }
+      }
+      assert.deepEqual(openQuestions(h).map(card => card.id), [top]);
+      assert.match(h.card(top).metadata.escalation.detail, /No stage decision[^]*MAIN could not decide on it:[^]*Connection reset/);
+    });
   }
 });
 

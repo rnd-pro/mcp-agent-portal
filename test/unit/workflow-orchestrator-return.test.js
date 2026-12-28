@@ -292,7 +292,23 @@ describe('workflow board: every step outcome returns to the project orchestrator
     assert.equal(ownerNotifications('commit').length, 0);
   });
 
-  it('(e) a child slice blocked on a failed sibling returns to the orchestrator, whose turn runs despite the open edge', async () => {
+  it('(e) a child slice waits for an open sibling that failed, without a turn of its own', async () => {
+    card('parent', { columnId: 'done' });
+    card('slice-a', { parentCardId: 'parent' });
+    sg.commit([{ op: 'set', path: 'workflowRuns/run-slice-a', value: {
+      schema: 'workflow-run/v1', id: 'run-slice-a', boardId: DEFAULT_WORKFLOW_BOARD_ID, cardId: 'slice-a',
+      status: 'failed', taskIds: ['task-slice-a'], startedAt: 900, updatedAt: 950, completedAt: 950,
+    } }], 'test');
+    card('slice-b', { columnId: 'ready', parentCardId: 'parent', dependsOn: ['slice-a'] });
+    service.releaseDependencies(board.id);
+    let waiting = service.getCard('slice-b');
+    assert.equal(waiting.lifecycle, 'blocked');
+    assert.equal(waiting.metadata.dependencyDecision, undefined);
+    let woke = await service.reconcileWorkflowEscalations({ boardId: board.id });
+    assert.equal(woke.reengaged.some(item => item.cardId === 'slice-b'), false);
+  });
+
+  it('(e) a child slice blocked on a rejected sibling returns to the orchestrator, whose turn runs despite the open edge', async () => {
     card('parent', { columnId: 'done' });
     card('slice-a', { parentCardId: 'parent' });
     sg.commit([{ op: 'set', path: 'workflowRuns/run-slice-a', value: {
@@ -301,6 +317,7 @@ describe('workflow board: every step outcome returns to the project orchestrator
     } }], 'test');
     card('slice-b', { columnId: 'ready', parentCardId: 'parent', dependsOn: ['slice-a'] });
     assert.equal(service.getCard('slice-b').lifecycle, 'blocked');
+    seed('slice-a', { columnId: 'rejected' });
 
     service.releaseDependencies(board.id);
     let returned = service.getCard('slice-b');

@@ -513,6 +513,7 @@ describe('read-only stage worktree check', () => {
       free();
       await tick(4);
       assert.equal(runsOf('qu', 'audit').length, 1);
+      if (action === 'cancel') return assert.equal(columnOf('qu'), 'rejected');
 
       // An order after the stop starts an audit again.
       await harness.service.orchestrateWorkItem({
@@ -522,13 +523,14 @@ describe('read-only stage worktree check', () => {
       assert.equal(harness.runOf('qu').status, 'running');
     });
 
-    it(`keeps a ${action} after an ended audit, and tells its result to the next turn`, async () => {
+    it(`keeps a ${action} after an ended audit${action === 'stop' ? ', and tells its result to the next turn' : ''}`, async () => {
       await auditingOnTicks('be');
       await ends('be', `The page is wrong.\n${NO_VERDICT}`);
       await control('be', action);
       let turns = runsOf('be', 'orchestrate').length;
       await tick(4);
       assert.deepEqual([runsOf('be', 'audit').length, runsOf('be', 'orchestrate').length], [1, turns]);
+      if (action === 'cancel') return assert.equal(columnOf('be'), 'rejected');
 
       await harness.service.replyToCard({
         cardId: 'be',
@@ -900,13 +902,13 @@ describe('read-only stage worktree check', () => {
       });
     }
 
-    for (let action of ['stop', 'cancel']) {
-      it(`keeps a passed card open and quiet after a ${action} of an audit ordered ${moment} its decision`, async () => {
+    for (let [action, column] of [['stop', 'quality-audit'], ['cancel', 'rejected']]) {
+      it(`keeps a passed card in ${column} and quiet after a ${action} of an audit ordered ${moment} its decision`, async () => {
         await arrange('ps');
         let turns = runsOf('ps', 'orchestrate').length;
         await control('ps', action);
         await tick(6);
-        assert.deepEqual([columnOf('ps'), runsOf('ps', 'orchestrate').length], ['quality-audit', turns]);
+        assert.deepEqual([columnOf('ps'), runsOf('ps', 'orchestrate').length], [column, turns]);
       });
     }
 

@@ -40,6 +40,18 @@ export const PARENTS = {
   async closed() {
     return splitPartOfMain(await started(['a']));
   },
+  // An earlier version closed the card of a project task at its split. The parts carry the task and rest as planned cards.
+  async earlier() {
+    let { h } = await projectSplit();
+    await h.finish(MAIN, 'Split.\nWORKFLOW_RESULT: needs_follow_up');
+    await h.tick();
+    h.patchCard(MAIN, { executionChildren: undefined, returns: [] }, { columnId: 'done' });
+    h.patchCard('provision', { splitEntry: undefined });
+    for (let id of ['routing', 'acceptance']) {
+      h.patchCard(id, { splitEntry: undefined, dependencyBlock: undefined }, { columnId: 'backlog', lifecycle: 'idle' });
+    }
+    return { h, id: 'provision' };
+  },
 };
 // The card between the one that stops and the top card.
 export const BETWEEN = {
