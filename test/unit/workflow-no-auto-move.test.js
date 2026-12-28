@@ -135,9 +135,9 @@ describe('workflow board: no automatic card move', () => {
   });
 
   it('lets the orchestrator turn move its own card back out of execution, and no other agent', async () => {
-    await executed();
+    await executed('Tests failed.\nESCALATION_KIND: rework\nESCALATION_DETAIL: Correct the failing case.\nWORKFLOW_RESULT: blocked');
     assert.equal(card().columnId, 'in-progress');
-    await wake();
+    await retryWake();
     let run = harness.runOf('task');
     let lease = harness.sg.get('workflowLeases/task');
     assert.equal(run.status, 'running');
@@ -151,7 +151,8 @@ describe('workflow board: no automatic card move', () => {
     }, {
       principal: agentPrincipal({ slug: 'backend-engineer' }),
     });
-    assert.notEqual(other.status, 'accepted');
+    assert.equal(other.status, 'blocked');
+    assert.ok(other.gateResult.failures.some(failure => failure.gate === 'active_run_blocks_move'));
     assert.equal(card().columnId, 'in-progress');
     assert.equal((await transitionByTurn('ready')).status, 'accepted');
     assert.equal(card().columnId, 'ready');
@@ -175,6 +176,7 @@ describe('workflow board: no automatic card move', () => {
   it('retains the named wait without generating a fresh run', async () => {
     await executed();
     await wake();
+    harness.readyCard('child-1');
     let key = harness.runOf('task').projectOrchestrator;
     await harness.finish('task', 'WAIT_FOR: child-1 | Awaiting audit evidence\nWORKFLOW_RESULT: completed');
     await wake();

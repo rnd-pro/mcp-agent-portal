@@ -628,16 +628,16 @@ export function returnEventSupersedes(incoming, prior) {
 // aged out an unconsumed needsResponse / hard-interrupt return when enough newer sibling returns arrived
 // (fan-in of up to 64 children), silently dropping a question that must be answered. Keep every unconsumed
 // two-way return, then fill the remaining budget with the most recent others, preserving order. If the
-// unanswered questions alone exceed the limit they are all kept — a question never auto-vanishes. Nor does a reply no
-// orchestrator turn has read, or whose reading turn (`readBy`) may still die.
+// outstanding questions or routed results exceed the limit, keep them through admission.
+// An unread reply or one whose reading turn may still die stays in addition to the history.
 function capReturnInbox(list, limit) {
   if (!Array.isArray(list) || list.length <= limit) return Array.isArray(list) ? list.slice(-limit) : [];
   let isProtected = (r) => Boolean(r && (isCardReply(r) ? !r.readAt || r.readBy
-    : !r.consumedAt && (r.needsResponse || r.hardInterrupt)));
+    : r.awaitingTurn || (!r.consumedAt && (r.needsResponse || r.hardInterrupt || (r.routed && r.actionable)))));
   // Replies stay in addition to the limit: they must not push out a result that no turn has read.
   let protectedCount = list.filter(r => isProtected(r) && !isCardReply(r)).length;
   let budget = Math.max(0, limit - protectedCount);
-  let keptOthers = new Set(list.filter(r => !isProtected(r)).slice(-budget));
+  let keptOthers = new Set(budget ? list.filter(r => !isProtected(r)).slice(-budget) : []);
   return list.filter(r => isProtected(r) || keptOthers.has(r));
 }
 

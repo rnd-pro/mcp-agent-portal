@@ -49,6 +49,7 @@ export function makePool({ firstTask = 0 } = {}) {
 /**
  * @param {object} [options]
  * @param {string} [options.dir] state directory (a new temporary one by default)
+ * @param {string} [options.ledgerDir] local Agent Pool results to read after restart
  * @param {boolean} [options.load] load the state found in `dir`
  * @param {() => number} [options.now]
  * @param {() => object|null} [options.runtimeActivation] the runtime activation the owner controls use
@@ -76,6 +77,7 @@ export function createBoardHarness(options = {}) {
     now: options.now ?? (() => clock.value++),
     makeId: prefix => `${prefix}-${process.pid}-${++idSeq}`,
     projectRoot: dir,
+    ledgerDir: options.ledgerDir,
     proxyManager: pool.proxy,
     defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
     runtimeActivation: options.runtimeActivation,

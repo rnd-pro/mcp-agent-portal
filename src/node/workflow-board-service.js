@@ -6046,8 +6046,10 @@ export function createWorkflowBoardService(opts = {}) {
       at,
       restartedAt: at,
     };
-    let notices = (metadata.returns ?? []).filter(item => item.eventId?.startsWith(`guard-${card.id}-`));
-    return { ...card, metadata: consumeActionableReturns(metadata, now(), notices) };
+    metadata.returns = (metadata.returns ?? []).map(item =>
+      isWakeDrivingReturn(item) && item.eventId?.startsWith(`guard-${card.id}-`)
+        ? { ...item, consumedAt: at } : item);
+    return { ...card, metadata };
   }
 
   // Whether an orchestrator restarted the card and it requested no stage since.
@@ -6612,9 +6614,12 @@ export function createWorkflowBoardService(opts = {}) {
     let agent = role.agent;
     let orchestrateResult;
     try {
-      let own = opts.ownRoute?.cardId === card.id ? opts.ownRoute.fields : {};
+      // An inline drain also admits unrelated entries. Only its initiating card owns
+      // the caller's reason, route, lease and other request-specific instructions.
+      let request = opts.ownRoute && opts.ownRoute.cardId !== card.id ? {} : opts;
+      let own = request.ownRoute?.fields ?? {};
       orchestrateResult = await orchestrateWorkItem({
-        ...withoutRouteFields(opts),
+        ...withoutRouteFields(request),
         ...own,
         boardId: board.id,
         cardId: card.id,
@@ -6623,10 +6628,10 @@ export function createWorkflowBoardService(opts = {}) {
         expected_version: undefined,
         mode: automation.mode ?? 'auto',
         agent,
-        leaseOwner: textOrNull(opts.leaseOwner ?? opts.lease_owner) ?? agent,
+        leaseOwner: textOrNull(request.leaseOwner ?? request.lease_owner) ?? agent,
         approval_mode: own.approval_mode ?? automation.approvalMode,
         resource_group: own.resource_group ?? automation.resourceGroup,
-        reason: textOrNull(opts.reason) ?? `Admission of card ${card.id}.`,
+        reason: textOrNull(request.reason) ?? `Admission of card ${card.id}.`,
       }, { ...context, principal, stageRole: role, launch: entry.launch ?? { trigger: 'queue', actor: principal.label } });
     } catch (error) {
       // AU02: classify the thrown pre-delegate error. A TRANSIENT throw (capacity/occupancy/budget/
@@ -8375,11 +8380,15 @@ export function createWorkflowBoardService(opts = {}) {
     return null;
   }
 
+  function poolLedgerDir() {
+    return opts.ledgerDir ?? process.env.AGENT_POOL_LEDGER_DIR ?? path.join(portalStateDir(), 'agent-pool-ledger');
+  }
+
   // Agent Pool records the slot before replying. Chat and project identity cannot identify a dispatch.
   function linkedDispatch(run, runtimeTasks, ops, at) {
     let linked = runWithLinkedRuntimeTasks(run, runtimeTasks);
     if (!run.admissionId) return linked;
-    let dir = opts.ledgerDir ?? process.env.AGENT_POOL_LEDGER_DIR ?? path.join(portalStateDir(), 'agent-pool-ledger');
+    let dir = poolLedgerDir();
     let stored = resultForAdmission(run.admissionId, { dir });
     let taskId = stored?.taskId;
     if (!taskId) {
@@ -10570,7 +10579,8 @@ export function createWorkflowBoardService(opts = {}) {
     let folderRuns = runningRuns(run => run.folderCheck);
     let folderResults = folderRuns.length ? await settleHandedFolders(folderRuns, ending) : new Map();
 
-    for (let card of workCards()) {
+    let inputs = new Map(workCards().map(card => [card.id, card]));
+    for (let card of inputs.values()) {
       if (card.boardId !== board.id) continue;
       if (projectId && card.projectId !== projectId) continue;
       if (goalId && card.entityRefs?.goalId !== goalId) continue;
@@ -10920,6 +10930,9 @@ export function createWorkflowBoardService(opts = {}) {
           && !run.recoveryFor && (!isOrchestratorRun(run) || watchdogReason === RUN_LOST_REASON_QUIET)
           && (watchdogLost || runInterruptionResumable(run, runtimeTasks))
           && !resumeExhausted;
+        if (nextStatus === 'completed' && !routeStop && !run.diagnostic && hasQueuedActionableReturn(latestCard)) {
+          reconcileLiveWakes(latestCard, run, runtimeTasks, currentNow);
+        }
         // An input revision the run predates has not been delivered to the orchestrator yet: the run's result
         // is kept and the orchestrator decides first, at this stage boundary, before any further stage starts.
         let revisionHold = terminal && !settledByDecomposition && !resumableInterruption && undeliveredRevisionOf(latestCard, run);
@@ -11638,6 +11651,11 @@ export function createWorkflowBoardService(opts = {}) {
         || !liveRun || stageRequest(liveRun, '') !== check.stage) {
         return { ...abortOwnershipPass(), reason: 'stage_authority_changed' };
       }
+    }
+    // Checkout reads can yield to replies, receipts or pauses on either the worker
+    // or a parent. A metadata merge need not increment the card's version.
+    for (let id of ownerReturnDrafts.keys()) {
+      if (!isDeepStrictEqual(inputs.get(id), stateGraph.get(`workflowCards/${id}`))) return abortOwnershipPass();
     }
     if (ops.length) {
       // The daemon's self-driven reconcile is slot/step/lease bookkeeping — gated on
@@ -13656,12 +13674,8 @@ export function createWorkflowBoardService(opts = {}) {
         '- Permission and approval policy stay board/human-owned; this channel only proposes.',
       ].filter(Boolean).join('\n')
       : '';
-    // Structured intermediate child results delivered to this card's inbox (routed from a live child, an
-    // intermediate self-return, or a join completion). Distinct from the ~5-line laundered reason string
-    // (summarizeQueuedReturns) the wake driver folds into args.reason: this renders the typed return —
-    // kind, detail, the routed/terminal/hardInterrupt flags, and a one-line payload digest — so the
-    // re-engaged orchestrator can act on the actual intermediate evidence, not a summary. Filtered to the
-    // wake-driving set (actionable + unconsumed + intermediate-or-routed), matching hasQueuedActionableReturn.
+    // Enqueue consumes the wake. The receiving run still needs its evidence after
+    // a delay or restart. Use the persisted admission and this card's own inbox.
     let isOrchestrate = !isAudit && (
       args.stage === 'orchestrate'
       || cardStageAction(ensureBoard(card.boardId), card) === 'orchestrate'
@@ -13671,11 +13685,12 @@ export function createWorkflowBoardService(opts = {}) {
       let hash = crypto.createHash('sha256').update(`${card.id}:${item.payload.commentId}`);
       return item.eventId === `reply-${hash.digest('hex').slice(0, 24)}`;
     };
+    let admitted = new Set(isOrchestrate ? args.admittedEvents : []);
     let queuedReturns = Array.isArray(card.metadata?.returns)
       ? card.metadata.returns.filter(item => !isOwnerReply(item) && !(isOrchestrate && isCardReply(item)))
         .filter(item => (isRevisionReturn(item)
           ? args.stage === 'orchestrate' && isRevisionBriefReturn(item)
-          : isWakeDrivingReturn(item)))
+          : isWakeDrivingReturn(item) || admitted.has(item.eventId)))
       : [];
     let summarizeReturnPayload = (payload) => {
       if (!payload || typeof payload !== 'object') return '';
@@ -13691,7 +13706,7 @@ export function createWorkflowBoardService(opts = {}) {
       ? [
         '',
         '',
-        `Intermediate child returns (${queuedReturns.length}) delivered to this card — structured evidence for the routing decision below:`,
+        `${admitted.size ? 'Queued returns' : 'Intermediate child returns'} (${queuedReturns.length}) delivered to this card — structured evidence for the routing decision below:`,
         ...queuedReturns.map((item) => {
           let flags = [
             item.routed === true ? 'routed' : '',
@@ -14370,6 +14385,7 @@ export function createWorkflowBoardService(opts = {}) {
       executionTarget: projectSession ? executionTargetForCard(board, card) : null,
       stageProtocol,
       runId: run.id,
+      admittedEvents: run.launch?.eventIds,
       ownerGuidance,
       sharedBrief,
       reports: routedStage === 'orchestrate' && projectSession?.record.key !== MAIN_SCOPE ? await storeReportsFor(card) : null,
@@ -15488,6 +15504,13 @@ export function createWorkflowBoardService(opts = {}) {
     }
     card = liveCard;
     let unread = unreadReplies(card, getRunsForCard(card.id));
+    let launch = context.launch ?? { trigger: 'direct', actor };
+    if (stageAction === 'orchestrate') {
+      let retained = (card.metadata.returns ?? [])
+        .filter(item => !isCardReply(item) && !isRevisionReturn(item) && (item.awaitingTurn || isWakeDrivingReturn(item)))
+        .map(item => item.eventId);
+      if (retained.length) launch = { ...launch, eventIds: uniqueArray([...(launch.eventIds ?? []), ...retained]) };
+    }
     let ts = now();
     // A run id the caller passes names the caller's own run when it already exists; admission never
     // overwrites an existing run record with a new card's run.
@@ -15505,7 +15528,7 @@ export function createWorkflowBoardService(opts = {}) {
       status: 'requested',
       leaseOwner: lease.leaseOwner,
       dispatchPrincipal: principal.id,
-      launch: context.launch ?? { trigger: 'direct', actor },
+      launch,
       admissionId: effectiveArgs.admission_id ?? effectiveArgs.admissionId
         ?? (args.delegate === false ? null : computeAdmissionId(board.id, card.id, directIdentity.enqueuedAt, directIdentity.queueEpoch)),
       taskIds: effectiveArgs.taskIds ?? effectiveArgs.task_ids,
@@ -15671,7 +15694,7 @@ export function createWorkflowBoardService(opts = {}) {
         ...asObject(card.metadata),
         ...(delegated.ok && isOrchestratorRun(run) && !nextRun.diagnostic ? {
           orchestratorWait: undefined,
-          returns: withRepliesRead(card, unread, run.id, ts),
+          returns: withTurnRead(card, unread, run, ts),
           startOrderedByAgent: undefined,
         } : {}),
         ...(delegationFailed && !parkForRoute && !card.recoveryFlags?.includes('needs_audit') ? { startFailureFlag: true } : {}),
@@ -16712,10 +16735,17 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  // A queued, undelivered actionable return waiting to wake the orchestrator. The inbox holds at most
-  // 12 entries (coalesceReturnEvents); a soft `progress`/`partial` is not actionable, so it never wakes
-  // the loop. `consumedAt` is stamped when the driver re-engages (delivered ⟺ consumed), so this goes
-  // false until a NEW return is minted — the idempotent edge of the level-triggered wake (S9a/S9b).
+  // Enqueue consumes the wake. Keep the evidence until its recipient starts.
+  function withTurnRead(card, unread, run, at) {
+    let admitted = new Set(run.launch?.eventIds);
+    return withRepliesRead(card, unread, run.id, at)?.map(item => {
+      if (isCardReply(item) || isRevisionReturn(item) || !admitted.has(item.eventId)) return item;
+      let delivered = { ...item, consumedAt: item.consumedAt ?? at };
+      delete delivered.awaitingTurn;
+      return delivered;
+    });
+  }
+
   function hasQueuedActionableReturn(card = {}) {
     // Wake-DRIVING returns only: an intermediate actionable return (the card needs routing/a reply) or a
     // routed result delivered to this card (a join completion). A bare self-completion terminal return
@@ -16725,39 +16755,59 @@ export function createWorkflowBoardService(opts = {}) {
     return Array.isArray(returns) && returns.some(item => isWakeDrivingReturn(item));
   }
 
-  // Compact one-line-per-return summary of the returns that actually DROVE this wake (wake-driving:
-  // intermediate actionable or routed), newest first and capped, folded into the re-engagement reason
-  // so the orchestrator wakes once and sees the batch (S10a). A bare self-completion terminal return is
-  // not wake-driving, so it is not presented as a wake cause. Reuses the reason field — no new transport.
-  function summarizeQueuedReturns(card = {}, limit = 5) {
-    let returns = card?.metadata?.returns;
-    if (!Array.isArray(returns)) return '';
-    let lines = returns
-      .filter(item => isWakeDrivingReturn(item) && !isCardReply(item))
-      .slice(-limit)
-      .reverse()
-      .map(item => `- ${item.kind}${item.detail ? `: ${item.detail}` : ''}`);
-    return lines.length ? `Queued returns (${lines.length}):\n${lines.join('\n')}` : '';
-  }
-
   // A newly arrived event must not change the key of one already waiting for its receipt.
   // Agent Pool uses this key in a file name, so keep it bounded and free of path characters.
+  function liveWakeKey(card, item) {
+    return 'wake-' + crypto.createHash('sha256').update(JSON.stringify([card.id, item.eventId])).digest('hex');
+  }
+
   function liveWakeRequest(card, item) {
-    let key = crypto.createHash('sha256').update(JSON.stringify([card.id, item.eventId])).digest('hex');
     let one = { id: card.id, metadata: { returns: [item] } };
-    let body = isCardReply(item) ? repliesBlock(one, []).trim() : summarizeQueuedReturns(one);
+    let body = isCardReply(item) ? repliesBlock(one, []).trim() : `- ${item.kind}${item.detail ? `: ${item.detail}` : ''}`;
     let reason = isCardReply(item) ? (isPersonReply(item) ? 'A person replied on this card.' : 'A reply arrived on this card.')
       : item.hardInterrupt ? 'A blocked child asks for a decision on this card.' : 'A result arrived on this card.';
-    return { wake_id: 'wake-' + key, message: reason + '\n' + body };
+    return { wake_id: liveWakeKey(card, item), message: reason + '\n' + body };
+  }
+
+  function deliveredReturn(item, run, at) {
+    let receipt = { ...item, consumedAt: at, deliveredToRunId: run.id };
+    if (!isOrchestratorRun(run) || !isCardReply(item)) return receipt;
+    return withRepliesRead({ metadata: { returns: [receipt] } }, [item], run.id, at)[0];
+  }
+
+  // The hook may have delivered the input after the last poll. Reconcile on the card
+  // draft so the receipt and the completed run survive restart together.
+  function reconcileLiveWakes(card, run, tasks, at) {
+    if (!run.admissionId || run.taskIds?.length !== 1 || run.cardId !== card.id) return;
+    let taskId = run.taskIds[0];
+    let task = tasks.get(taskId);
+    if (task?.id !== taskId || (task.workflowRunId && task.workflowRunId !== run.id)
+      || (task.workflow?.runId && task.workflow.runId !== run.id)
+      || (task.workflowCardId && task.workflowCardId !== card.id)
+      || (task.workflow?.cardId && task.workflow.cardId !== card.id)
+      || (task.admissionId && task.admissionId !== run.admissionId)) return;
+    let stored = resultForAdmission(run.admissionId, { dir: poolLedgerDir() });
+    if (stored?.taskId !== taskId || stored.status !== 'done' || stored.error
+      || !Number.isSafeInteger(stored.completedAt) || stored.completedAt > at) return;
+    let result = stored.result;
+    if (!Array.isArray(result?.wakeReceipts) || result.exitCode !== 0 || result.errors?.length
+      || result.signal || result.softTimeout || result.stopped || result.suspended || result.resumeFailure || result.routeViolation) return;
+    card.metadata.returns = card.metadata.returns.map(item => {
+      if (!isWakeDrivingReturn(item) || !item.eventId) return item;
+      let key = liveWakeKey(card, item);
+      let matches = result.wakeReceipts.filter(receipt => receipt?.wakeId === key);
+      if (matches.length !== 1) return item;
+      let time = matches[0].deliveredAt;
+      return Number.isSafeInteger(time) && time > 0 && time >= run.startedAt && time >= item.raisedAt && time <= stored.completedAt
+        ? deliveredReturn(item, run, time) : item;
+    });
   }
 
   function acknowledgeLiveWake(card, eventId, run) {
     persistCardMetadata(card, metadata => {
       metadata.returns = (metadata.returns ?? []).map(item => {
         if (item.eventId !== eventId || item.consumedAt) return item;
-        let receipt = { ...item, consumedAt: now(), deliveredToRunId: run.id };
-        if (!isOrchestratorRun(run) || !isCardReply(item)) return receipt;
-        return withRepliesRead({ metadata: { returns: [receipt] } }, [item], run.id, receipt.consumedAt)[0];
+        return deliveredReturn(item, run, now());
       });
     });
   }
@@ -16796,21 +16846,20 @@ export function createWorkflowBoardService(opts = {}) {
     return delivered.length ? { cardId: card.id, kind: 'live_wake_delivered', eventIds: delivered } : null;
   }
 
-  // Stamp `consumedAt` on every wake-DRIVING return so it wakes the orchestrator ONCE, not every tick
-  // (S9b) — `consumedAt` then precisely means "this return drove a delivery". A bare self-completion
-  // terminal return is not wake-driving (it never re-engages its own card), so it is left untouched as a
-  // record. History survives (entries are marked, never deleted; the 12-cap bounds growth).
-  // A return MAIN does not act on yet (`due` leaves it out) stays queued.
-  function consumeActionableReturns(metadata, currentNow, due) {
+  // Replies and revisions already have their own read tracking.
+  function consumeActionableReturns(metadata, currentNow) {
     let returns = metadata?.returns;
     if (!Array.isArray(returns) || !returns.some(item => isWakeDrivingReturn(item))) {
       return metadata;
     }
     return {
       ...metadata,
-      returns: returns.map(item => (
-        isWakeDrivingReturn(item) && due.includes(item) ? { ...item, consumedAt: currentNow } : item
-      )),
+      returns: returns.map(item => {
+        if (!isWakeDrivingReturn(item)) return item;
+        let queued = { ...item, consumedAt: currentNow };
+        if (!isCardReply(item) && !isRevisionReturn(item)) queued.awaitingTurn = true;
+        return queued;
+      }),
     };
   }
 
@@ -17046,14 +17095,9 @@ export function createWorkflowBoardService(opts = {}) {
       // the attempt accrual / re-engagement progress, so consumed ⟺ delivered. If no run is started
       // (the guards above `continue` before this point), the returns stay unconsumed and retry next
       // tick; once stamped, `hasQueuedActionableReturn` returns false until a NEW return is minted.
-      let consumedMetadata = consumeActionableReturns(escalationMetadata, currentNow, card.metadata?.returns ?? []);
+      let consumedMetadata = consumeActionableReturns(escalationMetadata, currentNow);
       if (hardInterruptWake || humanReplyWake) delete consumedMetadata.orchestratorWait;
-      // The prompt lists the replies themselves, however long the turn waits in the queue.
-      let returnSummary = summarizeQueuedReturns(card);
-      if (inPlace) {
-        let outcome = [returnSummary, escalated ? state.detail : null].filter(Boolean).join('\n');
-        consumedMetadata = withOrchestratorTurn(consumedMetadata, outcome, currentNow);
-      }
+      if (inPlace) consumedMetadata = withOrchestratorTurn(consumedMetadata, escalated ? state.detail : null, currentNow);
       // A return-only wake the board cannot start yet (mode, pickup, capacity) is left untouched.
       if (!escalated && !repliedInLane && !autoOrchestrationCandidate(board, { ...card, metadata: consumedMetadata }, {
         humanReplyWake,
@@ -17074,37 +17118,40 @@ export function createWorkflowBoardService(opts = {}) {
         createdAt: card.createdAt,
         updatedAt: currentNow,
       });
-      // A new admission writes this card and its consumed returns in one queue transaction.
-      // Existing entries, escalation accrual and lane transitions own a separate durable write.
-      if (queued || escalated || repliedInLane) {
-        stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: accruedCard }], sourceForPrincipal(principal));
-      }
-
       // A completed stage can return fresh evidence immediately through normal admission.
       let sourceRun = accrued?.lastRunId && stateGraph.get(`workflowRuns/${accrued.lastRunId}`);
       let readyReturn = attemptCount === 1 && sourceRun?.status === 'completed'
         && ((accrued.kind === 'insufficient_permission' && !isOrchestratorRun(sourceRun))
           || (accrued.kind === 'rework' && (cardColumnAction(board, card) === 'audit'
             || card.metadata.dependencyDecision?.cycle || card.metadata.orchestratorReturns?.cause?.startsWith('checklist_'))));
-      // Batch queued returns in the reason so the orchestrator wakes once.
       let reengageReason = escalated
         ? `Escalation re-engagement #${attemptCount} (${accrued.kind}).`
         : 'Return re-engagement.';
       let trigger = humanReplyWake ? 'reply' : escalated ? 'escalation' : 'return';
       // This admission consumes one batch. Never choose a source by timestamp.
       let pending = (card.metadata?.returns ?? []).filter(isWakeDrivingReturn);
-      let runIds = uniqueArray([accrued?.lastRunId, ...pending.map(item => item.runId)]);
+      let runIds = uniqueArray([...(queued?.launch?.runIds ?? []), queued?.launch?.runId, accrued?.lastRunId, ...pending.map(item => item.runId)]);
       let launch = {
-        trigger, actor: principal.label,
+        trigger, actor: principal.label, ...queued?.launch,
         runId: runIds.length === 1 ? runIds[0] : null,
         ...(runIds.length > 1 ? { runIds } : {}),
-        ...(pending.length ? { eventIds: uniqueArray(pending.map(item => item.eventId)) } : {}),
+        ...(pending.length ? { eventIds: uniqueArray([...(queued?.launch?.eventIds ?? []), ...pending.map(item => item.eventId)]) } : {}),
       };
+      // A queued card keeps its admission. Save the new event IDs in the same write
+      // as their consumption. A turn already being dispatched will get a later wake.
+      if (queued || escalated || repliedInLane) {
+        let ops = [{ op: 'set', path: `workflowCards/${card.id}`, value: accruedCard }];
+        if (queued) {
+          if (card.lifecycle !== 'queued' || stateGraph.get(`workflowAdmissions/${queued.admissionId}`)) continue;
+          ops.push({ op: 'set', path: `workflowQueueEntries/${queued.admissionId}`, value: { ...queued, launch } });
+        }
+        stateGraph.commit(ops, sourceForPrincipal(principal), { durable: true });
+      }
       let wakeContext = { ...daemonContext, launch };
       let reengageArgs = {
         boardId: board.id,
         cardId: card.id,
-        reason: !inPlace && returnSummary ? `${reengageReason}\n${returnSummary}` : reengageReason,
+        reason: reengageReason,
         escalation: accrued,
         delegate: args.delegate,
         notBefore: readyReturn ? null : nextAttemptAt,
@@ -17144,8 +17191,11 @@ export function createWorkflowBoardService(opts = {}) {
         let liveReturns = Array.isArray(live?.metadata?.returns) ? live.metadata.returns : null;
         if (liveReturns) {
           let restored = liveReturns.map((r) => {
-            if (r && r.consumedAt === currentNow) { let rest = { ...r }; delete rest.consumedAt; return rest; }
-            return r;
+            if (!r || r.consumedAt !== currentNow) return r;
+            let rest = { ...r };
+            delete rest.consumedAt;
+            delete rest.awaitingTurn;
+            return rest;
           });
           if (JSON.stringify(restored) !== JSON.stringify(liveReturns)
             && stateGraph.get(`workflowCards/${card.id}`)?.version === live.version) {
