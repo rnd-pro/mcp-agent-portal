@@ -212,8 +212,8 @@ export async function endTurn(h, end) {
   return run;
 }
 
-export async function projectSplit(prepare = async () => {}) {
-  let h = open({ rows: [{ ...LAYOUT, project: 'shop' }], projectBoard: true });
+export async function projectSplit(prepare = async () => {}, options = {}) {
+  let h = open({ rows: [{ ...LAYOUT, project: 'shop' }], projectBoard: true, ...options });
   let cwd = path.join(h.dir, 'shop');
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd });
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'base'], { cwd });

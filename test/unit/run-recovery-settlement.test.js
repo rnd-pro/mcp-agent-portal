@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import { unreadReplies } from '../../src/node/orchestration/card-replies.js';
 import { choosesNewMain } from '../../src/node/orchestration/missing-main.js';
 import { NEW_LINES } from '../../src/node/orchestration/owner-answers.js';
+import { NOTHING, PARENTS, fail } from './fixtures/board-stops.js';
 import {
   AGENT, DAY, ENDED_PID, HOUR, HUMAN, LAYOUT, MAIN, THEME, closeTasks, decide, failedAttempt, projectSplit, recoveringProject, started,
 } from './fixtures/tracker-task-board.js';
@@ -544,23 +545,66 @@ describe('a missing conversation of MAIN', () => {
     });
   }
 
-  it('judges each edit of the row alone and shows the question as long as it is open', async () => {
-    let h = await lostMain({ rows: [{ ...LAYOUT, context: '' }], contextFields: ['context'] });
-    let answer = async text => {
-      await writeOnRow(h, `${h.row('T-1').context}\n${text}`);
-    };
-    let turns = h.turns().length;
-    for (let text of ['What is this?', 'Do nothing yet', 'Not sure.']) {
-      await answer(text);
-      let { status, notification } = h.row('T-1');
-      assert.equal(status, 'Waiting for user');
-      assert.match(notification, /Start a new MAIN conversation with the present state/, text);
-      assert.equal(h.turns().length, turns);
+  // The card that asks for the lost conversation: the card of the row, or an open part below it when that card is closed.
+  const ASKING = {
+    'the task card': async () => ({
+      h: await lostMain({ rows: [{ ...LAYOUT, context: '' }], contextFields: ['context'] }),
+      id: MAIN,
+    }),
+    async 'a part below a closed task card'() {
+      let { h, id } = await PARENTS.earlier({
+        rows: [{ ...LAYOUT, project: 'shop', context: '' }],
+        contextFields: ['context'],
+      });
+      // The part ends without a decision until its stop is due for MAIN.
+      let run = h.runOf(id);
+      for (let hour = 0; hour < 30 && run.projectOrchestrator !== 'main'; hour++) {
+        if (run.status === 'running') await h.finish(id, NOTHING);
+        h.clock.value += HOUR;
+        await h.tick();
+        await h.service.reconcileWorkflowRecovery({ boardId: h.board.id });
+        run = h.runOf(id);
+      }
+      assert.deepEqual([run.projectOrchestrator, run.status], ['main', 'running']);
+      await fail(h, run, {
+        error: 'No conversation found',
+        resumeFailure: { provider: run.routing?.provider ?? 'codex', sessionId: 'original-session', evidence: 'missing_reported' },
+      });
+      await h.tick();
+      await h.poll();
+      assert.equal(h.card().columnId, 'done');
+      return { h, id };
+    },
+  };
+  for (let [place, lose] of Object.entries(ASKING)) {
+    for (let earlier of [
+      [],
+      ['Do nothing yet'],
+      ['What is this?', 'Do nothing yet'],
+      ['What happened?', 'I do not understand this'],
+      ['What is this?', 'Do nothing yet', 'Not sure.'],
+    ]) {
+      it(`judges each edit of the row alone and shows the question as long as it is open: ${place}, after ${earlier.length ? earlier.join(' / ') : 'no other line'}`, async () => {
+        let { h, id } = await lose();
+        assert.ok(h.card(id).metadata.orchestratorBlock?.missingSession);
+        let answer = async text => {
+          await writeOnRow(h, `${h.row('T-1').context}\n${text}`);
+        };
+        let turns = h.turns(id).length;
+        for (let text of earlier) {
+          await answer(text);
+          let { status, notification } = h.row('T-1');
+          assert.equal(status, 'Waiting for user');
+          assert.match(notification, /Start a new MAIN conversation with the present state/, text);
+          assert.equal(h.turns(id).length, turns);
+        }
+        await answer(LABEL);
+        assert.equal(h.card(id).metadata.orchestratorBlock?.missingSession, undefined, 'an earlier line does not cancel the choice');
+        assert.equal(h.turns(id).length, turns + 1);
+        assert.equal(h.pool.calls.at(-1).session_id, undefined);
+      });
     }
-    await answer(LABEL);
-    assert.equal(h.turns().length, turns + 1, 'an earlier line does not cancel the choice');
-    assert.equal(h.pool.calls.at(-1).session_id, undefined);
-  });
+  }
 
   it('keeps a reply beside a finished answer, and one choice frees every task', async () => {
     let h = await lostMain();

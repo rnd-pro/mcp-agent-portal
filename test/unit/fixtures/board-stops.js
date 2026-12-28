@@ -41,8 +41,8 @@ export const PARENTS = {
     return splitPartOfMain(await started(['a']));
   },
   // An earlier version closed the card of a project task at its split. The parts carry the task and rest as planned cards.
-  async earlier() {
-    let { h } = await projectSplit();
+  async earlier(options = {}) {
+    let { h } = await projectSplit(undefined, options);
     await h.finish(MAIN, 'Split.\nWORKFLOW_RESULT: needs_follow_up');
     await h.tick();
     h.patchCard(MAIN, { executionChildren: undefined, returns: [] }, { columnId: 'done' });
