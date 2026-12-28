@@ -120,16 +120,19 @@ export function createBoardHarness(options = {}) {
     if (!result.ok) throw new Error('Fixture stage request refused: ' + result.reason);
   }
 
-  async function finish(cardId, text, status = 'completed') {
+  async function finish(cardId, text, status = 'completed', otherTasks = []) {
     let run = runOf(cardId);
     requestFixtureStage(run, text, status);
-    let runtimeTasks = new Map(run.taskIds.map(taskId => [taskId, {
-      id: taskId,
-      status,
-      completedAt: clock.value,
-      ...(status === 'completed' ? recoveryFinal({ response: text }) : {}),
-      events: [{ text }],
-    }]));
+    let runtimeTasks = new Map([
+      ...otherTasks,
+      ...run.taskIds.map(taskId => [taskId, {
+        id: taskId,
+        status,
+        completedAt: clock.value,
+        ...(status === 'completed' ? recoveryFinal({ response: text }) : {}),
+        events: [{ text }],
+      }]),
+    ]);
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, runtimeTasks);
   }
 

@@ -769,7 +769,8 @@ cancel or rejection of the task card in the app. The open cards below it end on 
 same path: running work ends, files and commits stay, finished cards stay as they
 are, and nobody is asked about them. A task card that the board closed, for example
 after a split, ends nothing: its parts go on, and the owner is asked on the part
-that stops.
+that stops. An edit of the row opens such a card again. Its orchestrator reads the
+edit once, and the card then waits for its open parts.
 
 A reply on an open card is always read. A reply of a person on a closed card is
 refused with the reason. A review round of a closed card is still recorded and

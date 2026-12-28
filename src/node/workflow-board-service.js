@@ -16575,6 +16575,11 @@ export function createWorkflowBoardService(opts = {}) {
     if (replan) {
       // A commit hold stays: the orchestrator decides it on the revised card, as the commit gate checks the audited manifest.
       for (let key of ['plan', 'escalation', 'awaitingHuman', 'resolution', 'commitDecision', 'orchestratorTurn', 'runRecovery']) delete metadata[key];
+      // An earlier version closed a task card at its split without a record of its parts. Reopened, it waits for the open ones.
+      if (closedAs(card) && !isMainCard(card) && !metadata.executionChildren) {
+        let parts = childCardsForParent(card.id).filter(mainResults.isOpen);
+        if (parts.length) metadata.executionChildren = withParts(card, parts.filter(part => !closedAs(part)));
+      }
     }
     let nextCard = normalizeWorkflowCardInput({
       ...card,
