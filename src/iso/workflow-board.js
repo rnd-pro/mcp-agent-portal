@@ -2276,6 +2276,7 @@ function normalizeRunSuspension(value) {
   if (!value || typeof value !== 'object') return null;
   return {
     reason: textOrNull(value.reason),
+    ...(textOrNull(value.drainId) ? { drainId: textOrNull(value.drainId) } : {}),
     requestedAt: value.requestedAt ?? null,
     taskIds: textArray(value.taskIds),
     reachedAt: value.reachedAt ?? null,

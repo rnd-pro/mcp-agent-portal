@@ -37,6 +37,7 @@ import { readRuntimeHealth } from './runtime-health.js';
  * @property {'draining'|'stop_desktop'|'snapshotting'|'replacing'|'candidate_starting'|
  *   'stop_for_restore'|'restoring_state'|'restoring'|'committed'|'rolled_back'|'cancelled'} phase
  * @property {number} [generation]
+ * @property {string} [interruptedDrainId] only when a new backend verified a crash during drain
  * @property {number} [intakePausedAt]
  * @property {number} [intakePauseMs]
  * @property {number} [updatedAt]

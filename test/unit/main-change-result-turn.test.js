@@ -53,15 +53,15 @@ describe('the turn that follows a restart or an update MAIN started', () => {
   }
 
   /** The real report of a healthy backend, whose clock is later than the result from here on. */
-  function report(right, phase) {
-    let authorization = { cardId: TARGET, taskId: 'any', commit: COMMIT };
+  function report(right, phase, { interruptedDrainId, taskId = harness.sg.get(`${MAIN_RIGHTS_STATE_PATH}/${CHANGE}`)?.taskId } = {}) {
+    let authorization = { cardId: TARGET, taskId, commit: COMMIT };
     if (right === 'restart') {
       writeDurable(managedRestartFile(harness.dir), {
-        id: CHANGE, phase, authorization, requestedAt: 1000, updatedAt: 3000, drain: { suspended: 0 }, reason: null,
+        id: CHANGE, phase, authorization, interruptedDrainId, requestedAt: 1000, updatedAt: 3000, drain: { suspended: 0 }, reason: null,
       });
     } else {
       writeDurable(handoverFile(harness.dir), {
-        id: CHANGE, phase, authorization, stateDir: harness.dir, previousCommit: COMMIT, commit: COMMIT, fromGeneration: 1, generation: 2,
+        id: CHANGE, phase, authorization, interruptedDrainId, stateDir: harness.dir, previousCommit: COMMIT, commit: COMMIT, fromGeneration: 1, generation: 2,
       });
     }
     createChangeResults({
@@ -569,6 +569,93 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     await harness.tick();
     assert.deepEqual([turns(), block()], [2, 'undecided']);
   });
+
+  // The durable task left by load-reconcile when the backend died before a suspension receipt.
+  async function loseDuringDrain({ drainId = `desktop-${CHANGE}`, runPatch = {}, taskPatch = {} } = {}) {
+    let run = harness.runOf('task');
+    let [id] = run.taskIds;
+    harness.sg.merge(`workflowRuns/${run.id}`, {
+      suspension: { drainId, requestedAt: harness.clock.value, taskIds: [id] }, ...runPatch,
+    });
+    let task = {
+      status: 'lost', completedAt: harness.clock.value, continuity: { outcome: 'lost', at: harness.clock.value },
+      pid: 2_147_483_647, workflowRunId: run.id, workflowCardId: run.cardId, chatId: run.sessionChatId,
+      error: 'Server restarted', events: [], ...taskPatch,
+    };
+    harness.sg.commit([{ op: 'set', path: `tasks/${id}`, value: task }], 'test');
+    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id });
+    assert.deepEqual([harness.runOf('task').status, block()], ['error', 'run_recovery']);
+    return run;
+  }
+
+  for (let [mode, right, phase] of [['armed', 'update', 'cancelled'], ['autonomous', 'restart', 'failed']]) {
+    it(`delivers the interrupted ${right} once after a crash during drain on an ${mode} board`, async () => {
+      harness.service.updateWorkflowBoard({ patch: { mode }, actor: 'test', reason: 'pickup' });
+      apply(right);
+      let drainId = `${right === 'update' ? 'desktop' : 'restart'}-${CHANGE}`;
+      let notify = () => report(right, phase, { interruptedDrainId: drainId });
+      if (mode === 'armed') notify();
+      let lost = await loseDuringDrain({ drainId });
+      if (mode === 'autonomous') {
+        await harness.tick();
+        assert.deepEqual([turns(), block()], [1, 'run_recovery'], 'no wake on loss alone');
+        notify();
+      }
+      harness.patchCard('task', { recoveryFlags: ['blocked'] });
+      await reload();
+      await harness.tick();
+      assert.deepEqual([turns(), block()], [1, 'run_recovery'], 'respect a pause across restart');
+      harness.patchCard('task', { recoveryFlags: [] });
+      await harness.tick();
+      let next = harness.runOf('task');
+      assert.deepEqual([turns(), block(), next.sessionChatId], [2, undefined, lost.sessionChatId]);
+      assert.equal(harness.sg.get(`workflowRuns/${lost.id}`).status, 'error');
+      assert.equal(next.runtimeResultIds.length, 1);
+      assert.equal(prompt().split('\n').filter(line => line.includes(`${CHANGE}: ${phase}`)).length, 1);
+      await harness.finish('task', UNDECIDED);
+      await reload();
+      notify();
+      await harness.tick();
+      assert.deepEqual([turns(), block(), queued().length], [2, 'undecided', 0]);
+    });
+  }
+
+  for (let [name, patch] of [
+    ['no suspension', { runPatch: { suspension: null } }],
+    ['another drain', { drainId: 'desktop-previous' }],
+    ['uncertain delivery', { runPatch: { deliveryUnknown: true } }],
+    ['another conversation', { taskPatch: { chatId: 'other' } }],
+    ['a different scope', { runPatch: { stageScopeRevision: 'other' } }],
+    ['a live worker', { taskPatch: { pid: process.pid } }],
+    ['an unknown worker', { taskPatch: { pid: null } }],
+    ['unverified loss', { taskPatch: { continuity: null } }],
+  ]) {
+    it(`preserves the MAIN stop for ${name} despite a cancelled update`, async () => {
+      apply('update');
+      await loseDuringDrain(patch);
+      report('update', 'cancelled', { interruptedDrainId: `desktop-${CHANGE}` });
+      await harness.tick();
+      assert.deepEqual([turns(), block(), queued().length], [1, 'run_recovery', 0]);
+    });
+  }
+
+  for (let [reason, right, details] of [
+    ['a different operation', 'restart', { interruptedDrainId: `desktop-${CHANGE}` }],
+    ['a foreign authorization', 'update', { interruptedDrainId: `desktop-${CHANGE}`, taskId: 'other' }],
+    ['a withdrawal', 'update', {}],
+    ['an expired drain', 'update', { interruptedDrainId: `desktop-${CHANGE}` }],
+  ]) {
+    it(`keeps the stop after ${reason} under the same id`, async () => {
+      apply('update');
+      if (reason === 'an expired drain') {
+        harness.sg.commit([{ op: 'set', path: `runtimeContinuity/drains/desktop-${CHANGE}`, value: { outcome: 'deadline' } }], 'test');
+      }
+      await loseDuringDrain();
+      report(right, right === 'restart' ? 'failed' : 'cancelled', details);
+      await harness.tick();
+      assert.deepEqual([turns(), block(), queued().length], [1, 'run_recovery', 0]);
+    });
+  }
 
   for (let [name, early] of [['before', false], ['after', true]]) {
     it(`gives a suspended run that resumes ${name} the report one turn with the result`, async () => {

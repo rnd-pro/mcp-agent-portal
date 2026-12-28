@@ -1,4 +1,4 @@
-import { runtimeResultOf } from '../orchestration/runtime-signals.js';
+import { RUNTIME_CHANNEL, runtimeResultOf } from '../orchestration/runtime-signals.js';
 import { MAIN_RIGHTS_STATE_PATH } from './right-record.js';
 import { MAIN_RIGHT } from './rights.js';
 
@@ -26,4 +26,20 @@ export function startedChanges(sg, runs) {
     results: own.map(record => runtimeResultOf(sg, record.id))
       .filter(result => result && !delivered.has(result.journalId) && (boundary == null || result.at > boundary)),
   };
+}
+
+/**
+ * The previous backend died during this exact request. A normal deadline or withdrawal
+ * cannot supply new evidence about a later crash of the task.
+ * @param {object} sg state graph
+ * @param {object} run interrupted MAIN turn with a single task
+ * @returns {boolean} whether its own interrupted change is awaiting delivery
+ */
+export function hasInterruptedChange(sg, run) {
+  let drainId = run.suspension?.drainId;
+  if (!drainId || sg.get(`runtimeContinuity/drains/${drainId}`)) return false;
+  let { pending, results } = startedChanges(sg, [run]);
+  return !pending && results.some(result => result.interruptedDrainId === drainId
+    && ((result.applied?.right === MAIN_RIGHT.UPDATE && result.channel === RUNTIME_CHANNEL.HANDOVER && result.outcome === 'cancelled')
+      || (result.applied?.right === MAIN_RIGHT.RESTART && result.channel === RUNTIME_CHANNEL.RESTART && result.outcome === 'failed')));
 }

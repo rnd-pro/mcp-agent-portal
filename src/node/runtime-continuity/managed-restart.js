@@ -16,6 +16,7 @@ import { processState } from './release-launch.js';
 export const DRAIN_DEADLINE_MS = 5 * 60_000;
 const STOP_DEADLINE_MS = 15_000;
 const HEALTH_DEADLINE_MS = 60_000;
+const restartDrainId = id => `restart-${id}`;
 const TERMINAL_PHASES = new Set([
   'done',
   'cancelled',
@@ -34,6 +35,7 @@ const TERMINAL_PHASES = new Set([
  * @property {number} requestedAt
  * @property {number} updatedAt
  * @property {object|null} drain
+ * @property {string} [interruptedDrainId] only when the previous backend died during drain
  * @property {number|null} stopRequestedAt
  * @property {{generation: number, process: object, restartMs: number}|null} result
  * @property {string|null} reason
@@ -147,7 +149,7 @@ export function createManagedRestart({
   }
 
   async function handOver(record, deadlineMs) {
-    let drainId = `restart-${record.id}`;
+    let drainId = restartDrainId(record.id);
     try {
       let drained = await drain.drain({
         drainId,
@@ -246,6 +248,7 @@ export function createManagedRestart({
       if (record.phase === 'draining') {
         advance(record, {
           phase: 'failed',
+          interruptedDrainId: restartDrainId(record.id),
           reason: 'The backend ended during the drain.',
         });
       } else {

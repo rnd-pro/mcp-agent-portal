@@ -173,7 +173,7 @@ import { createOrchestrationState } from './orchestration/orchestration-state.js
 import { taskHistory } from './orchestration/task-history.js';
 import { createChatLifecycle } from './orchestration/chat-lifecycle.js';
 import { createOrchestratorInboxes } from './orchestration/orchestrator-inbox.js';
-import { startedChanges } from './main-rights/started-change.js';
+import { hasInterruptedChange, startedChanges } from './main-rights/started-change.js';
 import { isRuntimeSignal } from './orchestration/runtime-signals.js';
 import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
@@ -3677,8 +3677,34 @@ export function createWorkflowBoardService(opts = {}) {
     return waiting?.reason === 'hold' && !card.blockers?.length && !heldByPause(card.id) && ownChangeState(card) === 'ended';
   }
 
-  // The card after its own change has ended: the turn that reads the result is due where the card rests, and a stop that
-  // came only from the missing decision or from the wait is over. Any other hold stays as it is.
+  /**
+   * A crash during drain can leave MAIN without a checkpoint. Keep the interrupted run
+   * failed and deliver the outcome as new evidence without replaying its action.
+   * @param {object} card initiating MAIN card
+   * @param {object} block unresolved failure of a turn
+   * @returns {boolean} whether the same conversation can take the outcome
+   */
+  function interruptedDuringDrain(card, block) {
+    let run = storedRunsOf(card.id).findLast(item => !isRecoveryRecord(item));
+    if (!run || run.id !== block.runId || run.id !== block.sourceRunId || run.status !== 'error'
+      || run.projectOrchestrator !== MAIN_SCOPE || !isOrchestratorRun(run) || run.taskIds.length !== 1
+      || run.recoveryFor || run.diagnostic || run.deliveryUnknown || run.stopped || run.stageIntent
+      || run.stageScopeRevision !== stageScopeRevision(card)) return false;
+    let pause = run.suspension;
+    let [id] = run.taskIds;
+    if (!pause?.requestedAt || pause.reachedAt || pause.settledAt || pause.supersededByRevision
+      || !pause.taskIds.includes(id)) return false;
+    let task = stateGraph.get(`tasks/${id}`);
+    if (task?.status !== 'lost' || task.continuity?.outcome !== 'lost' || taskWorkerState(task) !== WORKER_EXITED
+      || task.workflowRunId !== run.id || task.workflowCardId !== card.id || task.resumeFailure || task.deliveryUnknown
+      || task.chatId !== run.sessionChatId || task.chatId !== orchestration.main()?.chatId) return false;
+    let chat = stateGraph.readWorkingChat(task.chatId);
+    if (!chat || (run.requestedSessionId && run.requestedSessionId !== chat.sessionId)
+      || (chat.sessionId && task.sessionId && chat.sessionId !== task.sessionId)) return false;
+    return hasInterruptedChange(stateGraph, run);
+  }
+
+  // The turn that reads the result is due where the card rests. Unrelated holds stay as they are.
   function withOwnResultDue(board, card, principal) {
     if (ownChangeState(card) !== 'ended' || !startsForOwnChange(board, card)) return card;
     if (activeRunForCard(card.id) || hasRuntimeAdvanceOwner(card) || liveQueueEntryForCard(board.id, card.id)
@@ -3689,9 +3715,13 @@ export function createWorkflowBoardService(opts = {}) {
     let rested = isRestEscalation(card);
     let block = metadata.orchestratorBlock;
     if (block) {
-      if (block.cause !== 'undecided' && !(block.cause === 'reengagement_cap' && rested && !stoppedAtStart(metadata))) return card;
+      let interrupted = block.cause === 'run_recovery';
+      if (interrupted) {
+        if (metadata.awaitingHuman || hasActiveEscalation(card) || !interruptedDuringDrain(card, block)) return card;
+      } else if (block.cause !== 'undecided' && !(block.cause === 'reengagement_cap' && rested && !stoppedAtStart(metadata))) return card;
       delete metadata.orchestratorBlock;
-      metadata.returns = (metadata.returns ?? []).filter(item => item.consumedAt || !item.eventId?.startsWith(`guard-${card.id}-`));
+      metadata.returns = (metadata.returns ?? []).filter(item => item.consumedAt || !item.eventId?.startsWith(`guard-${card.id}-`)
+        || (interrupted && (item.payload?.cause !== block.cause || item.payload?.runId !== block.runId)));
     }
     if (rested) delete metadata.escalation;
     let ts = now();
@@ -6940,8 +6970,13 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  // A handover or a restart is a request for MAIN's next eligible turn, never a request to replay work.
-  function wakeMainForHandover(board) {
+  /**
+   * A handover or restart requests MAIN's next eligible turn without replaying work.
+   * @param {object} board current workflow board
+   * @param {object} principal daemon driving the board
+   * @returns {void}
+   */
+  function wakeMainForHandover(board, principal) {
     let inbox = orchestratorInboxes.read(MAIN_SCOPE);
     let pending = inbox.events.some(isRuntimeSignal);
     if (!pending && board.mode !== 'armed') return;
@@ -6959,8 +6994,11 @@ export function createWorkflowBoardService(opts = {}) {
     for (let card of workCards()) {
       if (card.boardId !== board.id || !isMainCard(card) || card.blockers?.length || card.lifecycle !== 'idle'
         || heldByPause(card.id) || hasRuntimeAdvanceOwner(card, now()) || hasActiveEscalation(card)
-        || classifier.isTerminal(card.columnId) || card.metadata?.awaitingHuman
-        || card.metadata?.orchestratorBlock) continue;
+        || classifier.isTerminal(card.columnId) || card.metadata?.awaitingHuman) continue;
+      if (board.mode === 'armed' && card.metadata?.orchestratorBlock?.cause === 'run_recovery') {
+        card = withOwnResultDue(board, getCard(card.id), principal);
+      }
+      if (card.metadata?.orchestratorBlock) continue;
       let eligible = startsForOwnChange(board, card);
       if (!shared && !eligible) continue;
       let runs = storedRunsOf(card.id);
@@ -11835,7 +11873,7 @@ export function createWorkflowBoardService(opts = {}) {
         });
       }
     }
-    if (drive) wakeMainForHandover(board);
+    if (drive) wakeMainForHandover(board, principal);
     checklistLoop.enqueuePending(board);
     // Autonomous release tail (drive only, opt-in via board.mode==='autonomous'): walk audited cards
     // through quality-audit → done so verified work closes without a human. Runs every

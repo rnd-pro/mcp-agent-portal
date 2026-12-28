@@ -21,6 +21,7 @@ import { processState } from './release-launch.js';
 /** @type {Map<string, DesktopHandoverPlan>} */
 const previews = new Map();
 const exec = promisify(execFile);
+const desktopDrainId = id => `desktop-${id}`;
 /** What the detached recovery helper needs; it runs from a copy outside the app. */
 export const HELPER_FILES = Object.freeze([
   'desktop-helper.js',
@@ -168,7 +169,7 @@ export function cancelInterruptedDrain({ stateDir, own }) {
   }
   try {
     record = interrupted();
-    if (record) recordCancelled(record, 'The backend ended during the drain.');
+    if (record) recordCancelled({ ...record, interruptedDrainId: desktopDrainId(record.id) }, 'The backend ended during the drain.');
     return Boolean(record);
   } finally {
     release();
@@ -296,7 +297,7 @@ export async function startDesktopHandover(input, runtime) {
   let held = false;
   let draining = false;
   let transferring = false;
-  let drainId = `desktop-${commandId}`;
+  let drainId = desktopDrainId(commandId);
   async function releaseHold() {
     if (drain.active?.id === drainId && admissionHold()?.drainId === drainId) await drain.release();
     if (admissionHold()?.drainId === drainId) {

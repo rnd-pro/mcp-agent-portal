@@ -188,6 +188,14 @@ let same = (name, seen, expected) => checks.push({ name, ok: isDeepStrictEqual(s
 let owned = [];
 let healthy = commit => waitFor(() => readRuntimeHealth(port).then(body => {
   if (body?.identity?.commit !== commit || !body.health?.ok) return null;
+  let owner = readGeneration(stateDir);
+  let startup = linesOf(appLog).findLast(item => item.event === 'backend_started');
+  if (!owner?.process || owner.process.pid !== startup?.backend
+    || owner.commit !== commit || owner.generation !== body.identity.generation
+    || owner.activationId !== body.identity.activationId
+    || !isDeepStrictEqual(owner.process, body.identity.process)) {
+    throw new Error('The local port does not belong to this rehearsal backend.');
+  }
   let checks = body.health.checks;
   let pool = checks.find(check => check.name === 'pool');
   let watcher = checks.find(check => check.name === 'watcher');
@@ -221,7 +229,10 @@ try {
   ], [true, true, true, 'draining', 'running']);
 
   if (crash) {
-    let { backend } = linesOf(appLog).find(entry => entry.event === 'backend_started');
+    let backend = first.process.pid;
+    if (!isDeepStrictEqual(readProcessIdentity(backend), first.process)) {
+      throw new Error('The rehearsal backend changed before the crash.');
+    }
     process.kill(backend, 'SIGKILL');
     mark('backend_killed', { backend });
   }

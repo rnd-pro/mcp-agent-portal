@@ -346,6 +346,7 @@ describe('runtime continuity', () => {
             status: 'running',
           },
         },
+        { op: 'set', path: 'workflowRuns/slow', value: { id: 'slow', cardId: 'task', status: 'running', taskIds: ['slow'] } },
       ], 'test');
       let drain = createRuntimeDrain({
         stateGraph: harness.sg,
@@ -362,6 +363,10 @@ describe('runtime continuity', () => {
       assert.equal(record.outcome, 'deadline');
       assert.deepEqual(record.taskIds.unsettled, ['slow']);
       assert.equal(harness.sg.get('tasks/slow').status, 'running');
+      assert.equal(harness.sg.get('workflowRuns/slow').suspension.drainId, 'd2');
+      await drain.release();
+      await drain.drain({ drainId: 'd3', reason: 'later request', deadlineMs: 40 });
+      assert.equal(harness.sg.get('workflowRuns/slow').suspension.drainId, 'd3', 'a new drain replaces its own expired request');
       await drain.release();
     } finally {
       await harness.close();
