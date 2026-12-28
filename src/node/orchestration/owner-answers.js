@@ -278,21 +278,22 @@ export function createOwnerAnswers({
     if (decision.forCard) {
       let question = questionOf(card);
       reply(card, text + newLines(shown.get(question), input) + relayNote(result), `${replyId}:${input.text}`, source);
-      if (asksOn(card, question, identity, input)) result.keepsAsking = true;
+      if (asksOn(card, card.id, question, identity, input)) result.keepsAsking = true;
     }
     for (let { item, question } of given) {
       // It has the answer already, or asks something else now.
       if (!hasQuestion(item) || questionOf(item) !== question) continue;
       reply(item, text + newLines(shown.get(question), input), `${replyId}:${input.text}:${item.id}`, source);
-      if (asksOn(item, question, identity, input)) result.keepsAsking = true;
+      if (asksOn(card, item.id, question, identity, input)) result.keepsAsking = true;
     }
     return result;
   }
 
-  // A card can keep its question after an answer that settles nothing. The next edit of the row is judged alone then.
-  function asksOn({ id }, question, identity, input) {
-    let card = cardOrNull(id);
-    if (!card || !hasQuestion(card) || questionOf(card) !== question) return false;
+  // A card can keep its question after an answer that settles nothing. The next edit of the row is judged alone then, so
+  // the new base stands under the card of the row like every other one, also for a question of a card below.
+  function asksOn(card, askingId, question, identity, input) {
+    let asking = cardOrNull(askingId);
+    if (!asking || !hasQuestion(asking) || questionOf(asking) !== question) return false;
     record(card, `${identity}:${question}`, 'The answer left the question open.', [shownRecord(question, input)]);
     return true;
   }
