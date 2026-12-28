@@ -8,6 +8,7 @@
 // In every web/**/*.js and *.css file, because styles also live in component modules:
 // - colors: hex and functional color literals, also as a var() fallback, which the symbiote-ui linter allows;
 // - fonts: font families other than var(--sn-font) and var(--sn-font-mono) without a fallback.
+// Named colors and unknown families in the font shorthand are not counted.
 // A file over its budget (or a new file with any count) fails test/unit/style-budget.test.js.
 // Usage: node scripts/style-budget.js; after lowering counts: node scripts/style-budget.js --update
 
@@ -29,10 +30,15 @@ const METRICS = [
   'colors',
   'fonts',
 ];
-const COMMENTS = /\/\*[\s\S]*?\*\/|(^|\s)\/\/.*$/gm;
-const COLOR_LITERAL = /(?<![&/\w])#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{3,4})(?![\w-])|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\(\s*[\d.]/gi;
+const COMMENTS = /(?<![\w*'\"])\/\*[\s\S]*?\*\/|(^|\s)\/\/.*$/gm;
+// Not colors: a private member or an id selector at the start of a statement, a member access, a link or element id,
+// an HTML entity and a task number.
+const NOT_A_COLOR = /(?<!(?:^|[;{]|\}\s*\n)\s*|[&/.\w]|(?:href=|url\(|querySelector(?:All)?\()['\"`]?|\b(?:task|issue|PR)\s)/;
+const HEX_COLOR = /#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{3,4})(?![\w-])/;
+const COLOR_FUNCTION = /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\(\s*[\d.]/;
+const COLOR_LITERAL = new RegExp(`${NOT_A_COLOR.source}${HEX_COLOR.source}|${COLOR_FUNCTION.source}`, 'gi');
 const FONT_LITERAL = new RegExp([
-  /font-family\s*:(?!\s*(?:var\(--sn-font(?:-mono)?\)|inherit)\s*[;}\n])[^;\n]+/,
+  /font-family\s*:(?!\s*(?:var\(--sn-font(?:-mono)?\)|inherit|unset)\s*(?:!important\s*)?(?:[;}\n'\"`]|$))\s*[^;}\n]+/,
   /fontFamily\s*[:=]\s*(['"`])(?!(?:var\(--sn-font(?:-mono)?\)|inherit)\1)[^\n]+/,
   /var\(--[\w-]*font(?:-family|-mono)?\s*,[^\n]*/,
   /(?<![\w-])(?:ui-monospace|monospace|sans-serif|-apple-system|SFMono-Regular|SF Mono|JetBrains Mono|Fira Code|Menlo|Monaco|Consolas|Georgia)\b/,

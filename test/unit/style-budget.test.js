@@ -36,6 +36,11 @@ test('the budget counts color literals and font families outside the theme token
     .label {
       font-family: inherit;
     }
+    class Example {
+      #add(item) {
+        this.#add(item);
+      }
+    }
   `);
   let literals = countLiterals(`
     .card {
@@ -44,7 +49,8 @@ test('the budget counts color literals and font families outside the theme token
       font-family: var(--sn-font, sans-serif);
     }
     .label {
-      font-family: Arial;
+      font-family:
+        system-ui, Arial;
     }
   `);
   assert.deepEqual(tokens, {
