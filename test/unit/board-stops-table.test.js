@@ -7,9 +7,9 @@ import assert from 'node:assert/strict';
 import { isWakeDrivingReturn } from '../../src/iso/workflow-board.js';
 import { unreadReplies } from '../../src/node/orchestration/card-replies.js';
 import {
-  BETWEEN, CAUSES, NOTHING, PARENTS, allRuns, asks, execute, fail, hasMainCard, interrupt, openQuestions, reopen, rest,
+  BETWEEN, CAUSES, NOTHING, PARENTS, allRuns, asks, execute, fail, hasMainCard, interrupt, interruptNext, openQuestions, reopen, rest,
 } from './fixtures/board-stops.js';
-import { DAY, HOUR, HUMAN, MAIN, closeTasks, projectSplit, splitIntoSteps, started } from './fixtures/tracker-task-board.js';
+import { DAY, ENDED_PID, HOUR, HUMAN, MAIN, closeTasks, projectSplit, splitIntoSteps, started } from './fixtures/tracker-task-board.js';
 
 const REPLY = 'Use the other build folder.';
 const TITLES = {
@@ -163,6 +163,51 @@ describe('a split card whose orchestrator was interrupted', () => {
             await cause.stop(h, id);
             await rest(h, cause, silent);
             assertEnd(h, { silent, before, turns: expectedTurns({ parent: place, cause, when: 'never', id }), limit: 1 });
+          });
+        }
+      }
+    }
+  }
+});
+
+// The turn that reads the stop is itself interrupted. After the repeated turn the recovery pass writes its record behind the
+// last run, and the level above the split card still hears of the stop.
+describe('a split card whose turn about a stop below it was interrupted', () => {
+  const ENDS = {
+    'a failure': () => ({}),
+    'a loss': () => ({ status: 'lost', pid: ENDED_PID }),
+    'a provider limit': h => ({ error: 'Usage limit reached', providerLimit: { until: h.clock.value + HOUR } }),
+  };
+  const READERS = {
+    split: MAIN,
+    nested: 'provision',
+    deep: 'a',
+  };
+  for (let [parent, reader] of Object.entries(READERS)) {
+    for (let [end, detail] of Object.entries(ENDS)) {
+      for (let when of ['never', 'during', 'after', 'after, on the stopped card']) {
+        for (let [name, cause] of Object.entries(CAUSES)) {
+          if (cause.silent) continue;
+          it(`${name}, then ${end}, reply ${when}, parent: ${parent}`, async () => {
+            let { h, id } = await PARENTS[parent]();
+            await cause.prepare?.(h, id);
+            let before = new Set(allRuns(h).map(run => run.id));
+            let interrupted = {
+              ...cause,
+              hit: interruptNext(reader, before, detail),
+            };
+            let reply = cardId => h.service.replyToCard({ cardId, body: REPLY }, HUMAN);
+            await cause.stop(h, id);
+            if (when === 'during') reply(id);
+            await rest(h, interrupted, null);
+            if (when.startsWith('after')) {
+              reply(when === 'after' ? openQuestions(h)[0]?.id : id);
+              await rest(h, interrupted, null);
+            }
+            let turns = expectedTurns({ parent, cause, when, id });
+            // The repeat after a failure belongs to the recovery; after a loss or a limit the turn starts anew.
+            turns[reader].own += Number(end !== 'a failure');
+            assertEnd(h, { silent: null, before, turns, limit: when.startsWith('after') ? 2 : 1 });
           });
         }
       }

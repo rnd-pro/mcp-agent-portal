@@ -5100,7 +5100,7 @@ export function createWorkflowBoardService(opts = {}) {
   // After a failed last run a recovery or the next start drives the card. A turn of MAIN that will be tried again is queued.
   function withoutIdleError(card) {
     if (heldByPause(card.id) || card.blockers?.length) return card;
-    let idle = isMainCard(card) || storedRunsOf(card.id).at(-1)?.status === 'completed';
+    let idle = isMainCard(card) || workRunsOf(card.id).at(-1)?.status === 'completed';
     return idle ? {
       ...card,
       recoveryFlags: [],
@@ -9585,7 +9585,7 @@ export function createWorkflowBoardService(opts = {}) {
     // A queued turn holds new input, such as a reply of the owner.
     if (liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card)) return false;
     if (owesTurnForReply(board, card, storedRunsOf(card.id))) return false;
-    let turn = storedRunsOf(card.id).at(-1);
+    let turn = workRunsOf(card.id).at(-1);
     if (!turn || !isOrchestratorRun(turn) || turn.status !== 'completed' || !(turn.startedAt >= decision.at)) return false;
     let refusal = await cardDelivery.completionRefusal(card);
     if (stateGraph.get(`workflowCards/${card.id}`)?.version !== card.version) return true;
@@ -15135,7 +15135,7 @@ export function createWorkflowBoardService(opts = {}) {
     orchestratorKeyOf,
     columnAction: (card, columnId) => cardColumnAction(ensureBoard(card.boardId), { columnId }),
     waitsForOwner,
-    endedBySplit: run => run.status === 'completed' && storedRunsOf(run.cardId).at(-1)?.id === run.id
+    endedBySplit: run => run.status === 'completed' && workRunsOf(run.cardId).at(-1)?.id === run.id
       && Object.values(collectionView(stateGraph, 'workflowTransitions')).some(event => event.eventType === 'decomposition'
         && event.cardId === run.cardId && event.fromColumnId !== event.toColumnId && event.createdAt === run.completedAt),
     isRunTask,
@@ -17560,7 +17560,7 @@ export function createWorkflowBoardService(opts = {}) {
         continue;
       }
       // After a provider limit the queued attempt starts by itself, once the reset and the owner's pause allow it.
-      if (!wake.actionableReturn && !args.force && storedRunsOf(card.id).at(-1)?.providerLimit
+      if (!wake.actionableReturn && !args.force && workRunsOf(card.id).at(-1)?.providerLimit
         && liveQueueEntryForCard(board.id, card.id)) continue;
       // Self-feed guard: never re-engage while a run is still active for this card. The backoff
       // window plus this guard mean each round drives exactly one orchestration.

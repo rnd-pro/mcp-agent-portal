@@ -118,6 +118,18 @@ export async function interrupt(h, id, end) {
   assert.fail(`no turn takes over on ${id}`);
 }
 
+// The next turn of a card is interrupted once, whenever it starts, and repeated before the next recovery pass.
+export function interruptNext(cardId, before, end) {
+  let isDone = false;
+  return async (h, run) => {
+    if (isDone || run.cardId !== cardId || run.recoveryFor || before.has(run.id)) return false;
+    isDone = true;
+    await interrupt(h, cardId, end(h));
+    await h.finish(cardId, NOTHING);
+    return true;
+  };
+}
+
 // The Portal starts again on the same state.
 export async function reopen(h, parent) {
   await h.close();
@@ -129,7 +141,7 @@ export async function reopen(h, parent) {
 
 /**
  * `prepare` brings the card to its last running turn, `stop` ends that turn, `answer` ends its recovery turns, `silent`
- * keeps a run without a sign of life, `restarts` tells that a turn goes on after the cause, `reopens` that an answer allows another restart, and the question `names` it.
+ * keeps a run without a sign of life, `hit` ends a turn in another way and returns true, `restarts` tells that a turn goes on after the cause, `reopens` that an answer allows another restart, and the question `names` it.
  */
 export const CAUSES = {
   'a missing decision': {
@@ -230,7 +242,7 @@ export let openQuestions = h => Object.values(h.sg.get('workflowCards'))
   .filter(card => card.metadata?.escalation?.kind === 'needs_human' && hasActiveEscalation(card));
 
 // One pass of the board loop. Every turn that started ends without a new step, as its orchestrator knows none.
-async function pass(h, { answer }, silent) {
+async function pass(h, { answer, hit }, silent) {
   for (let round = 0; round < 12; round++) {
     let running = allRuns(h).filter(run => run.status === 'running');
     let tasks = new Map(running.flatMap(run => run.taskIds.map(id => [id, {
@@ -242,6 +254,7 @@ async function pass(h, { answer }, silent) {
     await h.service.drainWorkflowQueue(h.board.id, {});
     let turns = allRuns(h).filter(run => run.status === 'running' && run.id !== silent);
     for (let run of turns) {
+      if (await hit?.(h, run)) continue;
       if (run.recoveryFor) await answer(h, run);
       else await h.finish(run.cardId, NOTHING);
     }
