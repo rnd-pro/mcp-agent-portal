@@ -37,8 +37,12 @@ test('the budget counts color literals and font families outside the theme token
       font-family: inherit;
     }
     class Example {
+      static #feed;
       #add(item) {
         this.#add(item);
+      }
+      async #face() {
+        return document.querySelector('#add') ?? 'Task #117';
       }
     }
   `);
