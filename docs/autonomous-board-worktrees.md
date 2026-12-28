@@ -109,8 +109,9 @@ failed recovery or a stale decision prevents automatic replay.
   reads that the earlier conversation may be missing there.
 - When the saved conversation of MAIN is missing, the owner chooses in the
   tracker between a new conversation with the present state and waiting. Only a
-  clear line added after the question counts. Any other reply is kept for MAIN and
-  repeats the question once. One choice frees every task that waits for it.
+  clear line added after the question counts, and each edit is judged alone. Any
+  other reply is kept for MAIN, and the row shows the question as long as it is
+  open. One choice frees every task that waits for it.
 - When the saved conversation of a personal chat is missing, the chat says so. The
   next message starts a new conversation, whose prompt says that the earlier
   messages are not available there. The chat keeps showing them.
@@ -743,19 +744,35 @@ Every stop has a next actor, whatever its cause:
   the card that stopped, however deep it is.
 - An owner question the project orchestrator asks itself goes to the owner directly.
 - A card that waits for a stopped card under the same open card gets no turn of its
-  own for it. The card above decides for both.
+  own for it. The card above decides for both. Without an open card above them, the
+  answer of the owner on the stopped card does.
+- When the turn of MAIN that was to decide on a stop fails, the question names that
+  stop first and the failure of MAIN second.
 - A lost operation (a silent task, or a deleted card or run) returns once to the
   orchestrator that waited for it. Naming it again is a stop.
 - When a run cannot be proven to have ended and holds the orchestrator's session,
   the owner is asked at once, on the top card of the task.
 
-A stop, cancel or pause by a person is no such stop. It holds until a person
-replies on the card, moves it or starts it; no agent releases it. The card above a
-stopped or cancelled card reads that once as a fact and can go on without it or ask
-the owner. A stop or cancel by an agent stays a technical stop.
+A stop or pause by a person is no such stop. It holds until a person replies on
+the card, moves it, resumes it or starts it. The card then gets a turn where it
+rests. No agent releases or splits it. The card above a stopped card reads that
+once as a fact and can go on without it or ask the owner. A stop or cancel by an
+agent stays a technical stop.
 
-When a person cancels a task, the open cards below it are cancelled on the same
-path: running work ends, files and commits stay, and nobody is asked about them.
+A person who cancels a card ends it with every open card below it. The cards
+beside it go on. A card cancelled in the app stays open with its question while
+its process may still run. A card that ends with the task above it closes and
+keeps the note about that process.
+
+A task ends only when a person ends it: Done or a cancel on the tracker row, or a
+cancel or rejection of the task card in the app. The open cards below it end on the
+same path: running work ends, files and commits stay, finished cards stay as they
+are, and nobody is asked about them. A task card that the board closed, for example
+after a split, ends nothing: its parts go on, and the owner is asked on the part
+that stops.
+
+A reply on an open card is always read. A reply of a person on a closed card is
+refused with the reason.
 
 The audit of a split result covers its parts as they were. A part that is
 reopened, delivered again or deleted afterwards makes it stale, and the result
