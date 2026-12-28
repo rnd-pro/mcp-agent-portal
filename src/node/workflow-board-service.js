@@ -10384,6 +10384,19 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, cardId: card.id, comments };
   }
 
+  // Why a reply of a person on a closed card reaches nobody, and where to send it instead. Null for any other card.
+  function closedCardRefusal(cardId) {
+    let card = stateGraph.get(`workflowCards/${cardId}`);
+    if (!card || !closedAs(card)) return null;
+    let above = stopLadder.levelAbove(card);
+    return {
+      ok: false,
+      reason: 'card_closed',
+      error: `Card ${card.id} is closed, so nobody reads a reply on it. ${above ? `Reply on card ${above.id} instead.`
+        : 'Set the status of its tracker row to start the task again, or create a new card.'}`,
+    };
+  }
+
   // A human reply on a card — the missing human→orchestrator return path (Axis C). Until now the return
   // inbox carried only agent→orchestrator events, so a `needs_decision` could be closed only by another
   // agent run. A reply records an auditable comment AND mints a return into the card's inbox attributed
@@ -10404,15 +10417,8 @@ export function createWorkflowBoardService(opts = {}) {
     let byAgent = principal.kind === 'agent';
     let asComment = byAgent && hasOwnerQuestion(card);
     // No turn reads a card in a closed column, so a person hears that at once instead of waiting for an answer.
-    if (principal.kind === 'human' && closedAs(card)) {
-      let above = stopLadder.levelAbove(card);
-      return {
-        ok: false,
-        reason: 'card_closed',
-        error: `Card ${card.id} is closed, so nobody reads a reply on it. ${above ? `Reply on card ${above.id} instead.`
-          : 'Set the status of its tracker row to start the task again, or create a new card.'}`,
-      };
-    }
+    let refusal = principal.kind === 'human' ? closedCardRefusal(card.id) : null;
+    if (refusal) return refusal;
     let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : asComment ? 'card.comment' : 'card.control', principal, { boardId: board.id, cardId: card.id });
     if (!verdict.ok) return verdict;
     if (asComment) {
@@ -18403,6 +18409,7 @@ export function createWorkflowBoardService(opts = {}) {
     addCardComment,
     listCardComments,
     replyToCard,
+    closedCardRefusal,
     answerOwner,
     // The items of the permanent discussion card (src/node/improvement-proposals/).
     improvementProposals,

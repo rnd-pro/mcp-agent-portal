@@ -37,7 +37,7 @@ import {
  * @param {object} options
  * @param {any} options.stateGraph
  * @param {string} options.projectRoot
- * @param {{ replyToCard: (args: object, context: object) => any }} options.board
+ * @param {import('./review-store.js').ReviewBoard} options.board
  * @param {{ documentFor: (card: object|null) => string|null, publish: (input: object) => Promise<object> }} options.publisher
  * @param {() => number} [options.now]
  * @param {Record<string, string[]>} [options.patterns] per-project hidden path patterns

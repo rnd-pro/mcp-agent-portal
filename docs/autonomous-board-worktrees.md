@@ -772,7 +772,9 @@ after a split, ends nothing: its parts go on, and the owner is asked on the part
 that stops.
 
 A reply on an open card is always read. A reply of a person on a closed card is
-refused with the reason.
+refused with the reason. A review round of a closed card is still recorded and
+published: its message stays on the card as a comment, and requested changes name
+the place where the request is read.
 
 The audit of a split result covers its parts as they were. A part that is
 reopened, delivered again or deleted afterwards makes it stale, and the result
