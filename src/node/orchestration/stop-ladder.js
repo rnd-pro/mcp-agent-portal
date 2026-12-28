@@ -15,6 +15,13 @@ const TREE_LIMIT = 'root_convergence';
  * @property {object} [block] the card's own block
  */
 
+// Earlier versions did not record who ended a card. There, only a prerequisite rule cancelled one without a person.
+function isEndedByPerson({ metadata, dependsOn }) {
+  let { status, byPerson } = metadata?.resolution ?? {};
+  return byPerson ?? (status === 'completed'
+    || (status === 'cancelled' && !dependsOn?.some(edge => edge.onUpstreamFailure === 'cancel_self')));
+}
+
 /**
  * @param {object} board
  * @param {(cardId: string) => object|null|undefined} board.cardOf
@@ -60,7 +67,8 @@ export function createStopLadder({ cardOf, closedAs, childRest }) {
   }
 
   /**
-   * Whether the task a card belongs to is closed, or a card above it was cancelled: nobody asks or works for it any more.
+   * Whether a person ended the tracker task a card belongs to: accepted or cancelled. Nobody asks or works for the card any
+   * more, unless a person wrote on it since. A task card that the board closed, after a split or a policy, ends nothing.
    * @param {object} card
    * @returns {boolean}
    */
@@ -68,7 +76,9 @@ export function createStopLadder({ cardOf, closedAs, childRest }) {
     let seen = new Set([card.id]);
     let parent = card.parentCardId ? cardOf(card.parentCardId) : null;
     while (parent && !seen.has(parent.id)) {
-      if (closedAs(parent) && (parent.metadata?.tracker || parent.metadata?.resolution?.status === 'cancelled')) return true;
+      let { tracker, resolution } = parent.metadata ?? {};
+      let ended = tracker && closedAs(parent) && isEndedByPerson(parent);
+      if (ended && !(card.metadata?.humanAnswer?.at > resolution.at)) return true;
       seen.add(parent.id);
       parent = parent.parentCardId ? cardOf(parent.parentCardId) : null;
     }

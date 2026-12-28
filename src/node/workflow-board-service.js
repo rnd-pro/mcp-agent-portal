@@ -2757,7 +2757,24 @@ export function createWorkflowBoardService(opts = {}) {
         movedFrom = settledDeliveryCard(movedFrom, ts, { closing: true });
       }
       if (ordered) movedFrom = withOrderedRestart(movedFrom);
-      movedFrom = startedByPerson(movedFrom, principal);
+      let released = startedByPerson(movedFrom, principal);
+      if (released !== movedFrom) movedFrom = withTurnDue(board, { ...released, columnId: request.toColumnId }, 'The owner stopped this card and moved it on. Continue it.');
+      let end = principal.kind === 'human' && movedFrom.metadata?.tracker ? closedAs({ ...movedFrom, columnId: request.toColumnId }) : null;
+      if (end) {
+        movedFrom = {
+          ...movedFrom,
+          metadata: {
+            ...movedFrom.metadata,
+            resolution: {
+              status: end === 'done' ? 'completed' : 'cancelled',
+              reason: request.reason ?? 'Closed on the board.',
+              at: ts,
+              by: actor,
+              byPerson: true,
+            },
+          },
+        };
+      }
       if (restart) movedFrom = withTurnDue(board, movedFrom, 'The orchestrator restarted this card. Continue it.');
       nextCard = normalizeWorkflowCardInput({
         ...movedFrom,
@@ -4543,7 +4560,8 @@ export function createWorkflowBoardService(opts = {}) {
   // Cancel a dependent (the `cancel_self` failure resolution): drive it to the board's terminal
   // (close) column and clear its dependency block. Best-effort — if the board has no terminal column
   // the lifecycle is still cleared so the card is not left silently blocked.
-  function cancelDependentCard(board, card, principal, reason, sideEffect = { type: 'dependency_resolution', resolution: 'cancel_self', detail: reason }) {
+  // `byPerson`: a person ended the card, not a rule of the board.
+  function cancelDependentCard(board, card, principal, reason, sideEffect = { type: 'dependency_resolution', resolution: 'cancel_self', detail: reason }, { byPerson = false } = {}) {
     let ts = now();
     let classifier = classifyWorkflowGraph(board);
     // A cancelled dependent is a discard, not a success: retire it to the reject terminal (resolution
@@ -4554,7 +4572,7 @@ export function createWorkflowBoardService(opts = {}) {
     let metadata = { ...(card.metadata ?? {}) };
     delete metadata.dependencyBlock;
     if (classifier.isTerminal(targetColumnId)) {
-      metadata.resolution = { status: 'cancelled', reason, at: ts, by: principal.label };
+      metadata.resolution = { status: 'cancelled', reason, at: ts, by: principal.label, byPerson };
     }
     let cancelled = normalizeWorkflowCardInput({
       ...card,
@@ -4701,9 +4719,11 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // An open card goes on by itself or stops at the next open card above it, which decides for every card at that level.
+  // Parts of one task without an open card above them have the owner as that level, who is asked on the card that stopped.
   function sharesLevel(card, upstream) {
+    if (!upstream || closedAs(upstream)) return false;
     let level = stopLadder.levelAbove(card);
-    if (!level || !upstream || closedAs(upstream)) return false;
+    if (!level) return Boolean(card.parentCardId) && !stopLadder.levelAbove(upstream) && rootIdOf(card) === rootIdOf(upstream);
     return upstream.id === level.id || stopLadder.levelAbove(upstream)?.id === level.id;
   }
 
@@ -4959,10 +4979,10 @@ export function createWorkflowBoardService(opts = {}) {
     }
   }
 
-  // A closed card asks nobody, waits for nobody and recovers no run. A part the owner stopped closes with its task.
+  // A closed card asks nobody, waits for nobody and recovers no run. What is still open below an ended task closes with it.
   function clearClosedCards(board, principal) {
     for (let card of boardWorkCards(board.id)) {
-      if (isStoppedByPerson(card) && stopLadder.isTaskOver(card) && !closedAs(card) && !activeRunForCard(card.id)) {
+      if (stopLadder.isTaskOver(card) && !closedAs(card) && !activeRunForCard(card.id)) {
         card = cancelDependentCard(board, clone(card), principal, 'The task was closed without this part.');
       }
       let { orchestratorBlock, runRecovery, escalation } = card.metadata ?? {};
@@ -10383,6 +10403,16 @@ export function createWorkflowBoardService(opts = {}) {
     // The daemon relays an answer a person gave elsewhere (the tracker owner on the task's row).
     let byAgent = principal.kind === 'agent';
     let asComment = byAgent && hasOwnerQuestion(card);
+    // No turn reads a card in a closed column, so a person hears that at once instead of waiting for an answer.
+    if (principal.kind === 'human' && closedAs(card)) {
+      let above = stopLadder.levelAbove(card);
+      return {
+        ok: false,
+        reason: 'card_closed',
+        error: `Card ${card.id} is closed, so nobody reads a reply on it. ${above ? `Reply on card ${above.id} instead.`
+          : 'Set the status of its tracker row to start the task again, or create a new card.'}`,
+      };
+    }
     let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : asComment ? 'card.comment' : 'card.control', principal, { boardId: board.id, cardId: card.id });
     if (!verdict.ok) return verdict;
     if (asComment) {
@@ -12899,6 +12929,9 @@ export function createWorkflowBoardService(opts = {}) {
       child.metadata.callerStamps = withLinkedFiles(child.metadata.callerStamps, { caller: childCaller, card: child, parent }, stateGraph);
       return child;
     });
+    if (isStoppedByPerson(parent) && principal.kind !== 'human') {
+      return { ok: false, reason: 'stopped_by_person', detail: parent.metadata.orchestratorBlock.detail, cardId };
+    }
     let { refusal } = cardOrdering({
       args,
       cardId,
@@ -12922,7 +12955,7 @@ export function createWorkflowBoardService(opts = {}) {
     let parentOps = [];
     // Persist the bumped wave seq on the parent regardless of close: a non-closing decompose still
     // advances the wave so a later re-orchestrate mints a fresh join rather than reusing a retired one.
-    let parentMetadata = { ...asObject(parent.metadata), decomposeWaveSeq: currentWaveSeq };
+    let parentMetadata = { ...asObject(startedByPerson(parent, principal).metadata), decomposeWaveSeq: currentWaveSeq };
     if (intake && (parentCloses || terminal)) parentMetadata.processedIdeaVersion = parent.version + 1;
     if (!intake && !mainParent) {
       parentMetadata.executionChildren = withParts(parent, children);
@@ -13528,6 +13561,8 @@ export function createWorkflowBoardService(opts = {}) {
       return { ok: true, ...transition, orchestration: null, sideEffects: [] };
     }
     let board = ensureBoard(transition.boardId);
+    let { tracker, resolution } = transition.card.metadata ?? {};
+    let ended = tracker && resolution?.byPerson && closedAs(transition.card) ? await endBelow(cardId, resolution.status, context) : [];
     let orchestration = await maybeAutoOrchestrateCard(board, transition.card, args, { ...context, principal });
     return {
       ok: true,
@@ -13537,7 +13572,7 @@ export function createWorkflowBoardService(opts = {}) {
       } : {}),
       card: orchestration.result?.card ?? transition.card,
       orchestration,
-      sideEffects: orchestration.sideEffects || [],
+      sideEffects: [...ended, ...orchestration.sideEffects || []],
     };
   }
 
@@ -16317,6 +16352,9 @@ export function createWorkflowBoardService(opts = {}) {
         taskIds: [taskId],
       }, { id: runId, now: ts, updatedAt: ts });
     }
+    // A person who resumes a card that no pause holds starts it again after a stop.
+    let started = stillPaused || liftedAbove || cardPauses(card).length ? card : startedByPerson(card, principal);
+    if (started !== card) started = withTurnDue(ensureBoard(card.boardId), started, 'The owner stopped this card and resumed it. Continue it.');
     let nextCard = normalizeWorkflowCardInput({
       ...card,
       blockers,
@@ -16324,7 +16362,7 @@ export function createWorkflowBoardService(opts = {}) {
         ...normalizeRecoveryFlags(card.recoveryFlags).filter(flag => !clearedFlags.includes(flag)),
         ...(run ? ['recovering'] : []),
       ])],
-      metadata: { ...asObject(card.metadata), pauseReasons: keptPauses },
+      metadata: { ...asObject(started.metadata), pauseReasons: keptPauses },
       version: card.version + 1,
       updatedAt: ts,
       updatedBy: actor,
@@ -16378,7 +16416,7 @@ export function createWorkflowBoardService(opts = {}) {
         arguments: { task_id: releaseTaskId, release: true },
       }, 60_000).catch(() => {});
     }
-    if (pausedRuns.length || nextCard.blockers.length < card.blockers.length) requestCardTick(nextCard);
+    if (started !== card || pausedRuns.length || nextCard.blockers.length < card.blockers.length) requestCardTick(nextCard);
     // A card below may have been resumed first: its runs waited for this pause.
     if (!stillPaused) {
       for (let below of allCardsBelow(card.id, { open: true })) {
@@ -16602,7 +16640,7 @@ export function createWorkflowBoardService(opts = {}) {
    * @param {'cancelled'|'completed'} [args.resolution]
    * @param {object} [context]
    */
-  async function retireWorkItem(args = {}, context = {}) {
+  async function retireWorkItem(args = {}, context = {}, { withBelow = true } = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
     let retireGate = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control', principal, { cardId });
@@ -16612,11 +16650,30 @@ export function createWorkflowBoardService(opts = {}) {
     let card = getCard(cardId);
     let board = ensureBoard(card.boardId);
     let classifier = classifyWorkflowGraph(board);
+    // The tracker intake acts for the owner of the row.
+    let byPerson = principal.kind !== 'agent';
+    let endsBelow = async () => (withBelow && byPerson ? await endBelow(cardId, resolution, context) : []);
     if (classifier.isTerminal(card.columnId)) {
+      // The card of a task may have closed before its owner ended the task: after a split or by an earlier version.
+      let ends = byPerson && card.metadata?.tracker && !card.metadata.resolution?.byPerson;
+      let ended = ends ? cardWithMetadata(card, {
+        metadata: {
+          ...card.metadata,
+          resolution: {
+            status: resolution,
+            reason,
+            at: now(),
+            by: principal.label,
+            byPerson,
+          },
+        },
+      }, now(), principal) : card;
+      if (ends) stateGraph.commit([{ op: 'set', path: `workflowCards/${cardId}`, value: ended }], sourceForPrincipal(principal));
       return {
         ok: true,
         unchanged: true,
-        card,
+        card: ended,
+        sideEffects: ends ? await endsBelow() : [],
       };
     }
     let running = storedRunsOf(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
@@ -16636,7 +16693,7 @@ export function createWorkflowBoardService(opts = {}) {
       let metadata = { ...(current.metadata ?? {}) };
       delete metadata.dependencyBlock;
       if (classifier.isTerminal(targetColumnId)) {
-        metadata.resolution = { status: 'completed', reason, at: ts, by: principal.label };
+        metadata.resolution = { status: 'completed', reason, at: ts, by: principal.label, byPerson };
       }
       let completed = normalizeWorkflowCardInput({
         ...current,
@@ -16682,7 +16739,7 @@ export function createWorkflowBoardService(opts = {}) {
       return {
         ok: true,
         card: completed,
-        sideEffects: control?.sideEffects ?? [],
+        sideEffects: [...control?.sideEffects ?? [], ...await endsBelow()],
       };
     }
     let retired = cancelDependentCard(board, {
@@ -16692,23 +16749,25 @@ export function createWorkflowBoardService(opts = {}) {
       type: 'task_cancellation',
       detail: reason,
       cancelledRun: running,
-    });
-    let below = principal.kind === 'agent' ? [] : await cancelBelow(cardId, context);
+    }, { byPerson });
     return {
       ok: true,
       card: retired,
-      sideEffects: [...control?.sideEffects ?? [], ...below],
+      sideEffects: [...control?.sideEffects ?? [], ...await endsBelow()],
     };
   }
 
-  // The open work below a cancelled task ends with it, on the same path. Files and commits stay.
-  async function cancelBelow(cardId, context) {
+  // The open work below a task that a person ended ends with it, on the same path. Files and commits stay.
+  async function endBelow(cardId, resolution, context) {
+    let reason = resolution === 'completed'
+      ? 'The owner set the task above to done, so this open part ended with it.'
+      : 'The task above was cancelled.';
     let sideEffects = [];
     for (let card of allCardsBelow(cardId, { open: true })) {
       let result = await retireWorkItem({
         cardId: card.id,
-        reason: 'The task above was cancelled.',
-      }, context);
+        reason,
+      }, context, { withBelow: false });
       sideEffects.push(...result.sideEffects ?? []);
     }
     return sideEffects;
@@ -16756,7 +16815,24 @@ export function createWorkflowBoardService(opts = {}) {
       target,
       reason: null,
     }, () => controlCard(cardId, args, context));
-    return result;
+    let ends = args.action === 'cancel' && args.continues !== true && resolvePrincipal(context).kind === 'human';
+    if (!ends || result.ok === false || (closedAs(result.card) && !result.card.metadata?.tracker)) return result;
+    return endCancelled(result, args, context);
+  }
+
+  // A person who cancels a card ends it with everything below it, as the tracker row does. A card whose process may still
+  // run stays open with its question.
+  async function endCancelled(result, args, context) {
+    let { id } = result.card;
+    let ended = result.card.blockers.some(isStopBlocker) ? {
+      card: result.card,
+      sideEffects: await endBelow(id, 'cancelled', context),
+    } : await retireWorkItem({ cardId: id, reason: textOrNull(args.reason) ?? 'Cancelled by the owner.' }, context);
+    return {
+      ...result,
+      card: ended.card,
+      sideEffects: [...result.sideEffects ?? [], ...ended.sideEffects ?? []],
+    };
   }
 
   function controlIntent(context) {

@@ -20,13 +20,20 @@ function upstreamName(card) {
 // A turn that could not start, with the time of the next try.
 const START_WAITS = new Set(['start_failed', 'server_not_running']);
 
-// The open cards a waiting card depends on, by task number or title. `limited`: a provider limit of one explains the wait.
-function dependencyReason(service, card) {
-  let upstream = (card.dependsOn ?? [])
+function upstreamOf(service, card) {
+  return (card.dependsOn ?? [])
     .map(dep => service.orchestration.stateGraph.get(`workflowCards/${dep.cardId}`))
     .filter(Boolean);
-  let open = upstream.filter(item => boardOf(service, item)?.columns
-    .find(column => column.id === item.columnId)?.automation?.action !== 'close');
+}
+
+function isOpenCard(service, card) {
+  return boardOf(service, card)?.columns.find(column => column.id === card.columnId)?.automation?.action !== 'close';
+}
+
+// The open cards a waiting card depends on, by task number or title. `limited`: a provider limit of one explains the wait.
+function dependencyReason(service, card) {
+  let upstream = upstreamOf(service, card);
+  let open = upstream.filter(item => isOpenCard(service, item));
   let limited = false;
   let names = (open.length ? open : upstream).map(item => {
     let waiting = service.cardWaiting(item.id);
@@ -163,7 +170,9 @@ function childStatus(service, { card, column }, ancestors) {
   let queued = card.lifecycle === 'queued' || card.lifecycle === 'admitting';
   let passive = ancestors.has(card.id) && !active && !queued && report.state === 'running';
   let paused = !active && report.kind !== 'decision' && cardPauses(card).length > 0;
-  let state = passive || paused ? 'blocked' : childRunState(report);
+  // A planned card that never started reports no wait of its own, but only its prerequisite can go on.
+  let planned = !active && !queued && report.state === 'running' && upstreamOf(service, card).some(item => isOpenCard(service, item));
+  let state = passive || paused || planned ? 'blocked' : childRunState(report);
   return {
     paused,
     id: card.id,
