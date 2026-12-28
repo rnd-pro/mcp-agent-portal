@@ -337,9 +337,12 @@ commit. The board closes the card after result delivery, preserving a worktree
 that still holds work. The explicit `commit_card` decisions `finish` and
 `no_commit` remain supported.
 
-On an armed board a research card with `metadata.deliverable` set to `result`
-can return an independently approved report directly to its orchestrator for
-`complete_card`. This requires an unchanged project revision across execution,
+On an armed board set `metadata.deliverable` to `result` on a report, including
+each report child in `childItems`. The card kind does not determine delivery.
+Tracker sets the same value when an automatic row has a configured empty code field.
+An independently approved report returns to its orchestrator for `complete_card`.
+An earlier failed read-only attempt can be superseded by a successful retry when
+the full checkout was verified unchanged. This requires an unchanged project revision across execution,
 review and delivery, no declared files, separate worktree or publication, and
 no outstanding holds or additional delivery gates. The report decision
 authorizes no Git operation. When the card names a result document, delivery

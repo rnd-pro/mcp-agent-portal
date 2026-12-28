@@ -550,7 +550,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         childItems: {
           type: 'array',
           items: { type: 'object' },
-          description: 'Child card definitions for action=decompose. Each child must be self-contained: its `body` and `context` are the only intent the worker sees — the origin idea is never copied in. Put any binding proof marker or hard constraint from the origin idea into the relevant child\'s brief. Children are stamped with metadata.rootCardId (the origin idea) for on-demand dereference. A child may carry its own id and a dependsOn list naming a sibling id; it is held until that sibling is done.',
+          description: 'Child card definitions for action=decompose. Each child must be self-contained: its `body` and `context` are the only intent the worker sees — the origin idea is never copied in. Put any binding proof marker or hard constraint from the origin idea into the relevant child\'s brief. Children are stamped with metadata.rootCardId (the origin idea) for on-demand dereference. For a report without code, set metadata.deliverable to "result" on that child and omit file claims. A child may carry its own id and a dependsOn list naming a sibling id; it is held until that sibling is done.',
         },
         columns: {
           type: 'array',

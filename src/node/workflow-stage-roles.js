@@ -1,3 +1,4 @@
+import { isResultOnlyCard } from '../iso/workflow-board.js';
 import { isOrchestratorAgent } from './project-orchestrators.js';
 import { NO_CONTENT_REVISION } from './project-graph/content-revision.js';
 import { boundedAnswer, quotedText } from './run-answer-turns.js';
@@ -173,7 +174,7 @@ export function reworkContinuity({ previous, current }) {
  * @returns {number}
  */
 export function unchangedExecutorRuns(card, runs) {
-  if (card.kind === 'research' || card.metadata?.deliverable === 'result') return 0;
+  if (card.kind === 'research' || isResultOnlyCard(card)) return 0;
   let done = runs.filter(run => run.roleRouting?.stage === 'execute' && run.status === 'completed');
   let count = 0;
   for (let index = done.length - 1; index >= 0; index--) {

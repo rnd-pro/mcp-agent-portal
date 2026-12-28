@@ -24,6 +24,14 @@ export function isDiscussionCard(card) {
   return card?.id === DISCUSSION_CARD_ID;
 }
 
+/**
+ * @param {object} card
+ * @returns {boolean}
+ */
+export function isResultOnlyCard(card) {
+  return card.metadata?.deliverable === 'result';
+}
+
 export const DEFAULT_WORKFLOW_COLUMN_IDS = [
   'ideas',
   'backlog',

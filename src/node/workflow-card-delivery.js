@@ -17,6 +17,37 @@ import { auditHolds, scopeRevision } from './owner-controls/independent-audit.js
 import { createCardPreview } from './preview-publication/card-preview.js';
 
 /**
+ * @param {object} card
+ * @returns {boolean}
+ */
+export function hasReportDecision(card) {
+  return Boolean(card.metadata?.commitDecisionPending?.resultOnly || card.metadata?.commitDecision?.resultOnly);
+}
+
+/**
+ * @param {object[]} runs in start order
+ * @param {object} audit
+ * @param {string} revision
+ * @returns {boolean}
+ */
+export function reportExecutionMatches(runs, audit, revision) {
+  let workers = runs.filter(run => (run.roleRouting?.stage ?? run.routing?.stage) === 'execute');
+  let last = workers.at(-1);
+  if (last?.status !== 'completed' || !audit.workingDir || !Number.isFinite(audit.startedAt)) return false;
+  return workers.every((run, index) => {
+    let next = workers[index + 1] ?? audit;
+    if (!Number.isFinite(run.startedAt) || !Number.isFinite(run.completedAt)
+      || run.startedAt >= next.startedAt || run.completedAt < run.startedAt || run.completedAt > next.startedAt
+      || run.workingDir !== audit.workingDir || run.readOnlyCheck?.changed) return false;
+    if (run.status === 'completed') return run.technicalContext?.revision === revision;
+    let check = run.readOnlyCheck;
+    return ['failed', 'error'].includes(run.status) && run.readOnly === true
+      && check?.cwd === run.workingDir && !check.files && check.changed === false
+      && check.before === revision && check.after === revision;
+  });
+}
+
+/**
  * @param {object} checks
  * @returns {string}
  */
@@ -86,6 +117,7 @@ export function createCardDelivery(deps) {
     getCard,
     normalizeCardId,
     cardWorktree,
+    reportScope,
     deliveryCheckout = cardWorktree,
     cardBaseRepo,
     cardArtifactRevision,
@@ -315,13 +347,15 @@ export function createCardDelivery(deps) {
   function resultAuditValid(card, revision) {
     let receipt = card.metadata?.resultAudit;
     let checks = getChecks(card.id);
-    if (!receipt || card.metadata?.commitApproval || auditHolds(card) || !checkPassed(checks.audit)
+    if (!receipt || card.metadata.commitApproval || auditHolds(card) || !checkPassed(checks.audit)
+      || (hasReportDecision(card) && !reportScope(card))
       || receipt.scopeRevision !== scopeRevision(card) || receipt.artifactRevision !== revision
       || (checks.audit?.artifactRevision && checks.audit.artifactRevision !== revision)
       || (checks.audit?.scopeRevision && checks.audit.scopeRevision !== receipt.scopeRevision)
       || receipt.checkKey !== resultAuditCheckKey(checks)) return false;
     let runs = getRunsForCard(card.id);
     let audit = runs.find(run => run.id === receipt.runId && run.status === 'completed');
+    if (hasReportDecision(card) && (!audit || !reportExecutionMatches(runs, audit, revision))) return false;
     return Boolean(audit && !runs.some(run => {
       let stage = run.roleRouting?.stage ?? run.routing?.stage;
       return ['execute', 'audit'].includes(stage)
@@ -336,6 +370,9 @@ export function createCardDelivery(deps) {
     let checks = getChecks(card.id);
     let audit = commitAuditFor(card, revision);
     if (resultOnly && resultAuditValid(card, revision)) return null;
+    if (hasReportDecision(card)) {
+      return { ok: false, error: 'audit_required', cardId: card.id };
+    }
     let reason = auditRefusal(audit, revision);
     if (reason || auditHolds(card) || !checkPassed(checks.audit)
       || (audit?.scopeRevision && audit.scopeRevision !== scopeRevision(card))) {
@@ -472,7 +509,7 @@ export function createCardDelivery(deps) {
     if (!verdict.ok) return verdict;
     let refusal = executorRefusal(card, principal);
     if (refusal) return refusal;
-    if (card.metadata?.commitDecisionPending?.resultOnly || card.metadata?.commitDecision?.resultOnly) {
+    if (hasReportDecision(card)) {
       return { ok: false, error: 'result_only', cardId: card.id };
     }
     if (args.preview !== undefined && args.preview !== null) {

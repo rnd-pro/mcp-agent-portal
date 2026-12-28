@@ -64,6 +64,7 @@ import {
   createWorkflowBoard,
   DISCUSSION_CARD_ID,
   isDiscussionCard,
+  isResultOnlyCard,
   isKnownWorkflowGate,
   listWorkflowGateIds,
   isKnownWorkflowAction,
@@ -102,7 +103,7 @@ import {
 } from './workflow-worktree.js';
 import { cleanReviewedCommit, probeReleaseGate } from './workflow-board-probes.js';
 import {
-  createCardDelivery, isSuccessfulClose, resultAuditCheckKey, settledDeliveryCard,
+  createCardDelivery, hasReportDecision, isSuccessfulClose, reportExecutionMatches, resultAuditCheckKey, settledDeliveryCard,
 } from './workflow-card-delivery.js';
 import {
   CONTEXT_RETRY_LIMIT,
@@ -8583,7 +8584,7 @@ export function createWorkflowBoardService(opts = {}) {
   async function cardNeedsPublish(card) {
     if (cardWorktree(card)?.shared) return sharedCopies.hasWork(card);
     let probe = runReleaseGate(cardWorkingDir(card));
-    if (!probe.available) return textOrNull(card.metadata?.deliverable) !== 'result';
+    if (!probe.available) return !isResultOnlyCard(card);
     if (probe.hasDiff) return true;
     let wt = cardWorktree(card);
     if (!wt) return false;
@@ -9545,16 +9546,14 @@ export function createWorkflowBoardService(opts = {}) {
       && !(await cardDelivery.completionRefusal(card));
   }
 
-  function isResearchReport(card) {
-    return card.kind === 'research' && card.metadata?.deliverable === 'result';
+  function reportScope(card) {
+    return isResultOnlyCard(card) && !cardFileScope(card).length && !cardWorktree(card)
+      && !card.metadata.publication && !card.metadata.commitApproval;
   }
 
-  // A report has no Git delivery. The execution and reviewer must have seen the
-  // same project snapshot. Custom delivery requirements still need their own route.
   function armedReportReview(board, card, runs) {
     let meta = card.metadata;
-    if (!isResearchReport(card) || cardFileScope(card).length
-      || cardWorktree(card) || meta.publication || meta.commitApproval || meta.awaitingHuman
+    if (!reportScope(card) || meta.awaitingHuman
       || meta.orchestratorWait || hasActiveEscalation(card) || pauseOver(card) || hasPausedRun(card.id)
       || liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card)
       || !allDependenciesSatisfied(card, board, classifyWorkflowGraph(board), releasedEdgesFor(card))) return null;
@@ -9569,10 +9568,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (proof?.source !== 'review_run' || !checkPassed(proof) || !proof.artifactRevision
       || proof.scopeRevision !== scopeRevision(card)) return null;
     let audit = runs.find(run => run.id === proof.runId);
-    let workers = runs.filter(run => run.roleRouting?.stage === 'execute');
-    if (!audit || !eligibleReview(board, card, audit) || !workers.length
-      || workers.some(run => run.status !== 'completed' || run.technicalContext?.revision !== proof.artifactRevision
-        || run.completedAt > audit.startedAt || run.workingDir !== audit.workingDir)) return null;
+    if (!audit || !eligibleReview(board, card, audit)
+      || (!audit.auditRevision?.resultOnly && meta.resultAudit?.runId !== audit.id)
+      || !reportExecutionMatches(runs, audit, proof.artifactRevision)) return null;
     return proof;
   }
 
@@ -11044,7 +11042,7 @@ export function createWorkflowBoardService(opts = {}) {
             let columnAction = textOrNull(
               (board.columns ?? []).find(column => column.id === latestCard.columnId)?.automation?.action,
             );
-            if (nextStatus === 'completed' && columnAction === 'execute' && !isOrchestratorRun(run) && textOrNull(latestCard.metadata?.deliverable) !== 'result') {
+            if (nextStatus === 'completed' && columnAction === 'execute' && !isOrchestratorRun(run) && !isResultOnlyCard(latestCard)) {
               let probe = cardWorktree(latestCard)?.shared ? { available: true, hasDiff: await sharedCopies.hasWork(latestCard) }
                 : runReleaseGate(cardWorkingDir(latestCard));
               if (probe.available && !probe.hasDiff) flags.add('needs_audit');
@@ -11809,7 +11807,7 @@ export function createWorkflowBoardService(opts = {}) {
     // already complete — is still picked up. Requires a real audit verdict (proof-contract).
     let releaseTail = null;
     if (drive && board.mode === 'armed') {
-      let reports = workCards().filter(card => card.boardId === board.id && isResearchReport(card)
+      let reports = workCards().filter(card => card.boardId === board.id && isResultOnlyCard(card)
         && ['audit', 'publish'].includes(cardColumnAction(board, card)));
       if (reports.length) await driveReleaseTail(board, principal, now(), runtimeTasks, reports);
     }
@@ -12153,7 +12151,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (card.metadata?.commitDecision?.decision === 'committed' && !card.metadata?.commitDecisionPending) {
       return { ok: false, error: 'already_decided', cardId: card.id };
     }
-    if (card.metadata?.commitDecisionPending?.resultOnly || card.metadata?.commitDecision?.resultOnly) {
+    if (hasReportDecision(card)) {
       return { ok: false, error: 'result_only', cardId: card.id };
     }
     let review = asObject(args.commitReview);
@@ -14157,7 +14155,7 @@ export function createWorkflowBoardService(opts = {}) {
     // A later automatic dispatch does not inherit the original request's read_only flag.
     // Keep plan-mode research read-only even when the orchestrator delegates it first.
     let approvalMode = textOrNull(args.approval_mode ?? card.approvalMode);
-    let research = routedStage === 'execute' && card.kind === 'research';
+    let research = routedStage === 'execute' && (card.kind === 'research' || isResultOnlyCard(card));
     if (approved?.approvalMode) approvalMode = strictestMode([approvalMode, approved.approvalMode]);
     if (diagnose) approvalMode = 'plan';
     let requestedReadOnly = diagnose || approved?.readOnly || args.read_only === true || (approvalMode === 'plan' && (routedStage === 'audit' || research));
@@ -14407,6 +14405,7 @@ export function createWorkflowBoardService(opts = {}) {
       artifactRevision: audited?.key ?? null,
       commit: audited?.commit ?? null,
       scopeRevision: scopeRevision(card),
+      ...(reportScope(card) ? { resultOnly: true } : {}),
       ...(cardWorktree(card) && card.metadata.outputs?.paths
         ? { outputs: await pinOutputs(cardWorktree(card).path, card.metadata.outputs.paths) } : {}),
     } : null;
@@ -17856,6 +17855,7 @@ export function createWorkflowBoardService(opts = {}) {
       getCard,
       normalizeCardId,
       cardWorktree,
+      reportScope,
       deliveryCheckout,
       cardBaseRepo,
       cardArtifactRevision,

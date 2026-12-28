@@ -55,6 +55,10 @@ describe('read-only stage worktree check', () => {
   });
 
   async function auditing(cardId, work = _worktree => {}) {
+    harness.service.updateWorkflowBoard({
+      patch: { mode: 'autonomous', automation: { worktreeIsolation: true } },
+      reason: 'Verify audit pins against a card worktree.',
+    });
     harness.readyCard(cardId, { cwd: repo });
     await harness.service.orchestrateWorkItem({ cardId, force: true });
     await harness.finish(cardId, 'Plan: write the page.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
