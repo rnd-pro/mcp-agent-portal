@@ -9,6 +9,10 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 import { CONTEXT_RETRY_LIMIT } from '../../src/node/workflow-orchestrator-return.js';
+import { processHistory } from '../../src/node/orchestration/process-history.js';
+import { processFrame } from '../../web/services/graph-time-window.js';
+import { buildHistoryGraph } from '../../web/services/agent-process-graph.js';
+import { nodeDetailLines } from '../../web/services/graph-node-details.js';
 
 // Every step outcome a worker, an auditor, a child card or a guard cannot settle returns to the project
 // orchestrator; only the orchestrator's own needs_human ask or the anti-loop cap reaches the owner.
@@ -172,6 +176,17 @@ describe('workflow board: every step outcome returns to the project orchestrator
 
   it('delivers a denial once and waits for a reply if the orchestrator also lacks access', async () => {
     let { id, args } = await deniedVerification();
+    let details = live => {
+      let history = processHistory(sg, { cardId: id, cardWaiting: service.cardWaiting });
+      let model = buildHistoryGraph(history, processFrame(history, { live }), { level: 'task', live });
+      return nodeDetailLines(model.nodes.find(node => node.id === id));
+    };
+    let stopped = details(true);
+    assert.ok(stopped.includes('Reason: No authorized browser runner.'));
+    assert.ok(stopped.includes('Next: Supply an authorized test result.'));
+    assert.ok(stopped.includes('Responsible: Orchestrator'));
+    assert.ok(stopped.includes('Stopped by run: ' + runsOf(id).at(-1).id));
+    assert.doesNotMatch(details(false).join(' '), /authorized browser runner/);
     let evidence = { cardId: id, replyId: 'evidence-1', resolve: false, body: 'Result available.' };
     assert.equal(service.replyToCard(evidence).ok, true);
     assert.equal(service.replyToCard(evidence).deduped, true);
@@ -179,6 +194,7 @@ describe('workflow board: every step outcome returns to the project orchestrator
     await service.reconcileWorkflowEscalations(args);
     assert.equal(pool.calls.length, 3);
     assert.equal(runsOf(id).at(-1).roleRouting.stage, 'orchestrate');
+    assert.doesNotMatch(details(true).join(' '), /authorized browser runner/);
   });
 
   it('wakes a permission hold once when a child finishes after the refusal', async () => {

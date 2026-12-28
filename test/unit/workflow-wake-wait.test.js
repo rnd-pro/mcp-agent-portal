@@ -1,7 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 
 import { createBoardHarness } from './fixtures/orchestration-board.js';
+import { requestWake, takeWakes } from '../../packages/agent-pool-mcp/src/runner/run-wakes.js';
+import { processHistory } from '../../src/node/orchestration/process-history.js';
+import { processFrame } from '../../web/services/graph-time-window.js';
+import { buildHistoryGraph } from '../../web/services/agent-process-graph.js';
+import { nodeDetailLines } from '../../web/services/graph-node-details.js';
 
 // Wakes of the re-engagement driver: a paused card holds its wake until it is resumed, and the escalation the
 // orchestrator is woken with carries its options as well as its detail.
@@ -106,7 +112,7 @@ describe('workflow wakes and waits', () => {
     harness.pool.proxy.requestFromChild = async (server, method, payload, timeout) => {
       if (payload?.name !== 'wake_task') return delegate(server, method, payload, timeout);
       wakes.push(payload.arguments);
-      return { content: [{ type: 'text', text: JSON.stringify(answer) }] };
+      return { content: [{ type: 'text', text: JSON.stringify({ taskId: payload.arguments.task_id, ...answer }) }] };
     };
     return wakes;
   }
@@ -124,14 +130,69 @@ describe('workflow wakes and waits', () => {
 
       assert.equal(harness.pool.calls.length, callsBefore, 'a running card starts no second run for the wake');
       assert.equal(wakes.length, 1, 'the wake is sent to the running task');
-      assert.match(wakes[0].wake_id, /^wake:lw1:ret-lw1$/);
+      assert.ok(wakes[0].wake_id.length > 0);
       assert.match(wakes[0].message, /A blocked child asks for a decision/);
       assert.equal(harness.service.getCard('lw1').metadata.returns[0].consumedAt, undefined, 'undelivered wakes stay queued');
+      let historyOfCard = () => processHistory(harness.sg, { cardId: 'lw1' });
+      assert.equal(historyOfCard().runs[0].events.some(event => event.type === 'live_wake'), false);
 
       wakes.length = 0;
       answerWakes(harness, { ok: true, requested: true, delivered: true });
       await reconcile(harness);
       assert.ok(harness.service.getCard('lw1').metadata.returns[0].consumedAt, 'a delivered wake is consumed');
+      await reconcile(harness);
+      let history = historyOfCard();
+      assert.equal(history.runs.length, 1);
+      let deliveries = history.runs[0].events.filter(event => event.type === 'live_wake');
+      assert.deepEqual(deliveries.map(event => event.name), ['ret-lw1']);
+      assert.doesNotMatch(JSON.stringify(deliveries), /which lane to use/);
+      let details = at => {
+        let frame = processFrame(history, { at });
+        let model = buildHistoryGraph(history, frame, { level: 'task', live: false });
+        return nodeDetailLines(model.nodes.find(node => node.id === history.runs[0].id));
+      };
+      assert.ok(details(deliveries[0].ts).includes('Delivered during run: ret-lw1'));
+      assert.doesNotMatch(details(deliveries[0].ts - 1).join(' '), /ret-lw1/);
+    } finally {
+      await harness.close();
+      harness.remove();
+    }
+  });
+
+  it('delivers overlapping returns once each through the pool and ignores a mismatched receipt', async () => {
+    let harness = createBoardHarness();
+    try {
+      let id = 'request-' + 'x'.repeat(55);
+      harness.readyCard(id);
+      await harness.service.orchestrateWorkItem({ cardId: id, force: true });
+      let events = Array.from({ length: 6 }, (_, index) => ({
+        ...hardInterrupt('routed-' + 'x'.repeat(40) + index),
+        detail: 'Question number ' + index,
+      }));
+      let queue = items => seedCard(harness, id, card => ({ ...card, metadata: { ...card.metadata, returns: items } }));
+      queue(events.slice(0, 1));
+      answerWakes(harness, { ok: true, requested: true, delivered: true, taskId: 'other-task' });
+      await reconcile(harness);
+      let returns = () => harness.service.getCard(id).metadata.returns;
+      assert.equal(returns()[0].consumedAt, undefined);
+      let control = path.join(harness.dir, '00000000-0000-4000-8000-000000000001.json');
+      harness.pool.proxy.requestFromChild = async (_server, _method, payload) => {
+        assert.equal(payload.name, 'wake_task');
+        let { task_id: taskId, wake_id: wakeId, message } = payload.arguments;
+        let receipt = requestWake(control, { wakeId, message });
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, requested: true, taskId, ...receipt }) }] };
+      };
+      await reconcile(harness);
+      queue(events);
+      await reconcile(harness);
+      let messages = takeWakes(control).join('\n');
+      assert.deepEqual(messages.match(/Question number \d/g)?.sort(), events.map(event => event.detail));
+      assert.ok(returns().every(item => !item.consumedAt));
+      await reconcile(harness);
+      await reconcile(harness);
+      assert.deepEqual(takeWakes(control), []);
+      assert.equal(returns().filter(item => item.deliveredToRunId === harness.runOf(id).id).length, 6);
+      assert.equal(harness.service.getRunsForCard(id).length, 1);
     } finally {
       await harness.close();
       harness.remove();

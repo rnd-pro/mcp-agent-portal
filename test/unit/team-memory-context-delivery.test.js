@@ -203,6 +203,24 @@ describe('project context of a run', () => {
     assert.doesNotMatch(runContext, /states permissions or restrictions and is not loaded/);
   });
 
+  it('keeps the working profile next to permissions ahead of a task match and reports an oversized profile', async () => {
+    let run = size => prepare({ agent_slug: 'ui-engineer' }, teamMemory({
+      [CONTEXT]: [
+        '# Shop',
+        sectionsOf(['Landing page'], 800),
+        sectionsOf(['Working Profile'], size),
+        '## Agent Permissions\nNever deploy.',
+      ].join('\n'),
+    }), limits);
+    let { runContext } = await run(700);
+    assert.match(runContext, /Working Profile text/);
+    assert.match(runContext, /Never deploy/);
+    assert.doesNotMatch(runContext, /Landing page text/);
+    let oversized = await run(1400);
+    assert.match(oversized.runContext, /Never deploy/);
+    assert.ok(oversized.runContext.includes(`Working Profile is not loaded. Read it before choosing the environment: ${linkOf(CONTEXT)}`));
+  });
+
   it('tells the run about permissions it did not receive, of the own and of a foreign context', async () => {
     let { runContext, record } = await prepare({
       agent_slug: 'ui-engineer',

@@ -1,4 +1,20 @@
+import { compactRedacted } from '../chat-events/redaction.js';
 import { taskHistory, taskPresentation } from './task-history.js';
+
+function waitDetails(wait, card, runs) {
+  if (!wait) return {};
+  let guard = wait.reason === 'guard' ? card.metadata?.orchestratorBlock : null;
+  let run = runs.get(guard?.runId);
+  let message = typeof wait.message === 'string' ? wait.message : '';
+  let suffix = wait.actor && wait.nextAction ? ` ${wait.actor}: ${wait.nextAction}` : '';
+  if (suffix && message.endsWith(suffix)) message = message.slice(0, -suffix.length);
+  return {
+    ...(message ? { message: compactRedacted(message, 320) } : {}),
+    ...(typeof wait.nextAction === 'string' ? { nextAction: compactRedacted(wait.nextAction, 240) } : {}),
+    ...(run?.cardId === card.id ? { runId: run.id } : {}),
+    ...(Number.isFinite(wait.dueAt) ? { dueAt: wait.dueAt } : {}),
+  };
+}
 
 /**
  * @param {object} graph
@@ -55,6 +71,15 @@ export function processHistory(graph, { projectId, cardId, cardWaiting } = {}) {
       }
     }
   }
+  // Only a confirmed receipt identifies an in-flight delivery. The answer itself stays on the card.
+  for (let card of cards) {
+    if (!Array.isArray(card.metadata?.returns)) continue;
+    for (let receipt of card.metadata.returns) {
+      let run = byId.get(receipt?.deliveredToRunId);
+      if (!run || run.cardId !== card.id || typeof receipt?.eventId !== 'string' || !Number.isFinite(receipt.consumedAt)) continue;
+      run.events.push({ ts: receipt.consumedAt, type: 'live_wake', name: compactRedacted(receipt.eventId, 120) });
+    }
+  }
   // Inbox targets name upstream work, not the card that is waiting.
   let queue = new Map(Object.values(graph.get('workflowQueueEntries') ?? {}).map(entry => [entry.cardId, entry]));
   let waitOf = card => {
@@ -65,6 +90,7 @@ export function processHistory(graph, { projectId, cardId, cardWaiting } = {}) {
     return {
       reason: wait?.reason ?? 'queued', cause: wait?.cause, since: wait?.since ?? entry?.enqueuedAt,
       owner: wait?.actor ?? wait?.owner, wakeOn: wait?.wakeOn,
+      ...waitDetails(wait, card, byId),
       launch: entry?.launch, admissionId: entry?.admissionId,
     };
   };

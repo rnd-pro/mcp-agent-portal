@@ -341,16 +341,25 @@ export function createBoardDispatcher(options) {
     return question && statesInput(card, ownerInput(task)) ? question : null;
   }
 
-  // The card content a row states, for a new input revision.
-  function cardContent(task) {
-    let { priority, acceptanceCriteria, resourceGroup } = rowCardFields(task);
+  function rowProject(task, projectId) {
+    return projects.assignment(task.taskId, {
+      root: rowValue(task, cardFields.projectRoot),
+      repository: rowValue(task, cardFields.repository),
+      projectId,
+    });
+  }
+
+  // Recheck MAIN's project against the same registered checkout as at intake.
+  function cardContent(task, card) {
+    let { priority, acceptanceCriteria, resourceGroup, projectId } = rowCardFields(task);
+    let project = card?.metadata?.mainRequest ? rowProject(task, projectId) : null;
     return {
       title: task.title,
       description: cardDescription(task),
       ...(resourceGroup ? { resourceGroup } : {}),
       ...(priority ? { priority } : {}),
       ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
-      requestedProject: rowValue(task, cardFields.project) || null,
+      requestedProject: project?.projectId ?? projectId ?? null,
     };
   }
 
@@ -453,11 +462,7 @@ export function createBoardDispatcher(options) {
         };
       }
       let { deliverable, ...target } = placement(task);
-      let project = projects.assignment(task.taskId, {
-        root: rowValue(task, cardFields.projectRoot),
-        repository: rowValue(task, cardFields.repository),
-        projectId: fromRow.projectId,
-      });
+      let project = rowProject(task, fromRow.projectId);
       let column = service.ensureBoard(boardId).columns.find(item => item.id === target.columnId);
       let question = project.cwd ? {} : projects.openQuestion(column, fromRow.projectId);
       let revision = task.revision ?? 1;

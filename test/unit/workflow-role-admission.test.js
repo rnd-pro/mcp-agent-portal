@@ -350,7 +350,7 @@ describe('stage role admission', () => {
 
     let rework = delegations[1];
     assert.equal(rework.session_id, 'session-first');
-    assert.deepEqual(sg.get(`runPreparations/${chatId}`).triggers, ['rework']);
+    assert.deepEqual(sg.get(`runPreparations/${chatId}`).triggers, ['rework', 'resume']);
     assert.match(rework.prompt, /Audit finding: the empty state is missing\./);
     assert.doesNotMatch(rework.prompt, /Execute stage work item\./);
   });

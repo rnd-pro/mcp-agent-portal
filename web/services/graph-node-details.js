@@ -37,8 +37,13 @@ export function nodeDetailLines(node) {
   if (model || params.resource_group) lines.push(`Model: ${model || params.resource_group}`);
   if (node?.state?.status) lines.push(`State: ${node.state.status}`);
   if (params.waitingReason) lines.push(`Waiting: ${params.waitingReason}`);
+  if (params.waitMessage) lines.push('Reason: ' + params.waitMessage);
   if (params.waitOwner) lines.push('Responsible: ' + params.waitOwner);
+  if (params.nextAction) lines.push('Next: ' + params.nextAction);
   if (params.wakeOn) lines.push('Wake on: ' + params.wakeOn);
+  if (Number.isFinite(params.dueAt)) lines.push('Due: ' + new Date(params.dueAt).toLocaleString());
+  if (params.waitRunId) lines.push('Stopped by run: ' + params.waitRunId);
+  if (params.delivered?.length) lines.push('Delivered during run: ' + params.delivered.join(', '));
   if (params.launch?.trigger) {
     let { trigger, actor, runId } = params.launch;
     lines.push('Trigger: ' + (TRIGGERS[trigger] ?? trigger));

@@ -99,6 +99,30 @@ it('uses the tracker number or legacy row and preserves an owner hold independen
   assert.equal(taskPresentation(card).paused, false);
 });
 
+it('limits wait details to a redacted summary and binds receipts and stops to their own card', () => {
+  let state = {
+    workflowCards: {
+      one: { id: 'one', metadata: {
+        orchestratorBlock: { runId: 'other' },
+        returns: [{ deliveredToRunId: 'other', eventId: 'wrong-card', consumedAt: 4 }],
+      } },
+      two: { id: 'two' },
+    },
+    workflowRuns: { other: { id: 'other', cardId: 'two', startedAt: 1 } },
+  };
+  let graph = { get: key => state[key] };
+  let cardWaiting = id => id === 'one' ? {
+    reason: 'guard', message: 'Bearer sample-value ' + 'x'.repeat(500), nextAction: 'password=example-value',
+  } : { reason: 'backoff', dueAt: 400, wakeOn: 'timer' };
+  let history = processHistory(graph, { cardWaiting });
+  let [one, two] = history.cards;
+  assert.ok(one.waiting.message.length <= 320);
+  assert.doesNotMatch(JSON.stringify(one.waiting), /sample-value|example-value/);
+  assert.equal(one.waiting.runId, undefined);
+  assert.equal(two.waiting.dueAt, 400);
+  assert.deepEqual(history.runs[0].events, []);
+});
+
 it('shows recorded usage for a paused run without a completion timestamp only after it was recorded', () => {
   let run = { start: 5, end: null, recordedAt: 15, status: 'paused', usage: { input: 77 }, events: [] };
   let history = { at: 25, events: [], runs: [run] };

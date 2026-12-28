@@ -46,6 +46,7 @@ const ORCHESTRATE_STAGES = new Set([
  * @property {object} args delegate_task arguments after routing (agent_slug, stage, stage_skills, files, cwd,
  *   prompt, route, session_id, model, selected_skills)
  * @property {import('./project-workspace.js').WorkspaceProject|null} [project]
+ * @property {import('./project-workspace.js').WorkspaceProject|null} [mainWorkspace] MAIN's reference only. Null excludes the service folder.
  * @property {{ id?: string|null, title?: string|null, body?: string|null, acceptance?: string[], inputRevision?: number|null }|null} [workItem]
  * @property {object|null} [route] the task's resolved access scope (google-workspace/task-scope.js), verified
  * @property {object|null} [previous] the chat's previous preparation record
@@ -80,22 +81,17 @@ function list(values) {
  * @returns {string[]}
  */
 function preparationTriggers({ args, previous }, revisions) {
-  if (args.preparation_trigger) return [String(args.preparation_trigger)];
-  let resume = [];
-  if (args.session_id) resume.push('resume');
+  let triggers = args.preparation_trigger ? [String(args.preparation_trigger)] : [];
   if (!previous) {
-    return [
-      'delegation',
-      ...resume,
-    ];
+    if (!triggers.length) triggers.push('delegation');
+  } else {
+    let changed = Object.entries(revisions).some(([sourcePath, revision]) => sourcePath in (previous.revisions ?? {}) && previous.revisions[sourcePath] !== revision);
+    if (changed) triggers.push('revision');
+    if ((args.stage ?? null) !== (previous.stage ?? null)) triggers.push('stage_change');
+    if ((args.route?.model ?? args.model ?? null) !== (previous.model ?? null)) triggers.push('model_change');
   }
-  let triggers = [];
-  let changed = Object.entries(revisions).some(([sourcePath, revision]) => sourcePath in (previous.revisions ?? {}) && previous.revisions[sourcePath] !== revision);
-  if (changed) triggers.push('revision');
-  if ((args.stage ?? null) !== (previous.stage ?? null)) triggers.push('stage_change');
-  if ((args.route?.model ?? args.model ?? null) !== (previous.model ?? null)) triggers.push('model_change');
-  triggers.push(...resume);
-  return triggers.length ? triggers : ['delegation'];
+  if (args.session_id) triggers.push('resume');
+  return triggers.length ? [...new Set(triggers)] : ['delegation'];
 }
 
 /**
@@ -144,6 +140,7 @@ function readGlobalRole(root, relativePath) {
  */
 export async function prepareRunContext(input) {
   let { args, project = null, workItem = null, memory = null, routeAccess = null, googleGrant = null, config = {}, now = Date.now } = input;
+  let reference = project ?? input.mainWorkspace;
   let started = now();
   let role = args.agent_slug ?? null;
   let stage = args.stage ?? null;
@@ -218,8 +215,8 @@ export async function prepareRunContext(input) {
       };
       let active = entries.filter(entry => activationMatches(entry, signals));
       let alwaysOn = active.filter(entry => entry.scope === 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path);
-      let workspace = projectWorkspace(await session.paths(), project, args.cwd ?? null);
-      contextMissing = project && workspace.missing;
+      let workspace = projectWorkspace(await session.paths(), reference, input.mainWorkspace === undefined ? args.cwd ?? null : null);
+      contextMissing = reference && workspace.missing;
       ownPaths = workspace.documents;
       otherPaths = active.filter(entry => entry.scope !== 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path);
       assignment = assign(active.filter(item => item.path.startsWith('skills/')).map(item => skillName(item.path)));
@@ -415,7 +412,8 @@ export async function prepareRunContext(input) {
     `Role: ${role ?? 'default'}${stage ? `, stage ${stage}` : ''}${revisions[`agents/${role}.md`] ? ` (Team Memory agents/${role}.md rev ${revisions[`agents/${role}.md`]})` : ''}.`,
     `Global role: ${config.globalRole ? `${config.globalRole} (in the team instructions)` : 'not configured in the Portal'}.`,
     project ? `Project: ${project.name ?? project.id}${project.path ? ` (${project.path})` : ''}.` : null,
-    contextMissing ? `Project context missing: ${CONTEXT_MISSING[contextMissing](project)}` : null,
+    input.mainWorkspace === null ? 'No single registered project for MAIN. Resolve the relevant projects before applying their permissions.' : null,
+    contextMissing ? `Project context missing: ${CONTEXT_MISSING[contextMissing](reference)}` : null,
     loaded.length || linked.length ? `Project and platform contexts: ${[...loaded.map(contextLabel), ...linked.map(item => originalLabel(item, catalog))].join('; ')}.` : null,
     ...contexts.notices, ...list(input.accessNotes),
     toRead.length ? `Skills and workflows named by the role or the project, not loaded; read the one the task needs: ${toRead.map(item => `${item.path} (${item.link})`).join('; ')}.` : null,

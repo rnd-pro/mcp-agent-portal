@@ -94,7 +94,8 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
         requestFromChild: async (_server, _method, payload) => {
           if (payload?.name === 'wake_task' && wakes) {
             wakes.push(payload.arguments.message);
-            return { content: [{ type: 'text', text: JSON.stringify({ delivered: true }) }] };
+            let receipt = { ok: true, requested: true, delivered: true, taskId: payload.arguments.task_id };
+            return { content: [{ type: 'text', text: JSON.stringify(receipt) }] };
           }
           if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text: 'ok' }] };
           prompts.push(payload.arguments.prompt);

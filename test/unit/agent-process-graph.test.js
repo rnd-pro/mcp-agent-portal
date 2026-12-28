@@ -451,4 +451,10 @@ it('does not turn historical neighbours into retries or serial dependencies', ()
   let batch = buildHistoryGraph(history, { at: 10, runs, events: [] }, { level: 'task', live: true });
   assert.deepEqual(batch.edges.filter(edge => edge.target.nodeId === 'next').map(edge => edge.source.nodeId).sort(),
     ['run-0', 'run-1']);
+  for (let level of ['project', 'global']) {
+    let overview = buildHistoryGraph(history, { at: 10, runs, events: [] }, { level, live: true });
+    let causes = overview.edges.filter(edge => edge.target.nodeId === 'next' && edge.label === 'return');
+    assert.deepEqual(causes.map(edge => edge.source.nodeId), ['run-1'], 'only the visible child run is a source');
+    assert.ok(overview.edges.some(edge => edge.source.nodeId === 'work' && edge.target.nodeId === 'next'));
+  }
 });

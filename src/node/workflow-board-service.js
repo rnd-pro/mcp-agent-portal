@@ -16740,43 +16740,60 @@ export function createWorkflowBoardService(opts = {}) {
     return lines.length ? `Queued returns (${lines.length}):\n${lines.join('\n')}` : '';
   }
 
-  // A live wake: a person's reply or a blocked child's question reaches the running task's main agent at its
-  // next tool call (Agent Pool `wake_task`) instead of waiting for the run to end. The returns are consumed only
-  // once Agent Pool reports the message delivered; a repeated call with the same wake id reports that state.
-  async function deliverLiveWake(card, { reason, pm }) {
-    let pending = (card.metadata?.returns ?? []).filter(item => isWakeDrivingReturn(item) && !item.consumedAt);
-    let running = getRunsForCard(card.id).filter(run => !run.diagnostic && RUNNING_RUN_STATUSES.has(run.status));
-    let taskIds = uniqueArray(running.flatMap(run => run.taskIds));
-    if (!pending.length || !taskIds.length || !pm?.requestFromChild) return null;
-    let unread = unreadReplies(card, getRunsForCard(card.id));
-    let wakeId = `wake:${card.id}:${pending.map(item => item.eventId).join('+')}`;
-    let message = [reason, summarizeQueuedReturns(card), repliesBlock(card, getRunsForCard(card.id)).trim()].filter(Boolean).join('\n');
-    let delivered = false;
-    let reader = null;
-    for (let taskId of taskIds) {
-      try {
-        let answer = await pm.requestFromChild('agent-pool', 'tools/call', {
-          name: 'wake_task',
-          arguments: { task_id: taskId, wake_id: wakeId, message },
-        }, 60_000);
-        if (parseToolJsonResult(answer)?.delivered === true) {
-          delivered = true;
-          reader = running.find(run => isOrchestratorRun(run) && run.taskIds.includes(taskId));
+  // A newly arrived event must not change the key of one already waiting for its receipt.
+  // Agent Pool uses this key in a file name, so keep it bounded and free of path characters.
+  function liveWakeRequest(card, item) {
+    let key = crypto.createHash('sha256').update(JSON.stringify([card.id, item.eventId])).digest('hex');
+    let one = { id: card.id, metadata: { returns: [item] } };
+    let body = isCardReply(item) ? repliesBlock(one, []).trim() : summarizeQueuedReturns(one);
+    let reason = isCardReply(item) ? (isPersonReply(item) ? 'A person replied on this card.' : 'A reply arrived on this card.')
+      : item.hardInterrupt ? 'A blocked child asks for a decision on this card.' : 'A result arrived on this card.';
+    return { wake_id: 'wake-' + key, message: reason + '\n' + body };
+  }
+
+  function acknowledgeLiveWake(card, eventId, run) {
+    persistCardMetadata(card, metadata => {
+      metadata.returns = (metadata.returns ?? []).map(item => {
+        if (item.eventId !== eventId || item.consumedAt) return item;
+        let receipt = { ...item, consumedAt: now(), deliveredToRunId: run.id };
+        if (!isOrchestratorRun(run) || !isCardReply(item)) return receipt;
+        return withRepliesRead({ metadata: { returns: [receipt] } }, [item], run.id, receipt.consumedAt)[0];
+      });
+    });
+  }
+
+  // A live wake reaches the current task at its next tool call. A queued request is not a receipt.
+  async function deliverLiveWake(card, pm) {
+    let pending = (card.metadata?.returns ?? []).filter(isWakeDrivingReturn);
+    let run = activeRunForCard(card.id);
+    if (!pending.length || !run || run.diagnostic || !pm?.requestFromChild) return null;
+    let taskIds = uniqueArray(run.taskIds);
+    let delivered = [];
+    for (let item of pending) {
+      let request = liveWakeRequest(card, item);
+      for (let taskId of taskIds) {
+        if (heldByPause(card.id) || activeRunForCard(card.id)?.id !== run.id) break;
+        let current = stateGraph.get(`workflowCards/${card.id}`);
+        if (!current?.metadata?.returns?.some(event => event.eventId === item.eventId && isWakeDrivingReturn(event))) break;
+        try {
+          let answer = await pm.requestFromChild('agent-pool', 'tools/call', {
+            name: 'wake_task',
+            arguments: { task_id: taskId, ...request },
+          }, 60_000);
+          let receipt = parseToolJsonResult(answer);
+          if (answer?.isError || receipt?.ok !== true || receipt.taskId !== taskId) break;
+          if (receipt.requested === false) continue;
+          if (receipt.requested === true && receipt.delivered === true) {
+            acknowledgeLiveWake(card, item.eventId, run);
+            delivered.push(item.eventId);
+          }
           break;
+        } catch (error) {
+          return { cardId: card.id, kind: 'live_wake_failed', taskId, error: error.message };
         }
-      } catch (error) {
-        return { cardId: card.id, kind: 'live_wake_failed', taskId, error: error.message };
       }
     }
-    if (!delivered) return null;
-    let deliveredIds = new Set(pending.map(item => item.eventId));
-    persistCardMetadata(card, metadata => {
-      metadata.returns = (metadata.returns ?? []).map(item => (
-        deliveredIds.has(item.eventId) && !item.consumedAt ? { ...item, consumedAt: now() } : item
-      ));
-      if (reader) metadata.returns = withRepliesRead({ metadata }, unread, reader.id, now());
-    });
-    return { cardId: card.id, kind: 'live_wake_delivered', eventIds: [...deliveredIds] };
+    return delivered.length ? { cardId: card.id, kind: 'live_wake_delivered', eventIds: delivered } : null;
   }
 
   // Stamp `consumedAt` on every wake-DRIVING return so it wakes the orchestrator ONCE, not every tick
@@ -16969,11 +16986,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (activeRunForCard(card.id) && !args.force) {
         let agentReplied = card.metadata?.returns?.some(item => !item.consumedAt && item.eventId?.startsWith(AGENT_REPLY_PREFIX));
         if (humanReplyWake || hardInterruptWake || agentReplied) {
-          let liveWake = await deliverLiveWake(card, {
-            reason: humanReplyWake ? 'A person replied on this card.'
-              : hardInterruptWake ? 'A blocked child asks for a decision on this card.' : 'An agent sent this card an instruction.',
-            pm: context.proxyManager ?? proxyManager,
-          });
+          let liveWake = await deliverLiveWake(card, context.proxyManager ?? proxyManager);
           if (liveWake) terminated.push(liveWake);
         }
         continue;

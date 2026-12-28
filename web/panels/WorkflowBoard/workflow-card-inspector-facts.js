@@ -113,7 +113,7 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
   let plain = plainCard(card);
   let cardsById = new Map((Array.isArray(board?.cards) ? board.cards : []).map(item => [
     item.id,
-    plainCard(item),
+    item.displayColumnId ? { ...plainCard(item), columnId: item.displayColumnId } : plainCard(item),
   ]));
   // A face card carries only its newest run: its own shares come from the server's projection.
   let sharesOf = item => (item.id === plain.id ? cardUsageShares(item.runs) : item.usageShares ?? cardUsageShares(item.runs));
@@ -132,7 +132,7 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
     ...tree.children.map(child => tPortal('inspector.node.child', {
       indent: '  '.repeat(child.depth - 1),
       title: child.title,
-      column: child.displayColumnId ?? child.columnId ?? '-',
+      column: child.columnId ?? '-',
     })),
     ...tree.runNodes.map(node => tPortal(`inspector.node.${node.kind}`, {
       id: node.id,

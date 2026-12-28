@@ -976,6 +976,8 @@ export function buildHistoryGraph(history, frame, { level, live, from }) {
       cardId: card.id, chatId: current?.chatId, waitingReason: held ? card.waiting?.cause ?? card.waiting?.reason : null,
       launch: held ? card.waiting?.launch : null, admissionId: held ? card.waiting?.admissionId : null,
       waitOwner: held ? card.waiting?.owner : null, wakeOn: held ? card.waiting?.wakeOn : null,
+      waitMessage: held ? card.waiting?.message : null, nextAction: held ? card.waiting?.nextAction : null,
+      waitRunId: held ? card.waiting?.runId : null, dueAt: held ? card.waiting?.dueAt : null,
       waitingMs: held && card.waiting?.since ? frame.at - card.waiting.since : null,
     });
     if (!details) link(project, card.id, 'task');
@@ -988,6 +990,7 @@ export function buildHistoryGraph(history, frame, { level, live, from }) {
         chatId: run.chatId, cardId: card.id, runId: run.id, role: run.role, messageIndex: run.messageIndex,
         launch: run.launch, admissionId: run.admissionId, transitionId: run.transitionId,
         recoveryFor: run.recoveryFor, recoveryDecision: run.recoveryDecision,
+        delivered: run.events.filter(event => event.type === 'live_wake').map(event => event.name),
         model: run.model, reasoningEffort: run.effort, toolCount: tools.length,
         totalElapsedMs: Math.max(0, (run.end ?? frame.at) - run.start), latestTool: tools.at(-1)?.name,
         tokens: run.usage ? { ...run.usage, cached: run.usage.cacheRead } : null,
@@ -1007,11 +1010,9 @@ export function buildHistoryGraph(history, frame, { level, live, from }) {
     if (!nodes.has(run.id)) continue;
     let source = run.launch?.runId ?? run.recoveryDecision ?? run.recoveryFor;
     let sources = (run.launch?.runIds ?? [source]).filter(id => id && id !== run.id && nodes.get(id)?.params?.runId === id);
-    if (details && sources.length) {
-      for (let id of sources) link(id, run.id, run.launch?.trigger ?? 'recovery');
-    } else {
-      link(run.cardId, run.id, run.launch?.trigger ?? run.stage ?? 'run');
-    }
+    for (let id of new Set(sources)) link(id, run.id, run.launch?.trigger ?? 'recovery');
+    if (!sources.length) link(run.cardId, run.id, run.launch?.trigger ?? run.stage ?? 'run');
+    else if (!details) link(run.cardId, run.id, run.stage ?? 'run');
   }
   for (let card of history.cards) {
     if (card.parentCardId) link(card.parentCardId, card.id, 'child');
