@@ -1,6 +1,6 @@
 import { taskWorkerState, WORKER_ALIVE } from '../workflow-run-liveness.js';
 import { validSessionId } from '../session-id.js';
-import { auditVerdict } from '../workflow-run-markers.js';
+import { finalAuditVerdict } from '../workflow-run-markers.js';
 import { checklistReport } from '../../iso/workflow-checklist.js';
 import { MAIN_SCOPE } from './checkpoint-fold.js';
 
@@ -60,7 +60,7 @@ export function recoveryFinal(result, taskId) {
       || outcome.process.signal || outcome.process.timeout))) return {};
   if (text.trim().startsWith('RECOVERY_DECISION: ')) return text.length <= 18000 ? { recoveryFinal: text.trim() } : {};
   // Keep only the deciding signal. Never infer a signature from streaming messages or tool events.
-  let verdict = taskId && auditVerdict(text);
+  let verdict = taskId && finalAuditVerdict(text);
   if (!verdict) return {};
   let checklistFailed = checklistReport(text).some(line => line.status === 'FAIL');
   return { reviewFinal: { taskId, verdict, checklistFailed } };

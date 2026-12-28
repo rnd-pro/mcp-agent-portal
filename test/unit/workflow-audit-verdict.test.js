@@ -15,6 +15,8 @@ import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.
 import { workingContentRevision, workingRevision } from '../../src/node/project-graph/technical-context.js';
 import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import { recoveryFinal } from '../../src/node/orchestration/run-recovery.js';
+import { ANSWER_TURN_SEPARATOR } from '../../src/node/run-answer-turns.js';
+import { auditVerdict } from '../../src/node/workflow-run-markers.js';
 
 // The audit verdict of a finished audit run decides the card's audit check. The newest explicit verdict for the
 // current revision wins over an earlier signature, and a report that carries both PASS and FAIL is no verdict.
@@ -498,6 +500,44 @@ describe('the newest explicit audit verdict decides the audit check', () => {
       assert.equal(auditOf(id)?.status, id === 'declined' ? 'failed' : undefined, id);
       assert.equal(service.getCard(id).columnId, 'quality-audit');
     }
+  });
+
+  it('uses the opening verdict of the final reviewer response on the current armed revision', async () => {
+    for (let [id, answer, expected] of [
+      ['heading-pass', '### Quality Audit Verdict: **PASS**\n\n## Findings\nVerified.\nWORKFLOW_RESULT: completed', 'passed'],
+      ['heading-fail', '## Audit Verdict: **FAIL**\nThe version is missing.', 'failed'],
+      ['heading-stale', '## Audit Verdict: PASS', undefined],
+    ]) {
+      let { reconcile } = await armedRun(id, { answer, stale: id === 'heading-stale' });
+      await reconcile();
+      assert.equal(auditOf(id)?.status, expected, id);
+      assert.equal(service.getCard(id).columnId, 'quality-audit');
+    }
+  });
+
+  it('does not promote a quote, a conflicting or older heading, or a failed task to a verdict', () => {
+    let taskId = 'review';
+    let pass = '### Quality Audit Verdict: **PASS**';
+    let fail = '## Audit Verdict: FAIL';
+    let separator = `\n\n${ANSWER_TURN_SEPARATOR}\n\n`;
+    let final = (response, extra) => recoveryFinal({ response, ...extra }, taskId).reviewFinal;
+    assert.equal(auditVerdict(pass), null, 'other consumers still require protocol markers');
+    for (let text of [
+      'Audit Verdict: PASS', `> ${pass}`, `    ${pass}`, `~~~md\n${pass}\n~~~`,
+      `Example:\n${pass}`, `${pass} with exceptions`, '## Audit Verdict: **PASS',
+      `${pass}\n${fail}`, `${pass}\nCOMPLETION_PROOF: FAIL`, `${fail}\nRELEASE_AUTH_PACKET: PASS`,
+      `${pass}\nWORKFLOW_RESULT: blocked`, `${pass}\nWORKFLOW_RESULT: needs_follow_up`,
+      `${pass}\nCOMPLETION_PROOF: **FAIL**`, `${pass}\nWORKFLOW_RESULT: **blocked**`, `${pass}\n~~~`,
+      `COMPLETION_PROOF: PASS${separator}${fail}${separator}Closing remark.`,
+      `${pass}${separator}Still investigating.`,
+    ]) assert.equal(final(text), undefined, text);
+    for (let failure of [{ taskId: 'other' }, { exitCode: 1 }, { cancelled: true }, { error: 'interrupted' }]) {
+      assert.equal(final(pass, failure), undefined, JSON.stringify(failure));
+    }
+    assert.equal(final(`COMPLETION_PROOF: PASS${separator}${fail}`).verdict, 'fail');
+    assert.deepEqual(final('\r\n# Audit Verdict: PASS\r\nITEM C1: FAIL - missing'), {
+      taskId, verdict: 'pass', checklistFailed: true,
+    });
   });
 
   it('carries a content review across its recorded Git handoff only', async () => {
