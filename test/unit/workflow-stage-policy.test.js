@@ -29,15 +29,13 @@ it('offers the close commands only while the close decision of the card is open'
     ...position,
   });
   let open = block({ commitDecisionPending: { runId: 'audit-run' } });
-  assert.match(open, /immediately call `complete_card` with a reason/);
+  assert.match(open, /remote delivery only when required, before calling `complete_card`/);
+  assert.match(open, /verify outstanding delivery evidence before retrying `complete_card`/);
   assert.match(open, /`complete_card` also closes a no-commit result/);
   assert.doesNotMatch(open, /not open/);
 
   for (let stageProtocol of ['tool', undefined]) {
-    let closed = block({}, {
-      stageProtocol,
-      runId: 'run',
-    });
+    let closed = block({}, { stageProtocol });
     assert.doesNotMatch(closed, /immediately call|also closes a no-commit|when changes need committing/);
     assert.match(closed, /not open in this turn.*do not call `commit_review`, `commit_card` or `complete_card`/);
     assert.match(closed, /finish the card, also without changes, request the audit stage/);
@@ -60,15 +58,14 @@ it('keeps tool and legacy prompt protocols separate and preserves structured pla
   assert.match(prompt, /request_stage/);
   assert.doesNotMatch(prompt, /NEXT_STAGE/);
   let position = orchestratorPositionBlock({ id: 'card', boardId: 'board' }, {
-    columnId: 'ready', stageProtocol: 'tool', runId: 'run',
+    columnId: 'in-progress', stageProtocol: 'tool',
   });
-  assert.match(position, /request_stage/);
-  assert.doesNotMatch(position, /NEXT_STAGE/);
-  for (let block of [prompt, position]) {
-    let example = JSON.parse(block.split('\n').find(line => line.startsWith('{')));
-    assert.deepEqual(example, {
+  assert.doesNotMatch(position, /request_stage|NEXT_STAGE/);
+  for (let block of [prompt, prompt + position]) {
+    let examples = block.split('\n').filter(line => line.startsWith('{"action":"request_stage"'));
+    assert.deepEqual(examples.map(line => JSON.parse(line)), [{
       action: 'request_stage', cardId: 'card', runId: 'run', stage: 'execute', plan: '<complete plan>',
-    });
+    }]);
   }
   assert.match(position, /For card commands that accept boardId/);
   assert.match(orchestratorTurnBlock({ projectId: 'project' }), /NEXT_STAGE/);

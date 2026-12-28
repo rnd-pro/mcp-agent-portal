@@ -270,7 +270,7 @@ export function request(port, method, urlPath, body, timeoutMs = 10_000) {
       port,
       method,
       path: urlPath,
-      timeout: timeoutMs,
+      signal: AbortSignal.timeout(timeoutMs),
       headers: {
         Accept: 'application/json',
         Origin: `http://127.0.0.1:${port}`,
@@ -282,6 +282,7 @@ export function request(port, method, urlPath, body, timeoutMs = 10_000) {
       },
     }, response => {
       let chunks = [];
+      response.once('error', reject);
       response.on('data', chunk => chunks.push(chunk));
       response.on('end', () => {
         let text = Buffer.concat(chunks).toString('utf8');
@@ -297,7 +298,6 @@ export function request(port, method, urlPath, body, timeoutMs = 10_000) {
         });
       });
     });
-    req.on('timeout', () => req.destroy(new Error('timeout')));
     req.on('error', reject);
     if (payload) req.write(payload);
     req.end();

@@ -174,12 +174,16 @@ export function isDecision(entry) {
  * @param {InputSnapshot} options.snapshot
  * @param {{pause: string[], cancel: string[], done?: string[]}} options.statusEvents
  * @param {string|null} options.priorityField
+ * @param {string[]} [options.projectFields] row fields that select the project or checkout
  * @param {number} options.coalesceMs
  * @param {number} options.now
  * @returns {{events: TaskEvent[], entry: import('./queue-journal.js').JournalEntry}}
  */
 export function detectTaskEvents(options) {
-  let { entry, task, assignedHere, asksToRun = false, snapshot, statusEvents, priorityField, coalesceMs, now } = options;
+  let {
+    entry, task, assignedHere, asksToRun = false, snapshot, statusEvents,
+    priorityField, projectFields = [], coalesceMs, now,
+  } = options;
   let next = {
     ...entry,
   };
@@ -200,6 +204,9 @@ export function detectTaskEvents(options) {
     };
   }
   let inputChanged = snapshot.fingerprint !== entry.fingerprint;
+  let stable = entry.pending?.fingerprint === snapshot.fingerprint
+    && now - entry.pending.firstSeenAt >= coalesceMs;
+  let resumeAfterEdit = false;
   let status = task.status.toLowerCase();
   let lastStatus = String(entry.lastStatus ?? entry.claimedStatus ?? '').toLowerCase();
   let selfWritten = !entry.paused && status === String(entry.writtenStatus ?? '').toLowerCase();
@@ -217,6 +224,14 @@ export function detectTaskEvents(options) {
     else if (entry.paused) statusEvent = 'resume';
     else if (waitingForDecision && asksToRun) statusEvent = 'owner_response';
     else if (waitingForDecision) next.reshow = true;
+    // Keep the previous status until the new project is known. Withdrawing
+    // the edit, cancelling or reassigning the row takes effect on the next poll.
+    resumeAfterEdit = statusEvent === 'resume' && inputChanged
+      && projectFields.some(name => entry.inputValues?.[name] !== snapshot.values[name]);
+    if (resumeAfterEdit && !stable) {
+      next.lastStatus = entry.lastStatus;
+      statusEvent = null;
+    }
     // An owner answering a decision may only change the status, or also edit the input: the edit then
     // carries the response, with this status, once it has settled.
     let answers = waitingForDecision && asksToRun && ['owner_response', 'resume'].includes(statusEvent ?? '');
@@ -230,10 +245,11 @@ export function detectTaskEvents(options) {
     if (statusEvent) {
       // Counted per task: a second pause (or resume) at the same input revision is a new event, not a repeat.
       next.statusEvents = (entry.statusEvents ?? 0) + 1;
+      let eventRevision = resumeAfterEdit ? revision + 1 : revision;
       events.push({
         kind: statusEvent,
-        key: `${entry.taskId}:${statusEvent}:${revision}:${status}:${next.statusEvents}`,
-        revision,
+        key: `${entry.taskId}:${statusEvent}:${eventRevision}:${status}:${next.statusEvents}`,
+        revision: eventRevision,
         status: task.status,
         ...(statusEvent === 'resume' && inputChanged ? { settling: true } : {}),
         ...(statusEvent === 'resume' && answers && !inputChanged ? { answersDecision: true } : {}),
@@ -258,7 +274,7 @@ export function detectTaskEvents(options) {
       fingerprint: snapshot.fingerprint,
       firstSeenAt: now,
     };
-  } else if (now - entry.pending.firstSeenAt >= coalesceMs) {
+  } else if (stable) {
     let changed = changedFields(entry.inputValues, snapshot.values);
     let kind = waitingForDecision ? 'owner_response'
       : changed.length && changed.every(name => name === priorityField) ? 'priority'
@@ -268,14 +284,16 @@ export function detectTaskEvents(options) {
     next.inputValues = snapshot.values;
     let answer = next.pending?.answer;
     delete next.pending;
-    events.push({
+    let edit = {
       kind,
       key: `${entry.taskId}:input:${next.revision}:${snapshot.fingerprint}`,
       revision: next.revision,
       fingerprint: snapshot.fingerprint,
       changed,
       ...(answer ? { status: answer } : {}),
-    });
+    };
+    if (resumeAfterEdit) events.unshift(edit);
+    else events.push(edit);
   }
   return {
     events,

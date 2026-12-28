@@ -71,19 +71,7 @@ let textRules = [
 const CLI_RETRY_BASE_MS = 60_000;
 const CLI_RETRY_MAX_MS = 10 * 60_000;
 
-let scopedReasons = [
-  'cli_missing',
-  'context_unavailable',
-  'prompt_failed',
-  'start_failed',
-  'group_capacity',
-  'cooldown',
-  'quota',
-  'orchestrator_busy',
-  'file_claims',
-  // Capacity is free but waiters ranked ahead hold it: the one ahead may be the next card of this pass.
-  'queued',
-];
+const HOST_WIDE_REASONS = new Set(['host_memory', 'host_cpu', 'host_processes', 'concurrency']);
 
 /**
  * @param {string} message
@@ -126,6 +114,7 @@ export function classifyAdmissionRefusal(source, now = Date.now()) {
     if (structured.reason === 'cli_missing') return missingCliRefusal(structured.provider);
     return {
       reason: structured.reason,
+      ...(['board', 'stage'].includes(structured.scope) ? { scope: structured.scope } : {}),
       message: String(structured.message ?? source.error ?? ''),
       until: Number.isFinite(Number(structured.until)) && structured.until ? Number(structured.until) : null,
       retryAfterMs: Number.isFinite(Number(structured.retryAfterMs)) && structured.retryAfterMs !== null
@@ -165,5 +154,5 @@ export function withMissingCliRetry(refusal, previous, now) {
  * @returns {boolean}
  */
 export function isHostWideRefusal(refusal) {
-  return Boolean(refusal) && !refusal.scope && !scopedReasons.includes(refusal.reason);
+  return Boolean(refusal) && !refusal.scope && HOST_WIDE_REASONS.has(refusal.reason);
 }

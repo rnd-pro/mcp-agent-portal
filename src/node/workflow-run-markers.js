@@ -7,6 +7,20 @@ const PASS_RESULT_VALUES = ['pass', 'passed', 'ok', 'success'];
 const FAIL_RESULT_VALUES = ['fail', 'failed', 'blocked', 'rejected'];
 
 /**
+ * Read escalation fields from the deciding answer. Quoted protocol examples are not instructions.
+ * @param {string} text
+ * @returns {{kind?: string, detail?: string, suggestion?: string, options?: string, lane?: string}}
+ */
+export function escalationFields(text) {
+  let fields = {};
+  for (let line of outsideFences(decidingTurn(text).split(/\r?\n/)).lines) {
+    let match = line.match(/^[ \t]*ESCALATION_(KIND|DETAIL|SUGGESTION|OPTIONS|LANE):[ \t]*(.*)$/i);
+    if (match) fields[match[1].toLowerCase()] = match[2].trim();
+  }
+  return fields;
+}
+
+/**
  * Read a consistent explicit audit verdict from a worker's final answer.
  * @param {string|null} text
  * @returns {'pass'|'fail'|null}

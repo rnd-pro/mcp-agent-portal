@@ -347,7 +347,6 @@ export function createDevelopmentPublication({
 
   return {
     assertIdle,
-    assertReady,
     plan,
     begin,
     tick,

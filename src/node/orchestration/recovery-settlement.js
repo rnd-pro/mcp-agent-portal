@@ -9,7 +9,7 @@ import { RUN_LOST_REASON_QUIET } from '../workflow-run-liveness.js';
 import { lastWorkflowResult } from '../workflow-run-markers.js';
 import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { isPersonReply } from './card-replies.js';
-import { approvedRecovery, recoveryDecision, recoveryFacts, recoveryRequest, repeatedRecovery, yieldsToNews } from './run-recovery.js';
+import { approvedRecovery, mainDiagnosticCheckpoint, recoveryDecision, recoveryFacts, recoveryRequest, repeatedRecovery, yieldsToNews } from './run-recovery.js';
 
 export const REPLACED = 'recovery_replaced';
 
@@ -224,6 +224,11 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
       let request = recoveryRequest(run, task, card, scopeOf(card));
       let missingSession = run.projectOrchestrator === MAIN_SCOPE && request.evidence === 'missing_reported' ? request.sessionId : null;
       if (!request.owner || isMain(card)) {
+        let checkpoint = unavailable ? null : mainDiagnosticCheckpoint(run, task, request, recovery);
+        if (checkpoint && readChat(request.chatId)?.sessionId === checkpoint.checkpointSessionId) {
+          let detail = `MAIN must reconcile interrupted turn ${run.id} before continuing.`;
+          return { detail, metadata: withOrchestratorTurn({ ...metadata, runRecovery: checkpoint }, detail, ts), wake: true };
+        }
         return stop(`MAIN failed on ${run.id}: ${sentence(request.error)} Inspect its context and repair access before replying on this card.`, { missingSession });
       }
       if (retry || (recovery?.phase === 'diagnose' && recovery.owner === MAIN_SCOPE)) {
@@ -237,6 +242,10 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
     }
 
     function decision(target) {
+      if (target.mainInterruption && (run.requestedSessionId !== target.checkpointSessionId
+        || (task?.sessionId && task.sessionId !== target.checkpointSessionId))) {
+        return stop('The MAIN diagnostic conversation changed. Verify its identity before accepting a decision.');
+      }
       let made = task?.id === run.taskIds[0] && ['done', 'completed'].includes(task.status)
         ? recoveryDecision(target, { ...run, recoveryFor: target.runId }, task.recoveryFinal) : null;
       if (!made) {

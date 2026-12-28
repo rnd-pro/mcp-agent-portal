@@ -40,7 +40,7 @@ function parseOptionalInteger(value, name, { min = 0 } = {}) {
 
 /**
  * Build project/chat/CLI route map.
- * @param {{ proxyManager?: { broadcastMonitor?: Function }, stateGraph?: any, identityFor?: Function, teamMemory?: { memory?: any, root?: string|null } }} [deps]
+ * @param {{ proxyManager?: { broadcastMonitor?: Function, workflowBoardService?: { cardWaiting?: Function } }, stateGraph?: any, identityFor?: Function, teamMemory?: { memory?: any, root?: string|null } }} [deps]
  * @returns {Record<string, Function>}
  */
 export function createProjectRoutes(deps = {}) {
@@ -227,7 +227,10 @@ export function createProjectRoutes(deps = {}) {
     'GET /api/chats/process-history': (req, res) => {
       let params = new URL(req.url, 'http://localhost').searchParams;
       let graph = getGraph();
-      let history = processHistory(graph, { projectId: params.get('projectId'), cardId: params.get('cardId') });
+      let history = processHistory(graph, {
+        projectId: params.get('projectId'), cardId: params.get('cardId'),
+        cardWaiting: proxyManager?.workflowBoardService?.cardWaiting,
+      });
       if (params.has('compact')) {
         let pack = event => [event.ts, event.type, event.messageIndex, event.name, event.status, event.end, event.chatId];
         history.events = history.events.map(pack);

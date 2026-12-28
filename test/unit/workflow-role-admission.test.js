@@ -306,6 +306,8 @@ describe('stage role admission', () => {
     let delegations = [];
     let service = makeService(delegations);
     let board = service.ensureBoard();
+    let route = { provider: 'codex', model: 'fixture' };
+    createGroup(tmpDir, { name: 'impl', roles: { execute: route } });
     let cardId = makeExecuteCard(service, 'reworked');
     service.enqueueWorkItem(board, service.getCard(cardId), {});
     let first = await service.drainWorkflowQueue(board.id, {});
@@ -332,7 +334,7 @@ describe('stage role admission', () => {
         roleRouting: { stage: 'audit', agent: 'code-reviewer', source: 'fallback', reason: 'test' },
       }, { id: 'run-audit', now: 5000 }),
     }], 'test');
-    sg.merge(`workflowRuns/${firstRunId}`, { status: 'completed' });
+    sg.merge(`workflowRuns/${firstRunId}`, { status: 'completed', routing: route });
     let returned = service.getCard(cardId);
     sg.merge(`workflowCards/${cardId}`, {
       lifecycle: 'idle',
@@ -348,7 +350,7 @@ describe('stage role admission', () => {
 
     let rework = delegations[1];
     assert.equal(rework.session_id, 'session-first');
-    assert.deepEqual(sg.get(`runPreparations/${chatId}`).triggers, ['rework']);
+    assert.deepEqual(sg.get(`runPreparations/${chatId}`).triggers, ['rework', 'resume']);
     assert.match(rework.prompt, /Audit finding: the empty state is missing\./);
     assert.doesNotMatch(rework.prompt, /Execute stage work item\./);
   });

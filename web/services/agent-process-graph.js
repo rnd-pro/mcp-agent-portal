@@ -948,8 +948,8 @@ export function buildHistoryGraph(history, frame, { level, live, from }) {
   let node = (id, label, type, status, params = {}) => {
     let color = ['error', 'failed', 'blocked'].includes(status) ? NODE_COLORS.error
       : ['paused', 'waiting', 'needs_decision', 'recovery_detected'].includes(status) ? NODE_COLORS.tool
-      : ['completed', 'done'].includes(status) ? NODE_COLORS.response
-      : status === 'running' ? NODE_COLORS.agent : NODE_COLORS[type] ?? NODE_COLORS.task;
+        : ['completed', 'done'].includes(status) ? NODE_COLORS.response
+          : status === 'running' ? NODE_COLORS.agent : NODE_COLORS[type] ?? NODE_COLORS.task;
     nodes.set(id, makeNode({ id, label: compactLabel(label, id), type, kind: 'agent.process.' + type,
       color, state: { status }, params }));
   };
@@ -973,34 +973,30 @@ export function buildHistoryGraph(history, frame, { level, live, from }) {
     let status = current?.status ?? 'unknown';
     if (held) status = card.paused ? 'paused' : card.blocked ? 'blocked' : card.needsOwner ? 'needs_decision' : 'waiting';
     node(card.id, card.title, 'goal', status, {
-      cardId: card.id, chatId: current?.chatId, waitingReason: held ? card.waiting?.reason : null,
-      waitingMs: held && card.waiting ? frame.at - card.waiting.since : null,
+      cardId: card.id, chatId: current?.chatId, waitingReason: held ? card.waiting?.cause ?? card.waiting?.reason : null,
+      launch: held ? card.waiting?.launch : null, admissionId: held ? card.waiting?.admissionId : null,
+      waitOwner: held ? card.waiting?.owner : null, wakeOn: held ? card.waiting?.wakeOn : null,
+      waitMessage: held ? card.waiting?.message : null, nextAction: held ? card.waiting?.nextAction : null,
+      waitRunId: held ? card.waiting?.runId : null, dueAt: held ? card.waiting?.dueAt : null,
+      waitingMs: held && card.waiting?.since ? frame.at - card.waiting.since : null,
     });
     if (!details) link(project, card.id, 'task');
     let visible = details ? records : [...new Map(records.map(run => [run.role ?? run.stage, run])).values()];
-    let previous = card.id;
-    let attempts = new Map();
+
     for (let run of visible) {
       let tools = run.events.filter(event => event.type === 'tool');
       let label = [run.role ?? run.stage, run.status].filter(Boolean).join(' · ');
       let params = {
         chatId: run.chatId, cardId: card.id, runId: run.id, role: run.role, messageIndex: run.messageIndex,
+        launch: run.launch, admissionId: run.admissionId, transitionId: run.transitionId,
+        recoveryFor: run.recoveryFor, recoveryDecision: run.recoveryDecision,
+        delivered: run.events.filter(event => event.type === 'live_wake').map(event => event.name),
         model: run.model, reasoningEffort: run.effort, toolCount: tools.length,
         totalElapsedMs: Math.max(0, (run.end ?? frame.at) - run.start), latestTool: tools.at(-1)?.name,
         tokens: run.usage ? { ...run.usage, cached: run.usage.cacheRead } : null,
       };
       node(run.id, label, 'agent', run.status, params);
-      let revision = JSON.stringify([run.stage, run.role, run.inputRevision]);
-      let prior = attempts.get(revision);
-      if (details && prior && run.inputRevision != null && ['error', 'failed'].includes(prior.status)) {
-        link(run.id, prior.id, 'retry');
-      }
-      attempts.set(revision, run);
-      link(previous, run.id, run.stage ?? 'run');
-      if (details) {
-        previous = run.id;
-        toolCount += tools.length;
-      }
+      if (details) toolCount += tools.length;
     }
     if (details && frame.events.length) {
       toolCount += frame.events.filter(event => event.type === 'tool').length;
@@ -1009,9 +1005,18 @@ export function buildHistoryGraph(history, frame, { level, live, from }) {
       link(card.id, id, 'events');
     }
   }
+  // A child can be drawn after the parent it wakes. Resolve causes once all visible runs exist.
+  for (let run of frame.runs) {
+    if (!nodes.has(run.id)) continue;
+    let source = run.launch?.runId ?? run.recoveryDecision ?? run.recoveryFor;
+    let sources = (run.launch?.runIds ?? [source]).filter(id => id && id !== run.id && nodes.get(id)?.params?.runId === id);
+    for (let id of new Set(sources)) link(id, run.id, run.launch?.trigger ?? 'recovery');
+    if (!sources.length) link(run.cardId, run.id, run.launch?.trigger ?? run.stage ?? 'run');
+    else if (!details) link(run.cardId, run.id, run.stage ?? 'run');
+  }
   for (let card of history.cards) {
     if (card.parentCardId) link(card.parentCardId, card.id, 'child');
-    if (live) for (let dependency of card.dependsOn) link(dependency, card.id, 'dependency');
+    if (live) for (let dependency of card.dependsOn) link(dependency.cardId ?? dependency, card.id, 'dependency');
   }
   return {
     version: 'graph-model-v1', nodes: [...nodes.values()], edges,

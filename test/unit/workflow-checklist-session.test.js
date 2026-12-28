@@ -152,28 +152,27 @@ describe('checklist loop sessions, counters and switch', () => {
     ]) assert.ok(call.prompt.includes(part), part);
   });
 
-  it('starts a new session after a run without a change and tells the orchestrator after the second one', async () => {
-    let notice = /The last (\d+) completed executor runs changed nothing/;
+  it('keeps the session and passes revised plans after checks on unchanged files, reporting repeated versions', async () => {
+    let notice = /The last (\d+) completed executor runs recorded the same work version/;
     await assigned(['one'], null);
     changeWork('first');
     await stop(`First part.\n${DONE}`);
     assert.doesNotMatch(await rework('Plan two.'), notice);
     assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
-    await stop(`Not starting this round.\n${DONE}`);
+    await stop('Package checks passed. Browser verification pending.\nWORKFLOW_RESULT: needs_follow_up');
     assert.doesNotMatch(await rework('Plan three.'), notice);
     let call = board.harness.pool.calls.at(-1);
-    assert.equal(call.session_id, undefined);
-    assert.equal(board.harness.runOf(CARD).sessionContinuity.reason, 'no_change');
-    for (let part of ['Work item.', 'Plan three.', 'Not starting this round.']) assert.ok(call.prompt.includes(part), part);
-    board.harness.sg.updateChatSession(card().entityRefs.chatId, 'session-fresh');
-    await stop(`Not starting either.\n${DONE}`);
+    assert.equal(call.session_id, 'session-loop');
+    assert.equal(call.prompt.split('Plan three.').length, 2);
+    assert.doesNotMatch(call.prompt, /Plan two\.|This session does not hold the previous executor run/);
+    await stop('Browser launch verified. Lease check pending.\nWORKFLOW_RESULT: needs_follow_up');
     assert.equal((await rework('Plan four.')).match(notice)?.[1], '2');
-    assert.equal(board.harness.pool.calls.at(-1).session_id, undefined);
-    board.harness.sg.updateChatSession(card().entityRefs.chatId, 'session-third');
+    assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
+    assert.equal(runs('execute').some(run => run.sessionContinuity?.leftSession), false);
     changeWork('second');
     await stop(`Second part.\n${DONE}`);
     assert.doesNotMatch(await rework('Plan five.'), notice);
-    assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-third', 'a change keeps the session again');
+    assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
   });
 
   it('keeps the session of a first blocked run, which the rework answers', async () => {
@@ -187,11 +186,11 @@ describe('checklist loop sessions, counters and switch', () => {
     assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
   });
 
-  it('notices a first executor run that changed nothing', async () => {
+  it('keeps the session when the first executor only inspected the work', async () => {
     await assigned(['one'], null);
-    await stop(`Not starting.\n${DONE}`);
+    await stop(`Inspected the existing configuration.\n${DONE}`);
     await rework('Plan two.');
-    assert.equal(board.harness.runOf(CARD).sessionContinuity.reason, 'no_change');
+    assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
   });
 
   it('keeps the session of an automatic continuation after a round without a change', async () => {
@@ -243,6 +242,11 @@ describe('checklist loop sessions, counters and switch', () => {
     await stop(`ITEM C1: DONE - ok\n${DONE}`);
     let marker = 'Safety rules of every execute run:';
     assert.deepEqual(board.harness.pool.calls.map(call => call.prompt.split(marker).length - 1), [0, 1, 1]);
+    for (let call of board.harness.pool.calls.slice(1)) {
+      assert.match(call.prompt, /read-only observation.*Working Profile, Agent Permissions and active tools/);
+      assert.match(call.prompt, /tests and active probes.*never against a live app/);
+      assert.match(call.prompt, /Reuse applicable results.*Respect refusals/);
+    }
     assert.equal(board.harness.pool.calls.at(-1).fallback_prompt, undefined);
   });
 });

@@ -3,10 +3,10 @@
 // activator for the candidate and for a rollback to the previous release.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import http from 'node:http';
 import path from 'node:path';
 
 import { identityState, processExists, readProcessIdentity, readProcessTable } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
+import { readRuntimeHealth } from './runtime-health.js';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -57,35 +57,6 @@ export function startRelease({ releaseDir, projectRoot, port, generation, activa
 }
 
 /**
- * @param {number} port
- * @param {string} urlPath
- * @param {number} timeoutMs
- * @returns {Promise<any>}
- */
-export function getJson(port, urlPath, timeoutMs = 2000) {
-  return new Promise((resolve, reject) => {
-    let request = http.get({
-      host: '127.0.0.1',
-      port,
-      path: urlPath,
-      timeout: timeoutMs,
-    }, response => {
-      let chunks = [];
-      response.on('data', chunk => chunks.push(chunk));
-      response.on('end', () => {
-        try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-        } catch (error) {
-          reject(error);
-        }
-      });
-    });
-    request.on('timeout', () => request.destroy(new Error('timeout')));
-    request.on('error', reject);
-  });
-}
-
-/**
  * Wait until the backend on `port` reports the expected generation and commit with every health check passed.
  * @param {object} options
  * @param {number} options.port
@@ -97,19 +68,21 @@ export function getJson(port, urlPath, timeoutMs = 2000) {
  */
 export async function healthGate({ port, expect, timeoutMs, intervalMs = 250, alive = () => true }) {
   let started = Date.now();
+  let deadline = started + timeoutMs;
   let report = null;
   let reason = 'no answer';
-  while (Date.now() - started < timeoutMs) {
+  while (Date.now() < deadline) {
     if (!alive()) {
       reason = 'process exited';
       break;
     }
     try {
-      report = await getJson(port, '/api/runtime/continuity');
+      report = await readRuntimeHealth(port, deadline - Date.now());
       let identity = report?.identity ?? {};
-      if (identity.generation !== expect.generation) reason = `generation ${identity.generation} instead of ${expect.generation}`;
+      if (Date.now() >= deadline) reason = 'health deadline elapsed';
+      else if (identity.generation !== expect.generation) reason = `generation ${identity.generation} instead of ${expect.generation}`;
       else if (expect.commit && identity.commit !== expect.commit) reason = `commit ${identity.commit} instead of ${expect.commit}`;
-      else if (!report.health?.ok) reason = `failed checks: ${(report.health?.checks ?? []).filter(check => check.state === 'failed').map(check => check.name).join(', ')}`;
+      else if (report.health?.ok !== true) reason = `failed checks: ${(report.health?.checks ?? []).filter(check => check.state === 'failed').map(check => check.name).join(', ')}`;
       else {
         return {
           ok: true,
@@ -121,7 +94,8 @@ export async function healthGate({ port, expect, timeoutMs, intervalMs = 250, al
     } catch (error) {
       reason = error.message;
     }
-    await sleep(intervalMs);
+    let remaining = deadline - Date.now();
+    if (remaining > 0) await sleep(Math.min(intervalMs, remaining));
   }
   return {
     ok: false,

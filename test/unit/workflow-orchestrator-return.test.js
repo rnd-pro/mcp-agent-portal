@@ -9,6 +9,10 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 import { CONTEXT_RETRY_LIMIT } from '../../src/node/workflow-orchestrator-return.js';
+import { processHistory } from '../../src/node/orchestration/process-history.js';
+import { processFrame } from '../../web/services/graph-time-window.js';
+import { buildHistoryGraph } from '../../web/services/agent-process-graph.js';
+import { nodeDetailLines } from '../../web/services/graph-node-details.js';
 
 // Every step outcome a worker, an auditor, a child card or a guard cannot settle returns to the project
 // orchestrator; only the orchestrator's own needs_human ask or the anti-loop cap reaches the owner.
@@ -133,6 +137,87 @@ describe('workflow board: every step outcome returns to the project orchestrator
   function runsOf(id) {
     return Object.values(sg.get('workflowRuns') ?? {}).filter(run => run.cardId === id);
   }
+
+  async function deniedVerification() {
+    let id = 'browser-verification';
+    card(id);
+    let args = { boardId: board.id };
+    let settle = async (run, detail) => {
+      let [taskId] = run.taskIds;
+      let text = [
+        'WORKFLOW_RESULT: blocked',
+        'ESCALATION_KIND: insufficient_permission',
+        'ESCALATION_DETAIL: ' + detail,
+        'ESCALATION_SUGGESTION: Supply an authorized test result.',
+      ].join('\n');
+      let task = { id: taskId, status: 'completed', completedAt: ++clock, events: [{ text }] };
+      await service.reconcileWorkflowRuntimeTasks(args, new Map([[taskId, task]]));
+      assert.equal(service.getCard(id).metadata.escalation.kind, 'insufficient_permission');
+      await service.reconcileWorkflowEscalations(args);
+    };
+    await service.orchestrateWorkItem({ cardId: id, mode: 'manual', force: true });
+    assert.equal(runsOf(id)[0].roleRouting.stage, 'execute');
+    await settle(runsOf(id)[0], 'No grant on the QA task.');
+    assert.equal(pool.calls.length, 2);
+    let orchestrator = runsOf(id).at(-1);
+    assert.equal(orchestrator.roleRouting.stage, 'orchestrate');
+    await settle(orchestrator, 'No authorized browser runner.');
+    let stop = service.getCard(id).metadata.orchestratorBlock;
+    assert.equal(stop.cause, 'insufficient_permission');
+    assert.match(stop.detail, /No authorized browser runner/);
+    assert.match(stop.nextAction, /authorized test result/);
+    clock += 3_600_000;
+    await service.reconcileWorkflowEscalations(args);
+    await service.drainWorkflowQueue(board.id, {});
+    // MAIN reads the stop of the project orchestrator before the owner is asked.
+    assert.equal(pool.calls.length, 3);
+    let main = runsOf(id).at(-1);
+    assert.equal(main.projectOrchestrator, 'main');
+    assert.equal(ownerNotifications(id).length, 0);
+    await settle(main, 'No authorized browser runner.');
+    clock += 3_600_000;
+    await service.reconcileWorkflowEscalations(args);
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.length, 3, 'no turn starts without news');
+    return { id, args };
+  }
+
+  it('delivers a denial once and waits for a reply if the orchestrator also lacks access', async () => {
+    let { id, args } = await deniedVerification();
+    let details = live => {
+      let history = processHistory(sg, { cardId: id, cardWaiting: service.cardWaiting });
+      let model = buildHistoryGraph(history, processFrame(history, { live }), { level: 'task', live });
+      return nodeDetailLines(model.nodes.find(node => node.id === id));
+    };
+    let stopped = details(true);
+    assert.ok(stopped.includes('Responsible: human'), stopped.join(' | '));
+    let question = service.getCard(id).metadata.escalation.detail;
+    assert.match(question, /No authorized browser runner\. Orchestrator: Supply an authorized test result\. MAIN could not decide/);
+    assert.doesNotMatch(details(false).join(' '), /authorized browser runner/);
+    let evidence = { cardId: id, replyId: 'evidence-1', resolve: false, body: 'Result available.' };
+    assert.equal(service.replyToCard(evidence).ok, true);
+    assert.equal(service.replyToCard(evidence).deduped, true);
+    await service.reconcileWorkflowEscalations(args);
+    await service.reconcileWorkflowEscalations(args);
+    assert.equal(pool.calls.length, 4);
+    assert.equal(runsOf(id).at(-1).roleRouting.stage, 'orchestrate');
+    assert.doesNotMatch(details(true).join(' '), /authorized browser runner/);
+  });
+
+  it('wakes a permission hold once when a child finishes after the refusal', async () => {
+    let { id, args } = await deniedVerification();
+    card('verification', { parentCardId: id, columnId: 'done' });
+    await service.reconcileWorkflowEscalations(args);
+    await service.reconcileWorkflowEscalations(args);
+    assert.equal(service.getCard(id).metadata.orchestratorBlock, undefined);
+    service.escalateStaleCards(board.id);
+    assert.equal(service.getCard(id).metadata.escalation, undefined, 'the question to the owner is withdrawn');
+    await service.reconcileWorkflowEscalations(args);
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.length, 4);
+    assert.equal(runsOf(id).at(-1).roleRouting.stage, 'orchestrate');
+    assert.match(pool.calls.at(-1).prompt, /Card verification .*closed as done/);
+  });
 
   it('(a) a route Agent Pool refused for selected_skill_missing returns to the orchestrator, bounded by the cap', async () => {
     service.updateWorkflowBoard({ patch: { automation: { orchestratorReturnCap: 2 } }, actor: 'test', reason: 'test' });

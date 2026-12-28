@@ -134,11 +134,8 @@ export function createBoardDispatcher(options) {
     }
   }
 
-  // The card that holds a task, by the identifiers the queue stored: the task and source ids in the card's tracker
-  // metadata, the card id made from the task id, and the session id on the row. A title is never evidence. The same
-  // task id from another source is another task, unless the row names that card.
+  // Only a stored binding or recorded session identifies a previous claim. Anyone can choose a card name.
   function cardAmong(cards, task, sessionId = null) {
-    let ownId = cardIdFor(task.taskId);
     let known = [sessionId, task.sessionId].filter(Boolean);
     let own = cards.filter(card => {
       let tracker = card.metadata?.tracker ?? {};
@@ -146,7 +143,7 @@ export function createBoardDispatcher(options) {
         return tracker.taskId === task.taskId
           && (!tracker.sourceId || tracker.sourceId === sourceId || known.includes(card.id));
       }
-      return card.id === ownId || known.includes(card.id);
+      return known.includes(card.id);
     });
     let named = known.map(id => own.find(card => card.id === id)).find(Boolean);
     let card = named ?? (own.length === 1 ? own[0] : null);
@@ -162,11 +159,19 @@ export function createBoardDispatcher(options) {
     if (card) return { card: existingCard(card.id) ?? card, problem };
     if (problem) return { card, problem };
     let ownId = cardIdFor(task.taskId);
-    let other = existingCard(ownId)?.metadata.tracker;
+    let other = existingCard(ownId)?.metadata?.tracker;
     return {
       card: null,
-      problem: other ? `Card ${ownId} belongs to task "${other.taskId}" of ${other.sourceId ?? 'another source'}.` : null,
+      problem: other?.taskId ? `Card ${ownId} belongs to task "${other.taskId}" of ${other.sourceId ?? 'another source'}.` : null,
     };
+  }
+
+  function newCardId(taskId) {
+    let base = cardIdFor(taskId);
+    let cards = service.orchestration.stateGraph.get('workflowCards') ?? {};
+    let id = base;
+    for (let suffix = 2; cards[id]; suffix++) id = `${base}-${suffix}`;
+    return id;
   }
 
   // A card found by the row or by its task id alone gets the tracker identity a created card has.
@@ -230,10 +235,11 @@ export function createBoardDispatcher(options) {
 
   // The board card of a related task, named by its task id or its task number.
   function relatedCardId(reference) {
-    let id = cardIdFor(reference);
-    if (existingCard(id)) return id;
+    let cards = Object.values(service.orchestration?.stateGraph?.get('workflowCards') ?? {});
+    let { card, problem } = cardAmong(cards, { taskId: reference });
+    if (card || problem) return card?.id ?? null;
     let number = reference.replace(/^#/, '');
-    return Object.values(service.orchestration?.stateGraph?.get('workflowCards') ?? {}).find(card => {
+    return cards.find(card => {
       let tracker = card.metadata?.tracker;
       return tracker?.sourceId === sourceId && String(tracker.taskNumber ?? '').replace(/^#/, '') === number;
     })?.id ?? null;
@@ -341,16 +347,25 @@ export function createBoardDispatcher(options) {
     return question && statesInput(card, ownerInput(task)) ? question : null;
   }
 
-  // The card content a row states, for a new input revision.
-  function cardContent(task) {
-    let { priority, acceptanceCriteria, resourceGroup } = rowCardFields(task);
+  function rowProject(task, projectId) {
+    return projects.assignment(task.taskId, {
+      root: rowValue(task, cardFields.projectRoot),
+      repository: rowValue(task, cardFields.repository),
+      projectId,
+    });
+  }
+
+  // Recheck MAIN's project against the same registered checkout as at intake.
+  function cardContent(task, card) {
+    let { priority, acceptanceCriteria, resourceGroup, projectId } = rowCardFields(task);
+    let project = card?.metadata?.mainRequest ? rowProject(task, projectId) : null;
     return {
       title: task.title,
       description: cardDescription(task),
       ...(resourceGroup ? { resourceGroup } : {}),
       ...(priority ? { priority } : {}),
       ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
-      requestedProject: rowValue(task, cardFields.project) || null,
+      requestedProject: project?.projectId ?? projectId ?? null,
     };
   }
 
@@ -435,7 +450,7 @@ export function createBoardDispatcher(options) {
       let { card: existing, problem } = heldCard(task, task.cardId);
       if (!problem && !existing && task.cardId) problem = `Card ${task.cardId} of this task no longer exists.`;
       if (problem) throw new Error(problem);
-      let cardId = existing?.id ?? cardIdFor(task.taskId);
+      let cardId = existing?.id ?? newCardId(task.taskId);
       let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
       if (existing) {
         task = withOwnerStage(task, existing);
@@ -453,11 +468,7 @@ export function createBoardDispatcher(options) {
         };
       }
       let { deliverable, ...target } = placement(task);
-      let project = projects.assignment(task.taskId, {
-        root: rowValue(task, cardFields.projectRoot),
-        repository: rowValue(task, cardFields.repository),
-        projectId: fromRow.projectId,
-      });
+      let project = rowProject(task, fromRow.projectId);
       let column = service.ensureBoard(boardId).columns.find(item => item.id === target.columnId);
       let question = project.cwd ? {} : projects.openQuestion(column, fromRow.projectId);
       let revision = task.revision ?? 1;

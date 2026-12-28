@@ -26,6 +26,15 @@ describe('deriveWorkflowWaiting (F2 unified waiting record)', () => {
     assert.equal(deriveWorkflowWaiting(card()), null, 'a fresh idle card with no signal is not waiting');
   });
 
+  it('keeps child work visible while its parent awaits audit, preserving real interruptions', () => {
+    let parent = card({ recoveryFlags: ['needs_audit'] });
+    let childWait = { at: 1, titles: ['Browser verification'] };
+    assert.equal(deriveWorkflowWaiting(parent, { childWait }).cause, 'child_cards');
+    assert.equal(deriveWorkflowWaiting(parent).reason, 'run_error');
+    parent.recoveryFlags.push('needs_resume');
+    assert.equal(deriveWorkflowWaiting(parent, { childWait }).reason, 'run_error');
+  });
+
   it('maps a live needs_human episode to reason=human, owner=human', () => {
     let w = deriveWorkflowWaiting(card({
       metadata: { escalation: { kind: 'needs_human', lastAt: 100, firstAt: 90 } },

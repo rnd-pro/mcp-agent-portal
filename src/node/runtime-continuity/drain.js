@@ -83,19 +83,29 @@ export function createRuntimeDrain({
 
   // Board runs of the drained tasks keep a suspension record: when the task stops at its checkpoint the
   // reconcile settles the run as stopped (suspended) and queues the card again for resume.
-  function markRuns(taskIds, reason, at) {
+  function markRuns(taskIds, reason, at, drainId) {
     let drained = new Set(taskIds);
     let ops = [];
     for (let run of Object.values(collection('workflowRuns'))) {
-      if (!LIVE_RUN_STATUSES.has(run?.status) || run.suspension) continue;
+      if (!LIVE_RUN_STATUSES.has(run?.status)) continue;
       let runTaskIds = (run.taskIds ?? []).filter(id => drained.has(id));
       if (!runTaskIds.length) continue;
+      // Release can leave a request on a still running task. Only replace that drain's
+      // expired request when Pool accepted the same tasks again. Leave owner pauses alone.
+      let pause = run.suspension;
+      if (pause) {
+        let prior = pause.drainId && stateGraph.get(`runtimeContinuity/drains/${pause.drainId}`);
+        if (prior?.outcome !== 'deadline' || pause.reachedAt || pause.settledAt || pause.supersededByRevision
+          || !pause.taskIds?.length || !Array.isArray(prior.taskIds?.unsettled)
+          || !pause.taskIds.every(id => runTaskIds.includes(id) && prior.taskIds.unsettled.includes(id))) continue;
+      }
       ops.push({
         op: 'set',
         path: `workflowRuns/${run.id}`,
         value: normalizeWorkflowRunInput({
           ...run,
           suspension: {
+            drainId,
             reason,
             requestedAt: at,
             taskIds: runTaskIds,
@@ -170,7 +180,7 @@ export function createRuntimeDrain({
             refused.push(taskId);
           }
         }
-        let runs = markRuns(requested, reason, startedAt);
+        let runs = markRuns(requested, reason, startedAt, drainId);
         while (classify(taskIds).unsettled.length && now() < deadlineAt) await sleep(pollMs);
         let settled = classify(taskIds);
         /** @type {DrainRecord} */

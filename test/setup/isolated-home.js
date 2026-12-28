@@ -4,7 +4,7 @@
 // state snapshot, chats, per-project folders, the Agent Pool ledger), ~/.local-gateway or a provider CLI home.
 // Writes into a real profile and login Keychain access are refused in-process, spawned servers inherit the
 // isolation (and a refusing `security` first on PATH), and the root is registered and removed after the run, or
-// by the next run when this one was killed. The inherited path variables are dropped and the shared harness
+// by the next host sweep when this one was killed. The inherited path variables are dropped and the shared harness
 // variables set (packages/agent-pool-mcp/src/runtime/harness-isolation.js): no built-in local gateway, bundled
 // core MCP servers, secrets in a file store. A test file run directly without this preload is still guarded:
 // the path helpers (src/node/ops/isolation.js) install the same guards.
@@ -30,6 +30,7 @@ if (!inherited?.split(delimiter).includes(ceiling)) {
 
 const { home } = await startIsolatedRun({
   owner: 'agent-portal-tests',
+  processOwned: true,
   profiles: [...HARNESS_PROFILES],
   prefix: 'agent-portal-test-home',
   clearEnv: [

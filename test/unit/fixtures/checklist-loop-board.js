@@ -82,7 +82,11 @@ export function useChecklistBoard() {
   }
 
   function changeWork(name) {
-    fs.writeFileSync(path.join(card().metadata.worktree.path, name), name);
+    let dir = fs.realpathSync(harness.runOf(CARD).workingDir);
+    assert.equal(dir, fs.realpathSync(path.join(harness.dir, 'repo')));
+    let file = path.join(dir, name);
+    fs.writeFileSync(file, name);
+    return file;
   }
 
   /** The board after an orchestrator turn assigned the items; the executor runs in `session-loop`. */

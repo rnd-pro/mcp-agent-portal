@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
+import { TRACKER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { prepareOrchestratorTurn } from '../../src/node/orchestration/turn-context.js';
 
@@ -29,6 +30,7 @@ it('routes a global turn to two registered project sessions and restores their o
     assert.match(pool.calls[0].prompt, /Report conflicts/);
     assert.match(pool.calls[0].system_prompt, /You are MAIN/);
     let childItems = projects.map(projectId => ({ ...contract, projectId, id: projectId, title: 'Prepare ' + projectId }));
+    childItems[0].metadata = { tracker: { taskId: 'T-1' }, mainRequest: true };
     await assert.rejects(service.decomposeWorkItem({
       cardId: 'request', childItems: [...childItems, { title: 'Unknown', projectId: 'unknown' }],
     }), /Resolve the child project/);
@@ -38,6 +40,8 @@ it('routes a global turn to two registered project sessions and restores their o
     for (let id of projects) {
       let card = service.getCard(id);
       assert.equal(card.projectId, id);
+      assert.equal(card.metadata.tracker, undefined);
+      assert.equal(card.metadata.mainRequest, undefined);
       assert.equal(card.cwd, path.join(dir, id));
       assert.equal(sg.getChat(runOf(id).sessionChatId).projectId, id);
       await finish(id, id + ' verified\nWORKFLOW_RESULT: completed');
@@ -86,7 +90,7 @@ it('uses the selected execution edge and preserves its gates when adding a paral
   }
 });
 
-it('binds tracker remotes only to a unique approved checkout before creating a card', async () => {
+it('checks the registered repository on intake, revision and resume before releasing a pause', async () => {
   let { service, sg, dir, close, remove } = createBoardHarness();
   try {
     let origin = 'https://example.invalid/team/shop.git';
@@ -104,6 +108,34 @@ it('binds tracker remotes only to a unique approved checkout before creating a c
     await assert.rejects(dispatcher.start({ ...task, taskId: 'other', fields: { Repo: origin, Project: 'Docs' } }), /conflicting/);
     await assert.rejects(dispatcher.start({ ...task, taskId: 'foreign', fields: { Repo: origin + 'x' } }), /approved/);
     assert.equal(sg.get('workflowCards/tracker-other') ?? null, null);
+
+    service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { coordinator: 'main' } } });
+    let intake = createBoardDispatcher({
+      service, sourceId: 'fixture', columnId: 'ready', allowedProjectRoots: [cwd],
+      cardFields: { repository: 'Repo', project: 'Project' },
+    });
+    let request = { ...task, taskId: 'global', revision: 1 };
+    let { sessionId } = await intake.start(request);
+    let metadata = () => service.getCard(sessionId).metadata;
+    assert.equal(metadata().requestedProject, 'shop');
+    let edit = (revision, fields) => intake.applyEvent(sessionId, { ...request, revision, title: 'Updated', fields }, {
+      kind: 'requirement_change', revision, key: 'edit-' + revision, fingerprint: 'input-' + revision, changed: ['title'],
+    });
+    await edit(2, request.fields);
+    assert.equal(metadata().requestedProject, 'shop');
+    await assert.rejects(edit(3, { Repo: origin, Project: 'Docs' }), /conflicting/);
+    assert.equal(metadata().tracker.revision, 2);
+    assert.equal(metadata().requestedProject, 'shop');
+    assert.equal(service.getCard(sessionId).projectId, null);
+    await intake.applyEvent(sessionId, request, { kind: 'pause', key: 'pause', revision: 2, status: 'Paused' });
+    assert.ok(metadata().pauseReasons.includes(TRACKER_PAUSE_REASON));
+    let resume = fields => intake.applyEvent(sessionId, { ...request, fields }, {
+      kind: 'resume', key: 'resume', revision: 2, status: 'In progress', settling: true,
+    });
+    await assert.rejects(resume({ Repo: origin, Project: 'Docs' }), /conflicting/);
+    assert.ok(metadata().pauseReasons.includes(TRACKER_PAUSE_REASON));
+    await resume(request.fields);
+    assert.ok(!metadata().pauseReasons?.includes(TRACKER_PAUSE_REASON));
   } finally {
     await close();
     remove();

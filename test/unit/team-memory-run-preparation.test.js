@@ -544,6 +544,11 @@ describe('run preparation from Team Memory', () => {
     }), ['resume']);
     fixture.revisions[IDS.developer] = '2';
     assert.deepEqual(await triggersOf(args), ['revision']);
+    assert.deepEqual(await triggersOf({
+      ...args,
+      session_id: 'session-1',
+      preparation_trigger: 'rework',
+    }), ['rework', 'revision', 'resume']);
     assert.deepEqual(withTurnTrigger(previous, {
       compacted: {
         reason: 'history_over_budget',
@@ -672,6 +677,51 @@ describe('run preparation from Team Memory', () => {
     assert.equal(result.teamInstructions, null);
     assert.ok(!reads.includes(IDS.orchestrator));
     assert.equal(result.record.cost.revisionChecks, reads.length);
+  });
+
+  it('uses the registered request for MAIN context without inheriting its access or the service folder', async () => {
+    let { memory } = teamMemoryFixture();
+    let chat = sg.createChat({ name: 'Main', agent: 'orchestrator' }, 'test');
+    sg.commit([
+      { op: 'set', path: 'orchestrationMain', value: { chatId: chat.id } },
+      { op: 'set', path: 'projects/p1', value: { name: 'Store', teamMemoryKey: 'demo' } },
+    ], 'test');
+    let intake = async (requestedProject, cwd = tmpDir, source = 'workflow-board', projectId = null) => {
+      sg.commit([{
+        op: 'set',
+        path: 'workflowCards/global-request',
+        value: { id: 'global-request', metadata: { mainRequest: true, requestedProject, tracker: { revision: 2 } } },
+      }], 'test');
+      return prepareDelegateTaskCall({ projectRoot: tmpDir, broadcastMonitor() {} }, 'delegate_task', {
+        chat_id: chat.id,
+        stage: 'orchestrate',
+        prompt: 'Plan the work',
+        project_id: projectId,
+        cwd,
+        work_item: { id: 'global-request', requestedProject: 'p1', inputRevision: 2 },
+      }, { stateGraph: sg, source, teamMemory: memory, workspace: null, config: {} });
+    };
+    let routed = await intake('Store');
+    assert.equal(routed.preparation.refusal, null);
+    assert.match(routed.args.run_context, /Demo project context/);
+    assert.equal(routed.preparation.projectId, null);
+    assert.equal(routed.args.project_id, undefined);
+    assert.equal(routed.args.cwd, tmpDir);
+    let stale = await prepareDelegateTaskCall({ projectRoot: tmpDir, broadcastMonitor() {} }, 'delegate_task', {
+      chat_id: chat.id, stage: 'orchestrate', prompt: 'Plan revision one',
+      work_item: { id: 'global-request', inputRevision: 1 },
+    }, { stateGraph: sg, source: 'workflow-board', teamMemory: memory, workspace: null, config: {} });
+    assert.doesNotMatch(stale.args.run_context, /Demo project context/);
+    let folder = path.join(tmpDir, 'demo');
+    let unknown = await intake('Other', folder);
+    assert.doesNotMatch(unknown.args.run_context, /Demo project context/);
+    assert.deepEqual(routed.args.access_scope, unknown.args.access_scope);
+    assert.doesNotMatch((await intake('Store', folder, 'chat')).args.run_context, /Demo project context/);
+    sg.commit([{ op: 'set', path: 'projects/p2', value: { name: 'Store' } }], 'test');
+    assert.doesNotMatch((await intake('Store', folder)).args.run_context, /Demo project context/);
+    let recovery = await intake('p2', tmpDir, 'workflow-board', 'p1');
+    assert.match(recovery.args.run_context, /Demo project context/);
+    assert.equal(recovery.preparation.projectId, 'p1');
   });
 
   it('gives a run the workspace of the stored project key and never falls back when it has no context', async () => {

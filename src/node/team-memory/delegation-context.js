@@ -6,6 +6,7 @@
 import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
 import { readConfig } from '../config-store.js';
 import { pluginServices } from '../plugins/plugin-services.js';
+import { projectTabsFor } from '../project-tabs.js';
 import { PRODUCTS } from '../google-workspace/permissions.js';
 import { agentToolName } from '../google-workspace/workspace-service.js';
 import { sourcedFolders } from '../google-workspace/linked-files.js';
@@ -20,6 +21,19 @@ import { cloudTeamMemory } from './team-memory-agents.js';
 
 const PREPARATIONS = 'runPreparations';
 const BOARD_SOURCE = 'workflow-board';
+
+// MAIN's workspace reference comes only from the board's own root. It never selects the task scope.
+function mainWorkspace(stateGraph, options, workItem) {
+  if (options.source !== BOARD_SOURCE || !workItem?.id) return null;
+  let card = stateGraph.get(`workflowCards/${workItem.id}`);
+  if (card?.metadata?.mainRequest !== true || card.parentCardId || card.projectId) return null;
+  if ((card.metadata.tracker?.revision ?? null) !== (workItem.inputRevision ?? null)) return null;
+  let projectId = card.metadata.requestedProject;
+  if (typeof projectId !== 'string' || !projectId.trim()) return null;
+  let identity = projectTabsFor(stateGraph).resolveProjectIdentity({ projectId });
+  if (identity.status !== 'resolved') return null;
+  return stateGraph.get(`projects/${identity.projectId}`) ?? null;
+}
 
 function workItemOfChat(stateGraph, chat) {
   let goal = chat?.activeGoalId ? stateGraph.getChatGoal?.(chat.activeGoalId) : null;
@@ -152,6 +166,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
   let project = options.projectId ? stateGraph.get(`projects/${options.projectId}`) ?? {
     id: options.projectId,
   } : null;
+  let globalMain = !project && options.contextChatId && options.contextChatId === stateGraph.get('orchestrationMain')?.chatId;
   let guard = claudeRunGuard({
     stage: args.stage ?? null,
     readOnly: args.read_only === true,
@@ -182,6 +197,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
       verified: true,
     },
     args,
+    ...(globalMain ? { mainWorkspace: mainWorkspace(stateGraph, options, workItem) } : {}),
     project: project ? {
       id: options.projectId,
       name: project.name ?? null,

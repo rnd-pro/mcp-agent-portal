@@ -2,6 +2,7 @@
 // stage run is progress of a child that its own orchestrator carries on; it is never reported.
 import { hasActiveEscalation, isCardReply, isWakeDrivingReturn } from '../../iso/workflow-board.js';
 import { isDecidingTurn } from '../workflow-orchestrator-return.js';
+import { RESTART_CAP } from '../workflow-card-ordering.js';
 import { DEAD_RUN_STATUSES } from './card-replies.js';
 
 /**
@@ -9,7 +10,12 @@ import { DEAD_RUN_STATUSES } from './card-replies.js';
  * @property {string} key names the outcome of the child: the same closing is reported once, a later one again
  * @property {'completed'|'failed'|'discovered'} kind
  * @property {string} detail
+ * @property {string} [eventId] original guard event for a restart stop
+ * @property {boolean} [delivered] only the child receipt is missing
+ * @property {object} [payload] original reason and source run
  * @property {number} at
+ * @property {boolean} [delivered]
+ * @property {{cause: string, runId: string}} [payload] the stop at the restart limit and its run
  */
 
 /**
@@ -63,6 +69,12 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
         kind: 'discovered',
         detail: `Card ${child.id} "${child.title}" stopped: ${stop.detail}`,
         at: stop.at,
+        ...(stop.block?.cause === RESTART_CAP ? {
+          payload: {
+            cause: stop.block.cause,
+            runId: stop.block.runId,
+          },
+        } : {}),
       };
     }
     let { orchestratorBlock, escalation } = child.metadata ?? {};
@@ -106,8 +118,18 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
     return Boolean(child) && (!closedAs(child) || workBelow(child).some(card => !closedAs(card)));
   }
 
+  // Earlier versions sent a stop at the restart limit to the parent directly, or recorded it under its time alone.
+  function isDeliveredBefore(parent, child) {
+    let block = stopLadder.stopOf(child)?.block;
+    if (block?.cause !== RESTART_CAP) return false;
+    return child.metadata.reportedOutcome === `stopped:${block.at}`
+      || Boolean(block.runId && parent.metadata?.returns?.some(item => item.payload?.fromCardId === child.id
+        && item.payload.cause === RESTART_CAP && item.payload.runId === block.runId));
+  }
+
   /**
-   * The outcome of a child that its open parent has neither received nor read in a later turn.
+   * The outcome of a child that its open parent has neither received nor read in a later turn. `delivered`: an earlier
+   * version brought it, and only its record is missing.
    * @param {object} child
    * @returns {ChildOutcome|null}
    */
@@ -119,6 +141,7 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
     // A card below a closed one closes with it.
     if (outcome?.kind === 'completed' && parent.id !== child.parentCardId) return null;
     if (!outcome || child.metadata?.reportedOutcome === outcome.key) return null;
+    if (isDeliveredBefore(parent, child)) return { ...outcome, delivered: true };
     let turn = runsOf(parent.id).filter(isDecidingTurn).at(-1);
     if (turn) return wasReadable(turn, child, outcome) ? null : outcome;
     // A parent no orchestrator ever ran for is not started by a child that a person closed without running it.

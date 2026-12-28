@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { probeReleaseGate } from '../../src/node/workflow-board-probes.js';
+import { cleanReviewedCommit, probeReleaseGate } from '../../src/node/workflow-board-probes.js';
 
 function initRepo(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -21,6 +21,25 @@ function writeFile(dir, file) {
 }
 
 describe('release gate hygiene probe sees every changed file', () => {
+  it('checks the entire card range even if an intermediate forbidden path was removed', async t => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-history-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    initRepo(dir);
+    let git = args => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+      '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8' }).trim();
+    let base = git(['rev-parse', 'HEAD']);
+    writeFile(dir, 'scratch.log');
+    git(['add', 'scratch.log']);
+    git(['commit', '-qm', 'first']);
+    fs.unlinkSync(path.join(dir, 'scratch.log'));
+    writeFile(dir, 'result.js');
+    git(['add', '-A']);
+    git(['commit', '-qm', 'second']);
+    let head = git(['rev-parse', 'HEAD']);
+    assert.equal(await cleanReviewedCommit(dir, head, base), false);
+    assert.equal(await cleanReviewedCommit(dir, base, head), false);
+  });
+
   it('lists files inside a new untracked folder and refuses private evidence folders', () => {
     let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-probe-'));
     initRepo(dir);

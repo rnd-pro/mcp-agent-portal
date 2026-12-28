@@ -1,11 +1,10 @@
 import {
-  DEFAULT_WORKFLOW_BOARD_ID, DISCUSSION_CARD_ID, normalizeWorkflowCardInput,
+  DEFAULT_WORKFLOW_BOARD_ID, DISCUSSION_CARD_ID, mainCoordinatesRoot, normalizeWorkflowCardInput,
 } from '../../iso/workflow-board.js';
 import { proposalCounters } from './proposal-counters.js';
 import { proposalRecordingEnabled, proposalRowsEnabled } from './recording-trial.js';
 import { trackerRowsStatus } from './tracker-rows.js';
 import { PROPOSAL } from '../google-workspace/linked-files.js';
-import { MAIN_SCOPE } from '../orchestration/checkpoint-fold.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { withOrchestratorTurn } from '../workflow-orchestrator-return.js';
 import {
@@ -300,7 +299,7 @@ export function createImprovementProposals(deps) {
     };
     let columnId = deps.columnIdByAction(board, 'orchestrate');
     let column = board.columns.find(candidate => candidate.id === columnId);
-    if (column && column.automation?.coordinator !== MAIN_SCOPE) {
+    if (column && !mainCoordinatesRoot(column)) {
       return {
         ...input,
         columnId,

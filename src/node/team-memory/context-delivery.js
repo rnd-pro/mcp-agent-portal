@@ -1,6 +1,6 @@
 // Delivery of a run's project and platform contexts. The project's own documents have a budget of their own, so a
 // context of another project or platform never displaces them; one that is over it is delivered by section: what states
-// permissions first, then what matches the task. Whatever is left out is named with a link, and a part that states
+// permissions and the working profile first, then what matches the task. Whatever is left out is named with a link, and a part that states
 // permissions or restrictions is never left out without telling the run.
 import { markdownParts } from './markdown-sections.js';
 import { documentLink } from './metadata-catalog.js';
@@ -68,6 +68,11 @@ function statesPermissions(part) {
   return part.titles.some(title => PERMISSIONS.test(title));
 }
 
+function hasWorkingProfile(part) {
+  return part.titles.some(title => /^(?:working profile|рабочий профиль|робочий профіль)(?:$|\s|[·:—-])/iu
+    .test(title.replace(/[*_]/g, '').trim()));
+}
+
 /**
  * A document with its headings: a formatted one has them only in its Markdown export. An export that cannot be read
  * leaves the text as it is, because the document is not mandatory in full.
@@ -108,8 +113,9 @@ function selectSections(document, budget, taskWords) {
   }
   let rank = part => {
     if (statesPermissions(part)) return Infinity;
+    if (hasWorkingProfile(part)) return Number.MAX_VALUE;
     // A document's opening says what the project is.
-    if (part === parts[0]) return Number.MAX_VALUE;
+    if (part === parts[0]) return Number.MAX_SAFE_INTEGER;
     return 3 * overlap(taskWords, part.titles.join(' ')) + overlap(taskWords, part.text);
   };
   let ranks = new Map(parts.map(part => [
@@ -190,6 +196,9 @@ export async function deliverContexts({ own, others, references = [], ownBudget,
     }
     let document = await withHeadings(item, readMarkdown);
     let { chosen, omitted } = selectSections(document, ownBudget, taskWords);
+    if (omitted.some(hasWorkingProfile)) {
+      delivery.notices.push(`${document.path} Working Profile is not loaded. Read it before choosing the environment: ${document.link}`);
+    }
     let text = chosen.map(part => part.text).join('\n\n');
     if (chosen.length && !omitted.length) {
       load(document, text);

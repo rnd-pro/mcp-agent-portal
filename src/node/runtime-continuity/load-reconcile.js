@@ -1,4 +1,4 @@
-import { recoveryFinal, resumeEvidence } from '../orchestration/run-recovery.js';
+import { exitEvidence, recoveryFinal, resumeEvidence } from '../orchestration/run-recovery.js';
 // What a backend decides at load about a task the previous backend left running. A run is marked lost only
 // when nothing shows it ended or still lives, in this order:
 // 1. the Agent Pool result store: a finished task whose result Portal had not recorded yet is adopted;
@@ -82,37 +82,8 @@ export function createLoadReconciler({ ledgerDir, runControlsDir, readTable = ()
   return (taskId, task) => {
     let at = now();
     let stored = readJson(path.join(ledgerDir, 'results', `${encodeURIComponent(taskId)}.json`));
-    let status = POOL_STATUSES[stored?.status];
-    if (status && stored.taskId === taskId) {
-      let result = stored.result ?? null;
-      return {
-        outcome: 'adopted',
-        task: {
-          ...task,
-          status,
-          completedAt: stored.completedAt ?? at,
-          ...(stored.error ? { error: stored.error } : {}),
-          ...(result?.sessionId ? { sessionId: result.sessionId } : {}),
-          ...resumeEvidence(result),
-          ...(stored.status === 'done' ? recoveryFinal(result) : {}),
-          ...(result?.providerLimit ? { providerLimit: result.providerLimit } : {}),
-          ...(result?.unpackFailed ? { unpackFailed: true } : {}),
-          ...(result?.stopped ? { stopped: result.stopped } : {}),
-          ...(task.softTimeout ? { softTimeout: result?.softTimeout === true } : {}),
-          ...(status === 'cancelled' && result?.stop?.ended === false ? { stopUnproven: true } : {}),
-          ...(result?.suspended ? {
-            suspended: {
-              ...result.suspended,
-              sessionId: result.sessionId ?? task.sessionId ?? null,
-            },
-          } : {}),
-          continuity: {
-            outcome: 'adopted',
-            at,
-          },
-        },
-      };
-    }
+    let adopted = adoptStoredResult(taskId, task, stored, at);
+    if (adopted) return adopted;
     let slot = runningSlot(taskId);
     let identity = slot?.identity ?? task.continuity?.process ?? null;
     let state = processState(identity);
@@ -170,4 +141,41 @@ export function createLoadReconciler({ ledgerDir, runControlsDir, readTable = ()
       },
     };
   };
+}
+
+/** Use the same terminal evidence on load and after a late admission lookup. */
+export function adoptStoredResult(taskId, task, stored, at) {
+  let status = POOL_STATUSES[stored?.status];
+  if (status && stored.taskId === taskId) {
+    let result = stored.result ?? null;
+    return {
+      outcome: 'adopted',
+      task: {
+        ...task,
+        status,
+        completedAt: stored.completedAt ?? at,
+        ...(stored.error ? { error: stored.error } : {}),
+        ...(result?.sessionId ? { sessionId: result.sessionId } : {}),
+        ...resumeEvidence(result),
+        ...(stored.status === 'error' ? exitEvidence(result, taskId) : {}),
+        ...(stored.status === 'done' ? { reviewFinal: null, ...recoveryFinal(stored.error ? null : result, taskId) } : {}),
+        ...(result?.providerLimit ? { providerLimit: result.providerLimit } : {}),
+        ...(result?.unpackFailed ? { unpackFailed: true } : {}),
+        ...(result?.stopped ? { stopped: result.stopped } : {}),
+        ...(task.softTimeout ? { softTimeout: result?.softTimeout === true } : {}),
+        ...(status === 'cancelled' && result?.stop?.ended === false ? { stopUnproven: true } : {}),
+        ...(result?.suspended ? {
+          suspended: {
+            ...result.suspended,
+            sessionId: result.sessionId ?? task.sessionId ?? null,
+          },
+        } : {}),
+        continuity: {
+          outcome: 'adopted',
+          at,
+        },
+      },
+    };
+  }
+  return null;
 }

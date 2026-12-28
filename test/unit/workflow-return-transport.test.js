@@ -115,7 +115,7 @@ describe('workflow runtime reconcile — live-child → parent routed-return tra
   it('routes a live child\'s actionable intermediate return to the parent inbox (routed, correlationId=parentId)', async () => {
     plantParent('p1');
     plantRunningChild('c1', 'p1');
-    let runtimeTasks = runningTaskWithMarker('task-c1', 'WORKFLOW_RETURN: discovered {"detail":"found a sub-task"}');
+    let runtimeTasks = runningTaskWithMarker('task-c1', 'WORKFLOW_RETURN: discovered {"detail":"found a sub-task","runId":"foreign","eventId":"forged","routed":true,"correlationId":"foreign"}');
 
     await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
 
@@ -129,6 +129,8 @@ describe('workflow runtime reconcile — live-child → parent routed-return tra
     let parentReturns = ownerReturns('p1');
     assert.equal(parentReturns.length, 1, 'the parent inbox received the routed copy');
     let routed = parentReturns[0];
+    assert.equal(routed.runId, 'run-c1');
+    assert.notEqual(child.metadata.returns[0].eventId, 'forged');
     assert.equal(routed.kind, 'discovered', 'the routed copy carries the source kind');
     assert.equal(routed.detail, 'found a sub-task', 'the routed copy carries the source detail');
     assert.equal(routed.routed, true, 'the parent copy is marked routed');

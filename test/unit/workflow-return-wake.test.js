@@ -13,7 +13,7 @@ import { humanPrincipal } from '../../src/node/server/principal.js';
 // generalized (hasActiveEscalation || hasQueuedActionableReturn); the successful re-engagement stamps
 // `consumedAt` on every actionable return in the same durable commit (consumed ⟺ delivered → idempotent
 // wake); a hard-interrupt return wakes regardless of board `recovery`; and the re-engagement reason
-// carries a compact batch of the queued returns. We reuse the scheduler/escalation harness: a ledger
+// identifies a batch of returns for the receiving turn. We reuse the scheduler/escalation harness: a ledger
 // stub reserves a capacity slot per `admission_id` (no real spawn) and `reconcileWorkflowEscalations`
 // is driven directly with planted `metadata.returns` / `metadata.escalation`.
 function makeLedgerProxy({ groupLimits = {}, defaultLimit = Infinity } = {}) {
@@ -409,30 +409,32 @@ describe('workflow escalation driver — return wake (S9–S10)', () => {
     assert.ok(!service.getCard(card.id).metadata.returns[0].consumedAt, 'a non-actionable return is never consumed');
   });
 
-  it('the re-engagement reason carries a compact batch of the queued returns (newest first)', async () => {
+  it('the receiving turn carries its queued returns once as structured evidence', async () => {
     let ledger = makeLedgerProxy({ groupLimits: { impl: 5 } });
     let service = makeService(ledger.proxy);
     relaxBoardPreChecks(service);
     service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto' } }, actor: 'test', reason: 'enable recovery' });
     let board = service.ensureBoard();
 
-    // Capture the reason the driver hands to the orchestrator: the delegate stub records every
-    // agent-pool call payload, and prepareDelegateTaskCall threads the re-engagement reason into it.
     let card = makeReadyCard(service, { title: 'batch', resourceGroup: 'impl' });
     seedReturns(card, [
       returnEvent({ kind: 'discovered', detail: 'first finding', correlationId: card.id }),
-      returnEvent({ kind: 'needs_context', detail: 'which schema version?', correlationId: card.id }),
+      { ...returnEvent({ kind: 'needs_context', detail: 'which schema version?', correlationId: card.id }), runId: 'run-other' },
     ]);
 
     let result = await service.reconcileWorkflowEscalations({ boardId: board.id }, { proxyManager: ledger.proxy });
     assert.equal(result.reengaged.length, 1, 'the card with queued returns re-engaged');
+    let runs = Object.values(sg.get('workflowRuns')).filter(run => run.cardId === card.id);
+    assert.equal(runs.length, 1);
+    assert.deepEqual(runs[0].launch.runIds.sort(), [`run-${card.id}`, 'run-other'].sort());
+    assert.equal(runs[0].launch.eventIds.length, 2);
 
     let delegateCall = ledger.calls.find(call => call.server === 'agent-pool' && call.payload?.name === 'delegate_task');
     assert.ok(delegateCall, 'the re-engagement reached the agent-pool delegate');
     let promptText = JSON.stringify(delegateCall.payload.arguments ?? {});
     assert.match(promptText, /Queued returns/, 'the delegate payload carries the queued-return batch summary');
-    assert.match(promptText, /needs_context: which schema version\?/, 'the newest return appears first in the batch');
-    assert.match(promptText, /discovered: first finding/, 'the older return is also summarized');
+    assert.equal(promptText.split('needs_context: which schema version?').length, 2);
+    assert.equal(promptText.split('discovered: first finding').length, 2);
   });
 
   it('single-flight: a card with an active run is not re-engaged, and backoff is respected', async () => {

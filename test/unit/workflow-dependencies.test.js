@@ -191,14 +191,12 @@ describe('workflow board task dependencies', () => {
     assert.equal(service.getCard('down-audit').lifecycle, 'queued', 'audit_passed releases on a passed audit check');
   });
 
-  it('returns the dependent to the orchestrator when a block_and_escalate upstream fails and nothing restarts it', async () => {
-    service.updateWorkflowBoard({ automation: { recovery: 'manual' } }, { gatedBy: 'board.control' });
+  async function reconcileUpstream(status) {
     makeCard('up-fail');
     makeCard('down-block');
     service.linkDependency({ cardId: 'down-block', dependsOn: ['up-fail'] });
 
-    // Upstream has a live (running) run whose runtime task reports failure — the runtime reconcile
-    // transitions the run to a terminal-failure and propagates to the dependent.
+    // A failed attempt can still belong to a live card while its orchestrator diagnoses it.
     sg.commit([{
       op: 'set',
       path: 'workflowRuns/run-up-fail',
@@ -216,9 +214,19 @@ describe('workflow board task dependencies', () => {
     let card = sg.get('workflowCards/up-fail');
     sg.commit([{ op: 'set', path: 'workflowCards/up-fail', value: { ...card, columnId: 'in-progress', lifecycle: 'running' } }], 'test');
 
-    // Drive the runtime reconcile with a stub runtime-tasks map reporting the task as failed.
-    let runtimeTasks = new Map([['task-up-fail', { id: 'task-up-fail', status: 'failed' }]]);
-    let reconciled = await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
+    let runtimeTasks = new Map([['task-up-fail', { id: 'task-up-fail', status }]]);
+    return service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
+  }
+
+  it('keeps a dependent waiting while the upstream orchestrator diagnoses a failed attempt', async () => {
+    let reconciled = await reconcileUpstream('failed');
+    assert.equal(service.getCard('up-fail').metadata.runRecovery.phase, 'diagnose');
+    assert.equal(service.getCard('down-block').lifecycle, 'blocked');
+    assert.equal(reconciled.propagated.length, 0);
+  });
+
+  it('returns the dependent to the orchestrator after a terminal upstream cancellation', async () => {
+    let reconciled = await reconcileUpstream('cancelled');
     assert.ok(reconciled.propagated.some(item => item.cardId === 'down-block' && item.resolution === 'block_and_escalate'));
 
     let down = service.getCard('down-block');
@@ -632,12 +640,11 @@ describe('workflow board task dependencies', () => {
     assert.equal(join.parentCardId, 'sub-card', 'join card is owned by the orchestrating card');
     assert.deepEqual(join.dependsOn.map(d => d.cardId).sort(), ['m1', 'm2']);
 
-    // Idempotent: re-orchestrating the same owner reuses its join card, no duplicate. force:true
-    // bypasses the active-run early-return so the materialization guard is exercised on the second call.
+    // A later turn must reuse the join after the first turn has finished.
+    sg.merge(`workflowRuns/${result.run.id}`, { status: 'completed' });
     let again = await service.orchestrateWorkItem({
       cardId: 'sub-card',
       delegate: false,
-      force: true,
       subscription: { mode: 'join', members: ['m1', 'm2'], joinPolicy: { type: 'all' } },
     });
     assert.equal(again.joinCardId, result.joinCardId, 're-orchestrate reuses the join card (no duplicate)');
@@ -660,16 +667,18 @@ describe('workflow board task dependencies', () => {
     assert.equal(service.getCard(waveTwo.joinCardId).metadata.waveSeq, 2, 'subscription.wave keys the join waveSeq');
 
     // Re-orchestrating with the SAME wave reuses that wave's join (no duplicate).
+    sg.merge(`workflowRuns/${waveTwo.run.id}`, { status: 'completed' });
     let sameWave = await service.orchestrateWorkItem({
-      cardId: 'wv-owner', delegate: false, force: true,
+      cardId: 'wv-owner', delegate: false,
       subscription: { mode: 'join', members: ['wv-m1', 'wv-m2'], wave: 2, joinPolicy: { type: 'all' } },
     });
     assert.equal(sameWave.joinCardId, waveTwo.joinCardId, 'a same-wave re-orchestrate reuses the join');
 
     // A LATER wave mints a FRESH join — the reuse guard distinguishes the wave, so the owner is woken
     // once per wave instead of reusing the retired prior-wave join.
+    sg.merge(`workflowRuns/${sameWave.run.id}`, { status: 'completed' });
     let waveThree = await service.orchestrateWorkItem({
-      cardId: 'wv-owner', delegate: false, force: true,
+      cardId: 'wv-owner', delegate: false,
       subscription: { mode: 'join', members: ['wv-m1', 'wv-m2'], wave: 3, joinPolicy: { type: 'all' } },
     });
     assert.notEqual(waveThree.joinCardId, waveTwo.joinCardId, 'a later wave mints a fresh join');

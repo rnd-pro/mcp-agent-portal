@@ -12,7 +12,7 @@ import { MCP_CALLER_ACTIONS } from '../server/caller-actions.js';
 import { getStateGraph } from '../state-graph.js';
 import { listBackends } from '../server/backend-lifecycle.js';
 import { callProposalAction, isProposalAction } from '../improvement-proposals/proposal-tool.js';
-import { TESTING_MODES } from '../workflow-stage-prompt.js';
+import { TESTING_MODES, VERIFICATION_PLAN } from '../workflow-stage-prompt.js';
 
 const WORKFLOW_BOARD_TOOL_NAME = 'workflow_board';
 const WORKFLOW_BOARD_TOOL_SCHEMA = 'workflow-board-tool/v1';
@@ -79,7 +79,7 @@ const ACTIONS = {
   },
   commit_review: {
     method: 'reviewCardCommitForCard',
-    description: 'Run the /commit review of a card worktree. commitReview.paths is the reviewed manifest; it lists every changed file of a submodule as `<submodule>/<file>`, and a submodule path alone only when just its pin moves or it is removed. commitReview.message {subject, body} is written from the diff. Stores the approval the publish tail commits; needs an approved independent audit of the current revision.',
+    description: 'Review a card in its worktree or registered project directory. In the project directory use a development branch and one manifest covering all changed declared files with no staged edits to those files. For a submodule in this directory, advance only a clean checkout to a published descendant and list its path. commitReview.paths is the reviewed manifest; it lists every changed file of a submodule as `<submodule>/<file>`, and a submodule path alone only when just its pin moves or it is removed. commitReview.message {subject, body} is written from the diff. Stores the approval for commit_card; needs an approved independent audit of the current revision.',
     required: ['cardId', 'commitReview'],
     mutates: true,
   },
@@ -91,7 +91,7 @@ const ACTIONS = {
   },
   commit_card: {
     method: 'commitCardForCard',
-    description: 'Explicitly commit the reviewed manifest of a card worktree on its own branch, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A card may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits) or decision no_commit with a reason; the card then closes. The decision is a top-level argument of commit_card, never inside commitReview; a retry without it on a waiting card returns decision_required. With preview it commits nothing in the card worktree: the host publishes the audited preview folder to the configured site and returns its link; it needs a standing permission of the project, quoted from its context.md.',
+    description: 'Explicitly commit the reviewed manifest on the reviewed branch of the assigned directory or card worktree, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A managed worktree may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits and any required delivery verification) or decision no_commit with a reason; the card then closes. The decision is a top-level argument of commit_card, never inside commitReview; a retry without it on a waiting card returns decision_required. With preview it commits nothing in the card worktree: the host publishes the audited preview folder to the configured site and returns its link; it needs a standing permission of the project, quoted from its context.md.',
     required: ['cardId'],
     mutates: true,
   },
@@ -536,7 +536,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         cardId: { type: 'string', description: 'Workflow card/work-item ID.' },
         runId: { type: 'string', description: 'Current orchestrator run. Required for request_stage; transition and link_dependency find the run themselves.' },
         stage: { type: 'string', enum: ['execute', 'audit'], description: 'Requested stage.' },
-        plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters.' },
+        plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters. ' + VERIFICATION_PLAN },
         testingMode: {
           type: 'string', enum: [...TESTING_MODES],
           description: 'Optional request_stage testing decision. Omit to preserve the task decision.',
@@ -550,7 +550,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         childItems: {
           type: 'array',
           items: { type: 'object' },
-          description: 'Child card definitions for action=decompose. Each child must be self-contained: its `body` and `context` are the only intent the worker sees — the origin idea is never copied in. Put any binding proof marker or hard constraint from the origin idea into the relevant child\'s brief. Children are stamped with metadata.rootCardId (the origin idea) for on-demand dereference. A child may carry its own id and a dependsOn list naming a sibling id; it is held until that sibling is done.',
+          description: 'Child card definitions for action=decompose. Each child must be self-contained: its `body` and `context` are the only intent the worker sees — the origin idea is never copied in. Put any binding proof marker or hard constraint from the origin idea into the relevant child\'s brief. Children are stamped with metadata.rootCardId (the origin idea) for on-demand dereference. For a report without code, set metadata.deliverable to "result" on that child and omit file claims. A child may carry its own id and a dependsOn list naming a sibling id; it is held until that sibling is done.',
         },
         columns: {
           type: 'array',
@@ -568,7 +568,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         columnId: { type: 'string', description: 'Initial column for create_item; the target column for update_column, define_column, and delete_column.' },
         childColumnId: { type: 'string', description: 'Optional planning column. Execution turns default to on-enter orchestration. Explicit Backlog preserves board intake policy.' },
         cwd: { type: 'string', description: 'Optional working directory for delegated workflow execution. Captured on the card at intake; it also selects the repo the card\'s isolated worktree is cut from, so a card targeting another project runs in that project\'s repo. Absent, the card falls back to its registered project path, then the board project root.' },
-        automation: { type: 'object', description: 'Column automation patch for action=update_column; board-level automation patch for action=update_board (pickup, recovery, stop policy, fallbackAgents, globalParallelLimit). parallelLimit (column) and globalParallelLimit (board) are optional caps on concurrent runs: leave them out so measured host and provider capacity decides, null removes one. For update_board it may also carry automation.rootConvergence ({depth,fanout,runCount}) to lower the always-on per-root convergence cap (independent of the optional automation.budget cost breaker).' },
+        automation: { type: 'object', description: 'Column automation patch for action=update_column; board-level automation patch for action=update_board (pickup, recovery, stop policy, fallbackAgents, globalParallelLimit). parallelLimit (column) and globalParallelLimit (board) cap concurrent runs. Leave the board limit unset or null for resource-based concurrency. Order dependent work with dependency links. Independent branches may run together. A single publish slot is scoped to the repository. A null column limit removes the additional stage cap. Host and provider capacity still apply. For update_board it may also carry automation.rootConvergence ({depth,fanout,runCount}) to lower the always-on per-root convergence cap (independent of the optional automation.budget cost breaker).' },
         owner: { type: 'string', description: 'Optional work-item owner.' },
         assignedAgent: { type: 'string', description: 'Optional preferred agent for create_item routing.' },
         acceptanceCriteria: {

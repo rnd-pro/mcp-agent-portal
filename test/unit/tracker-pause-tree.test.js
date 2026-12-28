@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
 import { OWNER_PAUSE_REASON, TRACKER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import { agentPrincipal } from '../../src/node/server/principal.js';
+import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
 
 const AGENT = {
   principal: agentPrincipal({
@@ -63,13 +64,14 @@ function harnessOn(options) {
 }
 
 // A claimed row whose card has a running child and a grandchild waiting below it.
-async function runningTree() {
+async function runningTree(project = '') {
   let harness = harnessOn({
     rows: [
       {
         id: 'T-1',
         title: 'Feature',
         description: 'Build it.',
+        project,
       },
     ],
   });
@@ -91,6 +93,38 @@ async function runningTree() {
 }
 
 describe('pause of a tracker row', () => {
+  it('returns a changed assignment to MAIN without releasing a worker from the former project', async () => {
+    let harness = await runningTree('shop');
+    let { service } = harness;
+    harness.sg.addProject({ name: 'Docs', path: harness.dir + '/docs' });
+    harness.editRow('T-1', { status: 'Paused' });
+    await harness.poll();
+    harness.editRow('T-1', { project: 'Docs', status: 'In progress' });
+    await harness.settle();
+    assert.ok(!harness.suspensions.some(item => item.release));
+    let [id] = harness.runOf('kid').taskIds;
+    let tasks = new Map([[id, { id, status: 'completed', suspended: { reachedAt: harness.clock.value } }]]);
+    await service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, tasks, { drive: true });
+    await harness.tick();
+    await harness.tick();
+    assert.deepEqual(harness.statuses('kid'), ['stopped']);
+    assert.deepEqual(harness.statuses('grandkid'), []);
+    assert.deepEqual(harness.statuses(ROOT), ['completed', 'running']);
+    assert.match(harness.pool.calls.at(-1).prompt, /Requested project: "Docs"/);
+    assert.match(harness.pool.calls.at(-1).prompt, /kid/);
+    assert.ok(!service.getCard('kid').blockers.includes(TRACKER_PAUSE_REASON));
+    let main = harness.runOf(ROOT);
+    let ordered = await handleWorkflowBoardTool(
+      { ...harness.pool.proxy, workflowBoardService: service }, 'workflow_board',
+      { action: 'transition', cardId: 'kid', toColumnId: 'ready', runId: main.id }, 'mcp',
+      { context: { verifiedSlug: main.roleRouting.agent, verifiedTaskId: main.taskIds[0] } },
+    );
+    assert.equal(JSON.parse(ordered.content[0].text).result.ok, true);
+    await harness.tick();
+    assert.deepEqual(harness.statuses('kid'), ['stopped', 'running']);
+    assert.deepEqual(harness.statuses('grandkid'), []);
+  });
+
   it('suspends running descendants and refuses new work below the row on every route', async () => {
     let harness = await runningTree();
     let { service } = harness;

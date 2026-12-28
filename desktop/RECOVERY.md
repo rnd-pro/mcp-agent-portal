@@ -65,10 +65,15 @@ To revoke the key, for example after a leak:
 
 ## Automatic publication
 
-When the card's audited commit has no signed release yet, the `update` right first publishes it. Its preview lists
-the steps. It is off until the app is the managed one and the private key, the trusted public key and the key on
-GitHub are one pair; the preview then says so and why. The commit must be on the default branch, audited and tested, and its root package version
-must be higher than the installed one and every Development tag or release.
+An ordinary `update` needs a matching signed candidate. It never starts a publication.
+For an authorized Development prerelease, MAIN can set `publishIfMissing: true` at preview.
+If the audited commit is already offered, both paths use that candidate without checking the
+signing key. Otherwise the explicit publication preview lists the public actions and binds
+them to the one-use preview ID. Applying the preview cannot change the choice.
+
+Publication requires a managed app and a signing key matching the trusted public key and the key
+on GitHub. The commit must be on the default branch, audited and tested, and its root package
+version must be higher than the installed one and every Development tag or release.
 
 The backend uses the operator's signed-in `gh` with a fixed list of calls: two environment variables, a
 fast-forward of `release/development`, a new attempt of a failed build, the download of the unsigned build and one

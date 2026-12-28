@@ -110,10 +110,10 @@ describe('per-card worktree isolation (service wiring)', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function autonomous() {
+  function autonomous(globalParallelLimit = 1) {
     // publishMode after_audit delegates the publish (commit + merge + close) to the board's autonomous tail.
     service.updateWorkflowBoard(
-      { mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' },
+      { mode: 'autonomous', automation: { publishMode: 'after_audit', worktreeIsolation: true, globalParallelLimit } }, { gatedBy: 'board.control' },
     );
   }
 
@@ -201,7 +201,7 @@ describe('per-card worktree isolation (service wiring)', () => {
   });
 
   it('provisions in the configured workspace root, and names the copy the card had', async () => {
-    autonomous();
+    autonomous(2);
     let inputs = [];
     let { provisionWorktree } = stub;
     stub.provisionWorktree = (input) => {
@@ -213,13 +213,29 @@ describe('per-card worktree isolation (service wiring)', () => {
     let outer = path.dirname(tmpDir);
     sg.setSettings({ workspaceLifecycle: { roots: [path.join(outer, 'other-projects'), outer] } }, 'test');
     createCard('exec-managed', 'in-progress');
-    await service.orchestrateWorkItem({ cardId: 'exec-managed', force: true });
+    let { run } = await service.orchestrateWorkItem({ cardId: 'exec-managed', force: true });
+    sg.commit([
+      { op: 'set', path: `workflowRuns/${run.id}`, value: { ...run, status: 'completed', completedAt: 1001 } },
+    ], 'test:finish-managed-run');
+    // A policy change between runs must preserve the directory holding the first run's work.
+    service.updateWorkflowBoard({ patch: { automation: { worktreeIsolation: false } }, reason: 'Use project directory' });
     await service.orchestrateWorkItem({ cardId: 'exec-managed', force: true });
     assert.deepEqual(inputs.slice(0, 2).map(input => [input.cardId, input.projectsRoot, input.recordedPath]), [
       ['exec-plain', null, null],
       ['exec-managed', outer, null],
     ]);
     assert.equal(inputs.at(-1).recordedPath, '/wt/exec-managed');
+  });
+
+  it('does not redirect an existing binding into the project directory when Git is unavailable', async () => {
+    stub.isGitRepo = async () => false;
+    let card = createCard('missing-base', 'in-progress');
+    let worktree = { path: '/wt/missing-base', branch: 'agent-portal/missing-base', repoRoot: tmpDir };
+    sg.commit([{ op: 'set', path: `workflowCards/${card.id}/metadata/worktree`, value: worktree }], 'test:binding');
+    let result = await service.orchestrateWorkItem({ cardId: card.id, force: true });
+    assert.equal(result.run.status, 'failed');
+    assert.equal(lastDelegateArgs(), null);
+    assert.equal(service.getCard(card.id).metadata.worktree.path, worktree.path);
   });
 
   it('records submodule work that provisioning set aside on the card', async () => {
@@ -304,7 +320,7 @@ describe('per-card worktree isolation (service wiring)', () => {
   }
 
   it('allows non-Git dispatch and routes isolated execution ahead of a cwd override', async () => {
-    autonomous();
+    autonomous(2);
     stub.isGitRepo = async () => false;
     createCard('non-git', 'in-progress', { files: ['src/x.js'] });
     await service.orchestrateWorkItem({ cardId: 'non-git', force: true });
@@ -340,6 +356,14 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(calls.some(c => c.op === 'provision'), false, 'no worktree provisioned in armed mode');
     assert.equal(service.getCard('exec-armed').metadata?.worktree, undefined);
     assert.equal(lastDelegateCwd(), tmpDir, 'the run uses the shared project tree');
+  });
+
+  it('uses the project directory by default', async () => {
+    service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
+    createCard('ordinary', 'in-progress', { files: ['src/x.js'] });
+    await service.orchestrateWorkItem({ cardId: 'ordinary', force: true });
+    assert.equal(lastDelegateCwd(), tmpDir);
+    assert.equal(calls.some(call => call.op === 'provision'), false);
   });
 
   it('does NOT provision when isolation is disabled per board', async () => {
@@ -626,7 +650,7 @@ describe('per-card worktree isolation (service wiring)', () => {
   });
 
   it('lets two same-file cards run in parallel under isolation (no file-scope block)', async () => {
-    autonomous();
+    autonomous(2);
     // Card A is already running in its own worktree on src/shared.js.
     let a = createCard('par-a', 'in-progress', { files: ['src/shared.js'] });
     let aMeta = {
@@ -649,7 +673,7 @@ describe('per-card worktree isolation (service wiring)', () => {
   });
 
   it('STILL blocks two same-file cards when isolation is disabled (shared tree)', async () => {
-    service.updateWorkflowBoard({ mode: 'autonomous', automation: { worktreeIsolation: false } }, { gatedBy: 'board.control' });
+    service.updateWorkflowBoard({ mode: 'autonomous', automation: { worktreeIsolation: false, globalParallelLimit: 2 } }, { gatedBy: 'board.control' });
     let a = createCard('shr-a', 'in-progress', { files: ['src/shared.js'] });
     sg.commit([
       { op: 'set', path: `workflowCards/shr-a`, value: { ...a, columnId: 'in-progress', lifecycle: 'running' } },
@@ -668,7 +692,7 @@ describe('per-card worktree isolation (service wiring)', () => {
   });
 
   it('blocks a same-file card whose provision already failed (known degraded — shared tree)', async () => {
-    autonomous();
+    autonomous(2);
     let a = createCard('deg-a', 'in-progress', { files: ['src/shared.js'] });
     let b = createCard('deg-b', 'in-progress', { files: ['src/shared.js'] });
     sg.commit([
@@ -693,7 +717,7 @@ describe('per-card worktree isolation (service wiring)', () => {
 
   it('blocks a same-file card in a non-git repo even with isolation enabled (cannot isolate)', async () => {
     stub.isGitRepo = async () => false;
-    autonomous();
+    autonomous(2);
     let a = createCard('ngit-a', 'in-progress', { files: ['src/shared.js'] });
     sg.commit([
       { op: 'set', path: `workflowCards/ngit-a`, value: { ...a, columnId: 'in-progress', lifecycle: 'running' } },

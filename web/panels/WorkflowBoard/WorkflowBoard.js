@@ -1475,7 +1475,9 @@ export class WorkflowBoard extends Symbiote {
       scope.chatId ? tPortal('workflow.readout.chat', { id: scope.chatId.slice(0, 8) }) : '',
       activeCount ? tPortal('workflow.readout.active', { count: activeCount }) : '',
       automation.pickup ? tPortal('workflow.readout.pickup', { pickup: tEnum(automation.pickup) }) : '',
-      automation.globalParallelLimit ? tPortal('workflow.readout.limit', { limit: automation.globalParallelLimit }) : '',
+      automation.globalParallelLimit
+        ? tPortal('workflow.readout.limit', { limit: automation.globalParallelLimit })
+        : tPortal('workflow.settings.parallelLimitAuto'),
       lastEvent ? tPortal('workflow.readout.lastEvent', { event: formatLabel(lastEvent.eventType) }) : '',
       updated ? tPortal('workflow.readout.updated', { time: updated }) : '',
     ].filter(Boolean).join(' · ');

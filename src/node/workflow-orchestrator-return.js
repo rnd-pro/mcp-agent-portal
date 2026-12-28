@@ -6,7 +6,6 @@
 // the next action. The anti-loop cap bounds the channel: past it a durable guard stops
 // waking the orchestrator again. Only the orchestrator's own `WORKFLOW_RESULT: needs_human` asks a person earlier.
 import { normalizeWorkflowBoardAutomation } from '../iso/workflow-board.js';
-import { requestStagePrompt } from './workflow-stage-prompt.js';
 
 // A transiently unreadable mandatory context (a Google Drive 5xx) is retried by the admission queue this many times,
 // with a growing delay, before the card returns to the orchestrator as an unresolved context.
@@ -106,12 +105,15 @@ export function withOrchestratorTurn(metadata, outcome, at) {
 
 // The run guard admits the close commands, and the board accepts them, only after a passed audit opened the decision.
 function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
+  if (card.metadata?.commitDecisionPending?.resultOnly) {
+    return ['- This independently reviewed report needs only `complete_card` with a reason. No Git, publish or transition request.'];
+  }
   if (card.metadata?.commitDecisionPending) {
     return [
       '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
-      '- after the authorized commit, immediately call `complete_card` with a reason;',
+      '- verify any remaining acceptance criteria, including remote delivery only when required, before calling `complete_card` with a reason;',
       '- `complete_card` also closes a no-commit result;',
-      '- if interrupted after committing, retry `complete_card` on this card. Do not repeat Git operations;',
+      '- if interrupted after committing, verify outstanding delivery evidence before retrying `complete_card` on this card. Do not repeat Git operations;',
     ];
   }
   if (isMain) return [];
@@ -120,8 +122,8 @@ function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
     let { publishColumnId, closeColumnId } = armedDelivery;
     return [
       closed,
-      '- This board is armed. A PASS requires independent gate checks. Reuse a current PASS on unchanged work.',
-      '- Read the recorded checks. Report any missing sign-off and its owner. Never sign your own checks.',
+      '- This board is armed. Reuse a current PASS on unchanged work. Read the recorded checks before requesting more work.',
+      '- Do not ask the owner to repeat a recorded review. Resolve missing evidence with the responsible role. Never sign your own checks.',
       publishColumnId && closeColumnId
         ? `- With the independent audit check, use gated \`transition\` from "${auditColumnId}" to "${publishColumnId}". `
           + `Only after authorized delivery and clean diff and hygiene checks, transition from "${publishColumnId}" `
@@ -139,21 +141,20 @@ function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
 /**
  * Prompt block of an orchestrator turn on a card that rests outside the orchestrate column.
  * @param {object} card
- * @param {{columnId: string, auditColumnId: string|null, stageProtocol?: string, runId?: string,
+ * @param {{columnId: string, auditColumnId: string|null, stageProtocol?: string,
  *   isMain?: boolean, armedDelivery?: {publishColumnId?: string, closeColumnId?: string}|null}} position
  * @returns {string}
  */
 export function orchestratorPositionBlock(card, position) {
-  let { columnId, auditColumnId, stageProtocol, runId, isMain = false, armedDelivery } = position;
+  let { columnId, auditColumnId, stageProtocol, isMain = false, armedDelivery } = position;
   let outcome = card.metadata?.orchestratorTurn?.outcome;
   return [
     '',
     '',
     `Card position: the card stays in column "${columnId}". The board moves no card on an outcome; you decide and move it.`,
     `For card commands that accept boardId, use cardId "${card.id}" and boardId "${card.boardId}".`,
-    stageProtocol === 'tool'
-      ? requestStagePrompt({ cardId: card.id, runId })
-      : '- start or redo execution: provide the full plan and request `NEXT_STAGE: execute`;',
+    stageProtocol !== 'tool'
+      ? '- start or redo execution: provide the full plan and request `NEXT_STAGE: execute`;' : '',
     '- Before repeating execution, identify new evidence and the concrete correction or changed route. Do not repeat a stalled plan. If the same blocker persists, consult or report the blocker and wait without naming a stage.',
     auditColumnId && stageProtocol !== 'tool'
       ? '- send it to the audit, or audit it again: request `NEXT_STAGE: audit`;' : '',

@@ -13,8 +13,14 @@ function candidateSource(candidate) {
 export async function discoverDevelopmentWithMeta() {
   return { candidate: CANDIDATE, etag: null, notModified: false };
 }
-export async function discoverDevelopment() {
+export async function discoverDevelopment(stateDir, expected) {
+  if (expected && ['commit', 'version', 'digest'].some(key => expected[key] !== CANDIDATE[key])) {
+    throw new Error('Different rehearsal candidate requested.');
+  }
   return CANDIDATE;
+}
+export function verifyCandidateSignature() {
+  throw new Error('The update rehearsal must not publish a candidate.');
 }
 export async function verifyDesktopCandidate({ digest }) {
   if (digest !== CANDIDATE.digest) throw new Error('Unknown rehearsal candidate.');
@@ -38,6 +44,9 @@ export async function developmentReleases() {
 export async function commitOnMain(commit) {
   return commit === ${JSON.stringify(candidate.commit)};
 }
+export function containedInMain() {
+  throw new Error('The update rehearsal must not query GitHub.');
+}
 `;
 }
 
@@ -46,7 +55,7 @@ export async function commitOnMain(commit) {
  * passes the identity of a handover to the backend, starts a backend that ended by itself again, and at `stop_desktop`
  * stops its backend and exits, so that the update helper can replace the bundle and start it again.
  */
-function appSource({ stateDir, workspace, port, logDir }) {
+function appSource({ stateDir, workspace, port, logDir, failTrial }) {
   return `import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -62,8 +71,10 @@ let handover = () => {
 };
 fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 fs.writeFileSync(path.join(dir, 'desktop-supervisor.lock'), String(process.pid));
+log('app_started');
 let child;
 let quitting = false;
+let trial = process.env.PORTAL_DESKTOP_TRIAL;
 function launch() {
   let env = {
     ...process.env,
@@ -92,6 +103,7 @@ function launch() {
   log('backend_started', { backend: child.pid, phase: record?.phase ?? null });
 }
 let signal = name => {
+  if (!child) return false;
   try {
     process.kill(-child.pid, name);
     return true;
@@ -109,16 +121,20 @@ async function quit(reason) {
   process.exit(0);
 }
 process.on('SIGTERM', () => quit('signal'));
-launch();
+// In this candidate only, the supervisor opens but cannot start a backend.
+if (${Boolean(failTrial)} && trial) log('trial_failed', { trial });
+else launch();
 while (true) {
   await sleep(250);
   if (quitting) continue;
   let record = handover();
   if (record?.phase === 'stop_desktop' && record.desktopProcess.pid === process.pid) await quit('handover');
+  if (record?.phase === 'stop_for_restore' && record.id === trial) await quit('rollback');
+  if (!child) continue;
   if (child.exitCode !== null || child.signalCode !== null) {
     log('backend_ended', { backend: child.pid });
     await sleep(1000);
-    if (!quitting) launch();
+    if (!quitting && handover()?.phase !== 'stop_for_restore') launch();
   }
 }
 `;
@@ -130,7 +146,7 @@ while (true) {
  * @param {string} options.app the bundle to create
  * @param {{commit: string, version: string, stateSchema: number}} options.manifest
  * @param {object} options.candidate
- * @param {{stateDir: string, workspace: string, port: number, logDir: string}} options.program
+ * @param {{stateDir: string, workspace: string, port: number, logDir: string, failTrial?: boolean}} options.program
  */
 export function buildApp({ repo, app, manifest, candidate, program }) {
   let contents = path.join(app, 'Contents');
@@ -176,8 +192,10 @@ let rights = async args => {
 async function turn() {
   if (!fs.existsSync(CONFIG.startedFile)) {
     fs.writeFileSync(CONFIG.startedFile, '');
-    let { previewId } = await rights({ action: 'preview', right: 'update', cardId: 'release' });
-    await rights({ action: 'apply', previewId });
+    let { previewId, change } = await rights({ action: 'preview', right: 'update', cardId: 'release' });
+    if (!previewId || !change || change.publish || change.actions) throw new Error('Expected a local update only.');
+    let applied = await rights({ action: 'apply', previewId });
+    if (!applied.pending) throw new Error('Expected a pending update.');
     for (let step = 0; step < CONFIG.steps; step += 1) {
       await new Promise(resolve => setTimeout(resolve, CONFIG.stepMs));
       let answer = toolCall(step);

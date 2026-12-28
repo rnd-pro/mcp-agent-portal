@@ -362,7 +362,10 @@ export function createRowWriter(context) {
   }
 
   function reportPause(entry, task) {
-    return reportStage(entry, task, { progress: entry.shown?.progress, stage: PAUSED_STAGE });
+    let resuming = entry.pending
+      && task.status.toLowerCase() !== String(entry.lastStatus ?? '').toLowerCase();
+    let stage = resuming ? 'Waiting for the project edit to settle before resuming' : PAUSED_STAGE;
+    return reportStage(entry, task, { progress: entry.shown?.progress, stage });
   }
 
   // A task that continues keeps the progress its row shows.

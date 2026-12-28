@@ -1,11 +1,28 @@
+import { compactRedacted } from '../chat-events/redaction.js';
 import { taskHistory, taskPresentation } from './task-history.js';
+
+function waitDetails(wait, card, runs) {
+  if (!wait) return {};
+  let guard = wait.reason === 'guard' ? card.metadata?.orchestratorBlock : null;
+  let run = runs.get(guard?.runId);
+  let detail = wait.message ?? (wait.reason === 'run_error' ? wait.detail : null);
+  let message = typeof detail === 'string' ? detail : '';
+  let suffix = wait.actor && wait.nextAction ? ` ${wait.actor}: ${wait.nextAction}` : '';
+  if (suffix && message.endsWith(suffix)) message = message.slice(0, -suffix.length);
+  return {
+    ...(message ? { message: compactRedacted(message, 320) } : {}),
+    ...(typeof wait.nextAction === 'string' ? { nextAction: compactRedacted(wait.nextAction, 240) } : {}),
+    ...(run?.cardId === card.id ? { runId: run.id } : {}),
+    ...(Number.isFinite(wait.dueAt) ? { dueAt: wait.dueAt } : {}),
+  };
+}
 
 /**
  * @param {object} graph
- * @param {{projectId?: string, cardId?: string}} scope
+ * @param {{projectId?: string, cardId?: string, cardWaiting?: Function}} scope
  * @returns {object}
  */
-export function processHistory(graph, { projectId, cardId } = {}) {
+export function processHistory(graph, { projectId, cardId, cardWaiting } = {}) {
   let history = taskHistory(graph);
   let projects = new Map(Object.values(graph.get('projectOrchestrators') ?? {})
     .filter(record => record.projectId).flatMap(record =>
@@ -27,6 +44,8 @@ export function processHistory(graph, { projectId, cardId } = {}) {
       stage: run.roleRouting?.stage ?? run.routing?.stage, role: run.roleRouting?.agent ?? run.routing?.role,
       start: run.startedAt, end: run.completedAt ?? (['clear', 'recovery_detected'].includes(run.status) ? run.startedAt : null),
       status: run.status, inputRevision: run.inputRevision, recordedAt: run.updatedAt,
+      launch: run.launch, admissionId: run.admissionId, transitionId: run.transitionId,
+      recoveryFor: run.recoveryFor, recoveryDecision: run.recoveryDecision,
       model: run.routing?.model, effort: run.effortCheck?.effective ?? run.routing?.reasoningEffort,
       usage: run.usage, events: [],
     };
@@ -53,17 +72,41 @@ export function processHistory(graph, { projectId, cardId } = {}) {
       }
     }
   }
-  let waiting = new Map();
-  for (let inbox of Object.values(graph.get('orchestratorInboxes') ?? {})) {
-    for (let id of inbox.waiting?.waitingFor ?? []) waiting.set(id, inbox.waiting);
+  // Only a confirmed receipt identifies an in-flight delivery. The answer itself stays on the card.
+  for (let card of cards) {
+    if (!Array.isArray(card.metadata?.returns)) continue;
+    for (let receipt of card.metadata.returns) {
+      let run = byId.get(receipt?.deliveredToRunId);
+      if (!run || run.cardId !== card.id || typeof receipt?.eventId !== 'string' || !Number.isFinite(receipt.consumedAt)) continue;
+      run.events.push({ ts: receipt.consumedAt, type: 'live_wake', name: compactRedacted(receipt.eventId, 120) });
+    }
   }
+  // Inbox targets name upstream work, not the card that is waiting.
+  let queue = new Map(Object.values(graph.get('workflowQueueEntries') ?? {}).map(entry => [entry.cardId, entry]));
+  let waitOf = card => {
+    if (history.closed(card)) return null;
+    let wait = cardWaiting?.(card.id);
+    let entry = card.lifecycle === 'queued' ? queue.get(card.id) : null;
+    if (!wait && !entry) return null;
+    return {
+      reason: wait?.reason ?? 'queued', cause: wait?.cause, since: wait?.since ?? entry?.enqueuedAt,
+      owner: wait?.actor ?? wait?.owner, wakeOn: wait?.wakeOn,
+      ...waitDetails(wait, card, byId),
+      launch: entry?.launch, admissionId: entry?.admissionId,
+    };
+  };
   return {
     runs, events, at: Date.now(),
-    cards: cards.map(card => ({
-      id: card.id, ...taskPresentation(card), projectId: card.projectId, parentCardId: card.parentCardId,
-      waiting: waiting.get(card.id), closed: history.closed(card), createdAt: card.createdAt, updatedAt: card.updatedAt,
-      blocked: Boolean(card.blockers?.length), needsOwner: Boolean(card.metadata?.awaitingHuman),
-      dependsOn: card.dependsOn ?? [],
-    })),
+    cards: cards.map(card => {
+      let waiting = waitOf(card);
+      let display = taskPresentation(card);
+      return {
+        id: card.id, ...display, projectId: card.projectId, parentCardId: card.parentCardId,
+        waiting, closed: history.closed(card), createdAt: card.createdAt, updatedAt: card.updatedAt,
+        paused: display.paused || waiting?.reason === 'paused',
+        blocked: Boolean(card.blockers?.length), needsOwner: Boolean(card.metadata?.awaitingHuman),
+        dependsOn: card.dependsOn ?? [],
+      };
+    }),
   };
 }

@@ -1,7 +1,7 @@
+import { isResultOnlyCard } from '../iso/workflow-board.js';
 import { isOrchestratorAgent } from './project-orchestrators.js';
 import { NO_CONTENT_REVISION } from './project-graph/content-revision.js';
 import { boundedAnswer, quotedText } from './run-answer-turns.js';
-import { lastWorkflowResult } from './workflow-run-markers.js';
 
 export const ROLE_STAGES = Object.freeze(['execute', 'audit']);
 
@@ -173,7 +173,7 @@ export function reworkContinuity({ previous, current }) {
  * @returns {number}
  */
 export function unchangedExecutorRuns(card, runs) {
-  if (card.kind === 'research' || card.metadata?.deliverable === 'result') return 0;
+  if (card.kind === 'research' || isResultOnlyCard(card)) return 0;
   let done = runs.filter(run => run.roleRouting?.stage === 'execute' && run.status === 'completed');
   let count = 0;
   for (let index = done.length - 1; index >= 0; index--) {
@@ -199,19 +199,15 @@ export function executorEndedNormally(previous, runs, runId) {
 }
 
 /**
- * Why a rework leaves the session of an executor that ended normally, or null to keep it. A first blocker or question
- * keeps the session, because the rework answers it; a second run without a change does not.
+ * Whether an executor that ended normally reached the configured context limit.
+ * Checks and diagnosis can produce new evidence on an unchanged work version.
  * @param {object} input
- * @param {string|null} input.answer the complete final answer of the previous executor run
  * @param {number|null} input.contextTokens its context size, null when unknown
  * @param {number|null} input.tokenLimit null without a limit
- * @param {number} input.unchangedRuns
- * @returns {'context_too_large'|'no_change'|null}
+ * @returns {'context_too_large'|null}
  */
-export function freshReworkReason({ answer, contextTokens, tokenLimit, unchangedRuns }) {
-  if (tokenLimit !== null && contextTokens !== null && contextTokens >= tokenLimit) return 'context_too_large';
-  let asked = ['blocked', 'needs_human'].includes(lastWorkflowResult(answer));
-  return unchangedRuns > (asked ? 1 : 0) ? 'no_change' : null;
+export function freshReworkReason({ contextTokens, tokenLimit }) {
+  return tokenLimit !== null && contextTokens !== null && contextTokens >= tokenLimit ? 'context_too_large' : null;
 }
 
 /**
@@ -244,8 +240,8 @@ export function earlierPlansNote(card, runs) {
  * @returns {string}
  */
 export function unchangedRunsNotice(count) {
-  return count < 2 ? '' : `The last ${count} completed executor runs changed nothing in the work files of this card; `
-    + 'do not send the same assignment on the same route again: split the work, change the route within the allowed models, or ask.';
+  return count < 2 ? '' : `The last ${count} completed executor runs recorded the same work version on this card. `
+    + 'Verification can progress without file edits. Review new evidence and remaining work before deciding. Avoid repeating a failed plan unchanged.';
 }
 
 /**

@@ -19,11 +19,11 @@ export function artifactsCheck(files) {
 
 /**
  * The checks commit_review computes over the reviewed manifest and passes to reviewCardCommit, which stores the approval commit_card verifies.
- * @param {{ worktreePath: string, manifest: string[] }} input
+ * @param {{ worktreePath: string, manifest: string[], assigned?: boolean }} input
  * @returns {Promise<Record<string, { ok: boolean, detail: string }>>}
  */
-export async function runCommitReviewChecks({ worktreePath, manifest }) {
-  await excludeLocalArtifacts(worktreePath);
+export async function runCommitReviewChecks({ worktreePath, manifest, assigned = false }) {
+  if (!assigned) await excludeLocalArtifacts(worktreePath);
   let refusal = manifestRefusal(manifest);
   if (refusal) return { artifacts: { ok: false, detail: refusal } };
   let changed = await changedPaths(worktreePath);

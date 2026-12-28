@@ -1284,7 +1284,17 @@ describe('an owner answer for a card below the card of the row', () => {
         columnId: 'done',
       });
       for (let turn = 0; turn < 3 && harness.runOf(ROOT).status !== 'running'; turn++) await tick();
-      await harness.finish(ROOT, 'ESCALATION_DETAIL: Which plan?\nESCALATION_OPTIONS: Short | Long\nWORKFLOW_RESULT: needs_human');
+      await harness.finish(ROOT, [
+        'Using `ESCALATION_DETAIL:` / `ESCALATION_OPTIONS:` for this decision.',
+        'ESCALATION_DETAIL: Earlier draft',
+        '  ESCALATION_DETAIL: Which plan?',
+        'ESCALATION_OPTIONS: Short | Long',
+        '```',
+        'ESCALATION_DETAIL: Example only',
+        'ESCALATION_OPTIONS: Example',
+        '```',
+        'WORKFLOW_RESULT: needs_human',
+      ].join('\n'));
       await tick();
       await harness.poll();
       assert.match(harness.row('T-1').notification, /^Needs decision: Which plan\?\nShort\nLong(\n|$)/);

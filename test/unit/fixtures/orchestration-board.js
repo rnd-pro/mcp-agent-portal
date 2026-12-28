@@ -10,7 +10,8 @@ import '../support/skip-disk-barrier.js';
 import { recoveryFinal } from '../../../src/node/orchestration/run-recovery.js';
 import { StateGraph } from '../../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../../src/node/workflow-board-service.js';
-import { agentPrincipal, humanPrincipal } from '../../../src/node/server/principal.js';
+import { agentPrincipal, daemonPrincipal, humanPrincipal } from '../../../src/node/server/principal.js';
+import { TRACKER_ROW } from '../../../src/node/google-workspace/linked-files.js';
 import { nextStageRequest } from '../../../src/node/workflow-run-markers.js';
 
 /**
@@ -55,6 +56,7 @@ export function makePool({ firstTask = 0 } = {}) {
 /**
  * @param {object} [options]
  * @param {string} [options.dir] state directory (a new temporary one by default)
+ * @param {string} [options.ledgerDir] local Agent Pool results to read after restart
  * @param {boolean} [options.load] load the state found in `dir`
  * @param {() => number} [options.now]
  * @param {() => object|null} [options.runtimeActivation] the runtime activation the owner controls use
@@ -82,6 +84,7 @@ export function createBoardHarness(options = {}) {
     now: options.now ?? (() => clock.value++),
     makeId: prefix => `${prefix}-${process.pid}-${++idSeq}`,
     projectRoot: dir,
+    ledgerDir: options.ledgerDir,
     proxyManager: pool.proxy,
     defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
     runtimeActivation: options.runtimeActivation,
@@ -102,6 +105,15 @@ export function createBoardHarness(options = {}) {
       actor: 'test',
       ...overrides,
     }).card;
+  }
+
+  function trackedCard(id, tracker, columnId = 'ready') {
+    let result = service.createOrUpdateCard({
+      id, title: `Card ${id}`, columnId, projectId: 'site', owner: 'orchestrator',
+      acceptanceCriteria: ['Done'], metadata: { tracker },
+    }, daemonPrincipal(), { textSource: TRACKER_ROW });
+    if (!result.ok) throw new Error(`Could not seed tracker card ${id}`);
+    return result.card;
   }
 
   function runOf(cardId) {
@@ -154,6 +166,7 @@ export function createBoardHarness(options = {}) {
     service,
     board,
     readyCard,
+    trackedCard,
     runOf,
     finish,
     requestFixtureStage,

@@ -127,25 +127,70 @@ describe('an orchestrator restarts a card once', () => {
     assert.equal(harness.turns('b').length, 2);
   });
 
-  it('tells the open parent card of a project once', async () => {
+  for (let result of ['completed', 'needs_follow_up']) {
+    it(`tells the open project parent once after ${result}`, async () => {
+      let harness = openBoard();
+      await projectTurn(harness);
+      let created = await harness.service.createWorkItem({ ...item('part', 'shop'), columnId: 'ideas', parentCardId: 'b' }, HUMAN);
+      assert.equal(created.ok, true, JSON.stringify(created));
+      harness.patchCard('part', { columnId: 'ready' }, {
+        reportedOutcome: 'stopped:1',
+        orchestratorReturns: {
+          count: 1,
+          restartedAt: 1,
+        },
+      });
+      await harness.finish('a', 'WAIT_FOR: external-1 | x\nWORKFLOW_RESULT: completed');
+      await harness.service.orchestrateWorkItem({ cardId: 'part', force: true });
+      await harness.finish('part', 'No next step.\nWORKFLOW_RESULT: ' + result);
+      await harness.tick();
+      let told = () => (harness.card('b').metadata.returns ?? []).filter(entry => /Card part stopped again/.test(entry.detail));
+      assert.equal(told().length, 1);
+      let stop = harness.card('part').metadata.orchestratorBlock;
+      assert.equal(told()[0].payload.runId, stop.runId);
+      assert.equal(harness.card('part').metadata.reportedOutcome, `stopped:restart_cap:${stop.at}`);
+      await harness.tick();
+      assert.equal(told().length, 1);
+      assert.equal(harness.turns('part').length, 1);
+    });
+  }
+
+  it('delivers an older stop on reconciliation without clearing a newer permission refusal', async () => {
     let harness = openBoard();
     await projectTurn(harness);
-    let created = await harness.service.createWorkItem({ ...item('part', 'shop'), columnId: 'ideas', parentCardId: 'b' }, HUMAN);
-    assert.equal(created.ok, true, JSON.stringify(created));
-    harness.patchCard('part', { columnId: 'ready' }, {
-      orchestratorReturns: {
-        count: 1,
-        restartedAt: 1,
-      },
+    let refusal = { cause: 'insufficient_permission', detail: 'No authorized test host', at: 300 };
+    harness.patchCard('task', {}, { orchestratorBlock: refusal });
+    harness.patchCard('b', {}, {
+      reportedOutcome: 'stopped:100',
+      orchestratorBlock: { cause: 'restart_cap', detail: 'No next step', at: 200, runId: 'run-old' },
     });
-    await harness.finish('a', 'WAIT_FOR: external-1 | x\nWORKFLOW_RESULT: completed');
-    await harness.service.orchestrateWorkItem({ cardId: 'part', force: true });
-    await harness.finish('part', UNDECIDED);
-    let told = () => harness.card('b').metadata.returns.filter(entry => /Card part stopped again/.test(entry.detail));
     await harness.tick();
-    assert.equal(told().length, 1);
+    let parent = harness.card('task');
+    assert.equal(parent.metadata.orchestratorBlock?.cause, refusal.cause);
+    assert.equal(parent.metadata.returns.filter(entry => entry.payload?.runId === 'run-old').length, 1);
+    assert.ok(parent.metadata.returns.some(entry => entry.runId === 'run-old'));
+    assert.equal(harness.turns('task').length, 1);
+  });
+
+  it('recognizes an old direct delivery after the child history rotated', async () => {
+    let harness = openBoard();
+    await projectTurn(harness);
+    let stop = { cause: 'restart_cap', detail: 'No next step', at: 200, runId: 'run-old' };
+    harness.patchCard('b', {}, { orchestratorBlock: stop, returns: [] });
+    harness.patchCard('task', {}, {
+      returns: [{
+        eventId: 'routed-previous', correlationId: 'task', kind: 'discovered',
+        payload: { fromCardId: 'b', cause: stop.cause, runId: stop.runId },
+        detail: stop.detail, raisedAt: 200, consumedAt: 201,
+      }],
+    });
     await harness.tick();
-    assert.equal(told().length, 1);
+    assert.equal(harness.card('task').metadata.returns.length, 1);
+    assert.equal(harness.card('b').metadata.reportedOutcome, 'stopped:restart_cap:200');
+    harness.patchCard('task', {}, { returns: [] });
+    await harness.tick();
+    assert.equal(harness.card('task').metadata.returns.length, 0);
+    assert.equal(harness.turns('task').length, 1);
   });
 
   it('counts again after an owner reply, before or after the stop, and after a stage request', async () => {

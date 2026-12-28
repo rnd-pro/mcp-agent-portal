@@ -84,7 +84,12 @@ beforeEach(() => {
     defaultPrincipal: PERSON.principal,
     branchPushOptions: { repositoryOf: url => (url.startsWith(place.root) ? 'example/demo' : null) },
   });
-  service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
+  service.updateWorkflowBoard({
+    mode: 'autonomous',
+    automation: {
+      worktreeIsolation: true,
+    },
+  }, { gatedBy: 'board.control' });
 });
 
 afterEach(async () => {

@@ -183,9 +183,22 @@ describe('runtime continuity', () => {
       return load(id, { status: 'running' }).task;
     };
     assert.deepEqual(result('failed', { status: 'error', result: { resumeFailure } }).resumeFailure, resumeFailure);
+    let failure = { sessionId: 'main-original', outcome: { process: { code: 1 } } };
+    let adopted = entry => result('main-error', { status: 'error', result: { ...failure, ...entry } }).confirmedExit;
+    assert.deepEqual(adopted({}), { taskId: 'main-error', sessionId: 'main-original', code: 1 });
+    assert.equal(adopted({ taskId: 'other' }), undefined);
+    assert.equal(adopted({ softTimeout: true }), undefined);
+    assert.equal(adopted({ outcome: { process: { code: null, signal: 'SIGTERM' } } }), undefined);
+    assert.equal(adopted({ resumeFailure }), undefined);
     assert.equal(result('diagnosis', { status: 'done', result: { response } }).recoveryFinal, response);
+    assert.equal(result('error', { status: 'done', error: 'lost', result: { response } }).recoveryFinal, undefined);
     assert.equal(result('stale', { taskId: 'other', status: 'done', result: { response } }).recoveryFinal, undefined);
     assert.equal(result('partial', { status: 'done', result: { response, softTimeout: true } }).recoveryFinal, undefined);
+    for (let conflict of [{ signal: 'SIGTERM' }, { timeout: true }, { cancelled: true }, { error: 'lost' },
+      { deliveryUnknown: true }, { routeViolation: true }, { taskId: 'different' }]) {
+      let entry = result('disputed', { status: 'done', result: { response, ...conflict } });
+      assert.equal(entry.recoveryFinal, undefined, JSON.stringify(conflict));
+    }
   });
 
   it('expires finished cache records across restart while preserving work still in use', t => {
@@ -333,6 +346,7 @@ describe('runtime continuity', () => {
             status: 'running',
           },
         },
+        { op: 'set', path: 'workflowRuns/slow', value: { id: 'slow', cardId: 'task', status: 'running', taskIds: ['slow'] } },
       ], 'test');
       let drain = createRuntimeDrain({
         stateGraph: harness.sg,
@@ -349,6 +363,10 @@ describe('runtime continuity', () => {
       assert.equal(record.outcome, 'deadline');
       assert.deepEqual(record.taskIds.unsettled, ['slow']);
       assert.equal(harness.sg.get('tasks/slow').status, 'running');
+      assert.equal(harness.sg.get('workflowRuns/slow').suspension.drainId, 'd2');
+      await drain.release();
+      await drain.drain({ drainId: 'd3', reason: 'later request', deadlineMs: 40 });
+      assert.equal(harness.sg.get('workflowRuns/slow').suspension.drainId, 'd3', 'a new drain replaces its own expired request');
       await drain.release();
     } finally {
       await harness.close();

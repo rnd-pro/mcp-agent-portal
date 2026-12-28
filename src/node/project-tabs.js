@@ -482,6 +482,7 @@ export function createProjectTabs({
   }
 
   return {
+    checkoutsOf,
     resolveProjectIdentity,
     projectForRemote,
     noteAssignment,

@@ -21,6 +21,8 @@ A task the previous backend left running is decided in this order, and only then
 - The owner activates the release a card carries (`metadata.runtimeCandidate`) through the owner controls (`activate_runtime`). Only a person holds `runtime:activate`. The command is bound to the candidate commit, the snapshot id of its preview and the card revision.
 - The running generation drains: admission and tracker intake hold, running agents stop at their next tool call (Agent Pool `suspend_task`), and board runs are queued again for resume. A drain that misses its deadline cancels the activation and kills nothing.
 - After the snapshot, a detached one-shot activator (`activator.js`, not a daemon) stops the old generation by process identity, starts the candidate and waits for its health gate. If the gate fails, it starts the previous release again. Every phase is written durably to `runtime-continuity/activations/<id>.json`.
+- Startup probes accept complete HTTP 200 responses from the expected generation within the startup deadline. An interrupted reply can be retried within that time. Both the activator and the desktop recovery helper enforce this deadline even when only part of a reply arrives.
+- During a verified desktop trial, the new application defers Agent Pool and tracker intake until the change is committed or rolled back. Check their individual states in `/api/runtime/continuity` after the trial to confirm that work can resume. If Pool has yet to start, the initiating card keeps its place in the queue and MAIN receives the result when the turn starts.
 
 ## Offline rollback
 

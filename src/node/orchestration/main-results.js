@@ -137,7 +137,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return Object.assign(result, {
       reason: stop ? `"${stop.title}" below it stopped: ${stop.reason}`
         : root ? `It waits for "${root.title}", which cannot go on: ${root.reason}`
-        : held ? `It waits for "${held.title}" in a circle of cards that wait for each other.` : own.reason,
+          : held ? `It waits for "${held.title}" in a circle of cards that wait for each other.` : own.reason,
       circle: Boolean(held?.circle),
       root,
     });

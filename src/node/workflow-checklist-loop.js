@@ -143,8 +143,8 @@ export function createChecklistLoop({
       };
     },
 
-    namesFailure(board, card, text) {
-      return Boolean(current(board, card)) && checklistReport(text).some(line => line.status === 'FAIL');
+    namesFailure(board, card, text, reported = false) {
+      return Boolean(current(board, card)) && (reported || checklistReport(text).some(line => line.status === 'FAIL'));
     },
 
     reopen(board, card, run, text) {
