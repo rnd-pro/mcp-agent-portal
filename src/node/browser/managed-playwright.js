@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { portalStatePath } from '../ops/portal-paths.js';
-import { withFileLock, tryFileLock } from '../ops/file-lock.js';
+import { tryFileLock } from '../ops/file-lock.js';
 import {
   cleanupManagedRemnants,
   readManagedEnablement,
@@ -21,8 +21,18 @@ import {
   validatePlaywrightInstallation,
 } from './playwright-provisioner.js';
 import { createManagedPlaywrightLeases } from './managed-playwright-leases.js';
+export { MANAGED_BROWSER_CLEANUP_TIMEOUT } from './managed-playwright-leases.js';
 import { createManagedPlaywrightLauncher } from './managed-playwright-launch.js';
 import { createManagedPlaywrightStatus } from './managed-playwright-status.js';
+import {
+  browserGateRequested,
+  readBrowserGateHandoff,
+  withBrowserGateHandoff,
+} from './managed-playwright-gate.js';
+import {
+  assertManagedStorage,
+  createManagedPlaywrightLock,
+} from './managed-playwright-lock.js';
 
 const INSTALL_ROOT = portalStatePath([
   'managed-tools',
@@ -34,35 +44,27 @@ const REMOVAL_MARKER = path.join(INSTALL_ROOT, 'removal.pending');
 let browserLeases = createManagedPlaywrightLeases({
   installRoot: INSTALL_ROOT,
   tryFileLock,
+  borrowedAdmission: () => {
+    if (!browserGateRequested()) return null;
+    return readBrowserGateHandoff().slot;
+  },
 });
 let launchManagedBrowser = createManagedPlaywrightLauncher({
-  withManagedLock,
-  getStatus: managedPlaywrightStatus,
+  withManagedLock: (operation, options) => {
+    if (!browserGateRequested()) return withManagedLock(operation, options);
+    readBrowserGateHandoff();
+    return operation();
+  },
+  getStatus: () => browserGateRequested() ? readBrowserGateHandoff().status : managedPlaywrightStatus(),
   leases: browserLeases,
 });
-
-// Check both components relative to Portal state before opening any lock or manifest.
-function assertManagedStorage() {
-  for (let directory of [path.dirname(INSTALL_ROOT), INSTALL_ROOT]) {
-    let stat = fs.lstatSync(directory, { throwIfNoEntry: false });
-    if (!stat) return;
-    if (!stat.isDirectory()) {
-      throw new Error('Managed Playwright requires dedicated directories without links.');
-    }
-  }
-  for (let entry of fs.readdirSync(INSTALL_ROOT, { withFileTypes: true })) {
-    if (entry.isSymbolicLink()) {
-      throw new Error('Managed Playwright storage contains a redirected entry.');
-    }
-  }
-}
 
 function manifestPath(root = ACTIVE_DIR) {
   return path.join(root, 'managed.json');
 }
 
 function readManifest(root = ACTIVE_DIR) {
-  assertManagedStorage();
+  assertManagedStorage(INSTALL_ROOT);
   try {
     let file = manifestPath(root);
     if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
@@ -112,10 +114,32 @@ export function managedPlaywrightHealth() {
 
 /** @returns {boolean} */
 export function managedPlaywrightInUse() {
-  assertManagedStorage();
+  assertManagedStorage(INSTALL_ROOT);
   return browserLeases.isInUse();
 }
 
+/**
+ * @returns {Promise<unknown[]>} Includes a MANAGED_BROWSER_CLEANUP_TIMEOUT error when cleanup
+ * remains pending. Ownership is retained until disconnect and operation settlement.
+ */
+export async function closeManagedPlaywrightBrowsers() {
+  return launchManagedBrowser.closeAll();
+}
+
+/**
+ * @param {() => Promise<number>} operation
+ * @returns {Promise<number>}
+ */
+export async function withManagedPlaywrightGate(operation) {
+  return withBrowserGateHandoff({
+    installRoot: INSTALL_ROOT,
+    tryFileLock,
+    withManagedLock: callback => withManagedLock(async () => {
+      if (!managedPlaywrightStatus().available) throw new Error('Managed Playwright is unavailable.');
+      return callback();
+    }),
+  }, operation);
+}
 
 function activateStage(stage, backup, removeBackup) {
   if (fs.existsSync(ACTIVE_DIR)) fs.renameSync(ACTIVE_DIR, backup);
@@ -168,7 +192,7 @@ function addProvisionCleanupWarning(status, cleanupError, remnantErrors) {
 }
 
 function provisioningFailure(error, stage, backup, previousHealthy) {
-  assertManagedStorage();
+  assertManagedStorage(INSTALL_ROOT);
   let cleanupFailure = '';
   let restoreFailure = '';
   try {
@@ -285,7 +309,7 @@ async function provision({
             'The staged Playwright package and Chromium executable are incomplete. Retry provisioning.',
           );
         }
-        assertManagedStorage();
+        assertManagedStorage(INSTALL_ROOT);
         let cleanupError = activateStage(stage, backup, removeBackup);
         let remnantErrors = cleanupProvisionRemnants(removeBackup);
         let status = managedPlaywrightStatus();
@@ -371,38 +395,25 @@ export async function removeManagedPlaywright({ isInUse, removePath = fs.rmSync 
   });
 }
 
-async function withManagedLock(operation, { requireUnused = false } = {}) {
-  assertManagedStorage();
-  return withFileLock(path.join(INSTALL_ROOT, 'provision.lock'), async () => {
-    let inUse = managedPlaywrightInUse();
-    if (inUse && requireUnused) {
-      throw new Error('Managed Playwright is in use. Stop its browser operation before changing installation files.');
-    }
-    if (!inUse) {
-      recoverManagedPlaywright({
-        installRoot: INSTALL_ROOT,
-        activeDir: ACTIVE_DIR,
-        removalMarker: REMOVAL_MARKER,
-        readManifest,
-        writeManifest,
-      });
-    }
-    return operation();
-  }, {
-    timeoutMs: 10_000,
-    staleMs: 30 * 60_000,
-    expireLiveOwnerByAge: false,
-  });
-}
+let withManagedLock = createManagedPlaywrightLock({
+  installRoot: INSTALL_ROOT,
+  isInUse: managedPlaywrightInUse,
+  recover: () => recoverManagedPlaywright({
+    installRoot: INSTALL_ROOT,
+    activeDir: ACTIVE_DIR,
+    removalMarker: REMOVAL_MARKER,
+    readManifest,
+    writeManifest,
+  }),
+});
 
 /**
- * @param {{
- *   nodePath?: string,
- *   spawnProcess?: (...args: any[]) => Promise<{ stdout: string, stderr: string }>,
- *   downloadPackages?: (...args: any[]) => Promise<void>,
- *   removeBackup?: (backup: string) => void,
- *   signal?: AbortSignal,
- * }} [options]
+ * @param {object} [options]
+ * @param {string} [options.nodePath]
+ * @param {(...args: any[]) => Promise<{ stdout: string, stderr: string }>} [options.spawnProcess]
+ * @param {(...args: any[]) => Promise<void>} [options.downloadPackages]
+ * @param {(backup: string) => void} [options.removeBackup]
+ * @param {AbortSignal} [options.signal]
  * @returns {Promise<import('./types/managed-playwright.d.ts').ManagedPlaywrightStatus>}
  */
 export async function provisionManagedPlaywright(options = {}) {
@@ -411,9 +422,10 @@ export async function provisionManagedPlaywright(options = {}) {
 
 /** @returns {import('./types/managed-playwright.d.ts').ManagedPlaywrightResolver} */
 export function resolveManagedPlaywright() {
-  let status = managedPlaywrightStatus();
+  let handoff = browserGateRequested() ? readBrowserGateHandoff() : null;
+  let status = handoff?.status ?? managedPlaywrightStatus();
   if (!status.available) throw new Error(status.reason || 'Managed Playwright is unavailable.');
-  let entry = path.join(ACTIVE_DIR, 'node_modules', 'playwright', 'index.mjs');
+  let entry = path.join(handoff?.installRoot ?? INSTALL_ROOT, 'active', 'node_modules', 'playwright', 'index.mjs');
   let browserPath = status.browserPath;
   let launchInputs = Object.freeze({
     executablePath: status.browserExecutable,
@@ -424,7 +436,8 @@ export function resolveManagedPlaywright() {
     packageEntry: entry,
     browserPath,
     launchInputs,
-    launch: (options = {}) => launchManagedBrowser(entry, status, launchInputs, options),
+    launch: (options = {}, context = {}) =>
+      launchManagedBrowser(entry, status, launchInputs, options, context),
   };
 }
 

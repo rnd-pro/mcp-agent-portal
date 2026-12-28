@@ -43,13 +43,41 @@ export interface ManagedPlaywrightContextOptions {
 }
 
 export interface ManagedPlaywrightBrowserContext {
+  newPage(): Promise<ManagedPlaywrightPage>;
+  newCDPSession(page: ManagedPlaywrightPage): Promise<ManagedPlaywrightCDPSession>;
   close(options?: { reason?: string }): Promise<void>;
+}
+
+export interface ManagedPlaywrightPage {
+  close(options?: { reason?: string }): Promise<void>;
+}
+
+export interface ManagedPlaywrightCDPSession {
+  on(event: string, listener: (params: any) => void): unknown;
+  send(method: string, params?: object): Promise<any>;
+  detach(): Promise<void>;
 }
 
 export interface ManagedPlaywrightBrowser {
   once(event: 'disconnected', callback: () => void): unknown;
   newContext(options?: ManagedPlaywrightContextOptions): Promise<ManagedPlaywrightBrowserContext>;
   close(options?: { reason?: string }): Promise<void>;
+}
+
+export interface ManagedPlaywrightSessionContext {
+  project?: string;
+  taskId?: string | null;
+  runId?: string | null;
+  signal?: AbortSignal;
+  idleTimeoutMs?: number;
+}
+
+export interface ManagedPlaywrightBrowserSession {
+  browser: ManagedPlaywrightBrowser;
+  signal: AbortSignal;
+  close(): Promise<void>;
+  touch(): void;
+  closed: Promise<void>;
 }
 
 export interface ManagedPlaywrightResolver extends ManagedPlaywrightStatus {
@@ -59,7 +87,10 @@ export interface ManagedPlaywrightResolver extends ManagedPlaywrightStatus {
     executablePath: string;
     chromiumSandbox: true;
   }>;
-  launch(options?: ManagedPlaywrightLaunchOptions): Promise<ManagedPlaywrightBrowser>;
+  launch(
+    options?: ManagedPlaywrightLaunchOptions,
+    context?: ManagedPlaywrightSessionContext,
+  ): Promise<ManagedPlaywrightBrowserSession>;
 }
 
 export interface ManagedPlaywrightStatusReaderOptions {

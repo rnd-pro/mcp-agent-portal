@@ -1,27 +1,132 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
-import {
-  managedPlaywrightPaths,
-  managedPlaywrightHealth,
-  managedPlaywrightStatus,
-  enableManagedPlaywright,
-  provisionManagedPlaywright,
-  removeManagedPlaywright,
-  resolveManagedPlaywright,
-} from '../../src/node/browser/managed-playwright.js';
 import {
   downloadAndInstall,
   platformSupport,
 } from '../../src/node/browser/playwright-provisioner.js';
-
 import {
   fakeChromiumExecutable,
   fakeDownload,
   fakeProvisioner,
 } from './support/managed-playwright-fixtures.js';
+
+globalThis.__MANAGED_PLAYWRIGHT_TEST_PROCESS_TABLE__ = () => ({
+  rows: new Map([
+    [
+      process.pid,
+      {
+        pid: process.pid,
+        ppid: 1,
+        pgid: process.pid,
+        startedAt: Date.now() - 1000,
+        name: 'node',
+      },
+    ],
+  ]),
+  readAt: Date.now(),
+});
+
+globalThis.__MANAGED_PLAYWRIGHT_TEST_HOST_SIGNALS__ = () => {
+  let unknown = {
+    known: false,
+    value: null,
+    unit: null,
+    source: null,
+    reason: 'fixture',
+  };
+  let ok = (value, unit) => ({
+    known: true,
+    value,
+    unit,
+    source: 'fixture',
+    reason: null,
+  });
+  return {
+    sampledAt: Date.now(),
+    platform: process.platform,
+    cpu: {
+      count: 32,
+      load1m: ok(0, 'cores'),
+      loadRatio1m: ok(0, 'ratio'),
+    },
+    memory: {
+      totalMb: ok(65536, 'MB'),
+      availableMb: ok(65536, 'MB'),
+      pressureLevel: ok(1, 'level'),
+      compressorMb: unknown,
+    },
+    swap: {
+      totalMb: unknown,
+      usedMb: unknown,
+      usedRatio: unknown,
+      swapOutsPerSec: unknown,
+    },
+    gpu: {
+      utilizationPct: unknown,
+    },
+    disk: {
+      freeMb: ok(65536, 'MB'),
+      totalMb: unknown,
+    },
+    missing: [],
+  };
+};
+
+const ISOLATED_MODULE_SUFFIX = '?managed-playwright-test=1';
+const ISOLATED_MODULE_PATHS = [
+  '/packages/agent-pool-mcp/src/operations/host-signals.js',
+  '/packages/agent-pool-mcp/src/operations/process-identity.js',
+];
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    let resolved = nextResolve(specifier, context);
+    if (ISOLATED_MODULE_PATHS.some(suffix => resolved.url.endsWith(suffix))) {
+      return {
+        ...resolved,
+        url: `${resolved.url}${ISOLATED_MODULE_SUFFIX}`,
+      };
+    }
+    return resolved;
+  },
+  load(url, context, nextLoad) {
+    if (!url.endsWith(ISOLATED_MODULE_SUFFIX)) return nextLoad(url, context);
+    let baseUrl = url.slice(0, -ISOLATED_MODULE_SUFFIX.length);
+    let loaded = nextLoad(baseUrl, context);
+    if (baseUrl.endsWith('/packages/agent-pool-mcp/src/operations/host-signals.js')) {
+      let text = Buffer.from(loaded.source).toString('utf8')
+        .replace('export function hostSignalReader(', 'function _origHostSignalReader(');
+      return {
+        ...loaded,
+        source: `${text}\nexport function hostSignalReader() { return () => globalThis.__MANAGED_PLAYWRIGHT_TEST_HOST_SIGNALS__(); }\n`,
+      };
+    }
+    if (baseUrl.endsWith('/packages/agent-pool-mcp/src/operations/process-identity.js')) {
+      let text = Buffer.from(loaded.source).toString('utf8')
+        .replace('export function readProcessTable(', 'function _origReadProcessTable(');
+      return {
+        ...loaded,
+        source: `${text}\nexport function readProcessTable() { return globalThis.__MANAGED_PLAYWRIGHT_TEST_PROCESS_TABLE__(); }\n`,
+      };
+    }
+    return loaded;
+  },
+});
+
+let {
+  managedPlaywrightPaths,
+  managedPlaywrightHealth,
+  managedPlaywrightInUse,
+  managedPlaywrightStatus,
+  enableManagedPlaywright,
+  provisionManagedPlaywright,
+  removeManagedPlaywright,
+  resolveManagedPlaywright,
+} = await import('../../src/node/browser/managed-playwright.js');
 
 test('provisioning rejects Node versions outside the pinned Playwright support range', () => {
   assert.equal(platformSupport('darwin', 'arm64', '24.0.0', 'macOS', '20.20.0').supported, false);
@@ -172,6 +277,19 @@ test('failed fresh provisioning never reports a usable installation and retry su
     let options = Object.fromEntries([[key, 'unsafe']]);
     await assert.rejects(resolveManagedPlaywright().launch(options), /does not accept/);
   }
+  for (let invalidTimeout of [
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+  ]) {
+    await assert.rejects(
+      resolveManagedPlaywright().launch({
+        timeout: invalidTimeout,
+      }),
+      /must be a non-negative number/,
+    );
+  }
+  assert.equal(managedPlaywrightInUse(), false);
   let browser = await resolveManagedPlaywright().launch({
     headless: false,
     timeout: 0,
@@ -186,6 +304,8 @@ test('failed fresh provisioning never reports a usable installation and retry su
   assert.equal(browser.options.timeout, 0);
   assert.equal(browser.options.chromiumSandbox, true);
   assert.equal(browser.options.executablePath, managedPlaywrightStatus().browserExecutable);
+  await browser.closed;
+  assert.equal(managedPlaywrightInUse(), false);
 });
 
 test('failed update preserves the previous healthy installation and allows retry', async () => {
@@ -268,6 +388,7 @@ test('explicit disable survives recovery from a corrupt replacement after backup
   assert.match(managedPlaywrightHealth().warning, /previous managed Playwright backup is retained/);
   let browser = await resolveManagedPlaywright().launch();
   assert.equal(browser.options.chromiumSandbox, true);
+  await browser.closed;
   assert.equal((await enableManagedPlaywright(false)).available, false);
   fs.rmSync(path.join(paths.activeDir, 'browsers'), {
     recursive: true,

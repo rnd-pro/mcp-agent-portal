@@ -6,20 +6,17 @@ import {
   sanitizedManagedPlaywrightFailure,
 } from '../browser/managed-playwright.js';
 import {
-  CLOSE_ALLOWED_KEYS,
   ELIGIBLE_PLAYWRIGHT_ROLES,
-  INSPECT_ALLOWED_KEYS,
   MANAGED_PLAYWRIGHT_SERVER,
   MANAGED_PLAYWRIGHT_TOOLS,
   MANAGED_PLAYWRIGHT_TOOL_NAMES,
-  OPEN_ALLOWED_KEYS,
+  MAX_TIMEOUT_MS,
   failureResult,
   jsonResult,
   refusedResult,
-  validatePlainObject,
-  validateTimeout,
-  validateUrl,
-  validateViewport,
+  validateCloseArgs,
+  validateInspectArgs,
+  validateOpenArgs,
 } from './managed-playwright-mcp-schema.js';
 
 export {
@@ -79,9 +76,114 @@ function availabilityRefusal(getStatus, sanitizeFailure) {
   return status.reason || 'Managed Playwright is not installed, enabled, and healthy.';
 }
 
+const BOUNDED_ACTION_INTERRUPTED = Symbol('managedPlaywrightActionInterrupted');
+
+function createBoundedActionError(message, kind) {
+  let error = new Error(message);
+  error[BOUNDED_ACTION_INTERRUPTED] = kind;
+  return error;
+}
+
+function isBoundedActionInterruption(error) {
+  return Boolean(error && error[BOUNDED_ACTION_INTERRUPTED]);
+}
+
+function abortErrorFromSignal(signal, label) {
+  let reason = signal.reason;
+  let message = reason instanceof Error
+    ? reason.message
+    : (typeof reason === 'string' && reason
+      ? reason
+      : `Managed Playwright ${label} was cancelled.`);
+  return createBoundedActionError(message, 'cancelled');
+}
+
+function linkAbortSignals(signals) {
+  let controller = new AbortController();
+  let listeners = [];
+  let abort = source => {
+    if (!controller.signal.aborted) controller.abort(source.reason);
+  };
+  for (let signal of signals.filter(Boolean)) {
+    if (signal.aborted) {
+      abort(signal);
+      break;
+    }
+    let listener = () => abort(signal);
+    signal.addEventListener('abort', listener, {
+      once: true,
+    });
+    listeners.push([
+      signal,
+      listener,
+    ]);
+  }
+  return {
+    controller,
+    signal: controller.signal,
+    dispose() {
+      for (let [signal, listener] of listeners) {
+        signal.removeEventListener('abort', listener);
+      }
+    },
+  };
+}
+
+async function runBoundedAction(operation, {
+  timeout,
+  actionWatchdogMs,
+  signals = [],
+  label,
+}) {
+  let watchdogMs = timeout > 0
+    ? Math.min(timeout, actionWatchdogMs)
+    : actionWatchdogMs;
+  let linked = linkAbortSignals(signals);
+  if (linked.signal.aborted) {
+    linked.dispose();
+    throw abortErrorFromSignal(linked.signal, label);
+  }
+  let timer = null;
+  let settled = false;
+  let actionPromise = Promise.resolve().then(operation);
+  actionPromise.catch(() => {});
+  let onAbort;
+  try {
+    return await new Promise((resolve, reject) => {
+      let finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(value);
+      };
+      onAbort = () => finish(reject, abortErrorFromSignal(linked.signal, label));
+      linked.signal.addEventListener('abort', onAbort, {
+        once: true,
+      });
+      timer = setTimeout(() => {
+        finish(reject, createBoundedActionError(
+          `Managed Playwright ${label} timed out after ${watchdogMs}ms.`,
+          'timeout',
+        ));
+      }, watchdogMs);
+      actionPromise.then(
+        value => finish(resolve, value),
+        error => finish(reject, error),
+      );
+    });
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) linked.signal.removeEventListener('abort', onAbort);
+    linked.dispose();
+  }
+}
+
 async function closeSessionOnce(session, sessions) {
   if (session.closing) return session.closing;
   sessions.delete(session.id);
+  if (session.controller && !session.controller.signal.aborted) {
+    session.controller.abort(new DOMException('Managed Playwright session closed.', 'AbortError'));
+  }
   session.closing = Promise.resolve().then(async () => {
     let errors = [];
     if (session.browserContext?.close) {
@@ -103,56 +205,56 @@ async function closeSessionOnce(session, sessions) {
   return session.closing;
 }
 
-/**
- * @param {object} [deps]
- * @param {() => object} [deps.getStatus]
- * @param {() => { launch: Function }} [deps.resolveRuntime]
- * @param {(error: unknown) => string} [deps.sanitizeFailure]
- * @returns {object}
- */
-export function createManagedPlaywrightMcp({
-  getStatus = managedPlaywrightStatus,
-  resolveRuntime = resolveManagedPlaywright,
-  sanitizeFailure = sanitizedManagedPlaywrightFailure,
-} = {}) {
-  let sessions = new Map();
+function createActionRunner(timeout, actionWatchdogMs, signals) {
+  return (label, operation) => runBoundedAction(operation, {
+    timeout,
+    actionWatchdogMs,
+    signals,
+    label,
+  });
+}
 
-  async function handleOpen(args, options) {
-    let objectError = validatePlainObject(args, OPEN_ALLOWED_KEYS, 'playwright_open');
-    if (objectError) return refusedResult(objectError, { failureCategory: 'validation' });
-    let urlError = validateUrl(args.url);
-    if (urlError) return refusedResult(urlError, { failureCategory: 'validation' });
-    if (args.visible !== undefined && typeof args.visible !== 'boolean') {
-      return refusedResult('visible must be a boolean.', { failureCategory: 'validation' });
-    }
-    let timeoutError = validateTimeout(args.timeout);
-    if (timeoutError) return refusedResult(timeoutError, { failureCategory: 'validation' });
-    let viewportError = validateViewport(args.viewport);
-    if (viewportError) return refusedResult(viewportError, { failureCategory: 'validation' });
+async function setupBrowserPage(session, args, runAction) {
+  let contextOptions = args.viewport ? { viewport: { ...args.viewport } } : {};
+  let browserContext = await runAction('context setup', () => session.browserSession.newContext(contextOptions));
+  session.browserContext = browserContext;
+  session.page = await runAction('page setup', () => browserContext.newPage());
+}
 
-    let visible = args.visible === true;
-    let headless = !visible;
-    let launchOptions = {
-      headless,
-    };
-    if (args.timeout !== undefined) launchOptions.timeout = args.timeout;
+async function handleOpen(state, args, options) {
+  let validationError = validateOpenArgs(args);
+  if (validationError) return refusedResult(validationError, { failureCategory: 'validation' });
 
+  let visible = args.visible === true;
+  let headless = !visible;
+  let launchOptions = {
+    headless,
+  };
+  if (args.timeout !== undefined) launchOptions.timeout = args.timeout;
+
+  let linkedOpen = linkAbortSignals([
+    options.signal,
+  ]);
+  let inFlight = {
+    controller: linkedOpen.controller,
+    session: null,
+  };
+  state.inFlightOpens.add(inFlight);
+
+  try {
     let browserSession;
     try {
-      let runtime = resolveRuntime();
-      browserSession = await runtime.launch(launchOptions, {
+      browserSession = await state.resolveRuntime().launch(launchOptions, {
         project: options.projectRoot,
         taskId: options.context?.verifiedTaskId ?? null,
         runId: options.context?.caller?.runId ?? null,
-        signal: options.signal,
+        signal: linkedOpen.signal,
       });
     } catch (error) {
-      return failureResult('infrastructure', sanitizeFailure(error));
+      return failureResult('infrastructure', state.sanitizeFailure(error));
     }
 
     let closedPromise = browserSession.closed?.catch(() => {});
-    let browserContext = null;
-    let page = null;
     let sessionId = randomUUID();
     let session = {
       id: sessionId,
@@ -161,18 +263,21 @@ export function createManagedPlaywrightMcp({
       browserContext: null,
       page: null,
       visible,
+      controller: new AbortController(),
       closing: null,
     };
+    inFlight.session = session;
+    let runAction = createActionRunner(args.timeout, state.actionWatchdogMs, [
+      linkedOpen.signal,
+      session.controller.signal,
+      browserSession.signal,
+    ]);
 
     try {
-      let contextOptions = args.viewport ? { viewport: { ...args.viewport } } : {};
-      browserContext = await browserSession.newContext(contextOptions);
-      session.browserContext = browserContext;
-      page = await browserContext.newPage();
-      session.page = page;
+      await setupBrowserPage(session, args, runAction);
     } catch (error) {
-      await closeSessionOnce(session, sessions);
-      return failureResult('infrastructure', sanitizeFailure(error));
+      await closeSessionOnce(session, state.sessions);
+      return failureResult('infrastructure', state.sanitizeFailure(error));
     }
 
     try {
@@ -180,13 +285,21 @@ export function createManagedPlaywrightMcp({
         waitUntil: 'domcontentloaded',
       };
       if (args.timeout !== undefined) gotoOptions.timeout = args.timeout;
-      await page.goto(args.url.trim(), gotoOptions);
-      let title = typeof page.title === 'function' ? await page.title() : '';
-      let currentUrl = typeof page.url === 'function' ? page.url() : args.url.trim();
-      sessions.set(sessionId, session);
+      await runAction('navigation', () => session.page.goto(args.url.trim(), gotoOptions));
+      let title = typeof session.page.title === 'function'
+        ? await runAction('title lookup', () => session.page.title())
+        : '';
+      let currentUrl = typeof session.page.url === 'function' ? session.page.url() : args.url.trim();
+      if (linkedOpen.signal.aborted || session.controller.signal.aborted) {
+        throw abortErrorFromSignal(
+          linkedOpen.signal.aborted ? linkedOpen.signal : session.controller.signal,
+          'open',
+        );
+      }
+      state.sessions.set(sessionId, session);
       if (closedPromise && typeof closedPromise.finally === 'function') {
         closedPromise.finally(() => {
-          sessions.delete(sessionId);
+          state.sessions.delete(sessionId);
         });
       }
       return jsonResult({
@@ -200,86 +313,107 @@ export function createManagedPlaywrightMcp({
         sandboxed: true,
       });
     } catch (error) {
-      await closeSessionOnce(session, sessions);
-      return failureResult('application', sanitizeFailure(error));
+      await closeSessionOnce(session, state.sessions);
+      return failureResult('application', state.sanitizeFailure(error));
     }
+  } finally {
+    state.inFlightOpens.delete(inFlight);
+    linkedOpen.dispose();
+  }
+}
+
+async function handleInspect(state, args, options) {
+  let validationError = validateInspectArgs(args);
+  if (validationError) return refusedResult(validationError, { failureCategory: 'validation' });
+
+  let session = state.sessions.get(args.sessionId);
+  if (!session || session.ownerKey !== ownerKeyOf(options.context)) {
+    return refusedResult('Managed Playwright session was not found for this caller.');
   }
 
-  async function handleInspect(args, options) {
-    let objectError = validatePlainObject(args, INSPECT_ALLOWED_KEYS, 'playwright_inspect');
-    if (objectError) return refusedResult(objectError, { failureCategory: 'validation' });
-    if (typeof args.sessionId !== 'string' || !args.sessionId.trim()) {
-      return refusedResult('sessionId must be a non-empty string.', { failureCategory: 'validation' });
-    }
+  session.browserSession.touch?.();
+  let runAction = createActionRunner(args.timeout, state.actionWatchdogMs, [
+    options.signal,
+    session.controller.signal,
+    session.browserSession.signal,
+  ]);
+  try {
     if (args.url !== undefined) {
-      let urlError = validateUrl(args.url);
-      if (urlError) return refusedResult(urlError, { failureCategory: 'validation' });
+      let gotoOptions = {
+        waitUntil: 'domcontentloaded',
+      };
+      if (args.timeout !== undefined) gotoOptions.timeout = args.timeout;
+      await runAction('navigation', () => session.page.goto(args.url.trim(), gotoOptions));
     }
-    if (args.selector !== undefined && (typeof args.selector !== 'string' || !args.selector.trim())) {
-      return refusedResult('selector must be a non-empty string.', { failureCategory: 'validation' });
-    }
-    let timeoutError = validateTimeout(args.timeout);
-    if (timeoutError) return refusedResult(timeoutError, { failureCategory: 'validation' });
-
-    let session = sessions.get(args.sessionId);
-    if (!session || session.ownerKey !== ownerKeyOf(options.context)) {
-      return refusedResult('Managed Playwright session was not found for this caller.');
-    }
-
-    session.browserSession.touch?.();
-    try {
-      if (args.url !== undefined) {
-        let gotoOptions = {
-          waitUntil: 'domcontentloaded',
-        };
-        if (args.timeout !== undefined) gotoOptions.timeout = args.timeout;
-        await session.page.goto(args.url.trim(), gotoOptions);
-      }
-      let title = typeof session.page.title === 'function' ? await session.page.title() : '';
-      let currentUrl = typeof session.page.url === 'function' ? session.page.url() : '';
-      let text = null;
-      if (args.selector !== undefined) {
-        let locator = session.page.locator(args.selector).first();
-        let textOptions = args.timeout !== undefined ? { timeout: args.timeout } : {};
-        text = await locator.textContent(textOptions);
-      }
-      return jsonResult({
-        ok: true,
-        sessionId: session.id,
-        url: currentUrl,
-        title,
-        text,
-      });
-    } catch (error) {
-      return failureResult('application', sanitizeFailure(error));
-    }
-  }
-
-  async function handleClose(args, options) {
-    let objectError = validatePlainObject(args, CLOSE_ALLOWED_KEYS, 'playwright_close');
-    if (objectError) return refusedResult(objectError, { failureCategory: 'validation' });
-    if (typeof args.sessionId !== 'string' || !args.sessionId.trim()) {
-      return refusedResult('sessionId must be a non-empty string.', { failureCategory: 'validation' });
-    }
-    let session = sessions.get(args.sessionId);
-    if (!session || session.ownerKey !== ownerKeyOf(options.context)) {
-      return refusedResult('Managed Playwright session was not found for this caller.');
-    }
-    let errors = await closeSessionOnce(session, sessions);
-    if (errors.length) {
-      return failureResult('infrastructure', sanitizeFailure(errors[0]));
+    let title = typeof session.page.title === 'function'
+      ? await runAction('title lookup', () => session.page.title())
+      : '';
+    let currentUrl = typeof session.page.url === 'function' ? session.page.url() : '';
+    let text = null;
+    if (args.selector !== undefined) {
+      let locator = session.page.locator(args.selector).first();
+      let textOptions = args.timeout !== undefined ? { timeout: args.timeout } : {};
+      text = await runAction('selector lookup', () => locator.textContent(textOptions));
     }
     return jsonResult({
       ok: true,
       sessionId: session.id,
-      closed: true,
+      url: currentUrl,
+      title,
+      text,
     });
+  } catch (error) {
+    if (isBoundedActionInterruption(error)) {
+      await closeSessionOnce(session, state.sessions);
+    }
+    return failureResult('application', state.sanitizeFailure(error));
   }
+}
 
-  let handlers = {
-    playwright_open: handleOpen,
-    playwright_inspect: handleInspect,
-    playwright_close: handleClose,
+async function handleClose(state, args, options) {
+  let validationError = validateCloseArgs(args);
+  if (validationError) return refusedResult(validationError, { failureCategory: 'validation' });
+  let session = state.sessions.get(args.sessionId);
+  if (!session || session.ownerKey !== ownerKeyOf(options.context)) {
+    return refusedResult('Managed Playwright session was not found for this caller.');
+  }
+  let errors = await closeSessionOnce(session, state.sessions);
+  if (errors.length) {
+    return failureResult('infrastructure', state.sanitizeFailure(errors[0]));
+  }
+  return jsonResult({
+    ok: true,
+    sessionId: session.id,
+    closed: true,
+  });
+}
+
+const TOOL_HANDLERS = {
+  playwright_open: handleOpen,
+  playwright_inspect: handleInspect,
+  playwright_close: handleClose,
+};
+
+/**
+ * @param {object} [deps]
+ * @param {() => object} [deps.getStatus]
+ * @param {() => { launch: Function }} [deps.resolveRuntime]
+ * @param {(error: unknown) => string} [deps.sanitizeFailure]
+ * @param {number} [deps.actionWatchdogMs]
+ * @returns {object}
+ */
+export function createManagedPlaywrightMcp({
+  getStatus = managedPlaywrightStatus,
+  resolveRuntime = resolveManagedPlaywright,
+  sanitizeFailure = sanitizedManagedPlaywrightFailure,
+  actionWatchdogMs = MAX_TIMEOUT_MS,
+} = {}) {
+  let state = {
+    sessions: new Map(),
+    inFlightOpens: new Set(),
+    resolveRuntime,
+    sanitizeFailure,
+    actionWatchdogMs,
   };
 
   return {
@@ -305,15 +439,26 @@ export function createManagedPlaywrightMcp({
       if (roleRefusal) return refusedResult(roleRefusal);
       let statusRefusal = availabilityRefusal(getStatus, sanitizeFailure);
       if (statusRefusal) return refusedResult(statusRefusal);
-      let handler = Object.hasOwn(handlers, toolName) ? handlers[toolName] : null;
+      let handler = Object.hasOwn(TOOL_HANDLERS, toolName) ? TOOL_HANDLERS[toolName] : null;
       if (!handler) {
         return refusedResult(`Unknown managed Playwright tool: ${toolName}`);
       }
-      return handler(args, options);
+      return handler(state, args, options);
     },
     async closeAll() {
-      let active = [...sessions.values()];
-      let results = await Promise.all(active.map(session => closeSessionOnce(session, sessions)));
+      let inFlight = [...state.inFlightOpens];
+      for (let entry of inFlight) {
+        if (!entry.controller.signal.aborted) {
+          entry.controller.abort(
+            new DOMException('Managed Playwright MCP server is shutting down.', 'AbortError'),
+          );
+        }
+      }
+      let toClose = new Set([
+        ...state.sessions.values(),
+        ...inFlight.map(entry => entry.session).filter(Boolean),
+      ]);
+      let results = await Promise.all([...toClose].map(session => closeSessionOnce(session, state.sessions)));
       return results.flat();
     },
   };

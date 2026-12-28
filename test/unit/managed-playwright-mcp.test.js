@@ -41,7 +41,10 @@ function createFakeProxy(managedPlaywrightMcp, childTools = []) {
 
 function createFakeRuntime({
   launchError = null,
+  launchHandler = null,
   gotoError = null,
+  gotoHandler = null,
+  textHandler = null,
   contextError = null,
   closeError = null,
   pageTitle = 'Example Page',
@@ -49,6 +52,8 @@ function createFakeRuntime({
 } = {}) {
   let launchCalls = [];
   let contextCalls = [];
+  let gotoCalls = [];
+  let textCalls = [];
   let closedSessions = 0;
   let closedContexts = 0;
   let persistentCalls = 0;
@@ -56,6 +61,7 @@ function createFakeRuntime({
   let resolveRuntime = () => ({
     async launch(options, context) {
       launchCalls.push({ options, context });
+      if (launchHandler) return launchHandler(options, context);
       if (launchError) throw launchError;
       let currentUrl = 'about:blank';
       let resolveClosed;
@@ -63,7 +69,9 @@ function createFakeRuntime({
         resolveClosed = resolve;
       });
       let page = {
-        async goto(url) {
+        async goto(url, gotoOptions) {
+          gotoCalls.push({ url, options: gotoOptions });
+          if (gotoHandler) return gotoHandler(url, gotoOptions);
           if (gotoError) throw gotoError;
           currentUrl = url;
         },
@@ -73,11 +81,13 @@ function createFakeRuntime({
         url() {
           return currentUrl;
         },
-        locator() {
+        locator(selector) {
           return {
             first() {
               return {
-                async textContent() {
+                async textContent(textOptions) {
+                  textCalls.push({ selector, options: textOptions });
+                  if (textHandler) return textHandler(selector, textOptions);
                   return selectorText;
                 },
               };
@@ -121,6 +131,12 @@ function createFakeRuntime({
     },
     get contextCalls() {
       return contextCalls;
+    },
+    get gotoCalls() {
+      return gotoCalls;
+    },
+    get textCalls() {
+      return textCalls;
     },
     get closedSessions() {
       return closedSessions;
@@ -250,7 +266,43 @@ describe('managed-playwright-mcp role-gated discovery and invocation', () => {
       }, { context });
       assert.equal(refused.isError, true, `${unsafeKey} should be refused`);
     }
+    for (let invalidTimeout of [
+      -1,
+      Number.NaN,
+      30_001,
+    ]) {
+      let invalid = await _routeToolCall(proxy, 'playwright_open', {
+        url: 'http://127.0.0.1:4173',
+        timeout: invalidTimeout,
+      }, { context });
+      assert.equal(invalid.isError, true);
+      let payload = parseJsonText(invalid);
+      assert.equal(payload.refused, true);
+      assert.equal(payload.failureCategory, 'validation');
+      assert.match(payload.error, /between 0 and 30000/);
+    }
     assert.equal(runtime.launchCalls.length, 0);
+
+    let openedZero = parseJsonText(await _routeToolCall(proxy, 'playwright_open', {
+      url: 'http://127.0.0.1:4173/zero',
+      timeout: 0,
+    }, { context }));
+    assert.equal(openedZero.ok, true);
+    assert.deepEqual(runtime.launchCalls[0].options, {
+      headless: true,
+      timeout: 0,
+    });
+    assert.equal(runtime.gotoCalls[0].options.timeout, 0);
+
+    let inspectedZero = parseJsonText(await _routeToolCall(proxy, 'playwright_inspect', {
+      sessionId: openedZero.sessionId,
+      url: 'http://127.0.0.1:4173/next',
+      selector: 'h1',
+      timeout: 0,
+    }, { context }));
+    assert.equal(inspectedZero.ok, true);
+    assert.equal(runtime.gotoCalls[1].options.timeout, 0);
+    assert.equal(runtime.textCalls[0].options.timeout, 0);
 
     let opened = parseJsonText(await _routeToolCall(proxy, 'playwright_open', {
       url: 'http://127.0.0.1:4173',
@@ -260,7 +312,7 @@ describe('managed-playwright-mcp role-gated discovery and invocation', () => {
     assert.equal(opened.ok, true);
     assert.equal(opened.headless, false);
     assert.equal(opened.visible, true);
-    assert.deepEqual(runtime.launchCalls[0].options, { headless: false, timeout: 5000 });
+    assert.deepEqual(runtime.launchCalls[1].options, { headless: false, timeout: 5000 });
 
     await mcp.closeAll();
   });
@@ -488,5 +540,177 @@ describe('managed-playwright-mcp role-gated discovery and invocation', () => {
 
     assert.deepEqual(await shutdownMcp.closeAll(), []);
     assert.equal(shutdownRuntime.closedSessions, 1);
+  });
+
+  it('bounds stalled timeout 0 navigation and selector waits via outer watchdog and cleans up once', async () => {
+    let context = eligibleContext('qa-engineer', 'task-watchdog');
+
+    let stalledOpenRuntime = createFakeRuntime({
+      gotoHandler: () => new Promise(() => {}),
+    });
+    let stalledOpenMcp = createManagedPlaywrightMcp({
+      getStatus: healthyStatus,
+      resolveRuntime: stalledOpenRuntime.resolveRuntime,
+      actionWatchdogMs: 25,
+    });
+    let openResult = parseJsonText(await stalledOpenMcp.callTool('playwright_open', {
+      url: 'http://127.0.0.1:4173/hang',
+      timeout: 0,
+    }, { context }));
+    assert.equal(openResult.ok, false);
+    assert.equal(openResult.failureCategory, 'application');
+    assert.match(openResult.error, /timed out/);
+    assert.equal(stalledOpenRuntime.gotoCalls[0].options.timeout, 0);
+    assert.equal(stalledOpenRuntime.closedContexts, 1);
+    assert.equal(stalledOpenRuntime.closedSessions, 1);
+
+    let gotoCount = 0;
+    let stalledInspectGotoRuntime = createFakeRuntime({
+      gotoHandler: () => {
+        gotoCount += 1;
+        if (gotoCount === 1) return Promise.resolve();
+        return new Promise(() => {});
+      },
+    });
+    let stalledInspectGotoMcp = createManagedPlaywrightMcp({
+      getStatus: healthyStatus,
+      resolveRuntime: stalledInspectGotoRuntime.resolveRuntime,
+      actionWatchdogMs: 25,
+    });
+    let openedForGoto = parseJsonText(await stalledInspectGotoMcp.callTool('playwright_open', {
+      url: 'http://127.0.0.1:4173/ok',
+    }, { context }));
+    assert.equal(openedForGoto.ok, true);
+    let inspectGotoResult = parseJsonText(await stalledInspectGotoMcp.callTool('playwright_inspect', {
+      sessionId: openedForGoto.sessionId,
+      url: 'http://127.0.0.1:4173/hang',
+      timeout: 0,
+    }, { context }));
+    assert.equal(inspectGotoResult.ok, false);
+    assert.equal(inspectGotoResult.failureCategory, 'application');
+    assert.match(inspectGotoResult.error, /timed out/);
+    assert.equal(stalledInspectGotoRuntime.closedContexts, 1);
+    assert.equal(stalledInspectGotoRuntime.closedSessions, 1);
+    let afterGotoClose = parseJsonText(await stalledInspectGotoMcp.callTool('playwright_inspect', {
+      sessionId: openedForGoto.sessionId,
+    }, { context }));
+    assert.equal(afterGotoClose.refused, true);
+
+    let stalledTextRuntime = createFakeRuntime({
+      textHandler: () => new Promise(() => {}),
+    });
+    let stalledTextMcp = createManagedPlaywrightMcp({
+      getStatus: healthyStatus,
+      resolveRuntime: stalledTextRuntime.resolveRuntime,
+      actionWatchdogMs: 25,
+    });
+    let openedForText = parseJsonText(await stalledTextMcp.callTool('playwright_open', {
+      url: 'http://127.0.0.1:4173/ok',
+    }, { context }));
+    assert.equal(openedForText.ok, true);
+    let inspectTextResult = parseJsonText(await stalledTextMcp.callTool('playwright_inspect', {
+      sessionId: openedForText.sessionId,
+      selector: '.missing',
+      timeout: 0,
+    }, { context }));
+    assert.equal(inspectTextResult.ok, false);
+    assert.equal(inspectTextResult.failureCategory, 'application');
+    assert.match(inspectTextResult.error, /timed out/);
+    assert.equal(stalledTextRuntime.textCalls[0].options.timeout, 0);
+    assert.equal(stalledTextRuntime.closedContexts, 1);
+    assert.equal(stalledTextRuntime.closedSessions, 1);
+  });
+
+  it('cleans up once on caller signal cancellation and when closeAll interrupts an in-flight open', async () => {
+    let context = eligibleContext('qa-engineer', 'task-cancel');
+
+    let gotoStarted;
+    let gotoEntered = new Promise(resolve => { gotoStarted = resolve; });
+    let cancelOpenRuntime = createFakeRuntime({
+      gotoHandler: () => {
+        gotoStarted();
+        return new Promise(() => {});
+      },
+    });
+    let cancelOpenMcp = createManagedPlaywrightMcp({
+      getStatus: healthyStatus,
+      resolveRuntime: cancelOpenRuntime.resolveRuntime,
+      actionWatchdogMs: 5_000,
+    });
+    let openAbort = new AbortController();
+    let pendingOpen = cancelOpenMcp.callTool('playwright_open', {
+      url: 'http://127.0.0.1:4173/slow',
+      timeout: 0,
+    }, {
+      context,
+      signal: openAbort.signal,
+    });
+    await gotoEntered;
+    openAbort.abort(new Error('caller cancelled open'));
+    let cancelledOpen = parseJsonText(await pendingOpen);
+    assert.equal(cancelledOpen.ok, false);
+    assert.equal(cancelledOpen.failureCategory, 'application');
+    assert.match(cancelledOpen.error, /caller cancelled open/);
+    assert.equal(cancelOpenRuntime.closedContexts, 1);
+    assert.equal(cancelOpenRuntime.closedSessions, 1);
+
+    let textStarted;
+    let textEntered = new Promise(resolve => { textStarted = resolve; });
+    let cancelInspectRuntime = createFakeRuntime({
+      textHandler: () => {
+        textStarted();
+        return new Promise(() => {});
+      },
+    });
+    let cancelInspectMcp = createManagedPlaywrightMcp({
+      getStatus: healthyStatus,
+      resolveRuntime: cancelInspectRuntime.resolveRuntime,
+      actionWatchdogMs: 5_000,
+    });
+    let opened = parseJsonText(await cancelInspectMcp.callTool('playwright_open', {
+      url: 'http://127.0.0.1:4173/ok',
+    }, { context }));
+    let inspectAbort = new AbortController();
+    let pendingInspect = cancelInspectMcp.callTool('playwright_inspect', {
+      sessionId: opened.sessionId,
+      selector: '.slow',
+      timeout: 0,
+    }, {
+      context,
+      signal: inspectAbort.signal,
+    });
+    await textEntered;
+    inspectAbort.abort(new Error('caller cancelled inspect'));
+    let cancelledInspect = parseJsonText(await pendingInspect);
+    assert.equal(cancelledInspect.ok, false);
+    assert.equal(cancelledInspect.failureCategory, 'application');
+    assert.match(cancelledInspect.error, /caller cancelled inspect/);
+    assert.equal(cancelInspectRuntime.closedContexts, 1);
+    assert.equal(cancelInspectRuntime.closedSessions, 1);
+
+    let inFlightGotoStarted;
+    let inFlightGotoEntered = new Promise(resolve => { inFlightGotoStarted = resolve; });
+    let closeAllRuntime = createFakeRuntime({
+      gotoHandler: () => {
+        inFlightGotoStarted();
+        return new Promise(() => {});
+      },
+    });
+    let closeAllMcp = createManagedPlaywrightMcp({
+      getStatus: healthyStatus,
+      resolveRuntime: closeAllRuntime.resolveRuntime,
+      actionWatchdogMs: 5_000,
+    });
+    let inFlightOpen = closeAllMcp.callTool('playwright_open', {
+      url: 'http://127.0.0.1:4173/hang',
+      timeout: 0,
+    }, { context });
+    await inFlightGotoEntered;
+    assert.deepEqual(await closeAllMcp.closeAll(), []);
+    let interruptedOpen = parseJsonText(await inFlightOpen);
+    assert.equal(interruptedOpen.ok, false);
+    assert.equal(interruptedOpen.failureCategory, 'application');
+    assert.equal(closeAllRuntime.closedContexts, 1);
+    assert.equal(closeAllRuntime.closedSessions, 1);
   });
 });

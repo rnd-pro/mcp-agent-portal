@@ -30,7 +30,7 @@ export const CLOSE_ALLOWED_KEYS = new Set([
   'sessionId',
 ]);
 
-const MAX_TIMEOUT_MS = 30_000;
+export const MAX_TIMEOUT_MS = 30_000;
 
 export const MANAGED_PLAYWRIGHT_TOOLS = Object.freeze([
   {
@@ -53,7 +53,7 @@ export const MANAGED_PLAYWRIGHT_TOOLS = Object.freeze([
         },
         timeout: {
           type: 'number',
-          description: 'Optional launch and navigation timeout in milliseconds (0-30000).',
+          description: 'Optional launch and navigation timeout in milliseconds (0-30000). A value of 0 disables Playwright\'s own timeout while remaining bounded by the outer managed watchdog (up to 30000 ms).',
         },
         viewport: {
           type: 'object',
@@ -94,7 +94,7 @@ export const MANAGED_PLAYWRIGHT_TOOLS = Object.freeze([
         },
         timeout: {
           type: 'number',
-          description: 'Optional action timeout in milliseconds (0-30000).',
+          description: 'Optional action timeout in milliseconds (0-30000). A value of 0 disables Playwright\'s own timeout while remaining bounded by the outer managed watchdog (up to 30000 ms).',
         },
       },
     },
@@ -239,6 +239,56 @@ export function validateViewport(value) {
   let validHeight = typeof value.height === 'number' && Number.isFinite(value.height) && value.height > 0;
   if (!validWidth || !validHeight) {
     return 'viewport width and height must be positive numbers.';
+  }
+  return null;
+}
+
+/**
+ * @param {unknown} args
+ * @returns {string|null}
+ */
+export function validateOpenArgs(args) {
+  let objectError = validatePlainObject(args, OPEN_ALLOWED_KEYS, 'playwright_open');
+  if (objectError) return objectError;
+  let urlError = validateUrl(args.url);
+  if (urlError) return urlError;
+  if (args.visible !== undefined && typeof args.visible !== 'boolean') {
+    return 'visible must be a boolean.';
+  }
+  let timeoutError = validateTimeout(args.timeout);
+  if (timeoutError) return timeoutError;
+  return validateViewport(args.viewport);
+}
+
+/**
+ * @param {unknown} args
+ * @returns {string|null}
+ */
+export function validateInspectArgs(args) {
+  let objectError = validatePlainObject(args, INSPECT_ALLOWED_KEYS, 'playwright_inspect');
+  if (objectError) return objectError;
+  if (typeof args.sessionId !== 'string' || !args.sessionId.trim()) {
+    return 'sessionId must be a non-empty string.';
+  }
+  if (args.url !== undefined) {
+    let urlError = validateUrl(args.url);
+    if (urlError) return urlError;
+  }
+  if (args.selector !== undefined && (typeof args.selector !== 'string' || !args.selector.trim())) {
+    return 'selector must be a non-empty string.';
+  }
+  return validateTimeout(args.timeout);
+}
+
+/**
+ * @param {unknown} args
+ * @returns {string|null}
+ */
+export function validateCloseArgs(args) {
+  let objectError = validatePlainObject(args, CLOSE_ALLOWED_KEYS, 'playwright_close');
+  if (objectError) return objectError;
+  if (typeof args.sessionId !== 'string' || !args.sessionId.trim()) {
+    return 'sessionId must be a non-empty string.';
   }
   return null;
 }
