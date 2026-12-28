@@ -3,11 +3,11 @@
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
 import path from 'node:path';
 
 import { takeHelperLock } from './desktop-helper-lock.js';
 import { processState, waitStopped } from './desktop-process.js';
+import { readRuntimeHealth } from './runtime-health.js';
 
 /**
  * @typedef {object} DesktopHandover
@@ -260,30 +260,11 @@ async function launch(record) {
   child.unref();
 }
 
-function health(port) {
-  return new Promise((resolve, reject) => {
-    let request = http.get({ host: '127.0.0.1', port, path: '/api/runtime/continuity', timeout: 1500 },
-      response => {
-        let chunks = [];
-        response.on('data', chunk => chunks.push(chunk));
-        response.on('end', () => {
-          try {
-            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-          } catch (error) {
-            reject(error);
-          }
-        });
-      });
-    request.on('timeout', () => request.destroy(new Error('Health timeout.')));
-    request.on('error', reject);
-  });
-}
-
 async function waitHealthy(record, commit) {
   let deadline = Date.now() + record.healthTimeoutMs;
   while (Date.now() < deadline) {
     try {
-      let report = await health(record.port);
+      let report = await readRuntimeHealth(record.port, deadline - Date.now());
       let owner = generation(record.stateDir);
       let processIdentity = report.identity?.process;
       if (report.identity?.commit === commit && report.identity?.generation === record.generation
@@ -293,9 +274,10 @@ async function waitHealthy(record, commit) {
         && Number.isFinite(processIdentity.startedAt) && typeof processIdentity.name === 'string'
         && owner.process?.pid === processIdentity.pid && owner.process.startedAt === processIdentity.startedAt
         && owner.process.name === processIdentity.name
-        && report.health?.ok) return;
+        && report.health?.ok === true && Date.now() < deadline) return;
     } catch { /* The backend may still be starting. */ }
-    await sleep(250);
+    let remaining = deadline - Date.now();
+    if (remaining > 0) await sleep(Math.min(250, remaining));
   }
   throw new Error('Desktop health gate failed.');
 }

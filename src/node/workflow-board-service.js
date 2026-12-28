@@ -14071,6 +14071,12 @@ export function createWorkflowBoardService(opts = {}) {
     return !card.parentCardId && !card.projectId && card.metadata?.mainRequest === true;
   }
 
+  /** @param {string} key @param {string} runId @returns {void} */
+  function abandonOrchestratorTurn(key, runId) {
+    orchestratorInboxes.abandon(key, runId);
+    orchestratorLeases?.release(key, runId);
+  }
+
   async function delegateWorkItem(card, run, args = {}, context = {}) {
     let pm = context.proxyManager ?? proxyManager;
     if (!pm?.requestFromChild) {
@@ -14617,8 +14623,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (mismatch || routeUnavailable || heldByPause(card.id) || !live || stageScopeRevision(live) !== recovery.scope
         || live.metadata?.runRecovery?.runId !== recovery.runId || !RUNNING_RUN_STATUSES.has(stateGraph.get(`workflowRuns/${run.id}`)?.status)) {
         if (projectSession) {
-          orchestratorInboxes.abandon(projectSession.record.key, run.id);
-          orchestratorLeases?.release(projectSession.record.key, run.id);
+          abandonOrchestratorTurn(projectSession.record.key, run.id);
         }
         return refuseRecovery(routeUnavailable && !mismatch
           ? 'Cannot confirm the original provider and model for this conversation. Check the active profile before continuing.'
@@ -14660,8 +14665,7 @@ export function createWorkflowBoardService(opts = {}) {
     let taskId = result?.isError ? null : extractTaskIdFromDelegateResult(result);
     let endedDuringStart = ['cancelled', 'stopped'].includes(stateGraph.get(`workflowRuns/${run.id}`)?.status);
     if (projectSession && (!taskId || endedDuringStart)) {
-      orchestratorInboxes.abandon(projectSession.record.key, run.id);
-      orchestratorLeases?.release(projectSession.record.key, run.id);
+      abandonOrchestratorTurn(projectSession.record.key, run.id);
     }
     if (taskId) {
       stateGraph.merge(`tasks/${taskId}`, {
@@ -15622,10 +15626,16 @@ export function createWorkflowBoardService(opts = {}) {
       try {
         delegated = await delegateWorkItem(card, run, effectiveArgs, context);
       } catch (error) {
-        let runChatId = stateGraph.get(`workflowRuns/${run.id}`)?.sessionChatId ?? card.entityRefs.chatId;
+        let requested = stateGraph.get(`workflowRuns/${run.id}`);
+        let runChatId = requested?.sessionChatId ?? card.entityRefs.chatId;
+        let deliveryUnknown = error.deliveryUnknown === true || error.code === 'ETIMEDOUT' || /^Request timed out after /.test(error.message);
+        let poolOffline = !deliveryUnknown && error.code === 'server_not_running' && error.server === 'agent-pool';
+        if (poolOffline && requested?.projectOrchestrator && !requested.taskIds?.length) {
+          abandonOrchestratorTurn(requested.projectOrchestrator, run.id);
+        }
         delegated = {
           ok: false,
-          deliveryUnknown: error.deliveryUnknown === true || error.code === 'ETIMEDOUT' || /^Request timed out after /.test(error.message),
+          deliveryUnknown,
           sideEffects: [{
             type: 'delegate_task',
             status: 'failed',
@@ -15635,7 +15645,7 @@ export function createWorkflowBoardService(opts = {}) {
             runId: run.id,
             error: error.message,
             // Without a process of Agent Pool no card can start: the wait is not the card's failure.
-            admission: !error.deliveryUnknown && error.code === 'server_not_running' && error.server === 'agent-pool' ? {
+            admission: poolOffline ? {
               notStarted: true,
               reason: error.code,
               message: error.message,
@@ -15669,7 +15679,9 @@ export function createWorkflowBoardService(opts = {}) {
       return settleWithdrawnDispatch(storedRun, delegated, principal, context.proxyManager ?? proxyManager);
     }
     if (delegated.ok && run.roleRouting?.stage === 'orchestrate') consumeDeliveredRevisionWake(card, run.inputRevision);
-    let refusal = delegationFailed ? classifyAdmissionRefusal(delegated.sideEffects?.[0], now()) : null;
+    // A lost acknowledgement can mention capacity even though Pool accepted the request.
+    let refusedStart = delegationFailed && !delegated.deliveryUnknown && !storedRun?.taskIds?.length;
+    let refusal = refusedStart ? classifyAdmissionRefusal(delegated.sideEffects?.[0], now()) : null;
     if (refusal) {
       let wait = withMissingCliRetry(refusal, liveQueueEntryForCard(board.id, card.id)?.capacityWait, now());
       return waitForAdmission(board, card, run, delegated, wait, effectiveArgs, principal, directIdentity);
@@ -15679,9 +15691,9 @@ export function createWorkflowBoardService(opts = {}) {
     // the orchestrator, which picks another route or skill. A transiently unreadable context (a Google Drive
     // 5xx) is retried by the admission queue first. A refused orchestrator turn cannot decide for itself, so
     // keep the refusal visible until a new input arrives.
-    let routeRefusal = delegationFailed ? refusedRoute(delegated) : null;
+    let routeRefusal = refusedStart ? refusedRoute(delegated) : null;
     // A turn that keeps failing to start for any other reason stops like a refused route.
-    if (delegationFailed && !routeRefusal && stageAction === 'orchestrate') {
+    if (refusedStart && !routeRefusal && stageAction === 'orchestrate') {
       let limit = reengagementLimit(card.projectId);
       if (startFailures(getRunsForCard(card.id).filter(item => item.id !== run.id)).length + 1 >= limit) {
         routeRefusal = normalizeWorkflowRouting({

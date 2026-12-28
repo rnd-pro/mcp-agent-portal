@@ -27,6 +27,7 @@ export const HELPER_FILES = Object.freeze([
   'desktop-recovery.js',
   'desktop-helper-lock.js',
   'desktop-process.js',
+  'runtime-health.js',
 ]);
 /**
  * The helper waits a limited time for the app to exit. When it has ended before that, nothing else can end the handover:

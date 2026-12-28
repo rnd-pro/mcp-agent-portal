@@ -3,9 +3,10 @@
 // the desktop app and is one of the runs the update drains. A stub agent behind the real Agent Pool calls main_rights
 // with its task credential; the real right, drain, update helper and trial start replace a synthetic app bundle.
 // With --crash-in-drain the backend is killed while MAIN's turn is being drained: the app starts it again, and that
-// backend ends the update as cancelled.
+// backend ends the update as cancelled. With --fail-trial the new app starts without its backend after replacement,
+// so the helper must restore the snapshot and previous app before the next backend can claim a generation.
 //
-// Usage: node scripts/diagnostics/runtime-update-rehearsal.js --port <free port> --out <dir> [--crash-in-drain]
+// Usage: node scripts/diagnostics/runtime-update-rehearsal.js --port <free port> --out <dir> [--crash-in-drain | --fail-trial]
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
@@ -17,6 +18,7 @@ import { commandHash } from '../../packages/agent-pool-mcp/src/operations/checko
 import { appendHistory } from '../../packages/agent-pool-mcp/src/operations/operation-records.js';
 import { HARNESS_CLEAR_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } from '../../packages/agent-pool-mcp/src/runtime/harness-isolation.js';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
+import { readRuntimeHealth } from '../../src/node/runtime-continuity/runtime-health.js';
 import { request, syntheticCommit, waitFor } from './runtime-continuity-rehearsal-parts.js';
 import { buildApp, stubMainSource } from './runtime-update-rehearsal-parts.js';
 
@@ -30,14 +32,17 @@ let { values } = parseArgs({
     port: { type: 'string' },
     out: { type: 'string' },
     'crash-in-drain': { type: 'boolean' },
+    'fail-trial': { type: 'boolean' },
   },
 });
 let port = Number(values.port);
-if (!Number.isInteger(port) || !values.out || process.platform !== 'darwin') {
-  process.stderr.write('usage (macOS): runtime-update-rehearsal.js --port <port> --out <dir> [--crash-in-drain]\n');
+let crash = Boolean(values['crash-in-drain']);
+let failTrial = Boolean(values['fail-trial']);
+if (!Number.isInteger(port) || !values.out || process.platform !== 'darwin' || (crash && failTrial)) {
+  process.stderr.write('usage (macOS): runtime-update-rehearsal.js --port <port> --out <dir> [--crash-in-drain | --fail-trial]\n');
   process.exit(64);
 }
-let crash = Boolean(values['crash-in-drain']);
+let expected = crash ? 'cancelled' : failTrial ? 'rolled_back' : 'committed';
 let outDir = path.resolve(values.out);
 fs.mkdirSync(outDir, { recursive: true });
 
@@ -120,6 +125,8 @@ process.env.PATH = `${binDir}${path.delimiter}${process.env.PATH}`;
 let teamMemory = path.join(root, 'team-memory');
 fs.mkdirSync(path.join(teamMemory, 'agents'), { recursive: true });
 fs.writeFileSync(path.join(teamMemory, 'agents', 'orchestrator.md'), '---\nname: orchestrator\nrole: executor\n---\nRehearsal agent.\n');
+let tasksFile = path.join(root, 'tasks.json');
+fs.writeFileSync(tasksFile, '[]');
 writePortalConfig({
   mcpServers: {},
   projects: [],
@@ -128,13 +135,18 @@ writePortalConfig({
   agentPortal: { teamMemoryRoot: teamMemory },
   plugins: {
     'google-workspace': { enabled: false },
-    'tracker-queue': { enabled: false },
+    'tracker-queue': {
+      workerId: 'update-rehearsal',
+      source: { type: 'json-file', path: tasksFile },
+      pollIntervalMs: 1000,
+      autoRun: { statuses: ['new'], codeField: 'repo' },
+    },
   },
 });
 
 let program = { stateDir, workspace, port, logDir: outDir };
 buildApp({ repo: REPO, app, manifest: previous, candidate, program });
-buildApp({ repo: REPO, app: stagedApp, manifest: next, candidate, program });
+buildApp({ repo: REPO, app: stagedApp, manifest: next, candidate, program: { ...program, failTrial } });
 
 // The proof the right asks for, as an owner's audit and `agent-pool op run` leave it.
 let graph = getStateGraph();
@@ -174,9 +186,13 @@ mark('apps_built', { previous: previous.commit, next: next.commit });
 let checks = [];
 let same = (name, seen, expected) => checks.push({ name, ok: isDeepStrictEqual(seen, expected), seen });
 let owned = [];
-let healthy = commit => waitFor(() => api('GET', '/api/runtime/continuity').then(({ body }) => (
-  body?.identity?.commit === commit && body.health?.ok ? body.identity : null
-), () => null), { timeoutMs: 90_000, intervalMs: 250, what: `a healthy backend of ${commit.slice(0, 8)}` });
+let healthy = commit => waitFor(() => readRuntimeHealth(port).then(body => {
+  if (body?.identity?.commit !== commit || !body.health?.ok) return null;
+  let checks = body.health.checks;
+  let pool = checks.find(check => check.name === 'pool');
+  let watcher = checks.find(check => check.name === 'watcher');
+  return pool?.state === 'ok' && watcher?.state === 'ok' && watcher.detail === 'active' ? body.identity : null;
+}, () => null), { timeoutMs: 90_000, intervalMs: 250, what: `a working Pool and watcher on ${commit.slice(0, 8)}` });
 
 try {
   let appProcess = spawn(path.join(app, 'Contents', 'MacOS', 'rehearsal-app'), { detached: true, stdio: 'ignore' });
@@ -214,28 +230,40 @@ try {
     return ENDED.includes(record?.phase) ? record : null;
   }, { timeoutMs: 360_000, what: 'the update to end' });
   mark('update_ended', { phase: ended.phase, reason: ended.reason ?? null });
-  let running = await healthy(crash ? previous.commit : next.commit);
+  let wanted = crash || failTrial ? previous.commit : next.commit;
+  let running = await healthy(wanted);
   mark('backend_healthy', { generation: running.generation });
-  same('the update ends as expected', ended.phase, crash ? 'cancelled' : 'committed');
-  same('the next generation runs the expected release', [running.commit, running.generation], [crash ? previous.commit : next.commit, first.generation + 1]);
+  same('the update ends as expected', [ended.id, ended.phase], [applied.answer.recordId, expected]);
+  same('the next generation runs the expected release', [running.commit, running.generation], [wanted, first.generation + 1]);
+  if (!crash) same('the active app owns this change', [running.activationId, running.generation], [ended.id, ended.generation]);
+  if (failTrial) {
+    same('the new app reached its failed trial', linesOf(appLog).filter(item => item.event === 'trial_failed').map(item => item.trial), [ended.id]);
+    same('the helper restored the previous app', ended.reason, 'Desktop health gate failed.');
+  }
 
   let entry = await waitFor(async () => {
     let found = (await stored(MAIN_RIGHTS_STATE_PATH))[applied.answer.recordId];
     return found && !found.pending ? found : null;
   }, { timeoutMs: 30_000, what: 'the result of the right' });
-  same('the history entry has the result', entry.failed, crash);
-  let turns = await waitFor(() => {
+  same('the history entry has the result', entry.failed, crash || failTrial);
+  await waitFor(() => {
     let entries = linesOf(agentLog);
     let told = entries.find(item => item.event === 'prompt' && item.signals.length);
     return told && entries.some(item => item.event === 'end' && item.pid === told.pid) ? entries : null;
   }, { timeoutMs: TURN_LIMIT_MS, intervalMs: 250, what: 'a turn of MAIN to read the result' });
-  mark('main_read_result', { signals: turns.flatMap(item => item.signals ?? []) });
   // A second delivery would come with the next recheck.
   await new Promise(resolve => setTimeout(resolve, 12_000));
+  let turns = linesOf(agentLog);
+  let signals = turns.flatMap(item => item.signals ?? []);
+  mark('main_read_result', { signals });
   let events = Object.values(await stored('workflowTransitions'))
-    .flatMap(event => event.records ?? event.sideEffects ?? [])
-    .filter(record => record.handoverId === applied.answer.recordId);
-  same('MAIN reads one result', events.map(record => record.outcome), [crash ? 'cancelled' : 'committed']);
+    .filter(event => event.sideEffects?.some(effect => effect.channel === 'desktop_handover' && effect.handoverId === ended.id));
+  same('one result on the initiating card', events.map(event => event.cardId), ['request']);
+  same('MAIN reads its exact result once', signals.map(line =>
+    line.startsWith(`Desktop handover ${ended.id}: ${expected}`) && line.includes(`(journal:${events[0]?.id})`)), [true]);
+  let previews = turns.filter(item => item.event === 'preview').map(item => item.answer.change);
+  same('only the offered update was requested', previews.map(({ commit, version, digest }) => [commit, version, digest]),
+    [[candidate.commit, candidate.version, candidate.digest]]);
   same('the update was applied once', turns.filter(item => item.event === 'apply').length, 1);
   if (!crash) {
     let suspended = turns.find(item => item.event === 'suspended');
@@ -253,9 +281,10 @@ try {
 } finally {
   for (let check of checks) process.stdout.write(`${check.ok ? 'ok  ' : 'FAIL'} ${check.name}${check.ok ? '' : ` ${JSON.stringify(check.seen)}`}\n`);
   if (checks.some(check => !check.ok)) process.exitCode = 1;
-  // The app that runs now: its program starts right before its first line, so a reused PID does not match.
+  // The supervisor may never start a backend. Match its own startup, once per app.
   let appLines = linesOf(appLog);
-  let live = appLines.filter(line => line.event === 'backend_started' && !appLines.some(item => item.pid === line.pid && item.event === 'app_ended'));
+  let live = appLines.filter((line, index) => line.event === 'app_started'
+    && !appLines.slice(index + 1).some(item => item.pid === line.pid && ['app_started', 'app_ended'].includes(item.event)));
   for (let { pid, at } of live) {
     let identity = readProcessIdentity(pid);
     if (identity?.name === 'node' && Math.abs(identity.startedAt - at) < 10_000) owned.push(identity);

@@ -421,6 +421,75 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     assert.deepEqual([turns(), block()], [2, 'undecided']);
   });
 
+  function refusePoolStart(error) {
+    let attempts = 0;
+    let { proxy } = harness.pool;
+    let { requestFromChild } = proxy;
+    proxy.requestFromChild = async (server, method, payload, ...rest) => {
+      if (server === 'agent-pool' && payload?.name === 'delegate_task') {
+        attempts++;
+        throw error;
+      }
+      return requestFromChild.call(proxy, server, method, payload, ...rest);
+    };
+    return () => attempts;
+  }
+
+  async function reload() {
+    let { dir } = harness;
+    await stopBoard(harness);
+    harness = openBoard({ dir, load: true });
+    harness.clock.value = Date.now() + 5000;
+  }
+
+  it('keeps an uncertain MAIN delivery for diagnosis even when its message mentions capacity', async () => {
+    apply('update');
+    await harness.finish('task', UNDECIDED);
+    let attempts = refusePoolStart(Object.assign(new Error('Connection lost while at capacity'), { deliveryUnknown: true }));
+    report('update', 'rolled_back');
+    await harness.tick();
+    let run = harness.runOf('task');
+    assert.equal(run.deliveryUnknown, true);
+    assert.equal(block(), 'run_recovery');
+    assert.equal(harness.card('task').metadata.orchestratorBlock.runId, run.id);
+    harness.clock.value += 3_600_000;
+    await harness.tick();
+    assert.deepEqual([turns(), attempts(), queued().length], [2, 1, 0]);
+  });
+
+  it('keeps the rollback result queued until Agent Pool is running and delivers it once across restarts', async () => {
+    harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'Armed pickup' });
+    apply('update');
+    await harness.finish('task', UNDECIDED);
+    await reload();
+    let attempts = refusePoolStart(Object.assign(new Error('Server not running'), {
+      code: 'server_not_running',
+      server: 'agent-pool',
+    }));
+    report('update', 'rolled_back');
+    await harness.tick();
+    let [entry] = queued();
+    assert.deepEqual([turns(), attempts(), harness.pool.calls.length, queued().length], [1, 1, 0, 1]);
+    assert.equal(entry.capacityWait.reason, 'server_not_running');
+    assert.ok(entry.notBefore > harness.clock.value);
+    assert.equal(harness.service.orchestration.inboxes.read('main').runId, null);
+    await harness.tick();
+    assert.equal(attempts(), 1);
+    await reload();
+    harness.clock.value = entry.notBefore + 1;
+    await harness.tick();
+    let run = harness.runOf('task');
+    assert.deepEqual([turns(), harness.pool.calls.length, run.launch.trigger], [2, 1, 'runtime']);
+    assert.equal(prompt().split(CHANGE).length, 2);
+    assert.match(prompt(), /rolled_back/);
+    assert.deepEqual(run.runtimeResultIds, [prompt().match(/\(journal:([^)]+)\)/)[1]]);
+    await harness.finish('task', UNDECIDED);
+    await reload();
+    report('update', 'rolled_back');
+    await harness.tick();
+    assert.deepEqual([turns(), harness.pool.calls.length, queued().length], [2, 0, 0]);
+  });
+
   for (let peer of ['paused', 'deferred', 'already notified']) {
     it(`restores the initiating armed turn once after rollback when another card is ${peer}`, async () => {
       harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'Armed pickup' });
@@ -436,11 +505,6 @@ describe('the turn that follows a restart or an update MAIN started', () => {
       }
       let { dir } = harness;
       let previous = 'b'.repeat(40);
-      let reload = async () => {
-        await stopBoard(harness);
-        harness = openBoard({ dir, load: true });
-        harness.clock.value = Date.now() + 5000;
-      };
       await reload();
       writeDurable(handoverFile(dir), {
         id: CHANGE, phase: 'rolled_back', authorization: { cardId: TARGET, commit: COMMIT },
