@@ -203,7 +203,7 @@ import {
   taskActivityTimestamp,
   taskWorkerState,
 } from './workflow-run-liveness.js';
-import { auditVerdict, continueRunsReason, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
+import { auditVerdict, continueRunsReason, escalationFields, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
 import { declaredWait, missingDecision, TECHNICAL_WAIT_RULE } from './orchestration/turn-wait.js';
 import { boundedAnswer, decidingTurn, quotedText } from './run-answer-turns.js';
 import { sanitizeToken } from './card-worktree-location.js';
@@ -334,13 +334,6 @@ const LOST_TASK_RESUME_LIMIT = 3;
 const AGENT_REPLY_PREFIX = 'agent-reply-';
 // All an agent may do to a card that asks the owner. Anything else could change, close or remove it without the answer.
 const AGENT_INTENTS_ON_QUESTION = new Set(['read', 'card.comment', 'card.answer']);
-const ESCALATION_KIND_PATTERN = /ESCALATION_KIND:\s*([a-z_]+)/i;
-const ESCALATION_DETAIL_PATTERN = /ESCALATION_DETAIL:\s*(.+)/i;
-const ESCALATION_SUGGESTION_PATTERN = /ESCALATION_SUGGESTION:\s*(.+)/i;
-// Human-decision button choices for a `needs_human` ask, pipe-separated (e.g. `a | b | c`). The
-// orchestrator emits these so the inspector renders the question as buttons; free text is always allowed.
-const ESCALATION_OPTIONS_PATTERN = /ESCALATION_OPTIONS:\s*(.+)/i;
-const ESCALATION_LANE_PATTERN = /ESCALATION_LANE:\s*(.+)/i;
 // Intermediate-return marker: a worker emits `WORKFLOW_RETURN: <kind>` (optionally trailed by a JSON
 // object) in its final message/output, mirroring how escalation markers are emitted. The reconcile
 // folds the parsed return into the per-card inbox (card.metadata.returns) — see computeIntermediateReturn.
@@ -8093,21 +8086,18 @@ export function createWorkflowBoardService(opts = {}) {
       // Only a blocked outcome (explicit, or an inferred terminal block) is an escalation.
       if (result && result !== 'blocked') return null;
       if (!result && !opts.terminalBlocked) return null;
-      let kind = text.match(ESCALATION_KIND_PATTERN)?.[1]?.toLowerCase() ?? null;
-      let detail = textOrNull(text.match(ESCALATION_DETAIL_PATTERN)?.[1]);
-      let suggestion = textOrNull(text.match(ESCALATION_SUGGESTION_PATTERN)?.[1]);
-      let lane = textOrNull(text.match(ESCALATION_LANE_PATTERN)?.[1]);
+      let { kind, detail, suggestion, lane } = escalationFields(text);
       let escalation = normalizeWorkflowEscalation({
-        kind,
-        detail,
-        suggestedResolution: suggestion,
-        proposedLane: lane,
+        kind: kind?.match(/^[a-z_]+/i)?.[0]?.toLowerCase() ?? null,
+        detail: textOrNull(detail),
+        suggestedResolution: textOrNull(suggestion),
+        proposedLane: textOrNull(lane),
       }, { now: opts.now, raisedBy: ESCALATION_ACTOR, runId: run.id, taskId: uniqueArray(run.taskIds)[0] ?? null });
       if (escalation) return escalation;
       // Blocked but no usable typed kind → governed fallback: rework if it came from the audit
       // stage, otherwise a decision for a human/orchestrator to make.
       return normalizeWorkflowEscalation(
-        { kind: fromAuditColumn ? 'rework' : 'needs_decision', detail: detail ?? opts.fallbackDetail ?? null },
+        { kind: fromAuditColumn ? 'rework' : 'needs_decision', detail: textOrNull(detail) ?? opts.fallbackDetail ?? null },
         { now: opts.now, raisedBy: ESCALATION_ACTOR, runId: run.id, taskId: uniqueArray(run.taskIds)[0] ?? null },
       );
     } catch {
@@ -9368,7 +9358,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!text) return null;
     let result = lastWorkflowResult(text);
     if (result !== 'rejected') return null;
-    return textOrNull(text.match(ESCALATION_DETAIL_PATTERN)?.[1]) ?? 'Rejected by the orchestrator.';
+    return textOrNull(escalationFields(text).detail) ?? 'Rejected by the orchestrator.';
   }
 
   // The orchestrator deliberately escalates to a human by ending with `WORKFLOW_RESULT: needs_human`
@@ -9380,8 +9370,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (!text) return null;
     let result = lastWorkflowResult(text);
     if (result !== 'needs_human') return null;
-    let detail = textOrNull(text.match(ESCALATION_DETAIL_PATTERN)?.[1]) ?? 'The orchestrator requested a human decision.';
-    let optionsRaw = textOrNull(text.match(ESCALATION_OPTIONS_PATTERN)?.[1]);
+    let fields = escalationFields(text);
+    let detail = textOrNull(fields.detail) ?? 'The orchestrator requested a human decision.';
+    let optionsRaw = textOrNull(fields.options);
     let options = optionsRaw ? optionsRaw.split('|').map(part => part.trim()).filter(Boolean) : [];
     return { detail, options };
   }
