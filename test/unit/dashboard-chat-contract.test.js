@@ -10,30 +10,7 @@ function readSource(file) {
   return fs.readFileSync(path.join(ROOT, file), 'utf8');
 }
 
-function sectionBlock(source, id) {
-  let marker = `registerSection('${id}',`;
-  let start = source.indexOf(marker);
-  assert.notEqual(start, -1, `Expected ${id} section registration`);
-  let next = source.indexOf('registerSection(', start + marker.length);
-  return source.slice(start, next === -1 ? source.length : next);
-}
-
 describe('dashboard chat route', () => {
-  it('uses dashboard as the global chats surface instead of the server list', () => {
-    let source = readSource('web/router-registry.js');
-    let dashboard = sectionBlock(source, 'dashboard');
-
-    assert.match(dashboard, /label:\s*tPortal\('text\.chats'\)/);
-    assert.match(dashboard, /icon:\s*'forum'/);
-    assert.match(dashboard, /scope:\s*'home'/);
-    assert.match(dashboard, /panel\('agent-chat',\s*'chat'\)/);
-    assert.equal(dashboard.includes('pg-project-list'), false);
-    assert.equal(dashboard.includes("createPanel('project-list')"), false);
-    assert.equal(dashboard.includes('withChat'), false);
-
-    assert.match(source, /'agent-chat':\s*\{\s*title:\s*tPortal\('text\.chats'\)/);
-  });
-
   it('broadcasts monitor chat updates to the open chat panel', () => {
     let source = readSource('web/app.js');
     let routesSource = readSource('src/node/server/api-routes-projects.js');
@@ -59,22 +36,10 @@ describe('dashboard chat route', () => {
     assert.match(serverSource, /let projectRoutes = createProjectRoutes\(\{ proxyManager, identityFor \}\);/);
   });
 
-  it('groups global chat navigation by project metadata', () => {
-    let source = readSource('web/components/ChatSidebar/ChatSidebar.js');
-    let treeSource = readSource('web/components/ChatSidebar/chat-tree.js');
-
-    assert.match(source, /buildChatNavTree\(\{/);
-    assert.match(treeSource, /function getProjectMeta\(projectId,\s*projectHistory\)/);
-    assert.match(treeSource, /projectGroups\.set\(meta\.id,\s*\{/);
-    assert.match(treeSource, /id:\s*`project-group:\$\{meta\.id\}`/);
-    assert.match(treeSource, /isGroup:\s*true/);
-    assert.match(treeSource, /agentColor:\s*meta\.color/);
-    assert.match(treeSource, /if \(!projectId\)\s*\{/);
-  });
-
   it('shows project group dividers only outside a concrete project chat scope', () => {
     let source = readSource('web/components/ChatSidebar/ChatSidebar.js');
 
+    assert.match(source, /buildChatNavTree\(\{/);
     assert.match(
       source,
       /this\.setGroupDividers\(!dashState\.activeProjectId\);/,
@@ -95,6 +60,7 @@ describe('dashboard chat route', () => {
 
     assert.equal(tree.length, 1);
     assert.equal(tree[0].id, 'project-group:agent-portal');
+    assert.equal(tree[0].isGroup, true);
     assert.equal(tree[0].agentColor, '#4c8bf5');
     assert.equal(tree[0].isActive, false);
     assert.equal(tree[0].isExpanded, true);

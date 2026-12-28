@@ -291,12 +291,13 @@ describe('TaskRouter terminal lifecycle handling', () => {
     );
 
     let msgs = [];
-    applyRunEvent(msgs, 'task-fallback', {
+    let change = applyRunEvent(msgs, 'task-fallback', {
       type: 'provider_fallback',
       from: { provider: 'opencode', model: 'deepseek/deepseek-v4-pro' },
       to: { provider: 'codex', model: 'default' },
       reason: 'exit code 1',
     }, { phase: 'thinking' });
+    assert.equal(change.changed, true);
     assert.equal(msgs.length, 1);
     assert.equal(msgs[0].role, 'system');
     assert.equal(msgs[0].text, 'Provider fallback: opencode/deepseek/deepseek-v4-pro -> codex/default. Reason: exit code 1');

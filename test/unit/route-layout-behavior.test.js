@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { LayoutTree } from 'symbiote-ui/layout';
+import { tPortal } from '../../web/common/localization.js';
 
 const {
   getHomeSections,
@@ -69,6 +70,8 @@ describe('Agent Portal routed layout behavior metadata', () => {
     assert.equal(root.second.panelType, 'agent-process-graph');
     assert.equal(root.second.collapsed, true);
     assert.equal(walkLayout(root).filter((node) => node.panelType === 'agent-chat').length, 1);
+    assert.equal(getHomeSections().find((section) => section.id === 'dashboard')?.label, tPortal('text.chats'));
+    assert.equal(panelTypes['agent-chat'].title, tPortal('text.chats'));
   });
 
   it('adds the project chat process graph as a collapsed right panel', () => {
