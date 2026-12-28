@@ -69,7 +69,8 @@ function statesPermissions(part) {
 }
 
 function hasWorkingProfile(part) {
-  return part.titles.some(title => /^(?:working profile|рабочий профиль|робочий профіль)(?:$|\s|[·:—-])/iu.test(title));
+  return part.titles.some(title => /^(?:working profile|рабочий профиль|робочий профіль)(?:$|\s|[·:—-])/iu
+    .test(title.replace(/[*_]/g, '').trim()));
 }
 
 /**

@@ -1554,11 +1554,9 @@ title: Good
     assert.match(delegateArgs.prompt, /workflow card and workflow run as the task source of truth/);
     assert.match(delegateArgs.prompt, /workflow_board` action `decompose`/);
     assert.match(delegateArgs.prompt, /Do not ask the user to approve workflow tool calls/);
-    assert.match(delegateArgs.prompt, /mcp-agent-portal\.js" call workflow_board/);
-    assert.ok(delegateArgs.prompt.includes(`--project ${JSON.stringify(tmpDir)}`));
-    assert.match(delegateArgs.prompt, /user cancelled MCP tool call/);
-    assert.match(delegateArgs.prompt, /empty_result/);
-    assert.match(delegateArgs.prompt, /permission-blocked, approval-blocked/);
+    assert.doesNotMatch(delegateArgs.prompt, /immediately retry|call workflow_board '<json-args>'/);
+    assert.match(delegateArgs.prompt, /Respect cancellation and access decisions/);
+    assert.match(delegateArgs.prompt, /empty_result.*check the card and run/);
     assert.match(delegateArgs.prompt, /Move ready child cards through the workflow board/);
     assert.equal(delegateArgs.prompt.includes('Working directory: /workspace/agent-portal'), true);
     assert.match(delegateArgs.prompt, /File ownership scope:/);

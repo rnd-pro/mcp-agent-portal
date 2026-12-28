@@ -710,12 +710,6 @@ function formatControlAction(value = '') {
     .join(' ') || 'Control';
 }
 
-function workflowBoardCliFallback(projectRoot) {
-  let cliPath = process.env.AGENT_PORTAL_CLI_PATH
-    || path.resolve(import.meta.dirname, '../../bin/mcp-agent-portal.js');
-  return `node ${JSON.stringify(cliPath)} call workflow_board '<json-args>' --project ${JSON.stringify(projectRoot)}`;
-}
-
 function mergeDefined(current, updates) {
   return {
     ...current,
@@ -2167,7 +2161,8 @@ export function createWorkflowBoardService(opts = {}) {
     let intake = board.columns.find(column => column.id === (input.columnId ?? input.column_id ?? entryPointColumnId(board)));
     let mainRequest = current ? isMainCard(current) : !input.parentCardId && !input.parent_card_id
       && intake?.automation?.coordinator === MAIN_SCOPE && intake.automation.action === 'orchestrate';
-    if (!current && !mainRequest) input = withRegistryProject(input);
+    // An unscoped MAIN request carries no project permissions from the service directory.
+    if (!current) input = withRegistryProject(input, mainRequest ? null : write.fallbackRepo);
     let expectedVersion = input.expectedVersion ?? input.expected_version;
     if (current && expectedVersion !== undefined && expectedVersion !== null) {
       let version = Number(expectedVersion);
@@ -6234,6 +6229,11 @@ export function createWorkflowBoardService(opts = {}) {
     return runs.some(run => run.status === 'paused');
   }
 
+  function pendingProjectTransfer(cardId) {
+    return storedRunsOf(cardId).find(run => run.status === 'paused'
+      && run.suspension?.supersededByRevision && holdsRunSlot(run));
+  }
+
   async function drainWorkflowQueue(boardId, opts = {}, context = {}) {
     let board = ensureBoard(boardId);
     // Release tick first (AD-5 admission pseudocode: releaseDependencies() then drain). Blocked cards
@@ -6657,6 +6657,10 @@ export function createWorkflowBoardService(opts = {}) {
     if (!liveLease || liveLease.owner !== lease.owner || Number(liveLease.leaseEpoch) !== lease.leaseEpoch) {
       return { admissionId: entry.admissionId, cardId: card.id, displaced: true, reason: 'admission_lease_displaced' };
     }
+    // Control or receipt recovery may already have retired this exact dispatch.
+    if (!stateGraph.get(`workflowAdmissions/${entry.admissionId}`)) {
+      return { admissionId: entry.admissionId, cardId: card.id, reason: 'admission_settled' };
+    }
 
     // F-SCH-1: a grant is the run being durably running OR an idempotent existing ACTIVE run.
     // orchestrateWorkItem returns `{ ok, idempotent:true, run }` when activeRunForCard finds an
@@ -6760,19 +6764,7 @@ export function createWorkflowBoardService(opts = {}) {
       let refusal = orchestrateResult?.refusal ?? null;
       let liveEntry = stateGraph.get(`workflowQueueEntries/${entry.admissionId}`) ?? entry;
       logStartRefusal(entry, refusal, orchestrateResult?.error);
-      let entryOps = [];
-      if (refusal) {
-        let capacityWait = capacityWaitRecord(liveEntry.capacityWait, refusal);
-        entryOps.push({
-          op: 'set',
-          path: `workflowQueueEntries/${entry.admissionId}`,
-          value: {
-            ...liveEntry,
-            capacityWait,
-            notBefore: recheckAt(capacityWait) ?? liveEntry.notBefore ?? null,
-          },
-        });
-      }
+      let entryOps = refusal ? [entryWaitOp(liveEntry, refusal)] : [];
       let rollbackEpoch = readQueueEpoch(board.id);
       stateGraph.commitCAS(
         `workflowQueueEpoch/${board.id}`,
@@ -7729,6 +7721,7 @@ export function createWorkflowBoardService(opts = {}) {
     let waiting = deriveWorkflowWaiting(card, {
       now: opts.now ?? now(),
       pausedAbove: Boolean(pauseOver(card)),
+      projectTransfer: rests && isMainCard(card) && pendingProjectTransfer(card.id),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
       inHoldColumn: Boolean(publishColumnId) && card.columnId === publishColumnId
         && !card.metadata?.commitDecisionPending?.resultOnly,
@@ -8437,6 +8430,24 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // Only retire the entry that produced this run. A direct callback cannot take
+  // over a drain's admission, even if both observed the same queued card.
+  function retireDispatch(run, ops, direct = false) {
+    let key = run.admissionId;
+    if (!key) return false;
+    let admission = stateGraph.get(`workflowAdmissions/${key}`);
+    let entry = stateGraph.get(`workflowQueueEntries/${key}`);
+    let matches = record => record?.cardId === run.cardId && record.boardId === run.boardId;
+    if (direct && admission) return false;
+    if (!matches(admission ?? entry)) return false;
+    if (admission) ops.push({ op: 'delete', path: `workflowAdmissions/${key}` });
+    if (matches(entry)) ops.push({ op: 'delete', path: `workflowQueueEntries/${key}` });
+    if (stateGraph.get(`workflowAdmissionResolution/${run.cardId}`)?.admissionId === key) {
+      ops.push({ op: 'delete', path: `workflowAdmissionResolution/${run.cardId}` });
+    }
+    return true;
+  }
+
   // Finish the original admission before terminal handling can mistake it for a queued next stage.
   // No awaits between reading the records and committing the task, run and admission together.
   function recoverDispatches(board, runtimeTasks, principal, at) {
@@ -8465,20 +8476,7 @@ export function createWorkflowBoardService(opts = {}) {
         }
         ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: linked });
       }
-      let key = run.admissionId;
-      let admission = key && stateGraph.get(`workflowAdmissions/${key}`);
-      let entry = key && stateGraph.get(`workflowQueueEntries/${key}`);
-      let matches = record => record?.cardId === card.id && record.boardId === board.id;
-      let owned = matches(admission) || (!admission && matches(entry));
-      if (owned) {
-        if (admission) ops.push({ op: 'delete', path: `workflowAdmissions/${key}` });
-        if (matches(entry)) {
-          ops.push({ op: 'delete', path: `workflowQueueEntries/${key}` });
-        }
-        if (stateGraph.get(`workflowAdmissionResolution/${card.id}`)?.admissionId === key) {
-          ops.push({ op: 'delete', path: `workflowAdmissionResolution/${card.id}` });
-        }
-      }
+      let owned = retireDispatch(run, ops);
       if (attached || owned) {
         ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: {
           ...card,
@@ -10623,7 +10621,11 @@ export function createWorkflowBoardService(opts = {}) {
         let pending = run.status === 'paused' && run.suspension && holdsRunSlot(run);
         let settled = pending && run.taskIds.length && run.taskIds.every(id => {
           let status = runtimeStatusForTaskId(runtimeTasks, id);
-          return runtimeTasks.get(id)?.suspended || RUNTIME_DONE_STATUSES.has(status)
+          let task = runtimeTasks.get(id);
+          if (run.suspension.supersededByRevision && ['lost', 'stale'].includes(status)) {
+            return task.continuity?.outcome === 'lost' || taskWorkerState(task) === WORKER_EXITED;
+          }
+          return task?.suspended || RUNTIME_DONE_STATUSES.has(status)
             || ['error', 'failed', 'cancelled'].includes(status);
         }) && !hasLiveWorker([run], runtimeTasks);
         if (settled) {
@@ -10633,6 +10635,7 @@ export function createWorkflowBoardService(opts = {}) {
             : { settledAt: workflowRunCompletedAt(run, runtimeTasks, currentNow) };
           ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput({
             ...run,
+            ...(run.suspension.supersededByRevision ? { status: 'stopped', completedAt: currentNow } : {}),
             suspension: { ...run.suspension, pendingRequest: false, ...evidence },
           }, { id: run.id, now: currentNow, updatedAt: currentNow }) });
           let checkpointLease = stateGraph.get(`workflowLeases/${run.cardId}`);
@@ -12134,13 +12137,11 @@ export function createWorkflowBoardService(opts = {}) {
   async function createWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     args = withoutPrototypeKeys(args);
-    // A new work item without a project (a tracker task, an intake without one) belongs to the
-    // registered project of the repository it runs in, the board's project root when it names none.
     let cardId = textOrNull(args.id ?? args.cardId ?? args.card_id);
     let stored = cardId ? stateGraph.get(`workflowCards/${cardId}`) : null;
-    if (!stored) args = withRegistryProject(args, projectRoot);
     let caller = stampCaller(principal, context);
     let result = createOrUpdateCard(args, principal, {
+      fallbackRepo: projectRoot,
       stamp: true,
       caller,
       handedFolders: handsFolders(args, caller) ? await checkedFolders(args.readFolders, cardArtifactsFolder({ ...stored, ...args })) : null,
@@ -13782,7 +13783,8 @@ export function createWorkflowBoardService(opts = {}) {
       ...(isAudit ? [
         '- For this audit task, do not retry blocked `workflow_board` calls through the CLI fallback; report the audit verdict with the required proof marker instead.',
       ] : [
-        `- If a \`workflow_board\` MCP call returns \`user cancelled MCP tool call\`, \`empty_result\`, or is unavailable, permission-blocked, approval-blocked, immediately retry the same public action through the CLI fallback: \`${workflowBoardCliFallback(projectRoot)}\`. Replace \`<json-args>\` with the exact JSON arguments for the workflow_board action.`,
+        '- Respect cancellation and access decisions on every route. Do not repeat a refused action through a different tool.',
+        '- After `empty_result` or an interrupted `workflow_board` call, check the card and run for the recorded effect. Reuse an existing result. Retry only when authorized and certain the action did not occur. Report uncertain delivery with the action and run ID to the responsible orchestrator.',
       ]),
       '',
       'Final response contract:',
@@ -13832,7 +13834,8 @@ export function createWorkflowBoardService(opts = {}) {
     let recoveryFlags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
     // Only the latest attempt counts: a later rework after a finished resume is not a resume of the pause.
     let lastWorkRun = priorWorkRuns.at(-1) ?? null;
-    let suspendedRun = lastWorkRun?.status === 'stopped' && lastWorkRun.suspension?.reachedAt ? lastWorkRun : null;
+    let suspendedRun = lastWorkRun?.status === 'stopped' && lastWorkRun.suspension?.reachedAt
+      && !lastWorkRun.suspension.supersededByRevision ? lastWorkRun : null;
     let isResume = priorWorkRuns.some(run => ['error', 'failed', 'lost', 'stale', 'cancelled'].includes(run.status))
       || Boolean(suspendedRun) || recoveryFlags.has('needs_resume') || recoveryFlags.has('recovering');
     let resumeBlock = isResume
@@ -13842,7 +13845,7 @@ export function createWorkflowBoardService(opts = {}) {
         suspendedRun
           ? [
             '⟳ RESUMING after an owner pause — the previous attempt on this card stopped at a safe checkpoint, before its next tool call. You are CONTINUING that work, not starting over.',
-            '- The owner has resumed this task: the pause is over. The earlier "Suspended at a safe checkpoint ... Stop here" refusal in this session no longer applies; repeat the tool call it refused and carry on.',
+            '- The owner has resumed this task: the pause is over. The earlier "Suspended at a safe checkpoint ... Stop here" refusal in this session no longer applies. Check the current assignment and the outcome of the interrupted call. Retry only if still needed and authorized.',
           ].join('\n')
           : '⟳ RESUMING after interruption — a previous attempt on this card ran but was cut off before finishing (e.g. a backend restart or a lost run). You are CONTINUING that work, not starting over.',
         '- First inspect the current state: run read-only `git status` / `git diff` in the working directory and review any partial changes already made for this card; check each acceptance criterion against what is already in place.',
@@ -15184,13 +15187,19 @@ export function createWorkflowBoardService(opts = {}) {
       createdAt: card.createdAt,
       updatedAt: ts,
     });
+    let direct = !textOrNull(args.admission_id ?? args.admissionId);
+    let existing = direct ? liveQueueEntryForCard(board.id, card.id) : null;
+    let wait = existing && existing.admissionId === run.admissionId
+      && !stateGraph.get(`workflowAdmissions/${run.admissionId}`)
+      ? entryWaitOp(existing, refusal) : null;
     stateGraph.commit([
       { op: 'delete', path: `workflowRuns/${run.id}` },
       { op: 'delete', path: `workflowLeases/${card.id}` },
       { op: 'set', path: `workflowCards/${card.id}`, value: waitingCard },
+      ...(wait ? [wait] : []),
     ], sourceForPrincipal(principal));
-    let queued = null;
-    if (!textOrNull(args.admission_id ?? args.admissionId)) {
+    let queued = wait?.value ?? existing;
+    if (direct && !queued) {
       let enqueued = enqueueWorkItem(board, waitingCard, {
         directIdentity,
         launch: { trigger: 'capacity', actor: principal.label },
@@ -15227,6 +15236,15 @@ export function createWorkflowBoardService(opts = {}) {
       queueEntry: enqueued?.ok ? enqueued.entry : null,
       error: refusal.message,
       sideEffects: [],
+    };
+  }
+
+  function entryWaitOp(entry, refusal) {
+    let capacityWait = capacityWaitRecord(entry.capacityWait, refusal);
+    return {
+      op: 'set',
+      path: `workflowQueueEntries/${entry.admissionId}`,
+      value: { ...entry, capacityWait, notBefore: recheckAt(capacityWait) ?? entry.notBefore ?? null },
     };
   }
 
@@ -15389,6 +15407,41 @@ export function createWorkflowBoardService(opts = {}) {
     );
   }
 
+  // An acknowledgement from a withdrawn dispatch belongs to its old run.
+  // It cannot update the replacement's card, chat, lease or read receipts.
+  async function settleWithdrawnDispatch(run, delegated, principal, pm) {
+    let assigned = new Set(storedRunsOf(run.cardId)
+      .filter(item => item.id !== run.id).flatMap(item => item.taskIds));
+    let lateIds = delegated.taskIds.filter(id => !run.taskIds.includes(id) && !assigned.has(id));
+    let linked = run;
+    let ops = [];
+    if (lateIds.length) {
+      let taskIds = uniqueArray([...run.taskIds, ...lateIds]);
+      linked = { ...run, taskIds, updatedAt: now() };
+      if (run.status === 'paused') linked.suspension = { ...run.suspension, pendingRequest: true, taskIds };
+    } else if (run.status === 'paused' && !delegated.ok && !run.taskIds.length) {
+      let ts = now();
+      linked = { ...run, status: 'stopped', updatedAt: ts, completedAt: ts,
+        suspension: { ...run.suspension, pendingRequest: false, settledAt: ts } };
+      if (stateGraph.get(`workflowLeases/${run.cardId}`)?.runId === run.id) {
+        ops.push({ op: 'delete', path: `workflowLeases/${run.cardId}` });
+      }
+    }
+    if (linked !== run) {
+      ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: linked });
+      stateGraph.commit(ops, sourceForPrincipal(principal), { durable: true });
+    }
+    if (lateIds.length && run.status === 'paused') await deliverPendingPause(run.id, pm, principal);
+    else if (lateIds.length) {
+      let action = run.status === 'cancelled' ? 'cancel' : 'stop';
+      delegated.sideEffects.push(...await stopTasks(pm, lateIds, action));
+    }
+    return {
+      ok: delegated.ok, card: getCard(run.cardId), run: linked,
+      slotRejected: false, sideEffects: delegated.sideEffects,
+    };
+  }
+
   async function orchestrateAdmittedWorkItem(args, context, principal, cardId) {
     let actor = principal.label;
     let card = getCard(cardId);
@@ -15495,6 +15548,8 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let pause = pauseOver(stateGraph.get(`workflowCards/${card.id}`));
     if (pause) throw transientAdmissionError(`Workflow card ${card.id} starts no work: card ${pause.cardId} is paused (${pause.reason})`);
+    let transfer = pendingProjectTransfer(card.id);
+    if (transfer) throw transientAdmissionError(`Await checkpoint or confirmed exit of ${transfer.id}.`);
     // Another caller may have created the run while the runtime task check was pending.
     existingRun = activeRunForCard(card.id);
     if (existingRun) {
@@ -15517,7 +15572,10 @@ export function createWorkflowBoardService(opts = {}) {
     }
     card = liveCard;
     let unread = unreadReplies(card, getRunsForCard(card.id));
-    let launch = context.launch ?? { trigger: 'direct', actor };
+    let admitting = effectiveArgs.admission_id ?? effectiveArgs.admissionId;
+    let queued = liveQueueEntryForCard(board.id, card.id);
+    let directEntry = !admitting && args.delegate !== false ? queued : null;
+    let launch = context.launch ?? directEntry?.launch ?? { trigger: 'direct', actor };
     if (stageAction === 'orchestrate') {
       let retained = (card.metadata.returns ?? [])
         .filter(item => !isCardReply(item) && !isRevisionReturn(item) && (item.awaitingTurn || isWakeDrivingReturn(item)))
@@ -15532,8 +15590,7 @@ export function createWorkflowBoardService(opts = {}) {
       ? requestedRunId
       : nextId(makeId, 'run');
     let lease = ensureLease(card, effectiveArgs, runId, actor, ts);
-    let directIdentity = liveQueueEntryForCard(board.id, card.id)
-      ?? { enqueuedAt: ts, queueEpoch: readQueueEpoch(board.id) };
+    let directIdentity = queued ?? { enqueuedAt: ts, queueEpoch: readQueueEpoch(board.id) };
     let run = normalizeWorkflowRunInput({
       id: runId,
       boardId: board.id,
@@ -15542,7 +15599,7 @@ export function createWorkflowBoardService(opts = {}) {
       leaseOwner: lease.leaseOwner,
       dispatchPrincipal: principal.id,
       launch,
-      admissionId: effectiveArgs.admission_id ?? effectiveArgs.admissionId
+      admissionId: admitting
         ?? (args.delegate === false ? null : computeAdmissionId(board.id, card.id, directIdentity.enqueuedAt, directIdentity.queueEpoch)),
       taskIds: effectiveArgs.taskIds ?? effectiveArgs.task_ids,
       inputRevision: workRevisionOf(card),
@@ -15602,6 +15659,15 @@ export function createWorkflowBoardService(opts = {}) {
     // audit record, a pause blocker) is kept rather than written back from the read taken before it. Every
     // path below, the admission refusal included, writes this rebased card.
     card = getCard(card.id);
+    let storedRun = stateGraph.get(`workflowRuns/${run.id}`);
+    if (delegationFailed && TERMINAL_RUN_STATUSES.has(storedRun?.status)) {
+      return { ok: false, card, run: storedRun, slotRejected: false, sideEffects: delegated.sideEffects };
+    }
+    let superseded = storedRun?.status === 'paused' && storedRun.suspension?.supersededByRevision;
+    if ((delegated.ok && ['cancelled', 'stopped'].includes(storedRun?.status))
+      || (superseded && !delegated.deliveryUnknown)) {
+      return settleWithdrawnDispatch(storedRun, delegated, principal, context.proxyManager ?? proxyManager);
+    }
     if (delegated.ok && run.roleRouting?.stage === 'orchestrate') consumeDeliveredRevisionWake(card, run.inputRevision);
     let refusal = delegationFailed ? classifyAdmissionRefusal(delegated.sideEffects?.[0], now()) : null;
     if (refusal) {
@@ -15633,7 +15699,6 @@ export function createWorkflowBoardService(opts = {}) {
     let slotRejected = false;
     // Reconcile may have linked or finished the run while the delegation was in flight: merge into the
     // stored run so a newer status and its results are never replaced by this stale snapshot.
-    let storedRun = stateGraph.get(`workflowRuns/${run.id}`);
     let advancedRun = storedRun && storedRun.status !== run.status ? storedRun : null;
     let taskIds = uniqueArray([...run.taskIds, ...uniqueArray(storedRun?.taskIds), ...delegated.taskIds]);
     let nextRun = normalizeWorkflowRunInput({
@@ -15698,7 +15763,7 @@ export function createWorkflowBoardService(opts = {}) {
       ...card,
       columnId: nextColumnId,
       // Only the holder of the current admission lease can promote a queued card.
-      lifecycle: effectiveArgs.admission_id ?? effectiveArgs.admissionId
+      lifecycle: admitting
         ? card.lifecycle
         : RUNNING_RUN_STATUSES.has(nextRun.status) ? 'running' : 'idle',
       recoveryFlags: delegationFailed && !parkForRoute
@@ -15742,6 +15807,9 @@ export function createWorkflowBoardService(opts = {}) {
       { op: 'set', path: `workflowRuns/${run.id}`, value: nextRun },
       { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
     ];
+    // A direct start can take the queued work without a drain. Retire only that
+    // entry with the run. Capacity refusals already returned to their wait above.
+    if (directEntry && directEntry.admissionId === run.admissionId) retireDispatch(run, ops, true);
     if (delegationFailed) {
       ops.push({ op: 'delete', path: `workflowLeases/${card.id}` });
     }
@@ -15806,13 +15874,6 @@ export function createWorkflowBoardService(opts = {}) {
     stateGraph.commit(ops, sourceForPrincipal(principal));
     if (asksOwner) driveNeedsDecisionParking(board, principal, now());
     if (delegated.ok) endMissingCli(nextRun.routing?.provider ?? card.provider);
-    // Control can settle the run before Agent Pool returns the id to stop.
-    if (delegated.ok && ['cancelled', 'stopped'].includes(nextRun.status)) {
-      let lateIds = delegated.taskIds.filter(id => !storedRun.taskIds.includes(id));
-      let action = nextRun.status === 'cancelled' ? 'cancel' : 'stop';
-      delegated.sideEffects.push(...await stopTasks(context.proxyManager ?? proxyManager, lateIds, action));
-      return { ok: true, card: nextCard, run: nextRun, lease, capacity, boardCapacity, slotRejected, sideEffects: delegated.sideEffects };
-    }
     if (latePauseTaskIds.length) await deliverPendingPause(run.id, context.proxyManager ?? proxyManager, principal);
     // S5 wiring: a persisted JOIN subscription materializes a synthetic join card that depends on the
     // members; when the join policy is satisfied its release wakes THIS owner through the return-loop
@@ -15905,7 +15966,8 @@ export function createWorkflowBoardService(opts = {}) {
     ];
     // Another pause on this card or above it keeps its runs paused until that one is lifted too.
     let stillPaused = pauseOver({ ...card, blockers });
-    let pausedRuns = stillPaused ? [] : getRunsForCard(card.id).filter(item => item.status === 'paused');
+    let pausedRuns = stillPaused ? [] : getRunsForCard(card.id)
+      .filter(item => item.status === 'paused' && !item.suspension?.supersededByRevision);
     let resumedRunOps = pausedRuns.map(item => ({
       op: 'set',
       path: `workflowRuns/${item.id}`,
@@ -16052,6 +16114,41 @@ export function createWorkflowBoardService(opts = {}) {
     return (card.metadata?.returns ?? []).some(item => item.kind === 'discovered'
       && item.payload?.revision === current && !item.consumedAt);
   }
+
+  // Keep outstanding checkpoint requests until the worker really stops.
+  function supersedePausedProject(root, revision, detail, ts, principal) {
+    let ops = [];
+    for (let card of [root, ...allCardsBelow(root.id, { open: true })]) {
+      let runs = storedRunsOf(card.id).filter(run => run.status === 'paused');
+      for (let run of runs) {
+        retireDispatch(run, ops);
+        let pending = holdsRunSlot(run);
+        let suspension = { ...run.suspension, supersededByRevision: revision };
+        ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: {
+          ...run, suspension, updatedAt: ts,
+          ...(pending ? {} : { status: 'stopped', completedAt: ts }),
+        } });
+        if (!pending && stateGraph.get(`workflowLeases/${card.id}`)?.runId === run.id) {
+          ops.push({ op: 'delete', path: `workflowLeases/${card.id}` });
+        }
+      }
+      if (card.id === root.id) continue;
+      let queued = liveQueueEntryForCard(card.boardId, card.id);
+      if (queued && !runs.some(run => run.admissionId === queued.admissionId)) {
+        ops.push(...queueEntryDropOps(stateGraph, card.id));
+      }
+      if (card.metadata?.orchestratorBlock) continue;
+      // Also hold an unstarted branch. An autonomous board can pick up a
+      // scoped card on its next sweep without a previous run or queue entry.
+      let metadata = { ...card.metadata, orchestratorBlock: { cause: 'undecided', detail, at: ts } };
+      delete metadata.orchestratorTurn;
+      let lifecycle = card.lifecycle === 'blocked' ? 'blocked' : 'idle';
+      let value = cardWithMetadata(card, { metadata, lifecycle }, ts, principal);
+      ops.push({ op: 'set', path: `workflowCards/${card.id}`, value });
+    }
+    return ops;
+  }
+
   // Card content a tracker revision carries (argument -> card field).
   const REVISION_CONTENT_FIELDS = {
     title: 'title',
@@ -16101,7 +16198,13 @@ export function createWorkflowBoardService(opts = {}) {
     let replan = Boolean(affectsWork && !args.keepQuestion && orchestrateId
       && (action === 'close' || (!running && REVISION_REPLAN_ACTIONS.has(action))));
     // A running stage keeps running: the orchestrator decides what the change does to it.
-    let wake = affectsWork && running;
+    let transfer = affectsWork && isMainCard(card) && args.requestedProject !== undefined
+      && args.requestedProject !== card.metadata.requestedProject && cardPauses(card).length > 0;
+    let transferDetail = transfer
+      ? `Project changed on revision ${revision} from ${card.metadata.requestedProject ?? 'global'} to ${args.requestedProject ?? 'global'}. `
+        + 'Review the prior branches and order only work that still applies.'
+      : '';
+    let wake = affectsWork && (running || transfer);
     let content = Object.fromEntries(Object.entries(REVISION_CONTENT_FIELDS)
       .filter(([argument]) => args[argument] !== undefined && args[argument] !== null)
       .map(([argument, field]) => [
@@ -16133,7 +16236,7 @@ export function createWorkflowBoardService(opts = {}) {
         .join(' | ');
       let wakeReturn = normalizeWorkflowReturnEvent({
         kind: 'discovered',
-        detail: `Task input revision ${revision} changed ${changedFields} while the stage runs; the stage keeps running. New text: ${newText}. A question asked in the Input Context is answered on the row with answer_owner. Then decide: let the stage finish and fold the change in later, or stop it with control stop and replan.`,
+        detail: transferDetail || `Task input revision ${revision} changed ${changedFields} while the stage runs; the stage keeps running. New text: ${newText}. A question asked in the Input Context is answered on the row with answer_owner. Then decide: let the stage finish and fold the change in later, or stop it with control stop and replan.`,
         payload: { revision, changed: textArray(args.changed), ...content },
       }, {
         now: ts,
@@ -16152,7 +16255,8 @@ export function createWorkflowBoardService(opts = {}) {
       ...card,
       ...content,
       columnId: replan ? orchestrateId : card.columnId,
-      lifecycle: replan ? 'idle' : card.lifecycle,
+      lifecycle: replan || (transfer && ['running', 'admitting'].includes(card.lifecycle))
+        ? 'idle' : card.lifecycle,
       recoveryFlags: replan
         ? normalizeRecoveryFlags(card.recoveryFlags).filter(flag => !['needs_audit', 'needs_resume'].includes(flag))
         : card.recoveryFlags,
@@ -16190,7 +16294,7 @@ export function createWorkflowBoardService(opts = {}) {
         revision,
         previousRevision: tracker.revision ?? null,
         changed: textArray(args.changed),
-        outcome: replan ? 'replan' : wake ? 'kept_running' : 'updated',
+        outcome: replan || transfer ? 'replan' : wake ? 'kept_running' : 'updated',
         clearedChecks: staleChecks,
       }],
     }, { id: eventId, now: ts });
@@ -16198,7 +16302,8 @@ export function createWorkflowBoardService(opts = {}) {
       { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
       { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
       ...(staleChecks.length ? [checksSetOp(card.id, checks, ts, principal)] : []),
-      ...(affectsWork ? answeredBelowOps(card, principal, ts) : []),
+      ...(transfer ? supersedePausedProject(card, revision, transferDetail, ts, principal)
+        : affectsWork ? answeredBelowOps(card, principal, ts) : []),
     ], sourceForPrincipal(principal));
     let orchestrationResult = replan ? await maybeAutoOrchestrateCard(board, nextCard, {}, { ...context, principal, launch: { trigger: 'replan', actor: principal.label } }) : null;
     return {
@@ -16474,8 +16579,11 @@ export function createWorkflowBoardService(opts = {}) {
         { cause: 'run_recovery', sourceRunId: card.metadata.runRecovery.runId }, ts);
     }
     let queuedContinuation = withdrawn && liveQueueEntryForCard(card.boardId, card.id);
+    let retired = action !== 'pause' && runs.some(run => retireDispatch(run, runOps));
     let nextCard = normalizeWorkflowCardInput({
       ...card,
+      lifecycle: retired || (action !== 'pause' && card.lifecycle === 'running' && runs.length)
+        ? 'idle' : card.lifecycle,
       ...(withdrawn ? { metadata: withdrawn } : {}),
       blockers: [...blockers],
       ...(action === 'pause' ? {

@@ -139,6 +139,8 @@ describe('MAIN tracker intake and input revisions', () => {
     let { service } = harness;
     let cardId = 'tracker-t-1';
     let executeRun = await startExecuteStage(service, cardId);
+    assert.equal(executeRun.launch.trigger, 'stage');
+    assert.ok(!harness.sg.get(`workflowQueueEntries/${executeRun.admissionId}`));
 
     harness.editRow('T-1', { description: 'Two pages.' });
     await harness.settle();
@@ -148,6 +150,7 @@ describe('MAIN tracker intake and input revisions', () => {
     let stop = await service.controlWorkItem({ cardId, action: 'stop', reason: 'The orchestrator replans on revision 2.' }, {});
     assert.equal(stop.ok !== false, true, stop.reason);
     assert.equal(harness.sg.get(`workflowRuns/${liveRun.id}`).status, 'stopped');
+    assert.equal(service.getCard(cardId).lifecycle, 'idle');
 
     await service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(liveRun.taskIds.map(taskId => [taskId, {
       id: taskId,
@@ -164,6 +167,10 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.notEqual(replanRun.id, liveRun.id);
     assert.equal(replanRun.routing.stage, 'orchestrate');
     assert.equal(replanRun.inputRevision, 2);
+    await service.drainWorkflowQueue(harness.board.id);
+    await service.reconcileWorkflowEscalations({ boardId: harness.board.id });
+    assert.equal(harness.runOf(cardId).id, replanRun.id);
+    assert.equal(harness.pool.calls.length, 3);
   });
 
   it('hands the orchestrator a brief naming both revisions when the drive boundary starts it', async () => {

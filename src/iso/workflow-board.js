@@ -318,6 +318,11 @@ export function waitsForPerson(waiting, card) {
   return waiting.reason === 'human' || waiting.reason === 'hold' && !waiting.blockers && !card.metadata?.commitDecision;
 }
 
+/**
+ * @param {object} card
+ * @param {object} opts Board and runtime facts, including a prior run awaiting its checkpoint.
+ * @returns {(ReturnType<typeof deriveWaitingRecord> & {waitClass: string})|null}
+ */
 export function deriveWorkflowWaiting(card = {}, opts = {}) {
   let waiting = deriveWaitingRecord(card, opts);
   return waiting ? {
@@ -365,6 +370,19 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     return waitingRecord('human', escalation?.lastAt ?? escalation?.firstAt, null, 'human', 'human_reply', wake);
   }
 
+  let transfer = opts.projectTransfer;
+  if (transfer && !opts.pausedAbove && !cardPauses(card).length) {
+    let action = transfer.taskIds.length
+      ? 'Await the previous worker checkpoint or confirmed exit'
+      : 'Confirm the previous dispatch against its admission receipt';
+    return {
+      ...waitingRecord('guard', transfer.suspension.requestedAt, null, 'orchestrator', 'resume', wake),
+      cause: 'run_recovery',
+      actor: 'Agent Pool',
+      message: `${action} for run ${transfer.id} before starting revision ${transfer.suspension.supersededByRevision}.`,
+      nextAction: action,
+    };
+  }
   let guard = metadata.orchestratorBlock;
   if (guard) {
     return {
@@ -2250,6 +2268,8 @@ function normalizeRunSuspension(value) {
     taskIds: textArray(value.taskIds),
     reachedAt: value.reachedAt ?? null,
     ...(value.pendingRequest === true ? { pendingRequest: true } : {}),
+    ...(Number.isInteger(value.supersededByRevision)
+      ? { supersededByRevision: value.supersededByRevision } : {}),
     ...(value.settledAt ? { settledAt: value.settledAt } : {}),
     sessionId: textOrNull(value.sessionId),
   };

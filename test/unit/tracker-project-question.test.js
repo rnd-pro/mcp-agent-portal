@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
+import { createLoadReconciler } from '../../src/node/runtime-continuity/load-reconcile.js';
 
 const CARD_ID = 'tracker-t-1';
 
@@ -271,6 +272,156 @@ describe('project of a tracker row before MAIN starts', () => {
     await harness.settle();
     await tick();
     assert.equal(harness.pool.calls.length, 1);
+  });
+
+  it('does not infer the service project for a global row before or after a title edit', async () => {
+    start('');
+    harness.sg.addProject({ name: 'Portal', path: harness.dir });
+    await harness.poll();
+    let card = () => harness.service.getCard(CARD_ID);
+    assert.equal(card().metadata.mainRequest, true);
+    assert.equal(card().metadata.requestedProject, null);
+    harness.editRow('T-1', { title: 'Proofread the docs' });
+    await harness.settle();
+    assert.equal(card().metadata.tracker.revision, 2);
+    assert.equal(card().metadata.requestedProject, null);
+    assert.equal(harness.pool.calls.length, 1);
+  });
+
+  it('keeps the registered service project for local intake without MAIN', async () => {
+    start('');
+    harness.service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { coordinator: null } } });
+    let portal = harness.sg.addProject({ name: 'Portal', path: harness.dir });
+    await harness.poll();
+    assert.equal(harness.service.getCard(CARD_ID).projectId, portal.id);
+  });
+
+  it('applies a new project before resuming the same claim across a restart', async () => {
+    start('shop', { stageField: 'stage' });
+    register('Docs');
+    await harness.poll();
+    let claim = harness.row('T-1').claim;
+    let initial = harness.runOf(CARD_ID);
+    harness.editRow('T-1', { status: 'Paused' });
+    await harness.poll();
+    harness.editRow('T-1', { status: 'In progress', project: 'Docs' });
+    assert.deepEqual((await harness.poll()).events, []);
+    assert.equal(harness.runOf(CARD_ID).status, 'paused');
+    assert.match(harness.row('T-1').stage, /project edit/);
+    await harness.close();
+    harness = createTrackerHarness({ dir: harness.dir, rows: [], stageField: 'stage' });
+    let released = [];
+    let request = harness.pool.proxy.requestFromChild;
+    harness.pool.proxy.requestFromChild = async (server, method, payload) => {
+      if (payload?.name === 'suspend_task' && payload.arguments.release) {
+        released.push(payload.arguments.task_id);
+      }
+      return request(server, method, payload);
+    };
+    let { events } = await harness.poll(1500);
+    assert.deepEqual(events.map(item => [item.kind, item.revision]), [
+      ['requirement_change', 2], ['resume', 2],
+    ]);
+    assert.doesNotMatch(harness.row('T-1').stage, /project edit/);
+    assert.equal(harness.service.getCard(CARD_ID).metadata.requestedProject, 'Docs');
+    assert.equal(harness.service.getCard(CARD_ID).metadata.tracker.revision, 2);
+    assert.equal(harness.runOf(CARD_ID).id, initial.id);
+    assert.deepEqual(released, []);
+    assert.deepEqual((await harness.poll()).events, []);
+    assert.equal(harness.pool.calls.length, 0);
+    await harness.finish(CARD_ID, 'Old project result.\nWORKFLOW_RESULT: completed');
+    await tick();
+    await tick();
+    let next = harness.runOf(CARD_ID);
+    let prior = harness.service.getRunsForCard(CARD_ID).find(run => run.id === initial.id);
+    assert.equal(prior.status, 'stopped');
+    assert.equal(next.projectOrchestrator, 'main');
+    assert.equal(next.inputRevision, 2);
+    assert.equal(harness.pool.calls.length, 1);
+    assert.match(harness.pool.calls[0].prompt, /Requested project: "Docs"/);
+    assert.equal(harness.row('T-1').claim, claim);
+  });
+
+  it('waits for evidence before replacing an old worker lost during restart', async () => {
+    start('shop');
+    register('Docs');
+    await harness.poll();
+    let initial = harness.runOf(CARD_ID);
+    let [id] = initial.taskIds;
+    harness.editRow('T-1', { status: 'Paused' });
+    await harness.poll();
+    harness.editRow('T-1', { project: 'Docs', status: 'In progress' });
+    await harness.poll();
+    await harness.close();
+    harness = createTrackerHarness({ dir: harness.dir, rows: [] });
+    await harness.poll(1500);
+    let { service, dir, board } = harness;
+    let restore = createLoadReconciler({ ledgerDir: dir, runControlsDir: dir, readTable: () => null });
+    let uncertain = restore(id, { id, status: 'running', continuity: { outcome: 'process_unverified' } });
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map([[id, uncertain.task]]));
+    await tick();
+    assert.equal(harness.pool.calls.length, 0);
+    assert.equal(service.cardWaiting(CARD_ID)?.cause, 'run_recovery');
+    await assert.rejects(service.orchestrateWorkItem({ cardId: CARD_ID }), /checkpoint/);
+    assert.equal(harness.pool.calls.length, 0);
+    let gone = restore(id, { id, status: 'running' });
+    assert.equal(gone.outcome, 'lost');
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map([[id, gone.task]]));
+    await tick();
+    await tick();
+    assert.equal(service.getRunsForCard(CARD_ID).find(run => run.id === initial.id).status, 'stopped');
+    assert.equal(harness.pool.calls.length, 1);
+    assert.equal(harness.runOf(CARD_ID).inputRevision, 2);
+    assert.match(harness.pool.calls[0].prompt, /Requested project: "Docs"/);
+  });
+
+  it('gives MAIN the current project when a reassigned task returns under a fresh claim', async () => {
+    start('shop');
+    register('Docs');
+    await harness.poll();
+    harness.editRow('T-1', { assignee: 'w2' });
+    await harness.poll();
+    harness.editRow('T-1', { assignee: 'w1', status: 'New', project: 'Docs' });
+    await harness.poll();
+    let prior = harness.runOf(CARD_ID);
+    assert.equal(prior.suspension?.supersededByRevision, 2);
+    await harness.finish(CARD_ID, 'Outdated response.');
+    await tick();
+    await tick();
+    assert.equal(harness.pool.calls.length, 2);
+    assert.match(harness.pool.calls.at(-1).prompt, /Requested project: "Docs"/);
+    assert.equal(harness.runOf(CARD_ID).inputRevision, 2);
+  });
+
+  it('honours cancellation during a project edit without resuming the previous run', async () => {
+    start('shop');
+    register('Docs');
+    await harness.poll();
+    harness.editRow('T-1', { status: 'Paused' });
+    await harness.poll();
+    harness.editRow('T-1', { status: 'In progress', project: 'Docs' });
+    await harness.poll();
+    harness.editRow('T-1', { status: 'Cancelled' });
+    assert.deepEqual((await harness.poll()).events.map(item => item.kind), ['cancellation']);
+    assert.equal(harness.service.getCard(CARD_ID).metadata.resolution.status, 'cancelled');
+    assert.deepEqual((await harness.poll(1500)).events, []);
+    assert.equal(harness.pool.calls.length, 1);
+  });
+
+  it('resumes once if the owner reverts the project before the edit settles', async () => {
+    start('shop');
+    register('Docs');
+    await harness.poll();
+    harness.editRow('T-1', { status: 'Paused' });
+    await harness.poll();
+    harness.editRow('T-1', { status: 'In progress', project: 'Docs' });
+    await harness.poll();
+    assert.equal(harness.runOf(CARD_ID).status, 'paused');
+    harness.editRow('T-1', { project: 'shop' });
+    assert.deepEqual((await harness.poll()).events.map(item => item.kind), ['resume']);
+    assert.equal(harness.service.getCard(CARD_ID).metadata.requestedProject, 'shop');
+    assert.equal(harness.runOf(CARD_ID).status, 'running');
+    assert.deepEqual((await harness.poll(1500)).events, []);
   });
 
   it('starts MAIN on the owner answer', async () => {

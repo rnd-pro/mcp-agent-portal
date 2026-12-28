@@ -604,9 +604,14 @@ export function createMainIntake({
    */
   async function continueTask(card, task) {
     let content = task.revision > (card.metadata?.tracker?.revision ?? 0) ? cardContent(task, card) : null;
-    for (let reason of [REASSIGNED_PAUSE_REASON, TRACKER_PAUSE_REASON]) {
-      card = resumeTree(service, card.id, reason, context);
-    }
+    let changedProject = content && card.metadata?.mainRequest
+      && content.requestedProject !== card.metadata.requestedProject;
+    let resume = () => {
+      for (let reason of [REASSIGNED_PAUSE_REASON, TRACKER_PAUSE_REASON]) {
+        card = resumeTree(service, card.id, reason, context);
+      }
+    };
+    if (!changedProject) resume();
     card = syncResultDocument(cardOrNull(card.id) ?? card, task);
     let tracker = card.metadata?.tracker ?? {};
     let reviewed = Boolean(service.pendingResult(card));
@@ -628,6 +633,7 @@ export function createMainIntake({
       if (closed && isClosed(card)) throw new Error(`Card ${card.id} is closed and its board has no column to reopen it in.`);
       if (closed && applied.orchestration?.ok === false) held = applied.orchestration.reason ?? 'the board holds it';
     }
+    if (changedProject) resume();
     if (question) return { card, held };
     let forCard = (held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || needsAnswer(card)));
     if (forCard || task.asksToRun) {

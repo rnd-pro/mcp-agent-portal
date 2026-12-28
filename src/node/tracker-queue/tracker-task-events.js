@@ -13,6 +13,7 @@ import { PAUSED_STATUS } from './tracker-continuity.js';
 
 /** @typedef {import('./queue-journal.js').JournalEntry} JournalEntry */
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
+/** @typedef {{events: Array<{taskId: string, kind: string, revision: number}>}} PollEvents */
 
 /**
  * @param {object} context
@@ -28,6 +29,15 @@ import { PAUSED_STATUS } from './tracker-continuity.js';
  * @param {(entry: JournalEntry, task: TrackerTask, state: 'released'|'cancelled'|'done', message: string) => Promise<JournalEntry>} context.release
  * @param {ReturnType<typeof import('./tracker-alert.js').createTrackerAlert>} context.alert
  * @param {() => number} context.now
+ * @returns {{
+ *   inputFields: string[],
+ *   statusEvents: {pause: string[], cancel: string[], done: string[]},
+ *   applyOwnerStatus: (entry: JournalEntry, task: TrackerTask, kind: 'cancellation'|'completion'|'pause',
+ *     result: PollEvents) => Promise<JournalEntry>,
+ *   applyAcceptance: (entry: JournalEntry|undefined, task: TrackerTask, result: PollEvents) => Promise<void>,
+ *   applyTaskEvents: (entry: JournalEntry, task: TrackerTask|null, result: PollEvents) => Promise<JournalEntry>,
+ *   revisionVerified: (entry: JournalEntry, task: TrackerTask|null, report: {revision?: number|null}) => boolean
+ * }}
  */
 export function createTaskEvents(context) {
   let { dispatcher, fields, options, coalesceMs, owner, journal } = context;
@@ -42,6 +52,8 @@ export function createTaskEvents(context) {
     done: (options.statusEvents?.done ?? DEFAULT_STATUS_EVENTS.done).map(status => status.toLowerCase()),
   };
   let priorityField = options.cardFields?.priority ?? null;
+  let projectFields = ['project', 'projectRoot', 'repository']
+    .map(key => options.cardFields?.[key]).filter(Boolean);
 
   // A refused event holds only its own task: the next poll delivers it again under the same key.
   async function deliver(sessionId, task, event) {
@@ -82,6 +94,7 @@ export function createTaskEvents(context) {
       snapshot,
       statusEvents,
       priorityField,
+      projectFields,
       coalesceMs,
       now: now(),
     });

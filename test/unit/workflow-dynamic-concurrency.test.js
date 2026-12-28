@@ -401,6 +401,81 @@ describe('dynamic board concurrency', () => {
     assert.equal(sg.get(`workflowRuns/${run.id}`).suspension.pendingRequest, undefined);
   });
 
+  it('keeps the cause and delay of a direct capacity refusal on the original queue entry', async () => {
+    let [cardId] = queueCards(1);
+    let key = entryOf(cardId).admissionId;
+    let denied = refusal('host_memory', 'Waiting for memory.');
+    denied.structuredContent.admission.until = clock + 4000;
+    pool.refuse = () => denied;
+    await service.orchestrateWorkItem({ cardId });
+    let entry = entryOf(cardId);
+    assert.equal(entry.admissionId, key);
+    assert.equal(entry.capacityWait?.reason, 'host_memory');
+    assert.equal(entry.notBefore, denied.structuredContent.admission.until);
+    pool.refuse = null;
+    await service.drainWorkflowQueue(BOARD);
+    assert.equal(pool.asked, 1);
+    clock += 4000;
+    await service.drainWorkflowQueue(BOARD);
+    assert.equal(pool.asked, 2);
+    assert.equal(entryOf(cardId), null);
+  });
+
+  for (let direct of [true, false]) {
+    it(`preserves control before a late ${direct ? 'direct' : 'queued'} admission refusal`, async () => {
+      let [cardId] = queueCards(1);
+      let old = entryOf(cardId).admissionId;
+      let replacement;
+      let action = direct ? 'stop' : 'cancel';
+      pool.refuse = async () => {
+        pool.refuse = null;
+        await service.controlWorkItem({ cardId, action, reason: 'Withdraw the pending request.' });
+        if (direct) replacement = await service.orchestrateWorkItem({ cardId });
+        return refusal('host_memory', 'The first request did not start.');
+      };
+      if (direct) await service.orchestrateWorkItem({ cardId });
+      else await service.drainWorkflowQueue(BOARD);
+      await service.drainWorkflowQueue(BOARD);
+      let original = service.getRunsForCard(cardId).find(run => run.admissionId === old);
+      assert.equal(original?.status, direct ? 'stopped' : 'cancelled');
+      assert.equal(entryOf(cardId), null);
+      assert.ok(!sg.get(`workflowAdmissions/${old}`));
+      assert.equal(pool.asked, direct ? 2 : 1);
+      if (direct) {
+        assert.notEqual(replacement.run.admissionId, old);
+        assert.equal(sg.get(`workflowLeases/${cardId}`)?.runId, replacement.run.id);
+        assert.equal(service.getCard(cardId).lifecycle, 'running');
+      } else {
+        assert.equal(service.getCard(cardId).lifecycle, 'idle');
+      }
+    });
+  }
+
+  it('attaches a late start to the stopped run and keeps its replacement live', async () => {
+    let [cardId] = queueCards(1);
+    let old = entryOf(cardId).admissionId;
+    let request = pool.proxy.requestFromChild;
+    let stopped = [];
+    let replacement;
+    pool.proxy.requestFromChild = async (server, method, payload) => {
+      if (payload?.name === 'delegate_task' && payload.arguments.admission_id === old && !replacement) {
+        await service.controlWorkItem({ cardId, action: 'stop' });
+        replacement = await service.orchestrateWorkItem({ cardId });
+      }
+      if (payload?.name === 'finish_task') stopped.push(payload.arguments.task_id);
+      return request(server, method, payload);
+    };
+    await service.orchestrateWorkItem({ cardId });
+    let original = service.getRunsForCard(cardId).find(run => run.admissionId === old);
+    assert.equal(original.status, 'stopped');
+    assert.equal(original.taskIds.length, 1);
+    assert.deepEqual(stopped, original.taskIds);
+    assert.notDeepEqual(stopped, replacement.run.taskIds);
+    assert.equal(sg.get(`workflowLeases/${cardId}`).runId, replacement.run.id);
+    assert.equal(service.getCard(cardId).lifecycle, 'running');
+    assert.equal(entryOf(cardId), null);
+  });
+
   it('keeps the same admission when a direct start waits for resources', async () => {
     service.updateWorkflowBoard({ patch: { mode: 'armed' }, reason: 'test' });
     let card = addCard('direct');
