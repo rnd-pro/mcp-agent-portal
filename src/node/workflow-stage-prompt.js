@@ -11,12 +11,16 @@ export function requestStagePrompt({ cardId, runId }) {
     + JSON.stringify({ action: 'request_stage', cardId, runId, stage: 'execute', plan: '<complete plan>' });
 }
 
+export const VERIFICATION_PLAN = 'In the plan, cite relevant results with their revision and scope. '
+  + 'For outstanding checks, say who will verify what and when.';
+
 // Every execute run gets these, also a continuation that no orchestrator turn precedes.
 export const EXECUTOR_SAFETY_BLOCK = [
   'Safety rules of every execute run:',
   '- Stop, restart or signal only a process this run started, by the PID you recorded. If a port is busy, use a free one.',
-  '- Run tests and probes only through the project\'s own test scripts or isolated setup, never against a running app, '
-    + 'real user settings or live data.',
+  '- For read-only observation use only sources allowed by the project Working Profile, Agent Permissions and active tools. '
+    + 'Run tests and active probes only through project test scripts or isolated setup, never against a live app, real user settings or live data.',
+  '- Reuse applicable results. Diagnose failures before retrying. Respect refusals and report the remaining gap to the orchestrator.',
   '- Do not commit, push, merge or publish unless this task assigns it to you.',
 ].join('\n');
 
@@ -48,8 +52,8 @@ export function testingDecisionBlock(mode = 'neutral') {
   }
   if (mode === 'required') {
     return '- Testing decision: tests are required. '
-      + 'Run the relevant checks or cite fresh results for this revision. '
-      + 'Report commands and results. A failure caused by the change is a failure.';
+      + 'Cite current evidence for this revision and run only missing checks within your authority. '
+      + 'Distinguish prior results from checks you ran. Report commands and gaps. Count checks broken by this change as failures.';
   }
   return '- Testing decision: the orchestrator chooses verification within the owner requirements.';
 }

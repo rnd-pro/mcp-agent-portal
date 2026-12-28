@@ -1,7 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import path from 'node:path';
 
 import { CONTINUATION_MESSAGE } from '../../src/iso/workflow-checklist.js';
 import { CARD, DONE, useChecklistBoard } from './fixtures/checklist-loop-board.js';
@@ -61,13 +60,14 @@ describe('checklist loop on the board', () => {
 
   it('counts a new work version as progress without any mark, and one already seen as none', async () => {
     await assigned(['large refactoring'], { itemAttempts: 99 });
+    let lastFile;
     for (let index = 1; index <= 6; index++) {
-      changeWork(`file-${index}`);
+      lastFile = changeWork(`file-${index}`);
       await stop(`Part ${index}.\nITEM C1: TRIED - part ${index} of many\n${DONE}`);
       assert.equal(runs('execute').length, index + 1);
       assert.equal(card().metadata.checklist.idleRounds, 0);
     }
-    fs.rmSync(path.join(card().metadata.worktree.path, 'file-6'));
+    fs.rmSync(lastFile);
     await stop(`Reverted.\nITEM C1: TRIED - reverted\n${DONE}`);
     assert.equal(card().metadata.checklist.idleRounds, 1, 'back to version five is no progress');
     assert.equal(runs('orchestrate').length, 1);

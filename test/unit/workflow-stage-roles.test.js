@@ -278,22 +278,16 @@ describe('fresh session of a rework', () => {
     assert.equal(executorEndedNormally(null, [], 'now'), false);
   });
 
-  test('a long context or a run without a change leaves the session, a first blocker keeps it', () => {
+  test('leaves a compatible session at the configured context limit', () => {
     let reason = input => freshReworkReason({
-      answer: 'Done.',
       contextTokens: null,
       tokenLimit: 150_000,
-      unchangedRuns: 0,
       ...input,
     });
     assert.equal(reason({ contextTokens: 150_000 }), 'context_too_large');
     assert.equal(reason({ contextTokens: 149_999 }), null);
     assert.equal(reason({ contextTokens: 900_000, tokenLimit: null }), null);
     assert.equal(reason({}), null, 'an unknown size keeps the session');
-    assert.equal(reason({ unchangedRuns: 1 }), 'no_change');
-    let answer = 'Which port?\nWORKFLOW_RESULT: blocked';
-    assert.equal(reason({ answer, unchangedRuns: 1 }), null);
-    assert.equal(reason({ answer, unchangedRuns: 2 }), 'no_change');
   });
 
   test('the first run is compared with the empty change of a new worktree', async () => {
@@ -345,7 +339,7 @@ describe('fresh session of a rework', () => {
 
   test('the notice starts with the second run', () => {
     assert.equal(unchangedRunsNotice(1), '');
-    assert.match(unchangedRunsNotice(3), /^The last 3 completed executor runs changed nothing/);
+    assert.match(unchangedRunsNotice(3), /^The last 3 completed executor runs recorded the same work version.*Review new evidence/);
   });
 });
 

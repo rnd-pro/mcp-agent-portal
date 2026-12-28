@@ -12,7 +12,7 @@ import { MCP_CALLER_ACTIONS } from '../server/caller-actions.js';
 import { getStateGraph } from '../state-graph.js';
 import { listBackends } from '../server/backend-lifecycle.js';
 import { callProposalAction, isProposalAction } from '../improvement-proposals/proposal-tool.js';
-import { TESTING_MODES } from '../workflow-stage-prompt.js';
+import { TESTING_MODES, VERIFICATION_PLAN } from '../workflow-stage-prompt.js';
 
 const WORKFLOW_BOARD_TOOL_NAME = 'workflow_board';
 const WORKFLOW_BOARD_TOOL_SCHEMA = 'workflow-board-tool/v1';
@@ -536,7 +536,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         cardId: { type: 'string', description: 'Workflow card/work-item ID.' },
         runId: { type: 'string', description: 'Current orchestrator run. Required for request_stage; transition and link_dependency find the run themselves.' },
         stage: { type: 'string', enum: ['execute', 'audit'], description: 'Requested stage.' },
-        plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters.' },
+        plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters. ' + VERIFICATION_PLAN },
         testingMode: {
           type: 'string', enum: [...TESTING_MODES],
           description: 'Optional request_stage testing decision. Omit to preserve the task decision.',

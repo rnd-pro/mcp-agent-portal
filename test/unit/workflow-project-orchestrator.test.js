@@ -522,12 +522,22 @@ describe('project orchestrator sessions', () => {
   });
 
   it('preserves an authenticated testing decision through handoff and renders it for workers', async () => {
+    let checkRequest = run => {
+      let prompt = pool.calls.at(-1).prompt;
+      let requests = prompt.split('\n').filter(line => line.startsWith('{"action":"request_stage"'));
+      assert.equal(requests.length, 1);
+      assert.deepEqual(JSON.parse(requests[0]), {
+        action: 'request_stage', cardId: 'testing-decision', runId: run.id, stage: 'execute', plan: '<complete plan>',
+      });
+      assert.match(prompt, /revision and scope.*who will verify what and when/);
+    };
     readyCard('testing-decision');
     await service.orchestrateWorkItem({ cardId: 'testing-decision', force: true });
     let run = runOf('testing-decision');
+    checkRequest(run);
     let args = {
       action: 'request_stage', cardId: 'testing-decision', runId: run.id,
-      stage: 'execute', plan: 'Review the source. Tests are required in this text only.', testingMode: 'none',
+      stage: 'execute', plan: 'Review the source. Parser passed on R1. QA checks the build after integration. Tests are required in this text only.', testingMode: 'none',
     };
     let context = { verifiedSlug: run.roleRouting.agent, verifiedTaskId: run.taskIds[0] };
     let call = async input => {
@@ -552,6 +562,7 @@ describe('project orchestrator sessions', () => {
     assert.equal(service.getCard('testing-decision').metadata.testingDecision.mode, 'none');
     await service.drainWorkflowQueue(board.id, {});
     assert.match(pool.calls.at(-1).prompt, /Testing decision: no tests/);
+    assert.ok(pool.calls.at(-1).prompt.includes(args.plan));
     await finish('testing-decision', 'Source reviewed.\nWORKFLOW_RESULT: completed');
     let card = service.getCard('testing-decision');
     sg.merge('workflowCards/testing-decision', {
@@ -559,9 +570,11 @@ describe('project orchestrator sessions', () => {
     }, 'test');
     await service.orchestrateWorkItem({ cardId: 'testing-decision', force: true });
     let returned = runOf('testing-decision');
+    checkRequest(returned);
+    assert.match(pool.calls.at(-1).prompt, /Card position:/);
     assert.match(pool.calls.at(-1).prompt, /Testing decision: no tests/);
     let revision = {
-      cardId: 'testing-decision', runId: returned.id, stage: 'audit', plan: 'Review the change.',
+      cardId: 'testing-decision', runId: returned.id, stage: 'audit', plan: 'Check the integrated build against the R1 parser result.',
       testingMode: 'required',
     };
     let principal = agentPrincipal({ slug: returned.roleRouting.agent });
@@ -575,6 +588,8 @@ describe('project orchestrator sessions', () => {
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, auditTasks);
     assert.equal(service.getCard('testing-decision').metadata.testingDecision.mode, 'required');
     let auditPrompt = service.buildWorkItemPrompt(service.getCard('testing-decision'), { stage: 'audit' });
+    assert.ok(auditPrompt.includes(revision.plan));
+    assert.match(auditPrompt, /current evidence for this revision/);
     assert.match(auditPrompt, /Testing decision: tests are required/);
     assert.match(auditPrompt, /Quality audit task:/);
     assert.match(auditPrompt, /before it can commit or publish.*pending for the orchestrator/);

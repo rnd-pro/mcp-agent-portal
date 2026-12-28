@@ -13943,7 +13943,6 @@ export function createWorkflowBoardService(opts = {}) {
           auditColumnId: columnIdByAction(ensureBoard(card.boardId), 'audit'),
           armedDelivery: armedDelivery(ensureBoard(card.boardId)),
           stageProtocol: args.stageProtocol,
-          runId: args.runId,
           isMain: args.projectSession?.key === MAIN_SCOPE,
         })
         : '',
@@ -14405,10 +14404,8 @@ export function createWorkflowBoardService(opts = {}) {
     let freshReason = checklistRound?.freshSession ? 'context_too_large' : null;
     if (endedNormally && !checklistRound?.continues) {
       freshReason ??= freshReworkReason({
-        answer: workerFinalAnswerText(previousExecutor, resumeTasks) ?? previousExecutor.verification?.text ?? null,
         contextTokens,
         tokenLimit: checklistLoop.sessionTokenLimit(board),
-        unchangedRuns: unchangedExecutorRuns(card, cardRuns),
       });
     }
     freshReason ??= runThatLeftSession(cardRuns, continuity?.sessionId)?.sessionContinuity.reason ?? null;

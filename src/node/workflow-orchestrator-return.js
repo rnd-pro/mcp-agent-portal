@@ -6,7 +6,6 @@
 // the next action. The anti-loop cap bounds the channel: past it a durable guard stops
 // waking the orchestrator again. Only the orchestrator's own `WORKFLOW_RESULT: needs_human` asks a person earlier.
 import { normalizeWorkflowBoardAutomation } from '../iso/workflow-board.js';
-import { requestStagePrompt } from './workflow-stage-prompt.js';
 
 // A transiently unreadable mandatory context (a Google Drive 5xx) is retried by the admission queue this many times,
 // with a growing delay, before the card returns to the orchestrator as an unresolved context.
@@ -132,21 +131,20 @@ function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
 /**
  * Prompt block of an orchestrator turn on a card that rests outside the orchestrate column.
  * @param {object} card
- * @param {{columnId: string, auditColumnId: string|null, stageProtocol?: string, runId?: string,
+ * @param {{columnId: string, auditColumnId: string|null, stageProtocol?: string,
  *   isMain?: boolean, armedDelivery?: {publishColumnId?: string, closeColumnId?: string}|null}} position
  * @returns {string}
  */
 export function orchestratorPositionBlock(card, position) {
-  let { columnId, auditColumnId, stageProtocol, runId, isMain = false, armedDelivery } = position;
+  let { columnId, auditColumnId, stageProtocol, isMain = false, armedDelivery } = position;
   let outcome = card.metadata?.orchestratorTurn?.outcome;
   return [
     '',
     '',
     `Card position: the card stays in column "${columnId}". The board moves no card on an outcome; you decide and move it.`,
     `For card commands that accept boardId, use cardId "${card.id}" and boardId "${card.boardId}".`,
-    stageProtocol === 'tool'
-      ? requestStagePrompt({ cardId: card.id, runId })
-      : '- start or redo execution: provide the full plan and request `NEXT_STAGE: execute`;',
+    stageProtocol !== 'tool'
+      ? '- start or redo execution: provide the full plan and request `NEXT_STAGE: execute`;' : '',
     '- Before repeating execution, identify new evidence and the concrete correction or changed route. Do not repeat a stalled plan. If the same blocker persists, consult or report the blocker and wait without naming a stage.',
     auditColumnId && stageProtocol !== 'tool'
       ? '- send it to the audit, or audit it again: request `NEXT_STAGE: audit`;' : '',
