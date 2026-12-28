@@ -5,7 +5,8 @@ function waitDetails(wait, card, runs) {
   if (!wait) return {};
   let guard = wait.reason === 'guard' ? card.metadata?.orchestratorBlock : null;
   let run = runs.get(guard?.runId);
-  let message = typeof wait.message === 'string' ? wait.message : '';
+  let detail = wait.message ?? (wait.reason === 'run_error' ? wait.detail : null);
+  let message = typeof detail === 'string' ? detail : '';
   let suffix = wait.actor && wait.nextAction ? ` ${wait.actor}: ${wait.nextAction}` : '';
   if (suffix && message.endsWith(suffix)) message = message.slice(0, -suffix.length);
   return {
@@ -96,11 +97,16 @@ export function processHistory(graph, { projectId, cardId, cardWaiting } = {}) {
   };
   return {
     runs, events, at: Date.now(),
-    cards: cards.map(card => ({
-      id: card.id, ...taskPresentation(card), projectId: card.projectId, parentCardId: card.parentCardId,
-      waiting: waitOf(card), closed: history.closed(card), createdAt: card.createdAt, updatedAt: card.updatedAt,
-      blocked: Boolean(card.blockers?.length), needsOwner: Boolean(card.metadata?.awaitingHuman),
-      dependsOn: card.dependsOn ?? [],
-    })),
+    cards: cards.map(card => {
+      let waiting = waitOf(card);
+      let display = taskPresentation(card);
+      return {
+        id: card.id, ...display, projectId: card.projectId, parentCardId: card.parentCardId,
+        waiting, closed: history.closed(card), createdAt: card.createdAt, updatedAt: card.updatedAt,
+        paused: display.paused || waiting?.reason === 'paused',
+        blocked: Boolean(card.blockers?.length), needsOwner: Boolean(card.metadata?.awaitingHuman),
+        dependsOn: card.dependsOn ?? [],
+      };
+    }),
   };
 }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { compactRedacted } from './chat-events/redaction.js';
 import { adoptStoredResult } from './runtime-continuity/load-reconcile.js';
 import { resultForAdmission } from '../../packages/agent-pool-mcp/src/runner/result-store.js';
 import { readLedgerFile } from '../../packages/agent-pool-mcp/src/operations/operation-records.js';
@@ -3589,8 +3590,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // The cards a card still waits for. A missing one proves nothing, nor does a card above it, which waits for it in turn.
-  function openUpstreamOf(board, card) {
-    let classifier = classifyWorkflowGraph(board);
+  function openUpstreamOf(board, card, classifier = classifyWorkflowGraph(board)) {
     let released = releasedEdgesFor(card);
     let above = new Set([card.id]);
     let parentOf = item => stateGraph.get(`workflowCards/${item.parentCardId}`);
@@ -3599,14 +3599,16 @@ export function createWorkflowBoardService(opts = {}) {
       let upstream = stateGraph.get(`workflowCards/${dep.cardId}`);
       if (!upstream || above.has(upstream.id)) {
         return [{
+          id: dep.cardId,
           proof: null,
           title: upstream?.title ?? dep.cardId,
           reason: 'The card no longer exists.',
           circle: Boolean(upstream),
         }];
       }
-      return dependencyEdgeSatisfied(dep, upstream, storedRunsOf(upstream.id), getChecks(upstream.id), classifier)
-        ? [] : [upstream];
+      let runs = dep.releaseWhen === 'run_success' ? storedRunsOf(upstream.id) : [];
+      let checks = dep.releaseWhen === 'audit_passed' ? getChecks(upstream.id) : {};
+      return dependencyEdgeSatisfied(dep, upstream, runs, checks, classifier) ? [] : [upstream];
     });
   }
 
@@ -7781,16 +7783,31 @@ export function createWorkflowBoardService(opts = {}) {
       pendingResult: rests ? mainResults.pendingResult(card) : null,
       childWait: rest?.stops.length ? null : rest,
     });
-    if (waiting?.reason !== 'dependency') return waiting;
-    let upstream = cardDependsOn(card).flatMap(dep => {
-      let target = stateGraph.get(`workflowCards/${dep.cardId}`);
-      let refusal = target && liveQueueEntryForCard(target.boardId, target.id)?.capacityWait;
+    if (waiting?.reason === 'backoff' || waiting?.reason === 'run_error') {
+      let detail = waiting.reason === 'backoff' ? normalizeWorkflowEscalationState(card.metadata.escalation).detail : null;
+      return {
+        ...waiting,
+        ...(detail ? { message: compactRedacted(detail, 320) } : {}),
+        nextAction: waiting.dueAt ? 'Check recovery when the retry window opens.' : 'Check recovery on the next scheduler pass.',
+      };
+    }
+    if (waiting?.wakeOn !== 'upstream_release') return waiting;
+    let pending = card.metadata?.joinPolicy && allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card))
+      ? [] : openUpstreamOf(board, card, classifier);
+    let upstream = pending.flatMap(target => {
+      if ('proof' in target) return [];
+      let refusal = liveQueueEntryForCard(target.boardId, target.id)?.capacityWait;
       refusal = refusal?.missingCli?.message ?? refusal?.message;
-      return refusal ? [`${target.title}: ${refusal}`] : [];
+      return refusal ? [compactRedacted(`${target.title}: ${refusal}`, 320)] : [];
     });
-    return upstream.length
-      ? { ...waiting, message: [waiting.message, ...upstream].filter(Boolean).join(' ') }
-      : waiting;
+    let targets = pending.map(item => item.id);
+    return {
+      ...waiting, targets,
+      nextAction: targets.length
+        ? 'Resume on release of ' + targets.join(', ') + '.'
+        : 'Reconcile the dependency state.',
+      ...(upstream.length ? { message: [waiting.message, ...upstream].filter(Boolean).join(' ') } : {}),
+    };
   }
 
   function waitingDrivesReengagement(waiting) {

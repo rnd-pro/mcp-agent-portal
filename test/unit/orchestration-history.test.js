@@ -9,6 +9,10 @@ import { handleConsultationTool } from '../../src/node/proxy/consultation-tools.
 import { processHistory } from '../../src/node/orchestration/process-history.js';
 import { chatWindow } from '../../src/node/orchestration/chat-window.js';
 import { processFrame } from '../../web/services/graph-time-window.js';
+import { buildHistoryGraph } from '../../web/services/agent-process-graph.js';
+import { nodeDetailLines } from '../../web/services/graph-node-details.js';
+import { cardReport } from '../../src/node/tracker-queue/board-progress.js';
+import { createBoardHarness } from './fixtures/orchestration-board.js';
 
 it('coalesces admission retries and preserves the next card across a shared session turn', () => {
   let inbox = createOrchestratorInboxes({ stateGraph: getStateGraph() });
@@ -97,6 +101,41 @@ it('uses the tracker number or legacy row and preserves an owner hold independen
   assert.equal(taskPresentation(card).title, '#13 Work');
   card.blockers = ['Dependency'];
   assert.equal(taskPresentation(card).paused, false);
+});
+
+it('shows the active retry reason in Tracker and the live graph, keeping pauses and expired episodes separate', async t => {
+  let harness = createBoardHarness();
+  t.after(async () => {
+    await harness.close();
+    harness.remove();
+  });
+  let { sg, service } = harness;
+  harness.readyCard('retry');
+  let escalation = {
+    kind: 'insufficient_context', nextAttemptAt: harness.clock.value + 60_000,
+    detail: 'Missing verification result. Bearer sample-value',
+  };
+  let details = live => {
+    let history = processHistory(sg, { cardId: 'retry', cardWaiting: service.cardWaiting });
+    let graph = buildHistoryGraph(history, processFrame(history, { live }), { level: 'task', live, from: 0 });
+    return nodeDetailLines(graph.nodes.find(node => node.id === 'retry')).join(' ');
+  };
+  let report = () => cardReport(service, service.getCard('retry')).reason;
+  sg.merge('workflowCards/retry', { metadata: { escalation } }, 'test');
+  assert.match(details(true), /Reason: Missing verification result.*Responsible: daemon.*Next: Check recovery.*Wake on: timer/);
+  assert.match(report(), /Missing verification result.*Scheduler checks recovery/);
+  assert.doesNotMatch(details(true) + report(), /sample-value/);
+  assert.doesNotMatch(details(false), /Missing verification result/);
+
+  sg.merge('workflowCards/retry', { blockers: ['Paused in the tracker.'] }, 'test');
+  assert.match(details(true), /State: paused.*Waiting: paused/);
+  assert.doesNotMatch(details(true), /Missing verification result/);
+  sg.merge('workflowCards/retry', {
+    blockers: [], recoveryFlags: ['needs_resume'], metadata: { escalation: { ...escalation, humanEscalated: true } },
+  }, 'test');
+  assert.match(details(true), /Waiting: run_error.*Wake on: reconcile/);
+  assert.match(report(), /Scheduler checks recovery on reconciliation/);
+  assert.doesNotMatch(details(true) + report(), /Missing verification result/);
 });
 
 it('limits wait details to a redacted summary and binds receipts and stops to their own card', () => {

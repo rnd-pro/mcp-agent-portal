@@ -1,4 +1,5 @@
 import { normalizeWorkflowEscalationState, waitsForPerson } from '../../iso/workflow-board.js';
+import { redactText } from '../chat-events/redaction.js';
 import { cardPauses } from '../orchestration/card-pause.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 import {
@@ -20,13 +21,10 @@ function upstreamName(card) {
 const START_WAITS = new Set(['start_failed', 'server_not_running']);
 
 // The open cards a waiting card depends on, by task number or title.
-function dependencyReason(service, card) {
-  let upstream = (card.dependsOn ?? [])
-    .map(dep => service.orchestration.stateGraph.get(`workflowCards/${dep.cardId}`))
-    .filter(Boolean);
-  let open = upstream.filter(item => boardOf(service, item)?.columns
-    .find(column => column.id === item.columnId)?.automation?.action !== 'close');
-  let names = (open.length ? open : upstream).map(item => {
+function dependencyReason(service, targets = []) {
+  let names = targets.map(id => {
+    let item = service.orchestration.stateGraph.get(`workflowCards/${id}`);
+    if (!item) return id;
     let limit = limitReason(service.cardWaiting(item.id));
     return limit ? `${upstreamName(item)} (${limit})` : upstreamName(item);
   });
@@ -52,14 +50,14 @@ function limitReason(waiting) {
 }
 
 // Keep the full reason in the claim note even when the single-line stage is shortened.
-function waitReason(service, card, column, waiting) {
+function waitReason(service, column, waiting) {
   let { reason, cause, message, actor, nextAction, dueAt } = waiting;
   let label = limitReason(waiting) ?? (cause ? `${reason} (${cause})` : reason);
   let stage = columnTitle(column);
   if (reason === 'guard') return nextAction ? `${stage}: ${message}` : message ?? label;
   if (reason === 'dependency') {
     if (actor) return `${stage}: ${actor} — ${message}. ${nextAction}`;
-    let target = dependencyReason(service, card);
+    let target = dependencyReason(service, waiting.targets);
     if (target === 'dependency') return target;
     let detail = message ? ` — ${message}` : '';
     return `${target}${detail}. Board resumes ${stage} on upstream release.`;
@@ -69,7 +67,7 @@ function waitReason(service, card, column, waiting) {
     return `${label}. ${owner} retries ${stage} when capacity is available.`;
   }
   if (reason === 'backoff' || reason === 'run_error') {
-    let why = card.metadata?.escalation?.detail ?? message ?? waiting.detail ?? label;
+    let why = message ?? waiting.detail ?? label;
     let when = dueAt ? ` at ${timeOf(dueAt)}` : ' on reconciliation';
     return `${stage}: ${why}. Scheduler checks recovery${when}.`;
   }
@@ -121,7 +119,8 @@ export function cardStatus(service, card, column) {
     report = {
       state: 'waiting',
       kind: waiting.cause === 'cli_missing' || START_WAITS.has(waiting.cause) ? waiting.cause : waiting.reason,
-      reason: waitReason(service, card, column, waiting),
+      // A dependency label may include another card's original provider error.
+      reason: redactText(waitReason(service, column, waiting)),
     };
   }
   return { active, report };
@@ -166,7 +165,7 @@ function childStatus(service, { card, column }, ancestors) {
     questionKey: report.questions?.[0].key,
     guard: report.kind === 'guard' ? report : undefined,
     delay: ['dependency', 'capacity', 'backoff', 'run_error'].includes(report.kind)
-      && report.reason !== 'dependency' ? `${card.title ?? card.id}: ${report.reason}` : null,
+      && report.reason !== 'dependency' ? `${redactText(card.title ?? card.id)}: ${report.reason}` : null,
     startWait: START_WAITS.has(report.kind) ? ` (${report.reason})` : '',
     missingCli: report.kind === 'cli_missing' ? report : undefined,
     atLimit: report.kind === 'guard' && card.metadata?.orchestratorBlock?.cause === 'root_convergence',
@@ -185,7 +184,7 @@ function stageOf(report, column, child) {
   if (!child) return columnTitle(column);
   if (!child.paused && child.delay) return child.delay;
   let suffix = child.paused ? ' (paused)' : child.startWait;
-  return `${columnTitle(child.column)}: ${child.title}${suffix}`;
+  return redactText(`${columnTitle(child.column)}: ${child.title}${suffix}`);
 }
 
 // A card can outlive its board: it then counts as open, and the row still reports the others.

@@ -74,7 +74,9 @@ describe('a card its provider limited', () => {
     assertWaits(board);
     assert.equal(board.turns('b').length, 1, 'nothing started during the wait');
     assert.match(board.service.cardWaiting('c').message, /^Part b: Provider "claude" quota window is used up$/);
-    assert.match(cardReport(board.service, board.card('c')).stage, /^Waiting: dependency on Part b \(Claude limit, resets .*\d\d:\d\d\)$/);
+    let report = cardReport(board.service, board.card('c'));
+    assert.match(report.stage, /^Waiting: dependency on Part b \(Claude limit, resets .*\d\d:\d\d\) — Part b: Provider "claude"/);
+    assert.match(report.reason, /Board resumes .* on upstream release\.$/);
 
     await board.pass(HOUR);
     assert.equal(board.runOf('b').status, 'running');
@@ -85,6 +87,47 @@ describe('a card its provider limited', () => {
     await board.pass(10 * MINUTE);
     assert.equal(board.turns('c').length, 1);
     assert.equal(board.runOf('c').status, 'running');
+  });
+
+  it('reports only outstanding prerequisites, excluding a released provider limit and satisfied signals', async () => {
+    let board = await limitedBoard();
+    let { service, sg } = board;
+    await board.limit(2 * HOUR);
+    await board.pass(12 * MINUTE, 6 * MINUTE);
+    for (let id of ['checked', 'finished', 'pending']) {
+      service.createOrUpdateCard({ ...item(id, 'docs'), columnId: 'ideas', actor: 'test' });
+    }
+    sg.set('workflowChecks/checked', { checks: { audit: true } }, 'test');
+    sg.set('workflowRuns/result', { id: 'result', cardId: 'finished', status: 'completed', startedAt: 1, completedAt: 2 }, 'test');
+    board.patchCard('c', { dependsOn: [
+      { cardId: 'b', onUpstreamFailure: 'release' },
+      { cardId: 'finished', releaseWhen: 'run_success' },
+      { cardId: 'checked', releaseWhen: 'audit_passed' },
+      { cardId: 'pending' },
+    ] }, { dependencyBlock: { blockedAt: board.clock.value, releasedEdges: ['b'] } });
+    let waiting = service.cardWaiting('c');
+    assert.deepEqual(waiting.targets, ['pending']);
+    assert.equal(waiting.message, undefined);
+    assert.equal(waiting.nextAction, 'Resume on release of pending.');
+    assert.match(cardReport(service, board.card('c')).reason, /^dependency on Part pending\. Board resumes/);
+    assertWaits(board);
+  });
+
+  it('redacts a refused start in the short stage and full note for both the source and its dependent', () => {
+    let { service, board, readyCard, card, patchCard } = openBoard();
+    let source = readyCard('source', { title: 'Build /home/example/worker' });
+    service.enqueueWorkItem(board, source, {
+      capacityWait: { reason: 'start_failed', message: 'Launch denied Bearer sample-value', since: 100, retryAt: 50_000 },
+    });
+    readyCard('follower');
+    patchCard('follower', { lifecycle: 'blocked', dependsOn: [{ cardId: source.id }] });
+    for (let id of [source.id, 'follower']) {
+      let report = cardReport(service, card(id));
+      for (let text of [report.stage, report.reason]) {
+        assert.match(text, /Launch denied.*Next try .*\d\d:\d\d/);
+        assert.doesNotMatch(text, /sample-value|example\/worker/);
+      }
+    }
   });
 
   it('does not count a limit of days towards the time a dependent may wait', async () => {
