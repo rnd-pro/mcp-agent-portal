@@ -235,8 +235,8 @@ export function createOwnerAnswers({
    * @param {object} card the card of the row
    * @param {object} task
    * @param {OwnerWord} word
-   * @returns {{given: object[], waiting: object[], received: boolean, asked: boolean}} the cards below that got it, those
-   *   that still ask, whether any card got it, and whether any card asked
+   * @returns {{given: object[], waiting: object[], received: boolean, asked: boolean, keepsAsking?: boolean}} the cards below
+   *   that got it, those that still ask, whether any card got it, whether any card asked, and whether one asks on after it
    */
   function giveAnswer(card, task, word) {
     let open = cardsWithQuestion(card);
@@ -276,14 +276,25 @@ export function createOwnerAnswers({
     result.received = decision.forCard || given.length > 0;
     let text = answerText(task, word);
     if (decision.forCard) {
-      reply(card, text + newLines(shown.get(questionOf(card)), input) + relayNote(result), `${replyId}:${input.text}`, source);
+      let question = questionOf(card);
+      reply(card, text + newLines(shown.get(question), input) + relayNote(result), `${replyId}:${input.text}`, source);
+      if (asksOn(card, question, identity, input)) result.keepsAsking = true;
     }
     for (let { item, question } of given) {
       // It has the answer already, or asks something else now.
       if (!hasQuestion(item) || questionOf(item) !== question) continue;
       reply(item, text + newLines(shown.get(question), input), `${replyId}:${input.text}:${item.id}`, source);
+      if (asksOn(item, question, identity, input)) result.keepsAsking = true;
     }
     return result;
+  }
+
+  // A card can keep its question after an answer that settles nothing. The next edit of the row is judged alone then.
+  function asksOn({ id }, question, identity, input) {
+    let card = cardOrNull(id);
+    if (!card || !hasQuestion(card) || questionOf(card) !== question) return false;
+    record(card, `${identity}:${question}`, 'The answer left the question open.', [shownRecord(question, input)]);
+    return true;
   }
 
   function answerText(task, { status = null, changed = [], revision }) {
