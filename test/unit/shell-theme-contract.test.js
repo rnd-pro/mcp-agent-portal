@@ -141,23 +141,6 @@ describe('portal shell theme contract', () => {
     }
   });
 
-  it('keeps tree and skill panels on provider theme tokens', () => {
-    for (let relative of [
-      'web/panels/FileTree/FileTree.css.js',
-      'web/panels/SkillManager/AgentPortalTree.css.js',
-      'web/panels/SkillManager/OpenLibraryTree.css.js',
-      'web/panels/SkillManager/SkillManager.css.js',
-      'web/panels/SkillManager/SkillMetadata.js',
-      'web/panels/CtxPanel/CtxPanel.css.js',
-    ]) {
-      let source = fs.readFileSync(path.join(ROOT, relative), 'utf8');
-      assert.equal(source.includes('hsl(35, 18%, 80%)'), false, `${relative} must not copy provider border fallback`);
-      assert.equal(source.includes('hsl(37, 30%'), false, `${relative} must not copy provider surface fallback`);
-      assert.equal(source.includes('hsl(30, 10%, 45%)'), false, `${relative} must not copy provider muted text fallback`);
-      assert.equal(source.includes('hsl(30, 15%, 18%)'), false, `${relative} must not copy provider text fallback`);
-    }
-  });
-
   it('keeps runtime event rows on the provider event feed primitive', () => {
     let actionTemplate = fs.readFileSync(path.join(ROOT, 'web/panels/ActionBoard/ActionBoard.tpl.js'), 'utf8');
     let actionLogic = fs.readFileSync(path.join(ROOT, 'web/panels/ActionBoard/ActionBoard.js'), 'utf8');
@@ -572,19 +555,6 @@ describe('portal shell theme contract', () => {
 
     let contextCard = fs.readFileSync(path.join(ROOT, 'web/panels/Marketplace/ContextCard.js'), 'utf8');
     assert.equal(contextCard.includes('style.color'), false, 'Marketplace context status color must use attributes and CSS tokens');
-  });
-
-  it('keeps marketplace accents on provider theme tokens', () => {
-    for (let relative of [
-      'web/panels/Marketplace/Marketplace.css.js',
-      'web/panels/Marketplace/McpCatalogSection.js',
-      'web/panels/Marketplace/Marketplace.js',
-    ]) {
-      let source = fs.readFileSync(path.join(ROOT, relative), 'utf8');
-      for (let literal of ['#a78bfa', '#7c3aed', '#4a9eff', '#2563eb', '#34d399', '#059669', '#f59e0b', '#d97706', '#6b7280', '#4b5563']) {
-        assert.equal(source.includes(literal), false, `${relative} must consume provider tokens instead of ${literal}`);
-      }
-    }
   });
 
   it('keeps workflow utility panels on provider theme tokens', () => {

@@ -1,94 +1,193 @@
 {
   "totals": {
-    "geometry": 436,
+    "geometry": 419,
     "weights": 30,
-    "uppercase": 9
+    "uppercase": 9,
+    "colors": 19,
+    "fonts": 10
   },
   "files": {
     "web/components/FollowRibbon/FollowRibbon.css.js": {
       "geometry": 7,
       "weights": 1,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 2
     },
     "web/components/GoogleWorkspaceSettings/GoogleWorkspaceSettings.css.js": {
       "geometry": 13,
       "weights": 1,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/ActionBoard/ActionBoard.css.js": {
       "geometry": 15,
       "weights": 1,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/ActiveContext/ActiveContext.css.js": {
       "geometry": 8,
       "weights": 0,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/AgentChat/AgentChat.css.js": {
       "geometry": 5,
       "weights": 2,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/AgentProcessGraph/AgentProcessGraph.css.js": {
       "geometry": 39,
       "weights": 0,
-      "uppercase": 2
+      "uppercase": 2,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/CodeViewer/CodeNavList.css.js": {
       "geometry": 0,
       "weights": 2,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/CtxPanel/CtxPanel.css.js": {
       "geometry": 14,
       "weights": 0,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
+    },
+    "web/panels/GitChanges/GitChangeGroup.js": {
+      "geometry": 0,
+      "weights": 0,
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 1
+    },
+    "web/panels/GitChanges/GitChangeItem.js": {
+      "geometry": 0,
+      "weights": 0,
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 1
+    },
+    "web/panels/GitChanges/ReviewComments.js": {
+      "geometry": 0,
+      "weights": 0,
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 1
+    },
+    "web/panels/GitChanges/ReviewEntry.js": {
+      "geometry": 0,
+      "weights": 0,
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 2
+    },
+    "web/panels/GitChanges/ReviewFile.js": {
+      "geometry": 0,
+      "weights": 0,
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 1
+    },
+    "web/panels/GitChanges/ReviewSet.css.js": {
+      "geometry": 0,
+      "weights": 0,
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 1
+    },
+    "web/panels/GitChanges/ReviewSubmit.js": {
+      "geometry": 0,
+      "weights": 0,
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 1
     },
     "web/panels/GraphFlows/GraphFlows.css.js": {
       "geometry": 14,
       "weights": 1,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/GroupManager/GroupManager.css.js": {
       "geometry": 49,
       "weights": 1,
-      "uppercase": 2
+      "uppercase": 2,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/HealthPanel/HealthPanel.css.js": {
       "geometry": 4,
       "weights": 1,
-      "uppercase": 1
+      "uppercase": 1,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/SettingsPanel/SettingsPanel.css.js": {
       "geometry": 67,
       "weights": 5,
-      "uppercase": 1
+      "uppercase": 1,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/WorkflowBoard/WorkflowBoard.css.js": {
       "geometry": 60,
       "weights": 3,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/WorkflowBoard/WorkflowCardInspector.css.js": {
-      "geometry": 70,
+      "geometry": 56,
       "weights": 4,
-      "uppercase": 3
+      "uppercase": 3,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/WorkflowBoard/WorkflowCardInspector.facts.css.js": {
-      "geometry": 14,
+      "geometry": 12,
       "weights": 1,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
     },
     "web/panels/dep-graph.css.js": {
       "geometry": 22,
       "weights": 1,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
+    },
+    "web/services/agent-process-graph.js": {
+      "geometry": 0,
+      "weights": 0,
+      "uppercase": 0,
+      "colors": 13,
+      "fonts": 0
+    },
+    "web/services/board-graph.js": {
+      "geometry": 0,
+      "weights": 0,
+      "uppercase": 0,
+      "colors": 6,
+      "fonts": 0
     },
     "web/style.css": {
-      "geometry": 35,
+      "geometry": 34,
       "weights": 6,
-      "uppercase": 0
+      "uppercase": 0,
+      "colors": 0,
+      "fonts": 0
     }
   }
 }
