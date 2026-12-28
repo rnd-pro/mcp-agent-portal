@@ -158,7 +158,7 @@ export function adoptStoredResult(taskId, task, stored, at) {
         ...(result?.sessionId ? { sessionId: result.sessionId } : {}),
         ...resumeEvidence(result),
         ...(stored.status === 'error' ? exitEvidence(result, taskId) : {}),
-        ...(stored.status === 'done' ? { reviewFinal: null, ...recoveryFinal(result, taskId) } : {}),
+        ...(stored.status === 'done' ? { reviewFinal: null, ...recoveryFinal(stored.error ? null : result, taskId) } : {}),
         ...(result?.providerLimit ? { providerLimit: result.providerLimit } : {}),
         ...(result?.suspended ? {
           suspended: {

@@ -358,6 +358,140 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     for (let text of ['A child found something.', CHANGE]) assert.ok(prompt().includes(text), text);
   });
 
+  it('does not replay a journal result when the interrupted inbox write succeeds later', async t => {
+    harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'Armed pickup' });
+    apply();
+    await harness.finish('task', UNDECIDED);
+    let commit = harness.sg.commit.bind(harness.sg);
+    let write = t.mock.method(harness.sg, 'commit', (ops, ...args) => {
+      if (ops.some(op => op.path === 'orchestratorInboxes/main')) throw new Error('Inbox unavailable');
+      return commit(ops, ...args);
+    });
+    assert.throws(() => report('restart', 'done'), /Inbox unavailable/);
+    write.mock.restore();
+    harness.clock.value = Date.now() + 1000;
+    await harness.tick();
+    assert.equal(turns(), 2);
+    assert.equal(prompt().split(CHANGE).length, 2);
+    await harness.finish('task', UNDECIDED);
+    report('restart', 'done');
+    await harness.tick();
+    assert.equal(turns(), 2);
+    harness.service.replyToCard({ cardId: 'task', body: 'Check the other part.' }, HUMAN);
+    await harness.tick();
+    assert.equal(turns(), 3);
+    assert.ok(!prompt().includes(CHANGE));
+  });
+
+  it('keeps a result arriving after inbox admission for exactly the next MAIN turn', async t => {
+    apply();
+    await harness.finish('task', UNDECIDED);
+    let { inboxes } = harness.service.orchestration;
+    let start = inboxes.startTurn;
+    t.mock.method(inboxes, 'startTurn', (...args) => {
+      let admitted = start(...args);
+      report('restart', 'done');
+      return admitted;
+    }, { times: 1 });
+    harness.service.replyToCard({ cardId: 'task', body: 'Check the other part.' }, HUMAN);
+    await harness.tick();
+    assert.equal(turns(), 2);
+    assert.ok(!prompt().includes(CHANGE));
+    await harness.finish('task', UNDECIDED);
+    await harness.tick();
+    assert.equal(prompt().split(CHANGE).length, 2);
+    await harness.finish('task', UNDECIDED);
+    await harness.tick();
+    assert.equal(turns(), 3);
+    assert.deepEqual(inboxes.pending('main'), []);
+  });
+
+  it('recognizes a journal result in the prompt even when its timestamp follows the start of the turn', async () => {
+    harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'Armed pickup' });
+    apply();
+    await harness.finish('task', UNDECIDED);
+    let beforeReport = harness.clock.value;
+    report('restart', 'done');
+    harness.clock.value = beforeReport;
+    await harness.tick();
+    assert.equal(prompt().split(CHANGE).length, 2);
+    await harness.finish('task', UNDECIDED);
+    harness.clock.value = Date.now() + 1000;
+    await harness.tick();
+    assert.deepEqual([turns(), block()], [2, 'undecided']);
+  });
+
+  for (let peer of ['paused', 'deferred', 'already notified']) {
+    it(`restores the initiating armed turn once after rollback when another card is ${peer}`, async () => {
+      harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'Armed pickup' });
+      apply('update');
+      await harness.finish('task', UNDECIDED);
+      let queuedPeer = peer !== 'already notified';
+      let notBefore = peer === 'deferred' ? Date.now() + 86_400_000 : null;
+      if (queuedPeer) {
+        let other = harness.readyCard('other', { projectId: null, metadata: { mainRequest: true } });
+        let entry = harness.service.enqueueWorkItem(harness.service.ensureBoard(), other, { notBefore });
+        assert.equal(entry.ok, true);
+        if (peer === 'paused') harness.patchCard('other', { recoveryFlags: ['blocked'] });
+      }
+      let { dir } = harness;
+      let previous = 'b'.repeat(40);
+      let reload = async () => {
+        await stopBoard(harness);
+        harness = openBoard({ dir, load: true });
+        harness.clock.value = Date.now() + 5000;
+      };
+      await reload();
+      writeDurable(handoverFile(dir), {
+        id: CHANGE, phase: 'rolled_back', authorization: { cardId: TARGET, commit: COMMIT },
+        stateDir: dir, previousCommit: previous, commit: COMMIT, fromGeneration: 1, generation: 3,
+        reason: 'Unhealthy candidate',
+      });
+      let wakes = 0;
+      let notify = (commit, generation) => createChangeResults({
+        stateDir: dir,
+        stateGraph: harness.sg,
+        claimed: () => /** @type {any} */ ({ commit, generation, activationId: CHANGE }),
+        wake: () => { wakes++; },
+      }).report();
+      notify(previous, 2);
+      notify(COMMIT, 3);
+      await harness.tick();
+      assert.deepEqual([wakes, turns()], [0, 1]);
+      notify(previous, 3);
+      notify(previous, 3);
+      if (!queuedPeer) {
+        await harness.task('other');
+        await harness.finish('other', UNDECIDED);
+        assert.deepEqual(harness.service.orchestration.inboxes.pending('main'), []);
+        let expires = harness.clock.value + 60_000;
+        record('workflowLeases', { id: 'task', cardId: 'task', leaseOwner: 'other', leaseExpiresAt: expires });
+        await harness.tick();
+        assert.equal(turns(), 1);
+        assert.equal(queued().length, 0);
+        harness.clock.value = expires + 1;
+      }
+      await harness.tick();
+      assert.deepEqual([wakes, turns()], [1, 2]);
+      assert.equal(harness.runOf('task').launch.trigger, 'runtime');
+      assert.equal(prompt().split(CHANGE).length, 2);
+      assert.match(prompt(), /rolled_back/);
+      assert.match(prompt(), /Unhealthy candidate/);
+      await harness.finish('task', UNDECIDED);
+      await reload();
+      notify(previous, 3);
+      await harness.tick();
+      assert.deepEqual([wakes, turns(), harness.pool.calls.length], [1, 2, 0]);
+      assert.equal(harness.sg.get(`${MAIN_RIGHTS_STATE_PATH}/${CHANGE}`).failed, true);
+      if (queuedPeer) {
+        let entries = Object.values(harness.sg.get('workflowQueueEntries'));
+        assert.deepEqual(entries.map(entry => [entry.cardId, entry.notBefore]), [['other', notBefore]]);
+        assert.equal(harness.turns('other').length, 0);
+        if (peer === 'paused') assert.ok(harness.card('other').recoveryFlags.includes('blocked'));
+      }
+    });
+  }
+
   it('starts no further turn after another backend start', async () => {
     apply();
     await harness.finish('task', UNDECIDED);

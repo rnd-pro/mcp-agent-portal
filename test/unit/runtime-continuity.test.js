@@ -189,8 +189,14 @@ describe('runtime continuity', () => {
     assert.equal(adopted({ outcome: { process: { code: null, signal: 'SIGTERM' } } }), undefined);
     assert.equal(adopted({ resumeFailure }), undefined);
     assert.equal(result('diagnosis', { status: 'done', result: { response } }).recoveryFinal, response);
+    assert.equal(result('error', { status: 'done', error: 'lost', result: { response } }).recoveryFinal, undefined);
     assert.equal(result('stale', { taskId: 'other', status: 'done', result: { response } }).recoveryFinal, undefined);
     assert.equal(result('partial', { status: 'done', result: { response, softTimeout: true } }).recoveryFinal, undefined);
+    for (let conflict of [{ signal: 'SIGTERM' }, { timeout: true }, { cancelled: true }, { error: 'lost' },
+      { deliveryUnknown: true }, { routeViolation: true }, { taskId: 'different' }]) {
+      let entry = result('disputed', { status: 'done', result: { response, ...conflict } });
+      assert.equal(entry.recoveryFinal, undefined, JSON.stringify(conflict));
+    }
   });
 
   it('expires finished cache records across restart while preserving work still in use', t => {

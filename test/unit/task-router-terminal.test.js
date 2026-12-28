@@ -419,6 +419,19 @@ describe('TaskRouter terminal lifecycle handling', () => {
     assert.deepEqual(seen[0], { reason: 'restart', sessionId: 's1' }, 'no reader sees a finished run first');
   });
 
+  it('ignores a recovery answer contradicted by the notification or by the underlying result', t => {
+    let { sg, router } = createRouter(t);
+    let response = 'RECOVERY_DECISION: {"runId":"earlier"}';
+    for (let [taskId, data] of [
+      ['valid', { result: { response } }],
+      ['lost', { error: 'unconfirmed', result: { response } }],
+      ['interrupted', { result: { response, signal: 'SIGTERM' } }],
+    ]) {
+      router.route({ params: { taskId, type: 'done', data } });
+      assert.equal(sg.get('tasks/' + taskId).recoveryFinal, taskId === 'valid' ? response : undefined);
+    }
+  });
+
   it('binds the review verdict only to the successful final task result at settlement', t => {
     let { router, sg } = createRouter(t);
     let response = 'COMPLETION_PROOF: PASS';

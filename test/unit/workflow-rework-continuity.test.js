@@ -574,6 +574,11 @@ describe('rework continuity, findings and timeout chat', () => {
     await service.getBoardProjectionWithRuntime({ boardId: board.id, reconcileRuntime: true });
     assert.equal(service.getCard(cardId).metadata.runRecovery.phase, 'diagnose');
     listed.recoveryFinal = text;
+    listed.signal = 'SIGTERM';
+    await service.getBoardProjectionWithRuntime({ boardId: board.id, reconcileRuntime: true });
+    assert.equal(service.getCard(cardId).metadata.runRecovery.phase, 'diagnose');
+    assert.equal(delegations.length, 2);
+    delete listed.signal;
     await service.getBoardProjectionWithRuntime({ boardId: board.id, reconcileRuntime: true });
     await service.drainWorkflowQueue(board.id, {});
     assert.equal(delegations[2].session_id, 'session-stopped');

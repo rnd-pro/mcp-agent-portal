@@ -52,14 +52,14 @@ export function resumeEvidence(result) {
 export function recoveryFinal(result, taskId) {
   let text = result?.response;
   let outcome = result?.outcome;
-  if (typeof text !== 'string' || (result.taskId && result.taskId !== taskId)
+  if (typeof text !== 'string' || (result.taskId != null && result.taskId !== taskId)
     || result.softTimeout || result.stopped || result.suspended || result.errors?.length || result.resumeFailure
+    || result.signal || result.timeout || result.error || result.cancelled || result.deliveryUnknown || result.routeViolation
     || (result.exitCode !== undefined && result.exitCode !== 0)
     || (outcome && (outcome.turn?.status !== 'completed' || outcome.process?.code !== 0
       || outcome.process.signal || outcome.process.timeout))) return {};
   if (text.trim().startsWith('RECOVERY_DECISION: ')) return text.length <= 18000 ? { recoveryFinal: text.trim() } : {};
   // Keep only the deciding signal. Never infer a signature from streaming messages or tool events.
-  if (result.signal || result.timeout || result.error) return {};
   let verdict = taskId && auditVerdict(text);
   if (!verdict) return {};
   let checklistFailed = checklistReport(text).some(line => line.status === 'FAIL');

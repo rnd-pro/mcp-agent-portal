@@ -2087,6 +2087,7 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     /** @type {string|null} Admission identity supplied when the run was dispatched. */
     admissionId: textOrNull(input.admissionId ?? input.admission_id),
     transitionId: textOrNull(input.transitionId ?? input.transition_id),
+    ...(Array.isArray(input.runtimeResultIds) ? { runtimeResultIds: textArray(input.runtimeResultIds) } : {}),
     launch: input.launch ? {
       trigger: textOrNull(input.launch.trigger),
       actor: textOrNull(input.launch.actor),

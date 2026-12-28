@@ -13,7 +13,8 @@ import { createGroup } from '../../packages/agent-pool-mcp/src/tools/groups.js';
 import { TaskRouter } from '../../src/node/proxy/task-router.js';
 import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
-import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { agentPrincipal, callerRefusal, humanPrincipal } from '../../src/node/server/principal.js';
+import { callerFromTaskSecret } from '../../src/node/server/agent-identity-resolver.js';
 import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
 import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
 import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
@@ -306,20 +307,49 @@ async function interruptedMain(h, code = 1, pid = null) {
 
 it('recovers a direct MAIN turn through read-only self-diagnosis before acting', async () => {
   let h = open();
+  let canRestart = run => {
+    let store = { resolve: () => ({ taskId: run.taskIds[0], serverAssignedSlug: 'orchestrator' }) };
+    return !callerRefusal(callerFromTaskSecret('fixture', { store }), 'process.restart');
+  };
   await h.poll();
   await h.tick();
   let initial = h.runOf(MAIN);
+  assert.ok(canRestart(initial));
   await interruptedMain(h);
   await h.tick();
   let diagnosis = h.runOf(MAIN);
+  assert.ok(!canRestart(initial));
+  assert.ok(!canRestart(diagnosis));
   assert.equal(diagnosis.recoveryFor, initial.id);
   assert.equal(diagnosis.projectOrchestrator, 'main');
   assert.equal(h.pool.calls.at(-1).read_only, true);
   await h.finish(MAIN, decide(initial, 'retry_same'));
   await h.tick();
   assert.equal(h.runOf(MAIN).recoveryDecision, diagnosis.id);
+  assert.ok(canRestart(h.runOf(MAIN)));
   assert.equal(h.pool.calls.at(-1).session_id, 'same-main-session');
   assert.equal(h.turns().length, 3);
+});
+
+it('keeps the actual context refusal and the original MAIN history when diagnosis cannot start', async () => {
+  let h = open();
+  await h.poll();
+  await h.tick();
+  let { sessionChatId } = h.runOf(MAIN);
+  h.sg.appendChatMessage(sessionChatId, { role: 'user', text: 'x'.repeat(600_000) });
+  await interruptedMain(h);
+  let count = () => h.sg.readWorkingChat(sessionChatId).messages.filter(message => message.role === 'user').length;
+  let before = count();
+  await h.tick();
+  let rejected = h.runOf(MAIN);
+  assert.equal(rejected.routing.reason, 'context_budget_exceeded');
+  assert.match(rejected.error, /context budget/);
+  assert.equal(rejected.taskIds.length, 0);
+  assert.equal(count(), before);
+  assert.equal(h.sg.readWorkingChat(sessionChatId).sessionId, 'same-main-session');
+  await h.tick();
+  assert.equal(h.runOf(MAIN).id, rejected.id);
+  assert.equal(h.pool.calls.length, 1);
 });
 
 it('restores a MAIN diagnosis once on the same conversation across restart and a late callback', async () => {
@@ -665,6 +695,12 @@ it('restores an existing project diagnostic session through a rotating resource 
     },
   });
   h.patchCard(MAIN, {}, { resourceGroup: group });
+  // Another card's preflight failed on the shared chat after the last actual turn.
+  h.sg.set('workflowRuns/unstarted', {
+    id: 'unstarted', cardId: 'neighbor', status: 'failed', taskIds: [],
+    sessionChatId: project.sessionChatId, startedAt: project.startedAt + 1,
+    routing: { refused: true, kind: 'context', reason: 'context_budget_exceeded' },
+  }, 'test');
   await failedAttempt(h);
   await h.tick();
   let call = h.pool.calls.at(-1);

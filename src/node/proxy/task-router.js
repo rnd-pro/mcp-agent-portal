@@ -174,7 +174,7 @@ export class TaskRouter {
         let result = data?.result ?? data;
         Object.assign(taskUpdate, resumeEvidence(result));
         if (type === 'error') Object.assign(taskUpdate, exitEvidence(result, taskId));
-        if (type === 'done') Object.assign(taskUpdate, { reviewFinal: null }, recoveryFinal(result, taskId));
+        if (type === 'done') Object.assign(taskUpdate, { reviewFinal: null }, recoveryFinal(data?.error ? null : result, taskId));
         if (validSessionId(result?.sessionId)) taskUpdate.sessionId = result.sessionId;
         if (type === 'error' && typeof data?.error === 'string') taskUpdate.error = data.error.slice(0, 400);
         if (result?.suspended) taskUpdate.suspended = { ...result.suspended, sessionId: result.sessionId ?? null };
