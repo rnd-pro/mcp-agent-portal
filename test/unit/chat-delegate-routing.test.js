@@ -7,6 +7,7 @@ import path from 'node:path';
 
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createCloudTeamMemory } from '../../src/node/team-memory/cloud-team-memory.js';
+import { TaskRouter } from '../../src/node/proxy/task-router.js';
 import { extractResourceGroupDiagnostics, parseResourceGroupDiagnostics, prepareDelegateTaskCall } from '../../src/node/proxy/chat-delegate-routing.js';
 
 describe('chat delegate routing', () => {
@@ -28,6 +29,74 @@ describe('chat delegate routing', () => {
     await sg.flushChatWrites();
     sg.flush();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  describe('a chat whose saved conversation is gone', () => {
+    function chatWithSession(fields = {}) {
+      let project = sg.addProject({ path: tmpDir, name: 'Project' });
+      let chat = sg.createChat({ name: 'Talk', projectId: project.id, agent: 'orchestrator', provider: 'claude', ...fields }, 'test');
+      sg.updateChatSession(chat.id, 'saved-session');
+      return chat;
+    }
+
+    function endWithoutConversation(chat, evidence = 'missing_reported') {
+      let router = new TaskRouter({ ...proxyManager, stateGraph: sg });
+      sg.updateChatTask(chat.id, 'task-gone');
+      router.route({ params: { taskId: 'task-gone', type: 'error', data: {
+        meta: { chatId: chat.id },
+        error: 'No conversation found',
+        result: { resumeFailure: { provider: 'claude', sessionId: 'saved-session', evidence } },
+      } } });
+    }
+
+    let send = (chat, options = {}) => prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id, session_id: 'saved-session', prompt: 'Go on with the draft.',
+    }, { stateGraph: sg, source: 'chat', ...options });
+    let eventsOf = chat => sg.getChat(chat.id).messages.filter(item => item.type?.startsWith('session_'));
+
+    it('tells the person, and starts a new conversation with the next message', async () => {
+      let chat = chatWithSession();
+      endWithoutConversation(chat);
+      assert.deepEqual(eventsOf(chat).map(item => item.type), ['session_missing']);
+      let { args } = await send(chat);
+      assert.equal(args.session_id, undefined);
+      assert.match(args.prompt, /^\[Session\] The earlier messages of this chat are not available[^]*Go on with the draft\.$/);
+      assert.deepEqual(eventsOf(chat).map(item => item.type), ['session_missing', 'session_replaced']);
+      assert.equal(eventsOf(chat)[1].details.reason, 'history_missing');
+
+      sg.updateChatSession(chat.id, 'new-session');
+      let next = await send(chat, {});
+      assert.equal(next.args.session_id, 'new-session', 'a page that still names the gone conversation goes on in the new one');
+      assert.doesNotMatch(next.args.prompt, /\[Session\]/);
+      assert.equal(eventsOf(chat).at(-1).type, 'session_resumed');
+      let resumed = await prepareDelegateTaskCall(proxyManager, 'delegate_task', { chat_id: chat.id, prompt: 'And now?' }, { stateGraph: sg, source: 'chat' });
+      assert.equal(resumed.args.session_id, 'new-session');
+      assert.doesNotMatch(resumed.args.prompt, /\[Session\]/);
+    });
+
+    it('keeps the conversation for every other failure and for every caller but the person', async () => {
+      let chat = chatWithSession();
+      endWithoutConversation(chat, 'uncertain');
+      assert.deepEqual(eventsOf(chat), []);
+      assert.equal((await send(chat)).args.session_id, 'saved-session');
+      endWithoutConversation(chatWithSession());
+      let gone = chatWithSession();
+      sg.updateChat(gone.id, { missingSession: 'saved-session' });
+      assert.equal((await send(gone, { source: 'board' })).args.session_id, 'saved-session');
+    });
+
+    it('leaves the chats of MAIN, of a project orchestrator and of a card to their recovery', async () => {
+      let main = chatWithSession();
+      let project = chatWithSession();
+      let card = chatWithSession({ workItemKey: 'card-1' });
+      sg.set('orchestrationMain', { chatId: main.id });
+      sg.set('projectOrchestrators', { shop: { chatId: project.id } });
+      for (let chat of [main, project, card]) {
+        endWithoutConversation(chat);
+        assert.deepEqual(eventsOf(chat), []);
+        assert.equal((await send(chat)).args.session_id, 'saved-session');
+      }
+    });
   });
 
   it('applies chat orchestration defaults to same-chat MCP delegation', async () => {
@@ -199,8 +268,7 @@ describe('chat delegate routing', () => {
       prompt: 'Continue same route',
     }, { stateGraph: sg, source: 'test' });
     assert.equal(inherited.args.session_id, 'claude-session');
-    assert.match(inherited.args.fallback_prompt, /earlier messages of this chat are not available/);
-    assert.ok(inherited.args.fallback_prompt.endsWith(inherited.args.prompt));
+    assert.equal(inherited.args.fallback_prompt, undefined);
 
     let switched = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
       chat_id: chat.id,

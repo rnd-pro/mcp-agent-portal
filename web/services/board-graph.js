@@ -92,6 +92,9 @@ function makeEdge({ from, to, kind, label, params = {} }) {
     id: `${from}:out->${to}:in:${kind}:${label || ''}`,
     kind,
     label,
+    ...(kind === 'workflow.board.decomposition' || kind === 'workflow.board.dependency'
+      ? { direction: 'forward' }
+      : {}),
     source: { nodeId: from, port: 'out' },
     target: { nodeId: to, port: 'in' },
     params,
@@ -157,7 +160,7 @@ function transitionClass(transition, columnRank) {
 
 /**
  * Pure adapter (AD-12): turn a frozen `workflow-board-projection/v2` into a `graph-model-v1`. Columns
- * and cards become nodes; board transitions and card dependencies become edges. Card lifecycle/queue
+ * and cards become nodes; transitions, parent links and dependencies become edges. Card lifecycle/queue
  * state is encoded as node `state` + badges so blocked/queued/running cards render distinctly. No DOM,
  * no fetch, deterministic — mirrors web/services/agent-process-graph.js.
  */
@@ -249,7 +252,7 @@ export function buildWorkflowBoardGraphModel(projection = {}) {
         from: columnNodeId(columnId),
         to: nodeId,
         kind: 'workflow.board.placement',
-        label: lifecycle,
+        label: card.waiting?.cause === 'child_cards' ? 'waiting: children' : lifecycle,
         params: { columnId, lifecycle },
       }));
     }
@@ -273,6 +276,16 @@ export function buildWorkflowBoardGraphModel(projection = {}) {
   for (let card of cards) {
     let id = normalizeText(card?.id);
     if (!id) continue;
+    let parentId = normalizeText(card.parentCardId);
+    if (parentId && parentId !== id && cardIds.has(parentId)) {
+      addEdge(makeEdge({
+        from: cardNodeId(parentId),
+        to: cardNodeId(id),
+        kind: 'workflow.board.decomposition',
+        label: 'child',
+        params: { fromCardId: parentId, toCardId: id },
+      }));
+    }
     for (let dependency of asArray(card.dependsOn)) {
       let upstreamId = normalizeText(dependency?.cardId);
       if (!upstreamId || !cardIds.has(upstreamId)) continue;
@@ -305,6 +318,7 @@ export function buildWorkflowBoardGraphModel(projection = {}) {
       columnCount: columnIds.size,
       cardCount: cardIds.size,
       transitionCount: edges.filter(edge => edge.kind.startsWith('workflow.board.transition.')).length,
+      decompositionCount: edges.filter(edge => edge.kind === 'workflow.board.decomposition').length,
       dependencyCount: edges.filter(edge => edge.kind === 'workflow.board.dependency').length,
       blockedOnDependencyCount: queueSummary.blockedOnDependencyCount
         ?? telemetry.blockedOnDependencyCount

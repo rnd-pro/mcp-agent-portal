@@ -5,6 +5,7 @@ import {
   answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
 } from './board-report.js';
 import { answerHint, childRunState, questionsWithNotice, questionWithOptions, waitingRollupReport, withChildQuestions } from './tracker-reports.js';
+import { sentence } from '../run-answer-turns.js';
 import { formatTrackerDate } from './tracker-rows.js';
 
 function columnTitle(column) {
@@ -19,18 +20,32 @@ function upstreamName(card) {
 // A turn that could not start, with the time of the next try.
 const START_WAITS = new Set(['start_failed', 'server_not_running']);
 
-// The open cards a waiting card depends on, by task number or title.
-function dependencyReason(service, card) {
-  let upstream = (card.dependsOn ?? [])
+function upstreamOf(service, card) {
+  return (card.dependsOn ?? [])
     .map(dep => service.orchestration.stateGraph.get(`workflowCards/${dep.cardId}`))
     .filter(Boolean);
-  let open = upstream.filter(item => boardOf(service, item)?.columns
-    .find(column => column.id === item.columnId)?.automation?.action !== 'close');
+}
+
+function isOpenCard(service, card) {
+  return boardOf(service, card)?.columns.find(column => column.id === card.columnId)?.automation?.action !== 'close';
+}
+
+// The open cards a waiting card depends on, by task number or title. `limited`: a provider limit of one explains the wait.
+function dependencyReason(service, card) {
+  let upstream = upstreamOf(service, card);
+  let open = upstream.filter(item => isOpenCard(service, item));
+  let limited = false;
   let names = (open.length ? open : upstream).map(item => {
-    let limit = limitReason(service.cardWaiting(item.id));
-    return limit ? `${upstreamName(item)} (${limit})` : upstreamName(item);
+    let waiting = service.cardWaiting(item.id);
+    let limit = limitReason(waiting);
+    limited ||= Boolean(limit);
+    let state = limit ?? (waiting?.reason === 'paused' ? 'paused' : null);
+    return state ? `${upstreamName(item)} (${state})` : upstreamName(item);
   });
-  return names.length ? `dependency on ${names.join(', ')}` : 'dependency';
+  return {
+    target: names.length ? `dependency on ${names.join(', ')}` : 'dependency',
+    limited,
+  };
 }
 
 function timeOf(dueAt) {
@@ -49,6 +64,33 @@ function limitReason(waiting) {
   let label = `${provider[0].toUpperCase()}${provider.slice(1)} limit`;
   if (!waiting.dueAt) return label;
   return `${label}, ${waiting.cause === 'quota' ? 'resets' : 'next try'} ${timeOf(waiting.dueAt)}`;
+}
+
+// Keep the full reason in the claim note even when the single-line stage is shortened.
+function waitReason(service, card, column, waiting) {
+  let { reason, cause, message, actor, nextAction, dueAt } = waiting;
+  let label = limitReason(waiting) ?? (cause ? `${reason} (${cause})` : reason);
+  let stage = columnTitle(column);
+  if (reason === 'guard') return nextAction ? `${stage}: ${message}` : message ?? label;
+  if (reason === 'dependency') {
+    if (actor) return `${stage}: ${actor} — ${sentence(message)} ${nextAction}`;
+    let { target, limited } = dependencyReason(service, card);
+    if (limited || target === 'dependency') return target;
+    return `${sentence(message ? `${target} — ${message}` : target)} Board resumes ${stage} on upstream release.`;
+  }
+  if (reason === 'capacity' && cause !== 'cli_missing') {
+    let owner = waiting.owner === 'orchestrator' ? 'Orchestrator' : 'Scheduler';
+    return `${label}. ${owner} retries ${stage} when capacity is available.`;
+  }
+  if (reason === 'backoff' || reason === 'run_error') {
+    // Without the answer of an ended audit, which only the orchestrator reads.
+    let why = sentence(message ?? card.metadata?.escalation?.detail?.split('\n')[0] ?? waiting.detail ?? label);
+    if (nextAction) return `${stage}: ${why} ${nextAction}`;
+    let returned = reason === 'backoff' && card.metadata?.escalation?.kind === 'rework';
+    let when = dueAt ? ` at ${timeOf(dueAt)}` : returned ? '' : ' on reconciliation';
+    return `${stage}: ${why} ${returned ? 'Orchestrator decides the next step' : 'Scheduler checks recovery'}${when}.`;
+  }
+  return label;
 }
 
 // Card metadata is free: only the normalized options are safe to show.
@@ -75,7 +117,8 @@ export function cardStatus(service, card, column) {
   // The row reports the child cards themselves.
   if (waiting?.cause === 'child_cards') return { active, report };
   let needsDecision = waiting?.reason === 'run_error' && waiting.owner !== 'daemon';
-  if (column?.automation?.action === 'await_human' || waitsForPerson(waiting, card) || needsDecision) {
+  let inDecisionLane = column?.automation?.action === 'await_human' && waiting?.reason !== 'guard';
+  if (inDecisionLane || waitsForPerson(waiting, card) || needsDecision) {
     let escalation = card.metadata?.escalation;
     let question = needsDecision ? waiting.detail ?? waiting.message
       : waiting?.reason === 'hold' ? `Approve the finished work in "${columnTitle(column)}", or say what to change.` : null;
@@ -93,12 +136,10 @@ export function cardStatus(service, card, column) {
       ],
     };
   } else if (waiting) {
-    let cause = limitReason(waiting) ?? (waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason);
     report = {
       state: 'waiting',
       kind: waiting.cause === 'cli_missing' || START_WAITS.has(waiting.cause) ? waiting.cause : waiting.reason,
-      reason: waiting.reason === 'guard' ? waiting.message ?? cause
-        : waiting.reason === 'dependency' ? dependencyReason(service, card) : cause,
+      reason: waitReason(service, card, column, waiting),
     };
   }
   return { active, report };
@@ -129,7 +170,9 @@ function childStatus(service, { card, column }, ancestors) {
   let queued = card.lifecycle === 'queued' || card.lifecycle === 'admitting';
   let passive = ancestors.has(card.id) && !active && !queued && report.state === 'running';
   let paused = !active && report.kind !== 'decision' && cardPauses(card).length > 0;
-  let state = passive || paused ? 'blocked' : childRunState(report);
+  // A planned card that never started reports no wait of its own, but only its prerequisite can go on.
+  let planned = !active && !queued && report.state === 'running' && upstreamOf(service, card).some(item => isOpenCard(service, item));
+  let state = passive || paused || planned ? 'blocked' : childRunState(report);
   return {
     paused,
     id: card.id,
@@ -142,6 +185,8 @@ function childStatus(service, { card, column }, ancestors) {
     options: report.options,
     questionKey: report.questions?.[0].key,
     guard: report.kind === 'guard' ? report : undefined,
+    delay: ['dependency', 'capacity', 'backoff', 'run_error'].includes(report.kind)
+      && report.reason !== 'dependency' ? `${card.title ?? card.id}: ${report.reason}` : null,
     startWait: START_WAITS.has(report.kind) ? ` (${report.reason})` : '',
     missingCli: report.kind === 'cli_missing' ? report : undefined,
     atLimit: report.kind === 'guard' && card.metadata?.orchestratorBlock?.cause === 'root_convergence',
@@ -158,6 +203,7 @@ function stageOf(report, column, child) {
     return `Waiting: ${[...texts.map(text => text.split('\n')[0]), ...(report.notice ? [report.notice] : [])].join('; ')}`;
   }
   if (!child) return columnTitle(column);
+  if (!child.paused && child.delay) return child.delay;
   let suffix = child.paused ? ' (paused)' : child.startWait;
   return `${columnTitle(child.column)}: ${child.title}${suffix}`;
 }
@@ -200,13 +246,18 @@ function parentReport({ active, report }, children, closed) {
   let stopped = !active && report.kind === 'dependency' && !children.some(child => child.active || child.state === 'able')
     && children.find(child => child.atLimit);
   if (stopped) return stopped.guard;
-  if (!active && report.kind === 'cli_missing') return questionsWithNotice(report, children);
-  if (active || (report.state === 'waiting' && report.kind !== 'guard')) return report;
   let rollup = waitingRollupReport(children);
+  // The question of a part comes before the wait of the card above: only the owner answers it.
+  let asked = report.kind === 'dependency' && rollup?.kind === 'decision';
+  if (!active && (report.kind === 'cli_missing' || asked)) return questionsWithNotice(report, children);
+  if (active || (report.state === 'waiting' && report.kind !== 'guard')) return report;
   if (!rollup) {
     let stopped = !children.some(child => child.active) && children.find(child => child.missingCli);
     if (stopped) return questionsWithNotice(stopped.missingCli, children);
     if (report.kind === 'guard' && children.some(child => child.active)) return { state: 'running' };
+    if (report.state === 'running' && children[0]?.delay && children[0].state === 'blocked') {
+      return { state: 'waiting', kind: 'dependency', reason: children[0].delay };
+    }
     return report;
   }
   let held = closed && children.find(child => child.held);

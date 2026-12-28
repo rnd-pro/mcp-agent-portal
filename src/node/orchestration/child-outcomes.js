@@ -1,8 +1,7 @@
 // What a parent card hears about a child: that it closed, that it stopped, or that it asks a person. A finished
 // stage run is progress of a child that its own orchestrator carries on; it is never reported.
 import { hasActiveEscalation, isCardReply, isWakeDrivingReturn } from '../../iso/workflow-board.js';
-import { isOrchestratorRun } from '../workflow-orchestrator-return.js';
-import { RESTART_CAP } from '../workflow-card-ordering.js';
+import { isDecidingTurn } from '../workflow-orchestrator-return.js';
 import { DEAD_RUN_STATUSES } from './card-replies.js';
 
 /**
@@ -21,8 +20,9 @@ import { DEAD_RUN_STATUSES } from './card-replies.js';
  * @param {(card: object) => object[]} board.workBelow the cards that carry the work below a card
  * @param {(cardId: string) => object[]} board.childrenOf
  * @param {(card: object) => {runId: string, at: number, reason: string}|null} board.heldRunOf
+ * @param {ReturnType<typeof import('./stop-ladder.js').createStopLadder>} board.stopLadder
  */
-export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, childrenOf, heldRunOf }) {
+export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, childrenOf, heldRunOf, stopLadder }) {
   let outcomeId = (child, outcome) => `${child.id}:${outcome.key}`;
 
   // A closed child whose decomposed work is still open closes with the last card below it.
@@ -56,17 +56,17 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
         at: held.at,
       };
     }
-    let { orchestratorBlock: stop, escalation } = child.metadata ?? {};
-    // The convergence limit holds the parent too, and the restart limit is reported when it is reached.
-    if (stop && !['root_convergence', RESTART_CAP].includes(stop.cause)) {
+    let stop = stopLadder.stopOf(child);
+    if (stop) {
       return {
-        key: `stopped:${stop.at}`,
+        key: `stopped:${stop.key}`,
         kind: 'discovered',
         detail: `Card ${child.id} "${child.title}" stopped: ${stop.detail}`,
-        at: Number(stop.at),
+        at: stop.at,
       };
     }
-    if (stop || !hasActiveEscalation(child) || escalation.kind !== 'needs_human') return null;
+    let { orchestratorBlock, escalation } = child.metadata ?? {};
+    if (orchestratorBlock || !hasActiveEscalation(child) || escalation.kind !== 'needs_human') return null;
     return {
       key: `asks:${escalation.lastAt}`,
       kind: 'discovered',
@@ -80,10 +80,12 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
    * @param {string} parentId
    * @returns {string[]}
    */
-  function readableBy(parentId) {
-    return childrenOf(parentId).flatMap(child => {
+  function readableBy(parentId, seen = new Set([parentId])) {
+    return childrenOf(parentId).filter(child => !seen.has(child.id)).flatMap(child => {
+      seen.add(child.id);
       let outcome = outcomeOf(child);
-      return outcome ? [outcomeId(child, outcome)] : [];
+      // A closed card has no turn any more: the level above it reads what is below.
+      return [...(outcome ? [outcomeId(child, outcome)] : []), ...(closedAs(child) ? readableBy(child.id, seen) : [])];
     });
   }
 
@@ -111,11 +113,13 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
    */
   function unreportedOutcome(child) {
     // A join card reports to its owner itself.
-    let parent = child.parentCardId && child.kind !== 'join' ? cardOf(child.parentCardId) : null;
-    if (!parent || closedAs(parent)) return null;
+    let parent = child.kind === 'join' ? null : stopLadder.levelAbove(child);
+    if (!parent) return null;
     let outcome = outcomeOf(child);
+    // A card below a closed one closes with it.
+    if (outcome?.kind === 'completed' && parent.id !== child.parentCardId) return null;
     if (!outcome || child.metadata?.reportedOutcome === outcome.key) return null;
-    let turn = runsOf(parent.id).filter(isOrchestratorRun).at(-1);
+    let turn = runsOf(parent.id).filter(isDecidingTurn).at(-1);
     if (turn) return wasReadable(turn, child, outcome) ? null : outcome;
     // A parent no orchestrator ever ran for is not started by a child that a person closed without running it.
     return runsOf(child.id).length ? outcome : null;
@@ -123,6 +127,7 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
 
   return {
     isStageReturn,
+    outcomeOf,
     readableBy,
     unreportedOutcome,
   };
@@ -136,7 +141,7 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, child
  * @returns {string}
  */
 export function lostResultsBlock(card, runs) {
-  let turns = runs.filter(isOrchestratorRun);
+  let turns = runs.filter(isDecidingTurn);
   let isDead = run => DEAD_RUN_STATUSES.has(run.status);
   let lost = (card.metadata?.returns ?? []).filter(item => {
     if (!item.routed || !item.payload?.fromCardId || !item.consumedAt || !item.detail || isCardReply(item)) return false;

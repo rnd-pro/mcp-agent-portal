@@ -3,6 +3,7 @@ import { currentRound, reviewError, reviewSetSummary } from './review-store.js';
 
 // Round submit (owner decisions D6 and D3): one batch message to the card through the board's card reply, the round
 // closed with the head of every entry, the next round opened, then the round section published to the review record.
+// No turn reads a closed card, so there the batch is only a comment and the section says that it was not delivered.
 // A refused delivery leaves the round open; a failed publication does not, and a retry publishes it once.
 
 export const REVIEW_DECISIONS = [
@@ -19,7 +20,7 @@ const RUNS_IN_RECORD = 5;
  * @param {(id: string) => object} context.load
  * @param {(id: string) => Promise<object>} context.describe
  * @param {(cardId: string|null) => object|null} context.cardOf
- * @param {{ replyToCard: (args: object, context: object) => any }} context.board
+ * @param {import('./review-store.js').ReviewBoard} context.board
  * @param {{ documentFor: (card: object|null) => string|null, publish: (input: object) => Promise<object> }} context.publisher
  * @param {() => number} context.now
  */
@@ -95,6 +96,17 @@ export function createRoundOperations({ stateGraph, store, load, describe, cardO
     });
   }
 
+  function deliveryTo(set, decision) {
+    let refusal = set.cardId ? board.closedCardRefusal(set.cardId) : null;
+    return {
+      cardId: set.cardId,
+      commentId: null,
+      cardClosed: Boolean(refusal),
+      // An approval asks for no work, so only requested changes need another place.
+      redirect: decision === 'changes_requested' ? refusal?.error ?? null : null,
+    };
+  }
+
   /**
    * The texts a submit would send and publish, for the submit dialog.
    * @param {string} id
@@ -106,10 +118,7 @@ export function createRoundOperations({ stateGraph, store, load, describe, cardO
     return {
       round: texts.draft.number,
       message: texts.message,
-      section: sectionOf(set, texts, {
-        cardId: set.cardId,
-        commentId: null,
-      }),
+      section: sectionOf(set, texts, deliveryTo(set, decision)),
       documentId: publisher.documentFor(cardOf(set.cardId)),
     };
   }
@@ -136,14 +145,14 @@ export function createRoundOperations({ stateGraph, store, load, describe, cardO
     return store.exclusive(id, async () => {
       let set = load(id);
       let texts = await roundTexts(set, decision);
-      let delivery = {
-        cardId: set.cardId,
-        commentId: null,
-      };
+      let delivery = deliveryTo(set, decision);
       if (set.cardId) {
-        let reply = await board.replyToCard({
+        let message = {
           cardId: set.cardId,
           body: texts.message,
+        };
+        let reply = delivery.cardClosed ? await board.addCardComment(message, context) : await board.replyToCard({
+          ...message,
           resolve: false,
         }, context);
         if (!reply?.ok) throw reviewError(`The batch was not delivered to the card: ${reply?.error ?? 'refused'}`, 'not_delivered');

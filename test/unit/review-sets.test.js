@@ -193,6 +193,8 @@ describe('review sets', () => {
       stateGraph,
       projectRoot: fixture.root,
       board: {
+        closedCardRefusal: () => null,
+        addCardComment: () => assert.fail('an open card gets a reply'),
         replyToCard: (args) => {
           replies.push(args);
           return {
@@ -371,10 +373,14 @@ describe('review sets', () => {
     let refusing = createReviewService({
       stateGraph,
       projectRoot: fixture.root,
-      board: { replyToCard: () => ({
-        ok: false,
-        error: 'forbidden',
-      }) },
+      board: {
+        closedCardRefusal: () => null,
+        addCardComment: () => assert.fail('an open card gets a reply'),
+        replyToCard: () => ({
+          ok: false,
+          error: 'forbidden',
+        }),
+      },
       publisher: {
         documentFor: () => null,
         publish: async () => assert.fail('nothing is published'),

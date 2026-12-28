@@ -28,8 +28,30 @@ eligible for shortened planning can use the original task as the plan.
   `NEXT_STAGE: execute` or `NEXT_STAGE: audit`. A quoted example or an instruction
   followed by prose does not start work. An unresolved turn or repeated plan
   waits for new input.
-- A board may close a parent at the explicit decomposition command. An older
-  set of children cannot close a reopened parent.
+- `decompositionClosesParent` applies to idea intake. Splitting an execution
+  card keeps its turn and lease until the turn ends. On an orchestrator turn,
+  omit `childColumnId` to start work in the board's on-enter orchestration
+  column. Supply a distinct id, owner and acceptance criteria per child.
+  Use `dependsOn` for prerequisites. An explicit Backlog keeps its intake policy.
+  The board records dependency waits before admission. A successful intermediate
+  result releases the next eligible step. A stop, a question or the final result
+  returns to the project orchestrator. Closing the parent requires audited
+  delivery of the required children and an audit of the assembled result.
+  MAIN keeps its existing owner acceptance flow.
+  Kanban and Graph show a coordinating task in In Progress, including during a
+  pause. Waiting for child cards uses no executor slot. Its orchestration
+  column still receives the results. Graph links each visible parent to its
+  children and each visible prerequisite to its dependent card. The graph
+  toolbar lists these links by name in that order. Selecting a card node
+  opens the same inspector as selecting its Kanban card.
+- For an older tracker task retired by a single project split into untouched
+  Backlog cards, first verify the row is still claimed here and the original
+  request intended execution. An owner can POST to `/api/workflow-board/decompose`
+  with `cardId`, `recoverEventId` (the accepted decomposition), `expectedVersion`
+  (its parent version), and the ordered original `childCardIds`. Recovery
+  checks the recorded family, turn and policy, reopens it in one transaction
+  and preserves the existing claim. Repeating that request returns the receipt.
+  No restart scans Backlog for work to promote.
 
 - A card in an intake column (Ideas, Backlog) stays there and wakes the
   orchestrator once: it puts the plan of an idea into Backlog as child cards,
@@ -44,6 +66,58 @@ The board selects and records one stage protocol per run. Tool mode requires an
 authenticated Portal MCP route and support for `mcp-hub` on every possible
 executor route. Runs without that capability use the directive protocol.
 Failure, interruption or a stale request leaves the card in place.
+
+## Recovering a conversation or a failed run
+
+The project orchestrator investigates a worker failure on the same card.
+MAIN investigates a failed project orchestrator. A failure of MAIN stops
+the chain and records the cause and the evidence needed to continue.
+Resource waits and bounded admission retries follow the scheduler's rules.
+
+The diagnostic turn is read-only. It checks the original run, conversation,
+commits, artifacts and remaining work. Its final answer must contain only
+`RECOVERY_DECISION: ` followed by a single JSON object on that line.
+Include the original `runId`, the `action` and nonempty `cause`, `evidence`,
+`completed` and `brief` strings. Each string of explanation may contain up
+to 4000 characters.
+
+- Choose `retry_same` for a safe retry of the original session, including
+  after a verified repair.
+- Choose `new_session` only when replacement is justified. Supply the
+  current assignment in `brief` and state what has already been completed.
+- Choose `blocked` when a repair or reconciliation is needed. Name the actor,
+  action and evidence that will allow the card to continue. If delivery is
+  uncertain, check the recorded admission before requesting further work.
+
+A decision authorizes a single attempt under the card's permissions.
+Pause preserves the checkpoint. Cancellation, conflicting identity, a
+failed recovery or a stale decision prevents automatic replay.
+
+- A reply or a child's result that is open when a recovery is decided or stops
+  replaces it by one normal deciding turn, which reads both.
+- A turn of the recovery that was lost with a restart of the server is repeated
+  at most twice at the same level. A provider limit with an end says nothing about
+  the work and costs no decision, so a turn it ended is repeated up to 12 times.
+- A turn waits only for a limit of the provider it would use.
+- A failed turn is diagnosed although a prerequisite of its card is open. News that
+  arrives during a recovery counts as read only once a turn started with it.
+- A provider without credits ends by no wait. The card stops without a diagnosis
+  and names what to add or change. Agent Pool has tried the other profiles of the
+  group before; the Portal starts no other one.
+- When a run answered in another session than the ordered one, its answer is kept
+  and the next resume continues the session that answered. The next deciding turn
+  reads that the earlier conversation may be missing there.
+- When the saved conversation of MAIN is missing, the owner chooses in the
+  tracker between a new conversation with the present state and waiting. Only a
+  clear line added after the question counts, and each edit is judged alone. Any
+  other reply is kept for MAIN, and the row shows the question as long as it is
+  open. One choice frees every task that waits for it.
+- When the saved conversation of a personal chat is missing, the chat says so. The
+  next message starts a new conversation, whose prompt says that the earlier
+  messages are not available there. The chat keeps showing them.
+- A conversation that the rule for finished work removed is no failure: ordinary
+  work goes on in a fresh session with its whole brief. An approved recovery
+  still needs another decision for that.
 
 ## One worktree + branch per card
 
@@ -639,7 +713,77 @@ keeps its column, worktree and outcome in `metadata.orchestratorBlock`. The
 Only the orchestrator's explicit request for a human decision parks the card
 for a person.
 
-A turn that ends without a stage decision leaves its card undecided. An
+When work depends on another card, end the turn with
+`WAIT_FOR: card-id, other-card-id | reason` before `WORKFLOW_RESULT: completed`.
+For a specific operation, name one active upstream run ID or one task ID
+delegated by the turn. Route new technical work through authorized project
+stages or child cards. Children already report to their parent. A process
+guard refusal is evidence of a blocked check and grants no permission.
+
+The card records its reason and targets. A delegated result or failure
+returns once to its orchestrator, including after restart. So does a run whose
+stop stays unconfirmed, with the reason. Only a stage
+decision can send the work to audit. The tracker keeps the claim and shows
+the stage and next action during technical waits, quota delays and recovery.
+Only an owner decision changes the status to Waiting for user.
+
+News comes through a wait for an operation: a reply, a child's result or its
+question wakes the orchestrator at once. The operation stays open beside it, the
+turn names it, and its result still arrives. An operation whose card or run was
+deleted ends as a problem.
+
+Every stop has a next actor, whatever its cause:
+
+- It goes once to the level that ordered the work, the next open card above.
+- When the turn there ends without a restart, a replacement or a close, the stop
+  goes one level up.
+- A project card without a card above it goes to MAIN on an armed or autonomous
+  board: one deciding turn for each stop. MAIN gets none for missing credits, a stop
+  it decided or caused itself, or a run whose end only a person can check.
+- After MAIN the owner is asked once who has to act and on what. The question names
+  the card that stopped, however deep it is.
+- An owner question the project orchestrator asks itself goes to the owner directly.
+- A card that waits for a stopped card under the same open card gets no turn of its
+  own for it. The card above decides for both. Without an open card above them, the
+  answer of the owner on the stopped card does.
+- When the turn of MAIN that was to decide on a stop fails, the question names that
+  stop first and the failure of MAIN second.
+- A lost operation (a silent task, or a deleted card or run) returns once to the
+  orchestrator that waited for it. Naming it again is a stop.
+- When a run cannot be proven to have ended and holds the orchestrator's session,
+  the owner is asked at once, on the top card of the task.
+
+A stop or pause by a person is no such stop. It holds until a person replies on
+the card, moves it, resumes it or starts it. The card then gets a turn where it
+rests. No agent releases or splits it. The card above a stopped card reads that
+once as a fact and can go on without it or ask the owner. A stop or cancel by an
+agent stays a technical stop.
+
+A person who cancels a card ends it with every open card below it. The cards
+beside it go on. A card cancelled in the app stays open with its question while
+its process may still run. A card that ends with the task above it closes and
+keeps the note about that process.
+
+A task ends only when a person ends it: Done or a cancel on the tracker row, or a
+cancel or rejection of the task card in the app. The open cards below it end on the
+same path: running work ends, files and commits stay, finished cards stay as they
+are, and nobody is asked about them. A task card that the board closed, for example
+after a split, ends nothing: its parts go on, and the owner is asked on the part
+that stops. An edit of the row opens such a card again. Its orchestrator reads the
+edit once, and the card then waits for its open parts.
+
+A reply on an open card is always read. A reply of a person on a closed card is
+refused with the reason. A review round of a closed card is still recorded and
+published: its message stays on the card as a comment, and requested changes name
+the place where the request is read.
+
+The audit of a split result covers its parts as they were. A part that is
+reopened, delivered again or deleted afterwards makes it stale, and the result
+needs a new audit.
+
+A self-reference or invalid target cannot authorize a wait. The card reports
+the refusal and retains any valid prerequisite edges. A turn without a stage
+decision or actionable wait leaves its card visibly undecided. An
 orchestrator may start that card again with `transition` or `link_dependency`:
 MAIN any card below its global tasks, a project orchestrator any card of its
 project. Paused cards, cards that wait for the owner and running cards are

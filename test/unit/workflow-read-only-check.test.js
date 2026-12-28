@@ -320,9 +320,10 @@ describe('read-only stage worktree check', () => {
     };
     let wait = { down: 'WAIT_FOR: up | its audit\nWORKFLOW_RESULT: completed' };
     await changedByAudit('up');
-    // The upstream waits for its own decision all this time.
+    // The upstream waits for its own decision all this time. MAIN has read the stop.
     hold({
       cause: 'route_stopped',
+      actor: 'MAIN',
       at: harness.clock.value,
       detail: 'Held.',
     });
@@ -330,7 +331,11 @@ describe('read-only stage worktree check', () => {
     assert.equal(returns(), 1);
     assert.equal(harness.service.getCard('down').metadata.orchestratorBlock ?? null, null);
 
-    hold(null);
+    // The owner was asked about that stop, and the answer lets the card go on.
+    harness.service.replyToCard({
+      cardId: 'up',
+      body: 'Go on.',
+    });
     await tick(2, wait);
     await harness.finish('up', 'Audit it again.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: audit');
     await tick(1, wait);
@@ -508,6 +513,7 @@ describe('read-only stage worktree check', () => {
       free();
       await tick(4);
       assert.equal(runsOf('qu', 'audit').length, 1);
+      if (action === 'cancel') return assert.equal(columnOf('qu'), 'rejected');
 
       // An order after the stop starts an audit again.
       await harness.service.orchestrateWorkItem({
@@ -517,13 +523,14 @@ describe('read-only stage worktree check', () => {
       assert.equal(harness.runOf('qu').status, 'running');
     });
 
-    it(`keeps a ${action} after an ended audit, and tells its result to the next turn`, async () => {
+    it(`keeps a ${action} after an ended audit${action === 'stop' ? ', and tells its result to the next turn' : ''}`, async () => {
       await auditingOnTicks('be');
       await ends('be', `The page is wrong.\n${NO_VERDICT}`);
       await control('be', action);
       let turns = runsOf('be', 'orchestrate').length;
       await tick(4);
       assert.deepEqual([runsOf('be', 'audit').length, runsOf('be', 'orchestrate').length], [1, turns]);
+      if (action === 'cancel') return assert.equal(columnOf('be'), 'rejected');
 
       await harness.service.replyToCard({
         cardId: 'be',
@@ -895,13 +902,13 @@ describe('read-only stage worktree check', () => {
       });
     }
 
-    for (let action of ['stop', 'cancel']) {
-      it(`keeps a passed card open and quiet after a ${action} of an audit ordered ${moment} its decision`, async () => {
+    for (let [action, column] of [['stop', 'quality-audit'], ['cancel', 'rejected']]) {
+      it(`keeps a passed card in ${column} and quiet after a ${action} of an audit ordered ${moment} its decision`, async () => {
         await arrange('ps');
         let turns = runsOf('ps', 'orchestrate').length;
         await control('ps', action);
         await tick(6);
-        assert.deepEqual([columnOf('ps'), runsOf('ps', 'orchestrate').length], ['quality-audit', turns]);
+        assert.deepEqual([columnOf('ps'), runsOf('ps', 'orchestrate').length], [column, turns]);
       });
     }
 
@@ -1121,6 +1128,7 @@ describe('read-only stage worktree check', () => {
           ...metadata,
           orchestratorBlock: {
             cause: 'route_stopped',
+            actor: 'MAIN',
             at: harness.clock.value,
             detail: 'Held.',
           },

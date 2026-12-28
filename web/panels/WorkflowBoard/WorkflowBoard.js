@@ -10,6 +10,14 @@ import 'symbiote-ui/board';
 import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
 import { hasMainReturn } from '../../common/main-return.js';
 import { stateSync } from '../../state-sync.js';
+import { persistUiValue, readUiValue } from '../../common/ui-state.js';
+import {
+  archivedBoardProjects,
+  isBoardCardVisible,
+  nextBoardVisibilityChange,
+  normalizeBoardVisibility,
+  parentsOfUnfinishedWork,
+} from './workflow-board-visibility.js';
 import { followWorkspace, portalCycle } from '../../services/portal-client.js';
 import { createQuotaReset } from '../../services/monitoring-sources.js';
 import {
@@ -194,6 +202,9 @@ export class WorkflowBoard extends Symbiote {
   #board = null;
   #selectedCardId = '';
   #activeView = 'kanban';
+  #visibility = normalizeBoardVisibility(readUiValue(
+    'ui/workflowBoardVisibility', 'pg-workflow-board-visibility', 'active',
+  ));
   #loads = createLatest();
   #latestLoad = null;
   #workspaceFeed = null;
@@ -217,8 +228,11 @@ export class WorkflowBoard extends Symbiote {
   #realtimeRefreshTimer = null;
   #realtimeRefreshMode = '';
   #statusAbortController = null;
+  #visibilityTimer = null;
   #renderContext = null;
   #renderContextBoard = null;
+  #renderContextArchives = '';
+  #renderContextDeadline = null;
   #renderContextScopeKey = '';
   // Lazily-built graph/canvas model cache. Kept keyed on a cheap topology signature so a graph-view
   // re-render (or a switch back to graph without a data change) reuses the built models instead of
@@ -246,9 +260,9 @@ export class WorkflowBoard extends Symbiote {
   #routeCardKey = '';
   // Project names arrive with the project list; card chips and the scope label show them.
   #projectNamesHandler = () => {
-    if (!this.#board || this.#hiddenRefresh.postpone() || (portalCycle && document.hidden)) return;
     this.#invalidateRenderContext();
-    this.#render();
+    if (!this.#board || this.#hiddenRefresh.postpone() || (portalCycle && document.hidden)) return;
+    this.#renderVisibilityChange('project-archive-change');
   };
 
   initCallback() {
@@ -275,9 +289,18 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardView.addEventListener('sn-board-card-drop', (event) => this.#onBoardCardDrop(event));
     this.ref.boardView.addEventListener('click', (event) => this.#onBoardHeaderClick(event));
     this.ref.boardView.addEventListener('wb-add-parallel-stage', (event) => this.#onAddParallelStage(event));
+    this.ref.visibilitySelect.value = this.#visibility;
+    this.ref.visibilitySelect.onchange = () => {
+      this.#setVisibility(this.ref.visibilitySelect.value);
+      this.#renderVisibilityChange('visibility-change');
+    };
     this.ref.kanbanViewBtn.onclick = () => this.setView('kanban');
     this.ref.graphViewBtn.onclick = () => this.setView('graph');
     this.ref.graphFitBtn.onclick = () => this.#fitGraph();
+    this.ref.graphCanvas.addEventListener('file-selected', (event) => {
+      let node = this.#graphRenderCache?.graphModel.nodes.find(item => item.id === event.detail?.path);
+      if (node?.params.cardId) this.selectCard(node.params.cardId);
+    });
     this.#syncViewControls();
     this.ref.region.setAttribute('retry-text', tPortal('text.retry'));
     this.ref.region.addEventListener('async-state-retry', () => this.loadBoard({ reason: 'retry' }));
@@ -301,7 +324,10 @@ export class WorkflowBoard extends Symbiote {
         if (portalCycle) this.#stopWorkspace();
         return;
       }
-      if (!this.#hiddenRefresh.postpone()) this.loadBoard({ silent: true, reason: 'visibility-sync' });
+      if (!this.#hiddenRefresh.postpone()) {
+        if (this.#board) this.#renderVisibilityChange('visibility-sync');
+        this.loadBoard({ silent: true, reason: 'visibility-sync' });
+      }
     };
     globalThis.document?.addEventListener?.('visibilitychange', this.#visibilitySyncHandler);
     if (!portalCycle) {
@@ -321,6 +347,7 @@ export class WorkflowBoard extends Symbiote {
 
   // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
   destroyCallback() {
+    globalThis.clearTimeout?.(this.#visibilityTimer);
     this.#resetQuota();
     this.#stopWorkspace();
     this.#stopTrackerWatch?.();
@@ -362,6 +389,9 @@ export class WorkflowBoard extends Symbiote {
 
   resumeLayout(context) {
     this.#hiddenRefresh.resume(context);
+    if (this.#board && context?.reason !== 'layout-move') {
+      this.#renderVisibilityChange('workspace-resumed');
+    }
   }
 
   attributeChangedCallback(name, oldValue, newValue) {
@@ -390,7 +420,7 @@ export class WorkflowBoard extends Symbiote {
     this.#invalidateRenderContext();
     this.#ensureSelection();
     this.#render();
-    this.#publishSelection('set-board-data');
+    this.#publishSelection('set-board-data', false);
     this.#dispatch('workflow-board-loaded', eventDetail(this.#board, this.#selectedCard()));
     return this.#board;
   }
@@ -407,6 +437,7 @@ export class WorkflowBoard extends Symbiote {
   selectCard(cardId = '') {
     let id = normalizeText(cardId);
     if (!id || !this.#board?.cards?.some(card => card.id === id)) return null;
+    this.#revealCard(id);
     this.#selectedCardId = id;
     this.#render();
     // The selected card stays in view beside the inspector, its actions included.
@@ -484,7 +515,7 @@ export class WorkflowBoard extends Symbiote {
     this.#render();
     let notify = () => {
       if (this.#board !== board || (portalCycle && this.#workspaceFeed?.key !== key)) return;
-      this.#publishSelection(reason);
+      this.#publishSelection(reason, false);
       this.#dispatch('workflow-board-loaded', {
         ...eventDetail(board, this.#selectedCard()), reason,
       });
@@ -1042,24 +1073,48 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #invalidateRenderContext() {
+    globalThis.clearTimeout?.(this.#visibilityTimer);
+    this.#visibilityTimer = null;
     this.#renderContext = null;
     this.#renderContextBoard = null;
     this.#renderContextScopeKey = '';
+    this.#renderContextArchives = '';
+    this.#renderContextDeadline = null;
   }
 
   #getRenderContext() {
     let scope = this.#scopeState();
     let scopeKey = workflowBoardRenderScopeKey(scope);
+    let archivedProjects = archivedBoardProjects(dashState.projectHistory || []);
+    let archiveKey = JSON.stringify([...archivedProjects].sort());
+    let now = Date.now();
     if (
       this.#renderContext
       && this.#renderContextBoard === this.#board
       && this.#renderContextScopeKey === scopeKey
+      && this.#renderContextArchives === archiveKey
+      && (this.#renderContextDeadline === null || now < this.#renderContextDeadline)
     ) {
       return this.#renderContext;
     }
-    this.#renderContext = createWorkflowBoardRenderContext(this.#board, scope, { columnTitle: localizedColumnTitle });
+    this.#invalidateRenderContext();
+    let deadline = nextBoardVisibilityChange(this.#board?.cards || [], this.#visibility, now, archivedProjects);
+    if (deadline !== null) {
+      this.#visibilityTimer = globalThis.setTimeout(() => {
+        this.#invalidateRenderContext();
+        if (this.isConnected) this.#renderVisibilityChange('visibility-expired');
+      }, Math.min(deadline - now, 2147483647));
+    }
+    this.#renderContext = createWorkflowBoardRenderContext(this.#board, scope, {
+      now,
+      archivedProjects,
+      columnTitle: localizedColumnTitle,
+      visibility: this.#visibility,
+    });
     this.#renderContextBoard = this.#board;
     this.#renderContextScopeKey = scopeKey;
+    this.#renderContextArchives = archiveKey;
+    this.#renderContextDeadline = deadline;
     return this.#renderContext;
   }
 
@@ -1084,7 +1139,24 @@ export class WorkflowBoard extends Symbiote {
     let key = `${route.panel}?${route.query}`;
     if (!cardId || key === this.#routeCardKey || !this.#cardById(cardId)) return;
     this.#routeCardKey = key;
+    this.#revealCard(cardId);
     this.#selectedCardId = cardId;
+  }
+
+  #setVisibility(value, persist = true) {
+    this.#visibility = normalizeBoardVisibility(value);
+    this.ref.visibilitySelect.value = this.#visibility;
+    if (persist) {
+      persistUiValue('ui/workflowBoardVisibility', this.#visibility, 'pg-workflow-board-visibility');
+    }
+    this.#invalidateRenderContext();
+  }
+
+  #revealCard(id) {
+    let card = this.#cardById(id);
+    if (card && !parentsOfUnfinishedWork(this.#board.cards).has(card.id) && !isBoardCardVisible(
+      card, this.#visibility, Date.now(), archivedBoardProjects(dashState.projectHistory || []),
+    )) this.#setVisibility('all', false);
   }
 
   #ensureSelection(context = this.#getRenderContext()) {
@@ -1118,6 +1190,12 @@ export class WorkflowBoard extends Symbiote {
   #columnById(columnId = '') {
     let id = normalizeText(columnId);
     return this.#getRenderContext().columnById.get(id) || null;
+  }
+
+  #renderVisibilityChange(reason) {
+    let selected = this.#selectedCardId;
+    this.#render();
+    if (selected !== this.#selectedCardId) this.#publishSelection(reason, false);
   }
 
   #render() {
@@ -1214,13 +1292,31 @@ export class WorkflowBoard extends Symbiote {
   #renderGraphStats(model) {
     let summary = summarizeWorkflowBoardGraphModel(model);
     let metadata = summary.metadata || {};
-    this.ref.graphStats.textContent = [
+    let counts = [
       tPortal('workflow.graph.columns', { count: metadata.columnCount ?? 0 }),
       tPortal('workflow.graph.cards', { count: metadata.cardCount ?? 0 }),
       tPortal('workflow.graph.transitions', { count: metadata.transitionCount ?? 0 }),
+      metadata.decompositionCount ? tPortal('workflow.graph.children', { count: metadata.decompositionCount }) : '',
       metadata.dependencyCount ? tPortal('workflow.graph.deps', { count: metadata.dependencyCount }) : '',
       metadata.blockedOnDependencyCount ? tPortal('workflow.graph.blocked', { count: metadata.blockedOnDependencyCount }) : '',
     ].filter(Boolean).join(' · ');
+    // CanvasGraph draws undirected strokes. Read the direction and names from the same visible edges.
+    let names = new Map(model.nodes.map(node => [node.id, node.params.title || node.label]));
+    let lines = [counts];
+    for (let [kind, key] of [['decomposition', 'inspector.children'], ['dependency', 'text.dependencies']]) {
+      let groups = new Map();
+      for (let edge of model.edges) {
+        if (edge.kind !== 'workflow.board.' + kind) continue;
+        let from = edge.source.nodeId;
+        if (!groups.has(from)) groups.set(from, []);
+        groups.get(from).push(names.get(edge.target.nodeId));
+      }
+      for (let [from, targets] of groups) {
+        lines.push(`${tPortal(key)} · ${names.get(from)} → ${targets.join(' / ')}`);
+      }
+    }
+    let text = lines.join('\n');
+    if (this.ref.graphStats.textContent !== text) this.ref.graphStats.textContent = text;
   }
 
   #fitGraph() {
@@ -1247,7 +1343,6 @@ export class WorkflowBoard extends Symbiote {
     this.ref.graphCanvas.setGraphModel?.({ nodes: [], edges: [], rootNodes: [] });
     this.ref.graphStats.textContent = '';
     this.ref.graphEmpty.hidden = false;
-    this.#publishSelection('empty-shell');
   }
 
   // U10: the panel's static chrome (icon tooltips, group/region aria-labels, select option labels,
@@ -1261,6 +1356,10 @@ export class WorkflowBoard extends Symbiote {
       element.setAttribute('title', value);
       element.setAttribute('aria-label', value);
     };
+    this.ref.visibilitySelect.setAttribute('aria-label', tPortal('workflow.visibility.label'));
+    for (let option of this.ref.visibilitySelect.options) {
+      option.textContent = tPortal('workflow.visibility.' + option.value);
+    }
     labelControl(this.ref.kanbanViewBtn, 'workflow.view.kanban');
     labelControl(this.ref.graphViewBtn, 'workflow.view.graph');
     labelControl(this.ref.pauseBoardBtn, 'workflow.toolbar.pause');
@@ -1349,6 +1448,7 @@ export class WorkflowBoard extends Symbiote {
   #renderStatusReadout(context = this.#getRenderContext()) {
     let scope = this.#scopeState();
     let count = context.visibleCards.length;
+    let activeCount = context.visibleCards.filter(cardHasActiveRun).length;
     // "Updated" must reflect real board ACTIVITY (cards/runs/leases/events), not board.updatedAt —
     // that field only moves on board CONFIG changes and read days stale on a live autonomous board.
     let updated = formatDateTime(this.#board?.lastActivityAt || this.#board?.updatedAt);
@@ -1373,7 +1473,7 @@ export class WorkflowBoard extends Symbiote {
       tPortal('workflow.readout.visible', { count }),
       scope.goalId ? tPortal('workflow.readout.goal', { id: scope.goalId.slice(0, 8) }) : '',
       scope.chatId ? tPortal('workflow.readout.chat', { id: scope.chatId.slice(0, 8) }) : '',
-      counters.active ? tPortal('workflow.readout.active', { count: counters.active }) : '',
+      activeCount ? tPortal('workflow.readout.active', { count: activeCount }) : '',
       automation.pickup ? tPortal('workflow.readout.pickup', { pickup: tEnum(automation.pickup) }) : '',
       automation.globalParallelLimit ? tPortal('workflow.readout.limit', { limit: automation.globalParallelLimit }) : '',
       lastEvent ? tPortal('workflow.readout.lastEvent', { event: formatLabel(lastEvent.eventType) }) : '',
@@ -1427,8 +1527,7 @@ export class WorkflowBoard extends Symbiote {
 
   #renderColumns(context = this.#getRenderContext()) {
     let columns = context.columns;
-    // Empty columns carry their own placeholders; the block below them only speaks when a goal or chat filter hides
-    // every card of the scope.
+    // Empty columns carry their own placeholders.
     let filteredOut = context.cards.length > 0 && context.visibleCards.length === 0;
     this.ref.emptyState.hidden = !filteredOut;
     this.ref.emptyState.textContent = filteredOut ? tPortal('workflow.empty.filtered') : '';
@@ -1481,7 +1580,7 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #toKanbanCard(card, downstream = new Map(), showProject = true) {
-    let nextColumn = getAdjacentColumn(this.#board, card.columnId, 1);
+    let nextColumn = card.displayColumnId ? null : getAdjacentColumn(this.#board, card.columnId, 1);
     // The stage role of the newest routed run (e.g. qa-engineer in audit), else the card's owner.
     let agent = normalizeText(card.routing?.role) || agentName(card, latestRun(card));
     let blockedBy = asArray(card.raw?.dependsOn ?? card.dependsOn).length;
@@ -1504,7 +1603,7 @@ export class WorkflowBoard extends Symbiote {
 
     return {
       id: card.id,
-      columnId: card.columnId,
+      columnId: card.displayColumnId || card.columnId,
       title: workflowCardDisplayTitle(card),
       // Backward-compat only: the fixed-geometry card no longer renders a summary line (long texts
       // live in the inspector), but the normalized model still accepts the field.
@@ -1515,7 +1614,7 @@ export class WorkflowBoard extends Symbiote {
       meta: cardMetaChips(card, { showProject, projectName }),
       footer,
       actions: this.#cardActions(card, nextColumn),
-      draggable: !isDiscussionCard(card) && !this.#pendingCardIds.has(card.id),
+      draggable: !card.displayColumnId && !isDiscussionCard(card) && !this.#pendingCardIds.has(card.id),
       raw: card,
     };
   }
@@ -1536,7 +1635,7 @@ export class WorkflowBoard extends Symbiote {
         icon: 'play_arrow',
         title: tPortal('workflow.cardAction.launchTo', { column: nextColumn.title }),
       });
-    } else if (card.columnId === 'ready') {
+    } else if (!card.displayColumnId && card.columnId === 'ready') {
       actions.push({
         id: 'orchestrate',
         icon: 'play_arrow',
@@ -1752,11 +1851,11 @@ export class WorkflowBoard extends Symbiote {
     this.requestTransition({ cardId, toColumnId });
   }
 
-  #publishSelection(reason = '') {
+  #publishSelection(reason = '', preserveEmpty = false) {
     setWorkflowBoardSelection({
       ...eventDetail(this.#board, this.#selectedCard(), { reason }),
     }, {
-      preserveEmpty: !portalCycle && !['empty-shell', 'delete-result'].includes(reason),
+      preserveEmpty,
       scope: selectionScope(this),
     });
   }

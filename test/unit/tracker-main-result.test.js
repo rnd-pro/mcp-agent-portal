@@ -2,193 +2,611 @@
 // which events wake MAIN meanwhile.
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 
-import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
-import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { createGroup } from '../../packages/agent-pool-mcp/src/tools/groups.js';
+import { TaskRouter } from '../../src/node/proxy/task-router.js';
+import {
+  AGENT, DAY, ENDED_PID, HOUR, HUMAN, LAYOUT, MAIN, REPORT, THEME,
+  closeTasks, decide, endTurn, failedAttempt, harnesses, open, projectSplit, recoveringProject, started,
+} from './fixtures/tracker-task-board.js';
 import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
 import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
-import { WORKFLOW_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
+import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
+import { pauseTree, resumeTree, WORKFLOW_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import { hasActiveEscalation } from '../../src/iso/workflow-board.js';
 
-// A silent run is resumed only once its recorded process is proven ended: its task reports the pid of a child that has exited.
-const ENDED_PID = await (async () => {
-  let child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
-  await once(child, 'exit');
-  return child.pid;
-})();
+afterEach(closeTasks);
 
-const AGENT = {
-  principal: agentPrincipal({
-    slug: 'orchestrator',
-  }),
-};
-const HUMAN = {
-  principal: humanPrincipal({
-    transport: {
-      channel: 'loopback',
-    },
-    label: 'local-human',
-  }),
-};
-const MAIN = 'tracker-t-1';
-const REPORT = 'Both parts are in place.\nWORKFLOW_RESULT: completed';
-const DAY = 86_400_000;
-const HOUR = 3_600_000;
-const QUEUE = {
-  eligibleStatuses: ['New'],
-  donePatch: {
-    status: 'Ready for Review',
-  },
-};
+it('recovery decision follows the failed worker across restart and never repeats the fresh session', async () => {
+  let h = await recoveringProject();
+  await h.finish(MAIN, 'Make installer.\nNEXT_STAGE: execute');
+  await h.tick();
+  let worker = h.runOf(MAIN);
+  assert.equal(worker.roleRouting.stage, 'execute');
+  let claim = h.readRows()[0].claim;
+  let stale = await failedAttempt(h);
+  await h.tick();
+  let diagnosis = h.runOf(MAIN);
+  assert.equal(diagnosis.recoveryFor, worker.id, JSON.stringify(h.card().metadata.runRecovery));
+  assert.equal(diagnosis.roleRouting.stage, 'orchestrate');
+  assert.notEqual(diagnosis.projectOrchestrator, 'main');
+  assert.match(h.pool.calls.at(-1).prompt, /missing_reported/);
+  assert.equal(h.pool.calls.at(-1).read_only, true);
+  await h.close();
+  harnesses.pop();
+  let again = open({ dir: h.dir, projectBoard: true });
+  await again.tick();
+  assert.equal(again.runOf(MAIN).id, diagnosis.id);
+  await again.finish(MAIN, decide(worker));
+  await again.tick();
+  let resumed = again.runOf(MAIN);
+  assert.equal(resumed.recoveryDecision, diagnosis.id, JSON.stringify(again.card().metadata.orchestratorBlock));
+  assert.equal(resumed.roleRouting.stage, 'execute');
+  assert.equal(resumed.sessionChatId, worker.sessionChatId);
+  let call = again.pool.calls.at(-1);
+  assert.equal(call.session_id, undefined);
+  assert.match(call.prompt, /Installer already built/);
+  assert.match(call.prompt, /Verify the existing build without repeating setup/);
+  await again.service.reconcileWorkflowRuntimeTasks({ boardId: again.board.id }, stale, { drive: true });
+  assert.equal(again.runOf(MAIN).id, resumed.id);
+  await failedAttempt(again);
+  assert.equal(again.card().metadata.orchestratorBlock?.cause, 'run_recovery');
+  await again.tick();
+  await again.poll();
+  // MAIN decides on the stop once, before the owner.
+  assert.equal(again.turns().length, 5);
+  assert.equal(again.runOf(MAIN).projectOrchestrator, 'main');
+  assert.equal(again.readRows()[0].claim, claim);
+});
 
-const LAYOUT = {
-  'id': 'T-1',
-  'title': 'Layout',
-  'status': 'New',
-  'Task #': '1',
-};
-const THEME = {
-  'id': 'T-2',
-  'title': 'Theme',
-  'status': 'New',
-  'Task #': '2',
-};
+it('recovery decision for a project orchestrator is made by MAIN on that card', async () => {
+  let h = await recoveringProject();
+  let project = h.runOf(MAIN);
+  await failedAttempt(h, 'Transcript temporarily inaccessible', false);
+  await h.tick();
+  let main = h.runOf(MAIN);
+  assert.equal(main.projectOrchestrator, 'main', JSON.stringify(h.card().metadata.runRecovery));
+  assert.notEqual(main.sessionChatId, project.sessionChatId);
+  await h.finish(MAIN, decide(project, 'retry_same'));
+  await h.tick();
+  let retry = h.runOf(MAIN);
+  assert.equal(retry.projectOrchestrator, project.projectOrchestrator, JSON.stringify(h.card().metadata.orchestratorBlock));
+  assert.equal(retry.status, 'running', JSON.stringify([retry.error, h.card().metadata.orchestratorBlock]));
+  assert.equal(h.pool.calls.at(-1).session_id, 'original-session');
+  await h.finish(MAIN, 'Restored.\nNEXT_STAGE: execute');
+  await h.tick();
+  assert.equal(h.runOf(MAIN).roleRouting.stage, 'execute');
+  assert.equal(h.card().metadata.runRecovery, undefined);
+});
 
-let harnesses = [];
-
-afterEach(async () => {
-  let open = harnesses;
-  harnesses = [];
-  for (let harness of open) {
-    await harness.close();
-    harness.remove();
+it('recovery decision stops on MAIN failure and rejects a mismatched decision', async () => {
+  for (let action of ['error', 'stale']) {
+    let h = await recoveringProject();
+    await failedAttempt(h);
+    await h.tick();
+    if (action === 'error') await failedAttempt(h);
+    else await h.finish(MAIN, decide({ id: 'other' }));
+    h.clock.value += DAY;
+    await h.tick();
+    assert.equal(h.turns().length, 2);
+    assert.equal(h.card().metadata.orchestratorBlock?.cause, 'run_recovery');
   }
 });
 
-function open(options = {}) {
-  let harness = createTrackerHarness({
-    rows: [LAYOUT],
-    autoStatuses: ['new'],
-    stageField: 'stage',
-    queueOptions: QUEUE,
-    ...options,
-  });
-  harnesses.push(harness);
-  useMainCoordinator(harness, 'shop');
-  harness.service.updateWorkflowBoard({
-    patch: {
-      mode: 'autonomous',
-    },
-    actor: 'test',
-    reason: 'test',
-  });
-  let turns = (cardId = MAIN) => harness.service.getRunsForCard(cardId);
-  return {
-    ...harness,
-    turns,
-    card: (id = MAIN) => harness.service.getCard(id),
-    // One pass of the board loop, repeated until nothing new starts.
-    async tick() {
-      for (let pass = 0; pass < 3; pass++) {
-        let runtimeTasks = new Map(Object.values(harness.sg.get('workflowRuns') ?? {})
-          .filter(run => run.status === 'running')
-          .flatMap(run => run.taskIds.map(id => [id, {
-            id,
-            status: 'running',
-            pid: ENDED_PID,
-            events: [],
-          }])));
-        await harness.service.reconcileWorkflowRuntimeTasks({
-          boardId: harness.board.id,
-        }, runtimeTasks, {
-          drive: true,
-        });
-        await harness.service.reconcileWorkflowEscalations({ boardId: harness.board.id });
-        await harness.service.drainWorkflowQueue(harness.board.id, {});
-      }
-    },
-    async split(ids, owner = MAIN) {
-      await harness.service.decomposeWorkItem({
-        cardId: owner,
-        childColumnId: 'backlog',
-        childItems: ids.map(id => ({
-          id,
-          title: `Part ${id}`,
-          projectId: 'shop',
-          owner: 'orchestrator',
-          acceptanceCriteria: ['Done'],
-        })),
-      }, AGENT);
-    },
-    // A child whose audit passed and whose card closed, unless the options say otherwise.
-    closeChild(id, { column = 'done', audit = 'passed' } = {}) {
-      let card = harness.service.getCard(id);
-      let at = harness.clock.value++;
-      harness.sg.commit([
-        {
-          op: 'set',
-          path: `workflowCards/${id}`,
-          value: {
-            ...card,
-            columnId: column,
-            lifecycle: 'idle',
-            metadata: {
-              ...card.metadata,
-              enteredColumn: column,
-              enteredColumnAt: at,
-            },
-            version: card.version + 1,
-          },
-        },
-        ...(audit ? [
-          {
-            op: 'set',
-            path: `workflowChecks/${id}`,
-            value: {
-              cardId: id,
-              checks: {
-                audit: {
-                  status: audit,
-                },
-              },
-            },
-          },
-        ] : []),
-      ], 'test');
-    },
-    patchCard(id, metadata, extra = {}) {
-      let card = harness.service.getCard(id);
-      harness.sg.commit([
-        {
-          op: 'set',
-          path: `workflowCards/${id}`,
-          value: {
-            ...card,
-            ...extra,
-            metadata: {
-              ...card.metadata,
-              ...metadata,
-            },
-            version: card.version + 1,
-          },
-        },
-      ], 'test');
-    },
+it('consumes only the final answer through task notifications and resumes once after a lost admission edge', async () => {
+  let h = await recoveringProject();
+  await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+  await h.tick();
+  let worker = h.runOf(MAIN);
+  let router = new TaskRouter({ stateGraph: h.sg, broadcastMonitor() {} });
+  let notify = (run, type, data) => router.route({ params: { taskId: run.taskIds[0], type, data } });
+  let resumeFailure = { provider: worker.routing.provider, sessionId: 'original-session', evidence: 'missing_reported' };
+  notify(worker, 'error', { error: 'Missing conversation', result: { resumeFailure } });
+  await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id });
+  await h.tick();
+  let diagnosis = h.runOf(MAIN);
+  assert.equal(h.service.isDiagnosticTask(diagnosis.taskIds[0]), true);
+  assert.equal(h.card().metadata.runRecovery.evidence, 'missing_reported');
+  notify(diagnosis, 'event', { type: 'tool_result', text: decide(worker, 'blocked') });
+  notify(diagnosis, 'done', { response: decide(worker), exitCode: 0 });
+  notify(diagnosis, 'error', { error: 'late callback' });
+  assert.equal(h.sg.get('tasks/' + diagnosis.taskIds[0]).recoveryFinal, decide(worker));
+  let commit = h.sg.commitCAS.bind(h.sg);
+  h.sg.commitCAS = (path, epoch, ops, ...rest) => ops.some(op => op.op === 'set' && op.path.startsWith('workflowQueueEntries/'))
+    ? { ok: false } : commit(path, epoch, ops, ...rest);
+  await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id });
+  assert.equal(h.card().metadata.runRecovery.phase, 'approved');
+  assert.equal(h.card().lifecycle, 'idle');
+  await pauseTree(h.service, MAIN, WORKFLOW_PAUSE_REASON, HUMAN);
+  await h.close();
+  harnesses.pop();
+  let again = open({ dir: h.dir, projectBoard: true, mode: 'armed' });
+  await again.tick();
+  assert.equal(again.pool.calls.length, 0);
+  assert.ok(again.service.isDiagnosticTask(diagnosis.taskIds[0]));
+  resumeTree(again.service, MAIN, WORKFLOW_PAUSE_REASON, HUMAN);
+  await again.tick();
+  await again.tick();
+  assert.equal(again.pool.calls.length, 1, JSON.stringify(again.card().metadata.orchestratorBlock));
+  let resumed = again.runOf(MAIN);
+  assert.equal(resumed.recoveryDecision, diagnosis.id);
+  assert.equal(again.pool.calls[0].recovery_attempt, true);
+  assert.equal(again.pool.calls[0].session_id, undefined);
+  assert.equal(resumed.sessionChatId, worker.sessionChatId);
+  await again.finish(MAIN, 'Installer verified.\nWORKFLOW_RESULT: completed');
+  assert.equal(again.card().metadata.runRecovery, undefined);
+  assert.equal(again.service.getRunsForCard(MAIN).filter(run => run.recoveryDecision === diagnosis.id).length, 1);
+});
+
+it('a tool or partial stream cannot approve recovery, even with the right run id', async () => {
+  let h = await recoveringProject();
+  let project = h.runOf(MAIN);
+  await failedAttempt(h);
+  await h.tick();
+  let [id] = h.runOf(MAIN).taskIds;
+  let tasks = new Map([[id, { id, status: 'done', events: [{ text: decide(project) }] }]]);
+  await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id }, tasks, { drive: true });
+  await h.tick();
+  assert.equal(h.card().metadata.orchestratorBlock?.cause, 'run_recovery');
+  assert.equal(h.turns().length, 2);
+});
+
+it('blocks a failed MAIN itself through repeated tracker passes and an agent reply', async () => {
+  let h = open();
+  await h.poll();
+  await h.tick();
+  assert.equal(h.runOf(MAIN).projectOrchestrator, 'main');
+  await failedAttempt(h, 'Temporary access failure', false);
+  await h.tick();
+  await h.poll();
+  assert.equal(h.card().metadata.orchestratorBlock?.cause, 'run_recovery');
+  assert.match(h.card().metadata.orchestratorBlock.detail, /Temporary access failure/);
+  assert.match(h.readRows()[0].stage, /Temporary access failure/);
+  await h.service.replyToCard({ cardId: MAIN, body: 'Try again' }, AGENT);
+  await h.tick();
+  assert.equal(h.turns().length, 1);
+  assert.equal(h.card().metadata.orchestratorBlock?.cause, 'run_recovery');
+});
+
+for (let stopped of [false, true]) it('tells MAIN once of a child whose recovery failed, then the owner, route stop ' + stopped, async () => {
+  let h = await started(['a']);
+  let parent = h.turns().length;
+  let fail = async (routeStop = false) => {
+    let [id] = h.runOf('a').taskIds;
+    let tasks = new Map([[id, {
+      id, status: 'error', error: 'Failed to read the project conversation',
+      ...(routeStop ? { routeCheck: {
+        checked: true, requested: 'selected', actual: ['other'], unauthorized: ['other'], action: 'stop',
+      } } : {}),
+    }]]);
+    await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id }, tasks, { drive: true });
+    await h.tick();
   };
+  assert.notEqual(h.runOf('a').projectOrchestrator, 'main');
+  await fail();
+  assert.equal(h.runOf('a').projectOrchestrator, 'main');
+  await fail(stopped);
+  if (stopped) assert.equal(h.card('a').metadata.orchestratorBlock?.code, 'route_stopped');
+  await h.poll();
+  await h.tick();
+  assert.equal(h.turns().length, parent + 1, 'the level that ordered the work reads the stop');
+  assert.match(h.pool.calls.at(-1).prompt, /"Part a" stopped: /);
+  assert.equal(h.turns('a').length, 2);
+  assert.equal(h.card('a').metadata.orchestratorBlock?.cause, 'run_recovery');
+  await h.finish(MAIN, 'Nothing to change.\nWORKFLOW_RESULT: completed');
+  for (let hour = 0; hour < 4; hour++) {
+    h.clock.value += HOUR;
+    await h.tick();
+  }
+  await h.poll();
+  assert.deepEqual([h.turns().length, h.turns('a').length], [parent + 1, 2]);
+  assert.equal(h.alerts.filter(alert => alert.reason === 'task_needs_decision').length, 1);
+  assert.match(h.row('T-1').notification, /"Part a": .*Reply how to go on, or cancel the task\./);
+});
+
+for (let action of ['stop', 'cancel']) it('controls a late recovery task after ' + action, async () => {
+  let h = await recoveringProject();
+  let project = h.runOf(MAIN);
+  await failedAttempt(h);
+  await h.tick();
+  await h.finish(MAIN, decide(project));
+  let original = h.pool.proxy.requestFromChild;
+  let controlled = [];
+  let lateTask;
+  h.pool.proxy.requestFromChild = async (...args) => {
+    let payload = args[2];
+    let response = await original(...args);
+    if (payload?.name === 'delegate_task' && !lateTask) {
+      lateTask = response.structuredContent.taskId;
+      await h.service.controlWorkItem({ cardId: MAIN, action, reason: 'Owner control' }, HUMAN);
+    }
+    if (['cancel_task', 'finish_task'].includes(payload?.name)) controlled.push([payload.name, payload.arguments.task_id]);
+    return response;
+  };
+  await h.tick();
+  assert.ok(lateTask);
+  assert.deepEqual(controlled.filter(([, id]) => id === lateTask), [[action === 'stop' ? 'finish_task' : 'cancel_task', lateTask]]);
+  assert.notEqual(h.sg.readWorkingChat(project.sessionChatId).pendingTaskId, lateTask);
+  assert.equal(h.card().metadata.runRecovery, undefined);
+  assert.equal(h.turns().length, 3);
+});
+
+it('a failed project diagnosis restored by MAIN can only finish the original diagnosis', async () => {
+  let h = await recoveringProject();
+  await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+  await h.tick();
+  let worker = h.runOf(MAIN);
+  await failedAttempt(h);
+  await h.tick();
+  let diagnosis = h.runOf(MAIN);
+  await failedAttempt(h);
+  await h.tick();
+  assert.equal(h.runOf(MAIN).projectOrchestrator, 'main');
+  await h.finish(MAIN, decide(diagnosis));
+  await h.tick();
+  assert.equal(h.runOf(MAIN).projectOrchestrator, diagnosis.projectOrchestrator);
+  assert.equal(h.pool.calls.at(-1).read_only, true);
+  assert.ok(h.pool.calls.at(-1).prompt.includes(worker.id));
+  await h.finish(MAIN, decide(worker, 'blocked'));
+  await h.tick();
+  assert.equal(h.card().metadata.orchestratorBlock?.cause, 'run_recovery');
+  assert.equal(h.turns().length, 5);
+});
+
+it('resumes a paused MAIN diagnosis at its checkpoint with only the original question', async () => {
+  let h = await recoveringProject();
+  let project = h.runOf(MAIN);
+  await failedAttempt(h);
+  await h.tick();
+  let diagnostic = h.runOf(MAIN);
+  await pauseTree(h.service, MAIN, WORKFLOW_PAUSE_REASON, HUMAN);
+  let [id] = diagnostic.taskIds;
+  let sessionId = 'suspended-main-diagnosis';
+  h.sg.updateChatSession(diagnostic.sessionChatId, sessionId);
+  let tasks = new Map([[id, { id, status: 'done', suspended: { sessionId, at: h.clock.value } }]]);
+  await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id }, tasks);
+  resumeTree(h.service, MAIN, WORKFLOW_PAUSE_REASON, HUMAN);
+  await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id }, tasks);
+  await h.tick();
+  assert.equal(h.pool.calls.at(-1).session_id, sessionId);
+  assert.equal(h.pool.calls.at(-1).read_only, true);
+  assert.match(h.pool.calls.at(-1).prompt, /RECOVERY_DECISION/);
+  await h.finish(MAIN, decide(project, 'blocked'));
+  await h.tick();
+  assert.equal(h.turns().length, 3);
+  assert.equal(h.card().metadata.orchestratorBlock?.cause, 'run_recovery');
+});
+
+it('an approved new session resumes from its own checkpoint and cannot restart after cancellation', async () => {
+  let h = await recoveringProject();
+  let project = h.runOf(MAIN);
+  await failedAttempt(h);
+  await h.tick();
+  await h.finish(MAIN, decide(project));
+  await h.tick();
+  let retry = h.runOf(MAIN);
+  assert.ok(retry.recoveryDecision);
+  await pauseTree(h.service, MAIN, WORKFLOW_PAUSE_REASON, HUMAN);
+  let [id] = retry.taskIds;
+  let sessionId = 'session-after-recovery';
+  h.sg.updateChatSession(retry.sessionChatId, sessionId);
+  let tasks = new Map([[id, { id, status: 'done', suspended: { sessionId, at: h.clock.value } }]]);
+  await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id }, tasks);
+  resumeTree(h.service, MAIN, WORKFLOW_PAUSE_REASON, HUMAN);
+  await h.service.reconcileWorkflowRuntimeTasks({ boardId: h.board.id }, tasks);
+  await h.tick();
+  assert.equal(h.pool.calls.length, 4, JSON.stringify(h.card().metadata.orchestratorBlock));
+  assert.equal(h.pool.calls.at(-1).session_id, sessionId);
+  await h.service.controlWorkItem({ action: 'cancel', cardId: MAIN, reason: 'Cancelled by owner.' }, HUMAN);
+  await h.tick();
+  assert.equal(h.card().metadata.runRecovery, undefined);
+  assert.equal(h.turns().length, 4);
+});
+
+it('restores an existing project diagnostic session through a rotating resource group', async () => {
+  let h = await recoveringProject();
+  let project = h.runOf(MAIN);
+  let sessionId = 'project-diagnostic-session';
+  h.sg.updateChatSession(project.sessionChatId, sessionId);
+  await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+  await h.tick();
+  let { provider, model } = project.routing;
+  let group = 'diagnostic-rotation';
+  createGroup(h.dir, {
+    name: group,
+    roles: {
+      orchestrate: {
+        rotation_mode: 'round_robin',
+        profiles: [{ provider, model: 'claude-haiku-5-5' }, { provider, model }],
+      },
+    },
+  });
+  h.patchCard(MAIN, {}, { resourceGroup: group });
+  await failedAttempt(h);
+  await h.tick();
+  let call = h.pool.calls.at(-1);
+  assert.equal(call.session_id, sessionId, JSON.stringify(h.card().metadata.orchestratorBlock));
+  assert.equal(call.resource_group, group);
+  assert.equal(call.read_only, true);
+  assert.equal(call.resource_group_routes.length, 1);
+  assert.equal(call.resource_group_routes[0].route.model, model);
+  assert.match(call.prompt, /RECOVERY_DECISION/);
+});
+
+it('waits with the same diagnosis while the provider is at its limit and asks nobody else', async () => {
+  let h = await recoveringProject();
+  await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+  await h.tick();
+  let worker = h.runOf(MAIN);
+  await failedAttempt(h);
+  await h.tick();
+  let diagnosis = h.runOf(MAIN);
+  await endTurn(h, { error: 'Usage limit reached', providerLimit: { until: h.clock.value + HOUR } });
+  assert.equal(h.card().metadata.orchestratorBlock, undefined);
+  await h.tick();
+  let again = h.runOf(MAIN);
+  assert.notEqual(again.id, diagnosis.id);
+  assert.deepEqual([again.recoveryFor, again.projectOrchestrator], [worker.id, diagnosis.projectOrchestrator]);
+  await h.finish(MAIN, decide(worker));
+  await h.tick();
+  assert.equal(h.runOf(MAIN).recoveryDecision, again.id);
+});
+
+it('returns an approved attempt that its time limit stopped to the orchestrator once, like any other stage', async () => {
+  let h = await recoveringProject();
+  await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+  await h.tick();
+  let worker = h.runOf(MAIN);
+  await failedAttempt(h);
+  await h.tick();
+  await h.finish(MAIN, decide(worker));
+  await h.tick();
+  let turns = h.turns().length;
+  await endTurn(h, { error: 'Stopped at its ceiling', stopped: { reason: 'ceiling', limitSeconds: 2400, elapsedSeconds: 2400 } });
+  await h.tick();
+  assert.equal(h.card().metadata.runRecovery, undefined);
+  assert.equal(h.card().metadata.orchestratorBlock, undefined);
+  assert.equal(h.turns().length, turns + 1);
+  let next = h.runOf(MAIN);
+  assert.deepEqual([next.roleRouting.stage, next.recoveryFor], ['orchestrate', null]);
+});
+
+it('keeps an in-place turn in place after its recovery, so its end starts no second turn', async () => {
+  let h = await recoveringProject();
+  await h.finish(MAIN, 'Build.\nNEXT_STAGE: execute');
+  await h.tick();
+  await h.finish(MAIN, 'Half done.\nWORKFLOW_RESULT: completed');
+  await h.tick();
+  let turn = h.runOf(MAIN);
+  assert.equal(turn.roleRouting.stage, 'orchestrate');
+  await failedAttempt(h);
+  await h.tick();
+  await h.finish(MAIN, decide(turn, 'retry_same'));
+  await h.tick();
+  let turns = h.turns().length;
+  await h.finish(MAIN, 'Nothing to add.');
+  await h.tick();
+  assert.equal(h.turns().length, turns, JSON.stringify(h.card().metadata.returns?.at(-1)));
+});
+
+for (let known of [true, false]) it(`holds a recovery whose stop is not proven, task ${known ? 'known' : 'reported late'}`, async () => {
+  let h = await recoveringProject();
+  let project = h.runOf(MAIN);
+  await failedAttempt(h);
+  await h.tick();
+  await h.finish(MAIN, decide(project));
+  let original = h.pool.proxy.requestFromChild;
+  let refused = {
+    content: [{ type: 'text', text: 'Still alive.' }],
+    structuredContent: { stop: { ended: false, reason: 'process_alive', processes: [{ pid: process.pid, state: 'alive', startedAt: null, name: null }] } },
+  };
+  let cancel = () => h.service.controlWorkItem({ cardId: MAIN, action: 'cancel', reason: 'Owner control' }, HUMAN);
+  let cancelled = false;
+  h.pool.proxy.requestFromChild = async (...args) => {
+    let name = args[2]?.name;
+    if (name === 'cancel_task') return refused;
+    let response = await original(...args);
+    if (name === 'delegate_task' && !known && !cancelled) {
+      cancelled = true;
+      await cancel();
+    }
+    return response;
+  };
+  await h.tick();
+  if (known) await cancel();
+  let run = h.runOf(MAIN);
+  let turns = h.turns().length;
+  assert.deepEqual([run.status, run.stopRequest?.state], ['running', 'unconfirmed']);
+  assert.match(h.card().blockers.join(' '), /not confirmed/);
+  await h.tick();
+  assert.equal(h.turns().length, turns, 'nothing starts beside the process');
+  h.sg.merge(`workflowRuns/${run.id}`, { stopRequest: { ...run.stopRequest, processes: [{ pid: ENDED_PID, startedAt: null, name: null }] } }, 'test');
+  await h.tick();
+  await h.tick();
+  assert.equal(h.runOf(MAIN).status, 'cancelled');
+  assert.equal(h.card().metadata.runRecovery, undefined);
+  assert.equal(h.turns().length, turns, 'a cancelled recovery does not start again');
+});
+
+function displayedParent(harness, expected) {
+  let projection = harness.service.getWorkspaceBoard({ boardId: harness.board.id, projectId: 'shop' });
+  let board = normalizeWorkflowBoardPayload({ projection });
+  let columns = board.columns.filter(column => column.cards.some(card => card.id === MAIN));
+  assert.deepEqual(columns.map(column => column.id), [expected]);
+  return board.cards.find(card => card.id === MAIN);
 }
 
-// The task is claimed, split into child cards, and MAIN waits for them.
-async function started(ids = ['a', 'b'], options = {}, prepare = () => {}) {
-  let harness = open(options);
-  await harness.poll();
-  await harness.split(ids);
-  prepare(harness);
-  await harness.finish(MAIN, `WAIT_FOR: ${ids.join(', ')} | the parts\nWORKFLOW_RESULT: completed`);
-  await harness.tick();
-  return harness;
+it('keeps the coordinating task in progress while a branch pause masks the wait', async () => {
+  let { h } = await projectSplit();
+  await h.finish(MAIN, 'Split into steps.\nWORKFLOW_RESULT: needs_follow_up');
+  await pauseTree(h.service, MAIN, WORKFLOW_PAUSE_REASON, HUMAN);
+  assert.equal(displayedParent(h, 'in-progress').waiting.reason, 'paused');
+  resumeTree(h.service, MAIN, WORKFLOW_PAUSE_REASON, HUMAN);
+  await h.tick();
+  assert.equal(displayedParent(h, 'in-progress').waiting.cause, 'child_cards');
+  assert.equal(h.turns().length, 1);
+  assert.equal(h.turns(MAIN).length, 1);
+});
+
+it('runs a project tracker split in dependency order and keeps the same claim through restart', async () => {
+  let { h, result, ids } = await projectSplit();
+  assert.deepEqual([result.parentClosed, ...ids.map(id => h.card(id).columnId)], [false, 'ready', 'ready', 'ready']);
+  await h.finish(MAIN, 'Split into steps.\nWORKFLOW_RESULT: needs_follow_up');
+  await h.tick();
+  await h.poll();
+  assert.equal(displayedParent(h, 'in-progress').waiting.cause, 'child_cards');
+  assert.deepEqual(ids.map(id => h.turns(id).length), [1, 0, 0]);
+  for (let id of ids.slice(1)) assert.equal(h.service.cardWaiting(id)?.reason, 'dependency');
+  let row = h.readRows()[0];
+  assert.equal(row.status, 'In progress');
+  assert.match(row.stage, /Step provision/);
+  let denied = await h.service.completeCard({ cardId: MAIN, reason: 'Too early' }, HUMAN);
+  assert.equal(denied.error, 'execution_delivery');
+  let early = h.service.createOrUpdateCard({ id: MAIN, checks: { audit: { status: 'passed' } } }, HUMAN.principal);
+  assert.equal(early.ok, false);
+  assert.equal(h.service.createOrUpdateCard({ id: MAIN, columnId: 'done' }, HUMAN.principal).ok, false);
+  await h.close();
+  harnesses.pop();
+  let again = open({ dir: h.dir, projectBoard: true });
+  await again.tick();
+  await again.poll();
+  assert.equal(again.readRows()[0].claim, row.claim);
+  assert.equal(displayedParent(again, 'in-progress').waiting.cause, 'child_cards');
+  assert.deepEqual([MAIN, ...ids].map(id => again.turns(id).length), [1, 1, 0, 0]);
+
+  async function deliver(id) {
+    await again.finish(id, 'Implement the step.\nNEXT_STAGE: execute');
+    await again.tick();
+    assert.equal(again.runOf(id).roleRouting.stage, 'execute', JSON.stringify(again.card(id).metadata.orchestratorBlock));
+    await again.finish(id, 'Done.\nWORKFLOW_RESULT: completed');
+    again.clock.value += HOUR;
+    await again.tick();
+    await again.finish(id, 'Verify the result.\nNEXT_STAGE: audit');
+    await again.tick();
+    assert.equal(again.runOf(id).roleRouting.stage, 'audit');
+    await again.finish(id, 'Verified.\nCOMPLETION_PROOF: PASS');
+    let auditRun = again.runOf(id);
+    let tasks = new Map(auditRun.taskIds.map(taskId => [taskId, {
+      id: taskId, status: 'completed', completedAt: again.clock.value, events: [{ text: 'Verified.\nCOMPLETION_PROOF: PASS' }],
+    }]));
+    await again.service.reconcileWorkflowRuntimeTasks({ boardId: again.board.id }, tasks, { drive: true });
+    let decision = await again.service.completeCard({ cardId: id, reason: 'Verified' }, AGENT);
+    assert.ok(decision.ok, JSON.stringify(decision).slice(0, 200));
+    await again.tick();
+    await again.poll();
+    assert.equal(again.card(id).columnId, 'done');
+  }
+
+  for (let [index, id] of ids.entries()) {
+    assert.equal(again.runOf(id).status, 'running');
+    await deliver(id);
+    let parent = displayedParent(again, 'in-progress');
+    if (index < 2) {
+      assert.equal(parent.waiting.cause, 'child_cards');
+      assert.equal(parent.raw.lease, null);
+    }
+    assert.equal(again.readRows()[0].status, 'In progress');
+    assert.equal(again.turns().length, index === 2 ? 2 : 1);
+    if (index === 0) {
+      let other = again.runOf('routing');
+      let extra = await again.service.decomposeWorkItem({
+        cardId: id, childItems: [{ title: 'Duplicate', owner: 'orchestrator', acceptanceCriteria: ['Done'] }],
+      }, { ...AGENT, verifiedTaskId: other.taskIds[0] });
+      assert.equal(extra.reason, 'terminal_card');
+    }
+    if (index < 2) assert.match(again.readRows()[0].stage, new RegExp(ids[index + 1]));
+  }
+  assert.equal(again.runOf(MAIN).roleRouting.stage, 'orchestrate');
+  assert.equal(again.card().columnId, 'ready');
+  let unaudited = await again.service.completeCard({ cardId: MAIN, reason: 'Too early' }, HUMAN);
+  assert.equal(unaudited.error, 'execution_delivery');
+  assert.match(unaudited.reason, /passing audit/);
+  await deliver(MAIN);
+  assert.equal(displayedParent(again, 'done').displayColumnId, undefined);
+  assert.equal(again.readRows()[0].status, 'Ready for Review');
+});
+
+// A pre-fix persisted wave. Its event, version, caller and original creation times identify the work.
+function retiredSplit(h) {
+  let boardId = h.board.id;
+  let caller = { type: 'agent_run', runId: 'old', taskId: 'old-task', name: 'orchestrator', at: 500 };
+  let metadata = { tracker: { taskId: 'T-1', revision: 1 }, decomposeWaveSeq: 1 };
+  let parent = { ...h.readyCard(MAIN, { projectId: 'shop', columnId: 'done' }), metadata, createdAt: 100, updatedAt: 500 };
+  let ids = ['first', 'next'];
+  let children = ids.map((id, index) => ({
+    ...h.readyCard(id, { projectId: 'shop', columnId: 'backlog', parentCardId: MAIN }),
+    createdAt: 500,
+    updatedAt: 500,
+    dependsOn: index ? [{ cardId: 'first', releaseWhen: 'card_done', onUpstreamFailure: 'block_and_escalate' }] : [],
+    metadata: { waveSeq: 1, rootCardId: MAIN, callerStamps: { createdBy: caller } },
+  }));
+  let event = {
+    id: 'old-split', boardId, eventType: 'decomposition', status: 'accepted', createdAt: 500,
+    cardId: MAIN, cardVersion: parent.version, fromColumnId: 'ready', toColumnId: 'done',
+    sideEffects: [
+      { type: 'decomposition_caller', createdBy: caller },
+      ...ids.map(cardId => ({
+        type: 'child_card_created', cardId, parentCardId: MAIN, parentCreatedAt: 100, projectId: 'shop', columnId: 'backlog',
+      })),
+      { type: 'parent_closed', cardId: MAIN, toColumnId: 'done' },
+    ],
+  };
+  h.sg.commit([
+    ...[parent, ...children].map(value => ({ op: 'set', path: 'workflowCards/' + value.id, value })),
+    { op: 'set', path: 'workflowTransitions/old-split', value: event },
+    { op: 'set', path: 'workflowRuns/old', value: {
+      id: 'old', cardId: MAIN, boardId, status: 'completed', startedAt: 200, completedAt: 500, inputRevision: 1,
+      taskIds: ['old-task'], roleRouting: { stage: 'orchestrate', agent: 'orchestrator' },
+    } },
+  ], 'fixture');
+  return { cardId: MAIN, recoverEventId: event.id, expectedVersion: parent.version, childCardIds: ids };
 }
+
+it('recovers only an untouched retired split and replays a lost armed on-enter once', async () => {
+  let options = { projectBoard: true, mode: 'armed' };
+  let h = open(options);
+  h.readyCard('manual', { projectId: 'shop', columnId: 'backlog' });
+  let args = retiredSplit(h);
+  assert.equal((await h.service.decomposeWorkItem(args, AGENT)).error, 'human_required');
+  assert.equal((await h.service.decomposeWorkItem({ ...args, expectedVersion: 8 }, HUMAN)).ok, false);
+  assert.equal((await h.service.decomposeWorkItem({ ...args, childCardIds: ['manual'] }, HUMAN)).ok, false);
+  assert.equal((await h.service.decomposeWorkItem({ cardId: MAIN, childItems: [{ title: 'Extra' }] }, HUMAN)).reason, 'terminal_card');
+  assert.equal(h.card().columnId, 'done');
+  let commit = h.sg.commit.bind(h.sg);
+  h.sg.commit = (ops, source) => {
+    let result = commit(ops, source);
+    if (ops.some(op => op.value?.eventType === 'decomposition_recovered')) throw new Error('crash after durable write');
+    return result;
+  };
+  await assert.rejects(h.service.decomposeWorkItem(args, HUMAN), /crash after durable write/);
+  h.sg.commit = commit;
+  assert.equal(h.turns('first').length, 0);
+  await h.close();
+  harnesses.pop();
+  let restarted = open({ ...options, dir: h.dir });
+  await restarted.tick();
+  let replay = await restarted.service.decomposeWorkItem(args, HUMAN);
+  assert.equal(replay.alreadyRecovered, true);
+  await restarted.tick();
+  assert.equal(restarted.card().columnId, 'ready');
+  assert.equal(restarted.service.cardWaiting(MAIN)?.cause, 'child_cards');
+  assert.equal(restarted.service.cardWaiting('next')?.reason, 'dependency');
+  assert.equal(restarted.card('manual').columnId, 'backlog');
+  assert.deepEqual([MAIN, 'first', 'next', 'manual'].map(id => restarted.turns(id).length), [1, 1, 0, 0]);
+  assert.equal(restarted.records('children_resumed').length, 1);
+});
+
+it('refuses the entire retired split if even one child has been edited', async () => {
+  let h = open({ projectBoard: true, mode: 'armed' });
+  let args = retiredSplit(h);
+  h.service.createOrUpdateCard({ id: 'next', title: 'Changed' });
+  let result = await h.service.decomposeWorkItem(args, HUMAN);
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /Child next/);
+  assert.equal(h.card().columnId, 'done');
+  assert.equal(h.card('first').columnId, 'backlog');
+  assert.equal(h.records('children_resumed').length, 0);
+});
 
 async function delivered(options = {}) {
   let harness = await started(['a'], options);
@@ -227,10 +645,11 @@ describe('the result of a MAIN task on its row', () => {
     await harness.tick();
     await harness.poll();
     assert.equal(harness.row('T-1').status, 'Ready for Review');
-    assert.equal(harness.row('T-2').stage, 'Waiting: dependency on #1');
+    assert.equal(harness.row('T-2').stage,
+      'Waiting: dependency on #1 — the layout. Board resumes Tasks on upstream release.');
     let waited = harness.turns('tracker-t-2').length;
     await harness.close();
-    harnesses = [];
+    harnesses.length = 0;
 
     let restarted = open({
       rows: [],
@@ -325,7 +744,8 @@ describe('the result of a MAIN task on its row', () => {
     assert.equal(harness.service.cardWaiting(MAIN).reason, 'acceptance');
     assert.equal(harness.row('T-1').status, 'Ready for Review');
     assert.match(harness.row('T-1').output, /Closed as rejected, not delivered: "Part b"\.\s+Both parts are in place\./);
-    assert.equal(harness.row('T-2').stage, 'Waiting: dependency on #1');
+    assert.equal(harness.row('T-2').stage,
+      'Waiting: dependency on #1 — the layout. Board resumes Tasks on upstream release.');
     let waited = harness.turns('tracker-t-2').length;
 
     harness.editRow('T-1', { status: 'Done' });
@@ -553,7 +973,7 @@ describe('a delivered MAIN card that waits for the owner', () => {
     await assertRests(harness, turns, ACCEPTANCE);
     assert.deepEqual([harness.row('T-1').status, harness.row('T-1').notification], [status, notification]);
     await harness.close();
-    harnesses = [];
+    harnesses.length = 0;
 
     let restarted = open({
       rows: [],
@@ -770,6 +1190,20 @@ describe('a MAIN card that waits for its open child cards', () => {
     assert.equal(harness.service.cardWaiting(MAIN).reason, 'human');
   }
 
+  it('asks the owner about a technical stop once MAIN has read it and changed nothing', async () => {
+    let harness = await started(['a']);
+    recoverAlone(harness);
+    let turns = harness.turns().length;
+    await harness.finish('a', 'WAIT_FOR: a | Browser permission denied\nWORKFLOW_RESULT: completed');
+    await readNews(harness, turns);
+    await harness.poll();
+    assert.equal(asked(harness).length, 0);
+    assert.equal(harness.row('T-1').status, 'In progress');
+    await hours(harness, 3);
+    assertAsked(harness, /"Part a": Project orchestrator.*Browser permission denied.*Reply how to go on, or cancel the task\./);
+    assert.equal(harness.turns().length, turns + 1);
+  });
+
   it('asks the owner once about a child that nothing starts again, without more turns', async () => {
     let stops = {
       undecided: [62, 'It ended twice without a next step.'],
@@ -788,7 +1222,7 @@ describe('a MAIN card that waits for its open child cards', () => {
       assert.equal(harness.turns().length, turns + 1, cause);
       assertAsked(harness, new RegExp(`"Part a": ${detail}`));
       await harness.close();
-      harnesses = harnesses.filter(item => item.dir !== harness.dir);
+      harnesses.splice(harnesses.findIndex(item => item.dir === harness.dir), 1);
 
       let restarted = open({
         rows: [],
@@ -1094,13 +1528,17 @@ describe('a MAIN card that waits for its open child cards', () => {
     let turns = harness.turns().length;
     await assertRests(harness, turns, CHILDREN);
     await harness.close();
-    harnesses = [];
+    harnesses.length = 0;
 
     let restarted = open({
       rows: [],
       dir: harness.dir,
     });
     await assertRests(restarted, turns, CHILDREN);
+    // The last lost turn of the child used up its restarts: MAIN diagnoses it once.
+    let diagnosis = restarted.runOf('a');
+    assert.equal(diagnosis.projectOrchestrator, 'main');
+    await restarted.finish('a', decide({ id: diagnosis.recoveryFor }, 'blocked'));
     restarted.closeChild('a');
     assert.notEqual(restarted.service.cardWaiting(MAIN)?.cause, 'child_cards');
     await restarted.tick();
@@ -1826,7 +2264,9 @@ describe('what wakes MAIN while its child cards work', () => {
     harness.closeChild('b');
     await harness.tick();
     await harness.poll();
-    assert.equal(harness.row('T-1').notification, 'Waiting: capacity (orchestrator_busy)\n\nThe margin is wide now.');
+    assert.equal(harness.row('T-1').notification,
+      'Waiting: capacity (orchestrator_busy). Orchestrator retries Tasks when capacity is available.'
+      + '\n\nThe margin is wide now.');
     await harness.finish('tracker-t-2', `WAIT_FOR: ${MAIN} | the layout\nWORKFLOW_RESULT: completed`);
     await harness.tick();
     await harness.poll();
@@ -1891,7 +2331,7 @@ describe('what wakes MAIN while its child cards work', () => {
       assert.ok(harness.alerts.some(alert => alert.reason === 'write_unconfirmed'));
       if (restart) {
         await harness.close();
-        harnesses = [];
+        harnesses.length = 0;
         harness = open({
           dir: harness.dir,
         });

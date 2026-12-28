@@ -60,11 +60,11 @@ How it runs:
 - Switch: the Portal setting `conversationArchiveHours`, also in `POST /api/workspaces/settings`: a number of one or more, `null` for never, none for 24. Nothing is removed while packing is off.
 - Clock: nothing is removed until the clock has run evenly for an hour, after a start of the Portal and after each jump. Memory pressure holds removal back, a full disk does not.
 - Note: `<session>.removed.json` is written before the first file goes and holds the time, the hours and the stamps of the archives. The oldest archive goes first, each before its record: after a kill the last archive is still whole, or the note is true, and the next pass clears the records left. Notes are small and stay; no rule removes them.
-- A later start gets a fresh session with its whole brief and the line that the conversation was removed, and when. Without the note Agent Pool only says that the session is missing.
+- A later start gets a fresh session with its whole brief and the line that the conversation was removed, and when. Without the note Agent Pool only says that the session is missing; in a personal chat the next message then starts a new conversation.
 
 ### Damaged archive
 
-A card whose conversation could not be unpacked twice in a row stops and asks a person; so does a card whose orchestrator has that conversation. The reason names the session. Its files are `conversation-archive/<session>.<stamp>.tar.zst` and `.json` in the state folder; the highest stamp without `isFragment` in its record is the last archive. Move files, do not delete them.
+When a conversation cannot be unpacked, the project orchestrator decides once how the card goes on; for a conversation of the project orchestrator MAIN decides. When the approved start fails too, the card stops: the card above it is told, and the owner is asked when none is left. The reason names the session. Its files are `conversation-archive/<session>.<stamp>.tar.zst` and `.json` in the state folder; the highest stamp without `isFragment` in its record is the last archive. Move files, do not delete them.
 
 - Repair: put the last archive and its record back from a backup, both under their old names. The next start checks the size and every checksum.
 - Only the archive file is damaged and there is a copy of the conversation: put `<session>.jsonl` and the folder `<session>/` into `<projects folder of the CLI>/<project from the .json>`. It goes on when it holds every packed turn.

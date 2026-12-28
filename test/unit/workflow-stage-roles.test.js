@@ -374,6 +374,8 @@ describe('rework delta brief', () => {
     assert.match(brief, /Stopped: the previous run ended at its run limit \(ceiling 2400 s\) before it finished\. Its worktree holds the partial work\./);
     assert.match(brief, /Still to do, checked against the worktree:\n- Empty state is shown\n- Tests pass/);
     assert.doesNotMatch(reworkDeltaBrief({ changedBody: null }), /Stopped/);
+    assert.match(reworkDeltaBrief({ stopped: { reason: 'steps', limitSteps: 40 } }), /run limit \(limit of 40 steps\)/);
+    assert.match(reworkDeltaBrief({ stopped: { reason: 'inactivity', limitSeconds: null } }), /run limit \(no output\)/);
   });
 
   test('a fresh session brief does not claim the session already holds the full brief', () => {

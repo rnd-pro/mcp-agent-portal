@@ -333,9 +333,9 @@ export function createMainIntake({
     };
   }
 
-  // A question stays open: no card got the answer, or a card below was not meant.
-  function leavesOpen({ asked, received, waiting }) {
-    return (asked && !received) || waiting.length > 0;
+  // A question stays open: no card got the answer, a card below was not meant, or the answer settled nothing.
+  function leavesOpen({ asked, received, waiting, keepsAsking = false }) {
+    return (asked && !received) || waiting.length > 0 || keepsAsking;
   }
 
   // The card takes the change of the row and keeps asking.

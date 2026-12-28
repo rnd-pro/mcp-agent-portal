@@ -68,6 +68,13 @@ export function roundMarker(setId, roundNumber) {
   return `[agent-portal review ${setId} round ${roundNumber}]`;
 }
 
+function deliveryText({ cardId, commentId, cardClosed, redirect }) {
+  if (!cardId) return 'no card';
+  if (!cardClosed) return `card ${cardId}, message ${commentId || '-'}`;
+  let kept = `no, card ${cardId} is closed and keeps the message as comment ${commentId || '-'}`;
+  return redirect ? `${kept}. ${redirect}` : kept;
+}
+
 /**
  * The section one submitted round appends to the task's review record.
  * @param {object} input
@@ -76,7 +83,7 @@ export function roundMarker(setId, roundNumber) {
  * @param {object} input.round { number, decision, submittedAt, findings, resolved, coverage }
  * @param {Array<object>} input.repos { label, base, head, included: string[], excluded: Array<{ short, reason }>, nested: boolean }
  * @param {Array<{ id: string, model?: string|null, status?: string|null }>} input.runs
- * @param {{ commentId: string|null, cardId: string|null }} input.delivery
+ * @param {{ commentId: string|null, cardId: string|null, cardClosed: boolean, redirect: string|null }} input.delivery
  * @returns {string}
  */
 export function roundSectionText({ setId, card, round, repos, runs, delivery }) {
@@ -100,7 +107,7 @@ export function roundSectionText({ setId, card, round, repos, runs, delivery }) 
     lines.push('Resolved earlier findings:');
     for (let comment of round.resolved) lines.push(`- ${anchorText(comment)} (round ${comment.round}): ${comment.body}`);
   }
-  lines.push(`Delivered to the agent: ${delivery.cardId ? `card ${delivery.cardId}, message ${delivery.commentId || '-'}` : 'no card'}`);
+  lines.push(`Delivered to the agent: ${deliveryText(delivery)}`);
   lines.push(`Runs: ${runs.length ? runs.map((item) => [item.id, item.model, item.status].filter(Boolean).join(' ')).join('; ') : 'none recorded'}`);
   if (round.number > 1) lines.push(`Previous round: ${roundMarker(setId, round.number - 1)}`);
   return `${lines.join('\n')}\n`;

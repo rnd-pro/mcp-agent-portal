@@ -67,6 +67,7 @@ export function waitingLabel(waiting) {
   let reason = asText(waiting?.reason);
   if (!reason) return '';
   let cause = asText(waiting.cause);
+  if (reason === 'dependency' && cause === 'child_cards') return tPortal('workflow.waiting.child_cards');
   if (reason === 'capacity' && cause) {
     return translated(`workflow.waiting.cause.${cause}`, {}, 'workflow.waiting.capacity');
   }

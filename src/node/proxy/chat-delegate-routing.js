@@ -18,6 +18,7 @@ import { delegationTechnicalContext } from '../project-graph/delegation-step.js'
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
 import { appendRunConfigurationEvents } from '../chat-events/config-events.js';
 import { savedSessionOf } from '../session-id.js';
+import { HISTORY_UNAVAILABLE_NOTICE, isMissingConversation } from './missing-conversation.js';
 import { removalNotice } from '../workspace-lifecycle/conversation-removals.js';
 
 export { DEFAULT_CHAT_AGENT, resolveChatCreationAgent };
@@ -336,6 +337,20 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     }
   }
 
+  // The page can still name a lost conversation after the chat went on in a new one.
+  if (source === 'chat' && next.session_id && !hasRoutingOverride && savedSessionOf(contextChat)
+    && isMissingConversation(sg, contextChatId, next.session_id)) {
+    next.session_id = savedSessionOf(contextChat);
+  }
+
+  // The rule for finished work removed the conversation on purpose: the start says so and goes on in a fresh one. An
+  // approved recovery names its session, and only another decision may replace it.
+  let removed = next.session_id && options.preserveSession !== true ? await removalNotice(next.session_id) : null;
+  if (!removed && next.session_id && source === 'chat' && isMissingConversation(sg, contextChatId, next.session_id)) {
+    removed = HISTORY_UNAVAILABLE_NOTICE;
+  }
+  if (removed) delete next.session_id;
+
   if (contextChat) {
     // A rework that resumes its executor session already holds the goal; its prompt is the delta only.
     let resumedRework = next.preparation_trigger === 'rework' && Boolean(next.session_id);
@@ -353,17 +368,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     next.prompt = step.prompt;
     if (step.focusGraph) next.focus_graph = step.focusGraph;
   }
-  // Agent Pool sends this brief when the resumed session has no transcript; it carries the same context as prompt.
-  if (next.session_id && !next.fallback_prompt) {
-    next.fallback_prompt = `${HISTORY_UNAVAILABLE_NOTICE}\n\n${next.prompt}`;
-  }
-  let removed = next.session_id ? await removalNotice(next.session_id) : null;
-  if (removed) {
-    next.prompt = `${removed}\n\n${next.fallback_prompt}`;
-    delete next.session_id;
-    delete next.fallback_prompt;
-  }
-
+  if (removed) next.prompt = `${removed}\n\n${next.prompt}`;
   delete next.chatId;
   delete next.parentChatId;
   if (!next.resource_group) delete next.resource_group;
@@ -417,9 +422,6 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
       throw new Error('Cannot bind the stage protocol to the delegated prompt.');
     }
     next.prompt = next.prompt.replace(requestedPrompt, () => resolvedPrompt);
-    if (next.fallback_prompt?.includes(requestedPrompt)) {
-      next.fallback_prompt = next.fallback_prompt.replace(requestedPrompt, () => resolvedPrompt);
-    }
     requestedPrompt = resolvedPrompt;
   }
   // Roles, project context, permissions, task and skills from the current policy and Team Memory, at every
@@ -439,6 +441,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     args: next,
     chatId: contextChatId,
     chatPrompt: requestedPrompt,
+    preserveSession: options.preserveSession === true,
   });
   preparation = withTurnTrigger(preparation, turnContext);
   // Agent Pool refuses a refused route on every launch path, so a run whose mandatory context cannot be
@@ -472,6 +475,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     parentChatId,
     chatSessionId: contextChat?.sessionId ?? null,
     routingOverride: hasRoutingOverride,
+    historyMissing: Boolean(removed),
   });
   delete next.project_id;
   delete next.complexity;
@@ -484,7 +488,6 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   return { args: next, chatId: next.chat_id || contextChatId || null, parentChatId, createdChat, delegationPolicy, turnContext, preparation, technicalContext };
 }
 
-const HISTORY_UNAVAILABLE_NOTICE = '[Session] The earlier messages of this chat are not available in this fresh session. If the message below depends on them, ask for the missing context before acting.';
 const RG_NOT_FOUND_RE = /❌\s+Resource group\s+`([^`]+)`\s+not found\./;
 const RG_AT_CAPACITY_RE = /⚠️\s+Resource group\s+`([^`]+)`\s+is at capacity\s+\((\d+)\/(\d+)\s+active tasks?\)/;
 const RG_AVAILABLE_HEADER_RE = /Available resource groups\s*\(\d+\):/;

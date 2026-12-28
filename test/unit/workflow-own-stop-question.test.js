@@ -298,9 +298,9 @@ describe('owner question for the unproven stop of MAIN\'s own run', () => {
     }
     assert.equal(stoppedRunOf('own-no-process'), null, 'the released request settles through the lost-run path');
     assert.equal(harness.sg.get(`workflowRuns/${run.id}`).lostReason, 'quiet', 'the run ends with its error');
-    let runCount = runsOf('own-no-process').length;
-    await harness.service.orchestrateWorkItem({ cardId: 'own-no-process', force: true });
-    assert.equal(runsOf('own-no-process').length, runCount + 1, 'exactly one resume run is started');
+    // The answer takes the card out of the decision lane, so the board starts the turn by itself.
+    let resumed = () => runsOf('own-no-process').filter(item => item.id !== run.id && item.status !== 'recovery_detected');
+    assert.deepEqual(resumed().map(item => item.status), ['running'], 'exactly one resume run is started');
     assert.equal(questionsOf('own-no-process'), 1, 'no second question over the passes that follow');
   });
 

@@ -52,6 +52,14 @@ const ROOT_PATH = 'reviewSets';
  */
 
 /**
+ * The part of the board service that takes the message of a round.
+ * @typedef {object} ReviewBoard
+ * @property {(args: object, context: object) => any} replyToCard
+ * @property {(args: object, context: object) => any} addCardComment
+ * @property {(cardId: string) => { error: string }|null} closedCardRefusal
+ */
+
+/**
  * @param {string} prefix
  * @returns {string}
  */

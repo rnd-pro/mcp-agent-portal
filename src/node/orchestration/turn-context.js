@@ -9,6 +9,7 @@
 //   parks the card instead of running it.
 // Roles and skills are not part of the checkpoint: the run preparation (team-memory/run-preparation.js)
 // loads the current versions on every turn, resumed or new, and its instructions count against the budget.
+import { TECHNICAL_WAIT_RULE } from './turn-wait.js';
 import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { CARD_ORDERING_RULE } from '../workflow-card-ordering.js';
 import { proposalRecordingPrompt } from '../improvement-proposals/recording-trial.js';
@@ -168,10 +169,11 @@ const START_CONDITIONS = [
  * @param {object|null} options.orchestration
  * @param {object} options.args delegate_task arguments (prompt, system_prompt, session_id)
  * @param {string|null} options.chatId
+ * @param {boolean} [options.preserveSession] refuse compaction of an explicitly selected recovery session
  * @param {string} [options.chatPrompt] the turn's prompt as the caller appended it to the chat, if it did
  * @returns {{turnContext: TurnContext|null, refusal: {reason: string, message: string}|null}}
  */
-export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatId, chatPrompt = args.prompt }) {
+export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatId, chatPrompt = args.prompt, preserveSession = false }) {
   let target = orchestration && chatId ? orchestratorOfChat(stateGraph, orchestration, chatId) : null;
   if (!target) {
     return {
@@ -191,6 +193,7 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
       'Reflection is optional and needs evidence. Keep Observe bounded and read-only. Improve requires separate authority. Never start an automatic follow-up loop.',
       'For a new owner request, identify or create its global parent card before using decompose. Give each child a registered projectId, owner and acceptance criteria. Dispatch through project orchestration columns.',
       `${CARD_ORDERING_RULE} You manage every card below your global tasks, in all projects.`,
+      TECHNICAL_WAIT_RULE,
       ...START_CONDITIONS,
       'Ask the owner about ambiguous scope or missing authority. On return verify evidence and blockers across all children, then deliver one owner summary. A closed parent alone does not prove delivery.',
       'Registered projects (id, name): ' + JSON.stringify(projects),
@@ -222,6 +225,15 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   }) : null;
   let compacted = null;
   if (args.session_id && historyTokens + turnTokens + (mainBlock?.tokens ?? 0) > budget.tokens) {
+    if (preserveSession) {
+      return {
+        turnContext: null,
+        refusal: {
+          reason: 'context_budget_exceeded',
+          message: 'Retrying the original session exceeds the context budget. No conversation was replaced.',
+        },
+      };
+    }
     compacted = {
       reason: 'context_budget',
       replacedSessionId: args.session_id,
@@ -261,11 +273,10 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
       },
     };
   }
-  // The runtime snapshot leads every orchestrator turn, also the fallback brief of a resumed session without transcript.
+  // The runtime snapshot leads every orchestrator turn.
   // Operational memory follows: the checkpoint and the events that woke this turn; everything older is read on demand.
   if (block) args.prompt = `${runtimeText}\n\n${block.text}\n\n${eventsText}${args.prompt}`;
   else args.prompt = `${runtimeText}\n\n${eventsText}${args.prompt}`;
-  if (args.fallback_prompt) args.fallback_prompt = `${runtimeText}\n\n${args.fallback_prompt}`;
   return {
     turnContext,
     refusal: null,

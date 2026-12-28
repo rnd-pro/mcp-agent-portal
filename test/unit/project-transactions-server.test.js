@@ -39,6 +39,30 @@ describe('server project transaction adapter', () => {
     assert.deepEqual(transactions.map((transaction) => transaction.id), ['tx:theme']);
   });
 
+  it('ignores a transaction that a tool only printed during the run', () => {
+    let printed = {
+      version: 'project-transaction-v1',
+      id: 'tx-printed',
+      actions: [],
+    };
+    assert.deepEqual(extractProjectTransactionsFromResult({
+      response: 'Read the file.',
+      outcome: {
+        turn: {
+          status: 'completed',
+          finalAnswer: 'Read the file.',
+        },
+        tools: [
+          {
+            name: 'read_file',
+            result: printed,
+          },
+        ],
+        workflowResult: null,
+      },
+    }), []);
+  });
+
   it('normalizes raw Portal project targets to runtime project targets', () => {
     const transaction = normalizePortalProjectTransaction({
       version: 'project-transaction-v1',

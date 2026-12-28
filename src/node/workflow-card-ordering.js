@@ -1,6 +1,7 @@
 import { RUNNING_RUN_STATUSES } from './workflow-run-liveness.js';
 import { isOrchestratorRun } from './workflow-orchestrator-return.js';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
+import { isStoppedByPerson } from './orchestration/next-actor.js';
 
 const NOT_ORDERING = {
   refusal: null,
@@ -17,7 +18,7 @@ export let restartCapAdvice = cardId => `Card ${cardId} stopped again after its 
 
 /** How an orchestrator orders cards, for its turn instructions. */
 export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is your job. Never ask a person to move a card. '
-  + 'Use workflow_board: `decompose` with `id` and `dependsOn` on the child items creates cards that start one after another; '
+  + 'Use workflow_board: `decompose` with `id` and `dependsOn` on the child items creates cards that start one after another. On an execution task omit childColumnId for automatic admission. After an accepted split end the turn without a stage request. Wait for the child outcomes before requesting the final audit. '
   + '`link_dependency` with cardId and dependsOn lets a card start by itself when the other cards are done; '
   + '`transition` with cardId and toColumnId starts a card in an orchestrate column such as ready, and with the column '
   + 'the card rests in it restarts, once, a card that stopped without a stage decision. '
@@ -41,10 +42,12 @@ export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is 
 
 /**
  * @param {object|null|undefined} card
- * @returns {boolean} the card rests because its last orchestrator turn named no next step
+ * @returns {boolean} the card rests until an orchestrator orders it: its last turn named no next step, or its recovery
+ *   ended without one. A recovery that ended after such an order already is ordered no more.
  */
 export function isUndecided(card) {
-  return card?.metadata?.orchestratorBlock?.cause === 'undecided';
+  let { orchestratorBlock: block, orchestratorReturns } = card?.metadata ?? {};
+  return block?.cause === 'undecided' || (block?.cause === 'run_recovery' && !orchestratorReturns?.restartedAt);
 }
 
 // Parentage is the parentCardId chain alone: metadata.rootCardId is not checked when a card is written.
@@ -123,7 +126,9 @@ export function orderingRefusal({
   if (cardId !== run.cardId) {
     let unavailable = scopeOf(run, deps).unavailable(cardId);
     if (unavailable) return unavailable;
-    if (card.metadata?.orchestratorBlock?.cause === RESTART_CAP) return restartCapAdvice(cardId);
+    if (isStoppedByPerson(card)) return `The owner stopped card ${cardId}. Only a person starts it again. Go on without it, or ask the owner.`;
+    let cause = card.metadata?.orchestratorBlock?.cause;
+    if (cause === RESTART_CAP || (cause === 'run_recovery' && !isUndecided(card))) return restartCapAdvice(cardId);
     let action = deps.columnAction(card, card.columnId);
     let restartable = isUndecided(card) && (PLANNING_ACTIONS.has(action) || STAGE_ACTIONS.has(action));
     let restart = toColumnId === card.columnId;
@@ -215,7 +220,7 @@ export function cardOrdering({
   if (!run) return refuse('This runId is not your run. Omit runId; the board knows your run.');
   let lease = deps.leaseOf(run.cardId);
   let holdsCard = isLive(run) && lease?.runId === run.id && lease.leaseExpiresAt > deps.now();
-  // The first decompose call of a project turn closes its card and ends the run; the turn may go on splitting it.
+  // Processing an intake idea can end its run. Execution splits retain the live lease.
   let splitting = children && cardId === run.cardId && run.projectOrchestrator && deps.endedBySplit(run);
   if (principal?.kind !== 'agent' || run.roleRouting?.agent !== principal.id || !(holdsCard || splitting)) {
     return refuse('Only a live orchestrator turn orders cards. Name the order you need in your answer; the orchestrator decides.');

@@ -56,3 +56,13 @@ export function boundedAnswer(text, limit) {
   }
   return kept;
 }
+
+/**
+ * A text that ends as a sentence, so another one can follow it.
+ * @param {string} text
+ * @returns {string}
+ */
+export function sentence(text) {
+  let whole = text.trimEnd();
+  return /[.!?…]$/.test(whole) ? whole : `${whole}.`;
+}

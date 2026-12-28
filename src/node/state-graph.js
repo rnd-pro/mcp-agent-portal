@@ -2108,7 +2108,7 @@ export class StateGraph extends EventEmitter {
 
   // Update chat metadata fields.
   updateChat(chatId, updates, source = 'system') {
-    let allowed = new Set(['name', 'adapter', 'model', 'provider', 'reasoningEffort', 'serviceTier', 'chatType', 'agent', 'approval_mode', 'resource_group', 'projectId', 'parentChatId', 'origin', 'lastTaskStatus', 'activeGoalId', 'goalIntentActive', 'goalQueueMode']);
+    let allowed = new Set(['name', 'adapter', 'model', 'provider', 'reasoningEffort', 'serviceTier', 'chatType', 'agent', 'approval_mode', 'resource_group', 'projectId', 'parentChatId', 'origin', 'lastTaskStatus', 'activeGoalId', 'goalIntentActive', 'goalQueueMode', 'missingSession']);
     let filtered = {};
     let current = this.get(`chats/${chatId}`) || {};
     for (let [k, v] of Object.entries(updates)) {

@@ -102,6 +102,8 @@ describe('comments on uncommitted changes', () => {
       },
       projectRoot: root,
       board: {
+        closedCardRefusal: () => null,
+        addCardComment: () => assert.fail('an open card gets a reply'),
         replyToCard: () => ({
           ok: true,
           comment: { id: 'reply-1' },

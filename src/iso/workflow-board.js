@@ -310,6 +310,9 @@ export function waitsForPerson(waiting, card) {
   return waiting.reason === 'human' || waiting.reason === 'hold' && !waiting.blockers && !card.metadata?.commitDecision;
 }
 
+/** The hold of a card that a person stopped or cancelled. It asks nobody, wherever the card rests. */
+export const PERSON_STOP = 'stopped_by_person';
+
 export function deriveWorkflowWaiting(card = {}, opts = {}) {
   let waiting = deriveWaitingRecord(card, opts);
   return waiting ? {
@@ -341,11 +344,15 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   // Wake carve-outs, computed once for every record: an unconsumed hard-interrupt (a blocked child's
   // question that cannot self-clear) and an unconsumed human reply (a person speaking, AU06) each
   // override a wait — the consuming driver reads them off the record instead of re-scanning the inbox.
+  // While the owner is asked whether an unproven run has ended, only the answer to that question starts anything: an
+  // earlier reply waits with it.
+  let asksForEnd = escalation?.kind === 'needs_human' && metadata.ownerHoldQuestion?.key?.startsWith('stop:')
+    && metadata.ownerHoldQuestion.at === escalation.lastAt;
   let returns = Array.isArray(metadata.returns) ? metadata.returns : [];
   let wake = {
     actionableReturn: returns.some(event => isWakeDrivingReturn(event)),
     hardInterrupt: returns.some(event => event?.hardInterrupt === true && !event?.consumedAt),
-    humanReply: returns.some(event => event && !event.consumedAt && isWakeDrivingReturn(event)
+    humanReply: !asksForEnd && returns.some(event => event && !event.consumedAt && isWakeDrivingReturn(event)
       && typeof event.eventId === 'string' && event.eventId.startsWith(HUMAN_REPLY_EVENT_PREFIX)),
   };
 
@@ -353,15 +360,16 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   //    await_human lane (the column archetype itself declares the human turn, escalation or not), or
   //    it carries a needs_human episode (live or already humanEscalated — a capped episode is still a
   //    person's to resolve). Never auto-clears; waits for a reply.
-  if (opts.inHumanLane === true || (hasEpisode && escalation.kind === 'needs_human')) {
+  let guard = metadata.orchestratorBlock;
+  if ((opts.inHumanLane === true && guard?.cause !== PERSON_STOP) || (hasEpisode && escalation.kind === 'needs_human')) {
     return waitingRecord('human', escalation?.lastAt ?? escalation?.firstAt, null, 'human', 'human_reply', wake);
   }
 
-  let guard = metadata.orchestratorBlock;
   if (guard) {
     return {
       ...waitingRecord('guard', guard.at, null, 'orchestrator', 'resume', wake),
       message: guard.detail,
+      ...(guard.code ? { cause: guard.code, actor: guard.actor, nextAction: guard.nextAction } : {}),
     };
   }
 
@@ -387,7 +395,26 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     let since = Number(block.blockedAt);
     let horizon = Number(opts.maxBlockedAgeMs);
     let dueAt = Number.isFinite(since) && Number.isFinite(horizon) ? since + horizon + (Number(block.limitedMs) || 0) : null;
-    return waitingRecord('dependency', since, dueAt, 'upstream', 'upstream_release', wake);
+    let waiting = waitingRecord('dependency', since, dueAt, 'upstream', 'upstream_release', wake);
+    let declared = metadata.orchestratorWait;
+    return declared && !declared.operation ? {
+      ...waiting,
+      message: [declared.reason, ...declared.rejected].join(' '),
+      targets: declared.waitingFor,
+      nextAction: 'Resume after the prerequisites finish.',
+    } : waiting;
+  }
+
+  let operation = metadata.orchestratorWait?.operation;
+  if (operation) {
+    return {
+      ...waitingRecord('dependency', metadata.orchestratorWait.at, null, 'upstream', 'return', wake),
+      cause: operation.kind,
+      actor: operation.actor,
+      targets: [operation.id],
+      message: metadata.orchestratorWait.reason,
+      nextAction: `Return the result of ${operation.kind} ${operation.id} to the orchestrator.`,
+    };
   }
 
   // 3. Host capacity — queued, and Agent Pool has not admitted it yet; the admission drain retries.
@@ -588,6 +615,7 @@ export function returnEventSupersedes(incoming, prior) {
   if (!incoming || !prior) return false;
   if (incoming.correlationId !== prior.correlationId) return false;
   if (incoming.supersedes && incoming.supersedes === prior.eventId) return true;
+  if (isCardReply(prior)) return false;      // what someone wrote is read by a turn
   if (prior.needsResponse) return false;     // an unanswered question never auto-vanishes
   if (prior.terminal) return false;          // a late non-terminal cannot un-finish a run
   if (incoming.seq !== null && prior.seq !== null && incoming.seq < prior.seq) return false;
@@ -624,7 +652,7 @@ export function coalesceReturnEvents(events, incoming, limit = 12) {
     return capReturnInbox(list, limit);
   }
   // A coalesce-only incoming is dropped when a terminal for its correlationId already landed.
-  if (!incoming.actionable && !incoming.terminal
+  if (!incoming.actionable && !incoming.terminal && !isCardReply(incoming)
     && list.some(prior => prior.correlationId === incoming.correlationId && prior.terminal)) {
     return capReturnInbox(list, limit);
   }
@@ -1039,10 +1067,7 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   defaultApprovalMode: 'plan',
   orchestratorReturnCap: DEFAULT_ORCHESTRATOR_RETURN_CAP,
   fallbackAgents: ['orchestrator'],
-  // A decomposed parent's own work IS the decomposition: once it spawns children, the idea is
-  // processed, so it auto-closes to the terminal column instead of lingering in an active lane. The
-  // children carry the idea forward (inherited context + parentCardId), so nothing is lost. Opt out
-  // per board to keep the parent in place.
+  // Only intake ideas can close on decomposition. Execution cards wait for audited delivery.
   decompositionClosesParent: true,
   // Per-card git worktree isolation (autonomous mode). Each file-mutating card runs in its own worktree
   // on a dedicated branch; after its audit the project orchestrator commits that branch through /commit. With isolation on,
@@ -2124,6 +2149,14 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     guidanceFingerprints: normalizeGuidanceFingerprints(input.guidanceFingerprints),
     stageProtocol: ['tool', 'directive'].includes(input.stageProtocol) ? input.stageProtocol : null,
     stageScopeRevision: textOrNull(input.stageScopeRevision),
+    requestedSessionId: textOrNull(input.requestedSessionId),
+    readOnly: input.readOnly === true,
+    approvalMode: textOrNull(input.approvalMode),
+    routedStage: textOrNull(input.routedStage),
+    deliveryUnknown: input.deliveryUnknown === true,
+    diagnostic: input.diagnostic === true,
+    recoveryFor: textOrNull(input.recoveryFor),
+    recoveryDecision: textOrNull(input.recoveryDecision),
     stageIntent: input.stageIntent && typeof input.stageIntent === 'object' ? { ...input.stageIntent } : null,
     // The models the run used against its route (Agent Pool's observed-model check): requested and
     // actual models, deviations, unauthorized models and the action taken; null before it reports.
@@ -2144,6 +2177,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     workerProcesses: normalizeStopProcesses(input.workerProcesses),
     // The run limit stop Agent Pool recorded on the run's task, kept after the task is purged; null when none.
     stopped: normalizeRunStop(input.stopped),
+    // The session a resumed run answered in instead of the ordered one (Agent Pool's report, checked when it is recorded).
+    sessionChange: input.sessionChange && typeof input.sessionChange === 'object' ? { ...input.sessionChange } : null,
     // The provider limit that ended a run whose card the board restarts by itself: a wait, not a failure.
     providerLimit: normalizeProviderLimit(input.providerLimit, input.completedAt ?? now),
   };
@@ -2178,11 +2213,12 @@ export function normalizeProviderLimit(limit, endedAt) {
 }
 
 function normalizeRunStop(value) {
-  let stop = /** @type {{ reason?: unknown, limitSeconds?: unknown, elapsedSeconds?: unknown } | null} */ (value);
+  let stop = /** @type {{ reason?: unknown, limitSeconds?: unknown, limitSteps?: unknown, elapsedSeconds?: unknown } | null} */ (value);
   if (!stop || typeof stop !== 'object' || !textOrNull(stop.reason)) return null;
   return {
     reason: textOrNull(stop.reason),
     limitSeconds: Number(stop.limitSeconds) || null,
+    ...(Number(stop.limitSteps) ? { limitSteps: Number(stop.limitSteps) } : {}),
     elapsedSeconds: Number(stop.elapsedSeconds) || null,
   };
 }

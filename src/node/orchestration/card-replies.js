@@ -3,7 +3,7 @@
 import { isCardReply } from '../../iso/workflow-board.js';
 import { quotedText } from '../run-answer-turns.js';
 import { daemonPrincipal } from '../server/principal.js';
-import { isOrchestratorRun } from '../workflow-orchestrator-return.js';
+import { isDecidingTurn } from '../workflow-orchestrator-return.js';
 
 const REPLY_LIMIT = 8_000;
 const TOTAL_LIMIT = 24_000;
@@ -28,9 +28,18 @@ export function unreadReplies(card, runs) {
   let replies = repliesOf(card);
   if (!replies.length) return replies;
   let dead = new Set(runs.filter(run => DEAD_RUN_STATUSES.has(run.status)).map(run => run.id));
-  let turns = runs.filter(run => isOrchestratorRun(run) && run.taskIds?.length && !dead.has(run.id));
+  let turns = runs.filter(run => isDecidingTurn(run) && run.taskIds?.length && !dead.has(run.id));
   return replies.filter(reply => reply.readAt ? dead.has(reply.readBy)
     : !reply.consumedAt || !turns.some(turn => turn.startedAt >= reply.consumedAt));
+}
+
+/**
+ * Whether a reply is kept on a card whose orchestrator cannot read it yet: it wakes nobody until then.
+ * @param {object} item
+ * @returns {boolean}
+ */
+export function isKeptReply(item) {
+  return isCardReply(item) && item.actionable === false && !item.consumedAt;
 }
 
 /**

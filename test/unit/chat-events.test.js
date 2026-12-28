@@ -397,6 +397,21 @@ describe('chat events', () => {
     assert.equal(sg.getChat(chatId).sessionId, '9f8e7d6c-2222-4a3b-8c4d-5e6f7a8b9c0d');
   });
 
+  it('keeps the chat session id when an earlier task reports its session while another one runs', () => {
+    let chatId = sg.createChat({ name: 'session-event-late' }, 'test').id;
+    sg.updateChatSession(chatId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');
+    startRun(chatId, 'task-session-late', { subscribed: false });
+    sg.updateChatTask(chatId, 'task-session-now');
+    router.route({
+      params: {
+        taskId: 'task-session-late',
+        type: 'session',
+        data: { sessionId: '9f8e7d6c-2222-4a3b-8c4d-5e6f7a8b9c0d' },
+      },
+    });
+    assert.equal(sg.getChat(chatId).sessionId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');
+  });
+
   it('keeps the chat session id when a session event carries a malformed id', () => {
     let chatId = sg.createChat({ name: 'session-event-bad' }, 'test').id;
     sg.updateChatSession(chatId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');

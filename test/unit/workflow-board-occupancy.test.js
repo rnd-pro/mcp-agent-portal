@@ -235,6 +235,24 @@ describe('workflow board occupancy + stale aging (Axis C)', () => {
       assert.equal(service.escalateStaleCards(DEFAULT_WORKFLOW_BOARD_ID).escalated.length, 0);
     });
 
+    it('escalates a card whose flag of an earlier failed run hides nothing any more, unless its last run failed', () => {
+      let board = service.ensureBoard();
+      let flagged = makeCard({ columnId: 'in-progress' });
+      let failed = makeCard({ columnId: 'in-progress' });
+      for (let [card, status] of [[flagged, 'completed'], [failed, 'failed']]) {
+        seedRun(board.id, card.id, status);
+        let base = sg.get(`workflowCards/${card.id}`);
+        sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: {
+          ...base,
+          recoveryFlags: ['needs_audit'],
+        } }], 'test:seed-flag');
+      }
+
+      now = 1000 + 2 * 60 * 60 * 1000;
+      let tick = service.escalateStaleCards(DEFAULT_WORKFLOW_BOARD_ID);
+      assert.deepEqual(tick.escalated.map(item => item.cardId), [flagged.id]);
+    });
+
     it('does not stale-escalate a worked card that is already waiting on a queued return', () => {
       let board = service.ensureBoard();
       let card = makeCard({ columnId: 'in-progress' });

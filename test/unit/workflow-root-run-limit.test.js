@@ -12,13 +12,6 @@ const DECISION = /decide in this turn/;
 
 describe('a loop without progress', () => {
   let loops = {
-    'a failing execution': {
-      audits: false,
-      execute: {
-        status: 'failed',
-        text: 'The build failed the same way.',
-      },
-    },
     'reworded plans without a change': {
       audits: false,
       execute: {
@@ -59,6 +52,38 @@ describe('a loop without progress', () => {
       assert.match(metadata.orchestratorBlock.detail, /continued it once: the build cache is cleared first/);
     });
   }
+
+  it('stops a failing execution after its diagnosis, one approved attempt and a turn of MAIN, before the limit', async (t) => {
+    let board = createRunLimitBoard(t, LIMIT);
+    let card = board.addCard();
+    let work = alternating(board, {
+      audits: false,
+      execute: {
+        status: 'failed',
+        text: 'The build failed the same way.',
+      },
+    });
+    await board.settle((run, taskId) => (run.projectOrchestrator === 'main' ? { text: 'Nothing to add.' } : run.diagnostic ? {
+      text: 'Diagnosed.',
+      recoveryFinal: `RECOVERY_DECISION: ${JSON.stringify({
+        runId: run.recoveryFor,
+        action: 'new_session',
+        cause: 'The build host was busy.',
+        evidence: 'Its log.',
+        completed: 'Nothing.',
+        brief: 'Build again.',
+      })}`,
+    } : work(run, taskId)));
+
+    assert.deepEqual(board.runs().map(run => [stageOf(run), run.diagnostic]), [
+      ['orchestrate', false],
+      ['execute', false],
+      ['orchestrate', true],
+      ['execute', false],
+      ['orchestrate', false],
+    ]);
+    assert.equal(board.service.getCard(card.id).metadata.escalation.kind, 'needs_human');
+  });
 
   it('leaves parts that work side by side their own runs', async (t) => {
     let board = createRunLimitBoard(t, 15);

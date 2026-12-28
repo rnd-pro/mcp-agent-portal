@@ -1000,7 +1000,7 @@ function isTerminalTaskResult(taskResult = null) {
 
 function terminalStatusFromTaskResult(taskResult = null) {
   let text = taskResultText(taskResult);
-  if (/## (?:\[ERR\]|⚠️)?\s*Agent Failed/i.test(text)) return 'error';
+  if (/## (?:\[ERR\]|⚠️)?\s*Agent Failed(?! \(exit code 0\))/i.test(text)) return 'error';
   let exitMatch = text.match(/- Exit code:\s*(\d+)/i);
   if (exitMatch && Number(exitMatch[1]) !== 0) return 'error';
   return 'done';
@@ -1015,7 +1015,8 @@ function reconcileCompletedChatTask(proxyManager, sg, chatId, taskId, taskResult
   let body = extractFinalAgentResponse(text);
   let parsedResult = parseTaskResultJson(taskResult);
   let task = sg.get(`tasks/${taskId}`);
-  let status = terminalStatusFromTaskResult(taskResult);
+  // Reading a result never changes the end the task record has.
+  let status = ['done', 'error'].includes(task?.status) ? task.status : terminalStatusFromTaskResult(taskResult);
   let now = Date.now();
   let pendingMatches = chat.pendingTaskId === taskId;
   let finalAlreadyPersisted = existing?.match === 'taskId'
@@ -1031,7 +1032,7 @@ function reconcileCompletedChatTask(proxyManager, sg, chatId, taskId, taskResult
       taskId,
       text,
       task?.startedAt,
-      parsedResult,
+      { ...parsedResult, status },
     );
   }
   sg.merge(`tasks/${taskId}`, {
@@ -1052,7 +1053,7 @@ function reconcileTaskScopedFinalMessage(sg, chatId, taskId, finalAgentMessage =
   if (task && isRunningTaskStatus(task.status)) return false;
   // A failed or cancelled task can have an answer too; reading it does not make the task a success.
   if (task?.status === 'error' || task?.status === 'cancelled') return false;
-  let status = /^## (?:\[ERR\]|⚠️)?\s*Agent Failed/i.test(finalAgentMessage.text) ? 'error' : 'done';
+  let status = task?.status !== 'done' && /^## (?:\[ERR\]|⚠️)?\s*Agent Failed/i.test(finalAgentMessage.text) ? 'error' : 'done';
   let now = Date.now();
   sg.merge(`tasks/${taskId}`, {
     status,

@@ -109,8 +109,12 @@ const SUMMARIES = {
     key: 'session_resumed',
     params: {},
   }),
-  session_replaced: () => ({
-    key: 'session_replaced',
+  session_replaced: d => ({
+    key: d.reason === 'history_missing' ? 'session_replaced_missing' : 'session_replaced',
+    params: {},
+  }),
+  session_missing: () => ({
+    key: 'session_missing',
     params: {},
   }),
   session_compacted: d => ({

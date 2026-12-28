@@ -91,7 +91,7 @@ export function hasLiveWorker(runs, runtimeTasks, isAlive = isProcessAlive) {
 
 /**
  * The named wait of a run whose task hit the delegate soft timeout while its worker process still runs. Agent Pool
- * settles such a task as done, so the run stays in flight until the late result arrives or the process exits.
+ * keeps such a task running until its one final result.
  * @param {{taskIds?: string[]}} run
  * @param {Map<string, object>|object} runtimeTasks
  * @param {(pid: number) => boolean} [isAlive]
@@ -109,6 +109,17 @@ export function softTimeoutLiveWait(run, runtimeTasks, isAlive = isProcessAlive)
     };
   }
   return null;
+}
+
+/**
+ * Whether the last word of a task of the run is the partial answer of its soft timeout. An earlier Agent Pool settled such
+ * a task as done.
+ * @param {{taskIds?: string[]}} run
+ * @param {Map<string, object>|object} runtimeTasks
+ * @returns {boolean}
+ */
+export function hasProvisionalEnd(run, runtimeTasks) {
+  return (run?.taskIds ?? []).some(taskId => lookupTask(runtimeTasks, taskId)?.softTimeout === true);
 }
 
 /**

@@ -7,6 +7,7 @@ import path from 'node:path';
 
 import '../support/direct-git.js';
 import '../support/skip-disk-barrier.js';
+import { recoveryFinal } from '../../../src/node/orchestration/run-recovery.js';
 import { StateGraph } from '../../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../../src/node/workflow-board-service.js';
 import { agentPrincipal, humanPrincipal } from '../../../src/node/server/principal.js';
@@ -119,15 +120,19 @@ export function createBoardHarness(options = {}) {
     if (!result.ok) throw new Error('Fixture stage request refused: ' + result.reason);
   }
 
-  async function finish(cardId, text, status = 'completed') {
+  async function finish(cardId, text, status = 'completed', otherTasks = []) {
     let run = runOf(cardId);
     requestFixtureStage(run, text, status);
-    let runtimeTasks = new Map(run.taskIds.map(taskId => [taskId, {
-      id: taskId,
-      status,
-      completedAt: clock.value,
-      events: [{ text }],
-    }]));
+    let runtimeTasks = new Map([
+      ...otherTasks,
+      ...run.taskIds.map(taskId => [taskId, {
+        id: taskId,
+        status,
+        completedAt: clock.value,
+        ...(status === 'completed' ? recoveryFinal({ response: text }) : {}),
+        events: [{ text }],
+      }]),
+    ]);
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, runtimeTasks);
   }
 

@@ -63,7 +63,7 @@ function cardLink(cardId, cardsById) {
     type: 'card',
     id: cardId,
     label: asText(card?.title) || cardId,
-    hint: card ? [card.projectId ? projectName(card.projectId) : tPortal('inspector.globalProject'), card.columnId].filter(Boolean).join(' · ') : '',
+    hint: card ? [card.projectId ? projectName(card.projectId) : tPortal('inspector.globalProject'), card.displayColumnId || card.columnId].filter(Boolean).join(' · ') : '',
   };
 }
 

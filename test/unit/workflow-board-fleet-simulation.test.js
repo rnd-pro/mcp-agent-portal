@@ -257,7 +257,7 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
 
   it('decompose fan-out: parent auto-closes, both children run and reach a terminal', async () => {
     let fleet = makeFleet();
-    let parent = makeCard(fleet.service, 'parent-idea');
+    let parent = makeCard(fleet.service, 'parent-idea', { columnId: 'backlog' });
     let decomposed = await fleet.service.decomposeWorkItem({
       cardId: parent.id,
       childItems: [

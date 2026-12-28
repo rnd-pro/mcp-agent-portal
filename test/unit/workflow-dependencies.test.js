@@ -191,7 +191,8 @@ describe('workflow board task dependencies', () => {
     assert.equal(service.getCard('down-audit').lifecycle, 'queued', 'audit_passed releases on a passed audit check');
   });
 
-  it('returns the dependent to the orchestrator when a block_and_escalate upstream terminal-fails', async () => {
+  it('returns the dependent to the orchestrator when a block_and_escalate upstream fails and nothing restarts it', async () => {
+    service.updateWorkflowBoard({ automation: { recovery: 'manual' } }, { gatedBy: 'board.control' });
     makeCard('up-fail');
     makeCard('down-block');
     service.linkDependency({ cardId: 'down-block', dependsOn: ['up-fail'] });
@@ -229,6 +230,42 @@ describe('workflow board task dependencies', () => {
     assert.notEqual(down.lifecycle, 'blocked');
     let events = service.listEvents({ cardId: 'down-block' });
     assert.ok(events.some(event => event.sideEffects?.some(effect => effect.type === 'orchestrator_return')), 'the return is recorded');
+  });
+
+  it('asks the orchestrator of a dependent nothing while its upstream is diagnosed', async () => {
+    service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
+    makeCard('up-diagnosed');
+    makeCard('down-waits');
+    let card = sg.get('workflowCards/up-diagnosed');
+    sg.commit([
+      {
+        op: 'set',
+        path: 'workflowRuns/run-up-diagnosed',
+        value: {
+          schema: 'workflow-run/v1',
+          id: 'run-up-diagnosed',
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: 'up-diagnosed',
+          status: 'running',
+          taskIds: ['task-up-diagnosed'],
+          startedAt: 900,
+          updatedAt: 901,
+        },
+      },
+      { op: 'set', path: 'workflowCards/up-diagnosed', value: { ...card, columnId: 'in-progress', lifecycle: 'running' } },
+    ], 'test');
+    let tasks = new Map([['task-up-diagnosed', { id: 'task-up-diagnosed', status: 'failed', error: 'It broke.' }]]);
+    service.linkDependency({ cardId: 'down-waits', dependsOn: ['up-diagnosed'] });
+    let reconciled = await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, tasks);
+
+    assert.equal(service.getCard('up-diagnosed').metadata.runRecovery.phase, 'diagnose');
+    assert.deepEqual(reconciled.propagated, []);
+    makeCard('down-linked-later');
+    service.linkDependency({ cardId: 'down-linked-later', dependsOn: ['up-diagnosed'] });
+    for (let id of ['down-waits', 'down-linked-later']) {
+      let { lifecycle, metadata } = service.getCard(id);
+      assert.deepEqual([lifecycle, metadata?.escalation], ['blocked', undefined], id);
+    }
   });
 
   it('lets a release-on-failure dependent proceed and cancels a cancel_self dependent', () => {

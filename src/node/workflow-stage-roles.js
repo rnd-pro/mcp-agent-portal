@@ -264,10 +264,12 @@ export function changedCriteriaOf(previous, current) {
 
 /**
  * The run limit that stopped a run, as the portal states it.
- * @param {{ reason: string, limitSeconds: number }} stop the stop Agent Pool recorded on the run's task
+ * @param {{ reason: string, limitSeconds?: number|null, limitSteps?: number|null }} stop the stop Agent Pool recorded on the run's task
  * @returns {string}
  */
-export function runLimitStopText({ reason, limitSeconds }) {
+export function runLimitStopText({ reason, limitSeconds, limitSteps }) {
+  if (reason === 'steps') return limitSteps ? `limit of ${limitSteps} steps` : 'limit of steps';
+  if (!limitSeconds) return reason === 'ceiling' ? 'time limit' : 'no output';
   return reason === 'ceiling' ? `ceiling ${limitSeconds} s` : `no output for ${limitSeconds} s`;
 }
 
@@ -304,7 +306,7 @@ export function workAnswerBlock(runId, answer) {
  * @param {{reason?: string|null, changedBody?: string|null, changedCriteria?: string[],
  * plan?: string|null, ownerGuidance?: string|null, handoff?: string|null,
  * planCleared?: boolean, ownerGuidanceCleared?: boolean, handoffCleared?: boolean,
- * stopped?: {reason: string, limitSeconds: number}|null,
+ * stopped?: {reason: string, limitSeconds?: number|null, limitSteps?: number|null}|null,
  * remaining?: string[], sessionHoldsBrief?: boolean, research?: boolean, opening?: string|null}} delta
  * @returns {string}
  */

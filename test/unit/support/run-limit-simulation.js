@@ -177,6 +177,7 @@ export function createRunLimitBoard(t, maxRuns) {
           updatedAt: time,
           completedAt: time,
           events: task.events,
+          ...(outcome.recoveryFinal ? { recoveryFinal: outcome.recoveryFinal } : {}),
         }, 'test');
         await outcome.after?.();
       }

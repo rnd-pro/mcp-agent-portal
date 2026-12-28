@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 
 import { treePause } from './card-pause.js';
+import { isKeptReply } from './card-replies.js';
 import { eventRecords, journalEventId, journalEvents } from './orchestration-journal.js';
 import { boardProgress, cardStatus } from '../tracker-queue/board-progress.js';
 import { rollupTitle } from '../tracker-queue/tracker-reports.js';
@@ -10,6 +11,8 @@ import { isRunWorking } from '../workflow-run-end.js';
 
 const QUESTION = 'owner_question';
 const DECISION = 'owner_answer';
+// Starts the lines of a relayed row that the owner wrote since the question.
+export const NEW_LINES = 'New since the question was shown:\n';
 
 function hash(text) {
   return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
@@ -55,7 +58,7 @@ export function createOwnerAnswers({
   }
 
   function unreadReplies(card) {
-    return (card.metadata?.returns ?? []).filter(item => item.payload?.commentId && !item.consumedAt);
+    return (card.metadata?.returns ?? []).filter(item => item.payload?.commentId && !item.consumedAt && !isKeptReply(item));
   }
 
   // No run of the card is live, and no reply is already on its way to the orchestrator.
@@ -232,8 +235,8 @@ export function createOwnerAnswers({
    * @param {object} card the card of the row
    * @param {object} task
    * @param {OwnerWord} word
-   * @returns {{given: object[], waiting: object[], received: boolean, asked: boolean}} the cards below that got it, those
-   *   that still ask, whether any card got it, and whether any card asked
+   * @returns {{given: object[], waiting: object[], received: boolean, asked: boolean, keepsAsking?: boolean}} the cards below
+   *   that got it, those that still ask, whether any card got it, whether any card asked, and whether one asks on after it
    */
   function giveAnswer(card, task, word) {
     let open = cardsWithQuestion(card);
@@ -273,14 +276,26 @@ export function createOwnerAnswers({
     result.received = decision.forCard || given.length > 0;
     let text = answerText(task, word);
     if (decision.forCard) {
-      reply(card, text + newLines(shown.get(questionOf(card)), input) + relayNote(result), `${replyId}:${input.text}`, source);
+      let question = questionOf(card);
+      reply(card, text + newLines(shown.get(question), input) + relayNote(result), `${replyId}:${input.text}`, source);
+      if (asksOn(card, card.id, question, identity, input)) result.keepsAsking = true;
     }
     for (let { item, question } of given) {
       // It has the answer already, or asks something else now.
       if (!hasQuestion(item) || questionOf(item) !== question) continue;
       reply(item, text + newLines(shown.get(question), input), `${replyId}:${input.text}:${item.id}`, source);
+      if (asksOn(card, item.id, question, identity, input)) result.keepsAsking = true;
     }
     return result;
+  }
+
+  // A card can keep its question after an answer that settles nothing. The next edit of the row is judged alone then, so
+  // the new base stands under the card of the row like every other one, also for a question of a card below.
+  function asksOn(card, askingId, question, identity, input) {
+    let asking = cardOrNull(askingId);
+    if (!asking || !hasQuestion(asking) || questionOf(asking) !== question) return false;
+    record(card, `${identity}:${question}`, 'The answer left the question open.', [shownRecord(question, input)]);
+    return true;
   }
 
   function answerText(task, { status = null, changed = [], revision }) {
@@ -292,10 +307,9 @@ export function createOwnerAnswers({
     return `Tracker owner response on row ${task.rowKey} (revision ${revision}): ${what}.${text}`;
   }
 
-  // For the reader only.
   function newLines(before, input) {
     let added = before ? addedLines(before, input) : [];
-    return added.length ? `\n\nNew since the question was shown:\n${added.map(line => `- ${line}`).join('\n')}` : '';
+    return added.length ? `\n\n${NEW_LINES}${added.map(line => `- ${line}`).join('\n')}` : '';
   }
 
   /**

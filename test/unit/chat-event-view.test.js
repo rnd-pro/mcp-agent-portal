@@ -68,6 +68,28 @@ describe('chat event view', () => {
     }
   });
 
+  it('tells in every language that a saved conversation is missing, before and after the new start', () => {
+    for (let locale of ['en', 'ru', 'es']) {
+      configureLocalization({
+        locale,
+        messages: PORTAL_LOCALE_MESSAGES,
+      });
+      let texts = [
+        {
+          type: 'session_missing',
+        },
+        {
+          type: 'session_replaced',
+          details: {
+            reason: 'history_missing',
+          },
+        },
+      ].map(fields => describeChatEvents([eventMessage(fields)]));
+      assert.ok(JSON.stringify(texts[0]).includes(PORTAL_LOCALE_MESSAGES[locale][`${PREFIX}summary.session_missing`]), locale);
+      assert.ok(JSON.stringify(texts[1]).includes(PORTAL_LOCALE_MESSAGES[locale][`${PREFIX}summary.session_replaced_missing`]), locale);
+    }
+  });
+
   it('has text in every language for each event type and detail key the builders store', () => {
     let sources = builderSources();
     let types = new Set();

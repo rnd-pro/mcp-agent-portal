@@ -768,7 +768,7 @@ describe('workflow board model and service', () => {
       title: 'Split active parent',
       projectId: 'agent-portal',
       domain: 'orchestration',
-      columnId: 'in-progress',
+      columnId: 'backlog',
       owner: 'orchestrator',
       acceptanceCriteria: ['Children own scoped work'],
       actor: 'test',
@@ -812,7 +812,7 @@ describe('workflow board model and service', () => {
       title: 'Retired parent',
       projectId: 'agent-portal',
       domain: 'orchestration',
-      columnId: 'in-progress',
+      columnId: 'backlog',
       owner: 'orchestrator',
       acceptanceCriteria: ['Children own scoped work'],
       actor: 'test',
@@ -1002,7 +1002,7 @@ describe('workflow board model and service', () => {
       title: 'Closed parent in ready',
       projectId: 'agent-portal',
       domain: 'orchestration',
-      columnId: 'in-progress',
+      columnId: 'backlog',
       owner: 'orchestrator',
       acceptanceCriteria: ['Children own scoped work'],
       actor: 'test',
@@ -2252,16 +2252,12 @@ title: Good
     let run = card.runs.find(item => item.id === started.run.id);
 
     assert.equal(card.columnId, 'ready');
-    assert.equal(card.recoveryFlags.includes('needs_audit'), true);
+    assert.deepEqual([card.metadata.runRecovery.phase, card.metadata.runRecovery.runId], ['diagnose', run.id]);
     assert.equal(run.status, 'error');
     assert.equal(run.chatId, chatId);
-    assert.equal(card.lease, null);
     assert.deepEqual(reconciled.driven, [], 'an errored execution does not auto-launch a quality-audit run');
-    assert.equal(
-      calls.filter(payload => payload.name === 'delegate_task').length,
-      0,
-      'no follow-on agent is delegated for an errored execution',
-    );
+    let followOns = calls.filter(payload => payload.name === 'delegate_task').map(payload => payload.arguments);
+    assert.deepEqual(followOns.map(item => [item.read_only, item.recovery_attempt]), [[true, true]], 'only its read-only diagnosis starts');
   });
 
   it('creates a stage child chat when column routing chooses a different agent', async () => {
@@ -3051,7 +3047,7 @@ title: Good
     return chat.id;
   }
 
-  it('keeps the error text of a failed run and gives the attempt back while the environment fails', () => {
+  it('hands the error text of a failed run to one diagnosis instead of a further attempt', () => {
     let { card } = service.createOrUpdateCard({
       title: 'Run ended on a provider error',
       columnId: 'in-progress',
@@ -3083,14 +3079,13 @@ title: Good
     }], 'test');
 
     service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-    let stored = service.getCard(card.id).metadata.escalation;
+    let { escalation, runRecovery } = service.getCard(card.id).metadata;
 
-    assert.equal(stored.detail, 'Sandbox rejected the command');
-    assert.equal(stored.attemptCount, 2, 'the attempt the failed run spent is given back');
-    assert.ok(stored.nextAttemptAt > now, 'the retry waits');
+    assert.deepEqual([runRecovery.phase, runRecovery.runId, runRecovery.error], ['diagnose', 'run-env-1', 'Sandbox rejected the command']);
+    assert.equal(escalation, undefined, 'no retry timer runs beside the diagnosis');
   });
 
-  it('counts a run that only quotes a limit towards the re-engagement cap, not one its provider limited', () => {
+  it('diagnoses a run that only quotes a limit, and waits for one its provider limited', () => {
     let settle = (id, detail, providerLimit = null, failures = 12) => {
       let { card } = service.createOrUpdateCard({
         title: id,
@@ -3112,7 +3107,8 @@ title: Good
       };
       sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: { ...stored, metadata: { ...stored.metadata, escalation } } }], 'test');
       service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-      return service.getCard(card.id).metadata.escalation;
+      let { metadata } = service.getCard(card.id);
+      return metadata.runRecovery ?? metadata.escalation;
     };
     let minutes = ({ nextAttemptAt }) => Math.round((nextAttemptAt - now) / 60_000);
     let limited = settle('limited', 'usage limit', { until: now + 5 * 3_600_000 });
@@ -3123,8 +3119,7 @@ title: Good
     assert.deepEqual(brief.map(item => item.attemptCount), [4, 4, 4, 5], 'short waits spend attempts after the free ones');
     for (let text of ['AssertionError: rate limit middleware should answer 429', 'expected usage limit banner, resets in 9h', 'npm ERR! HTTP 429']) {
       let quoted = settle(`quoted-${text.length}`, text);
-      assert.equal(quoted.attemptCount, 5, text);
-      assert.ok(minutes(quoted) <= 15, text);
+      assert.deepEqual([quoted.phase, quoted.error], ['diagnose', text]);
     }
   });
 

@@ -52,7 +52,7 @@ describe('a child request waits progress-aware, not for a fixed limit', () => {
       },
     });
 
-    await assert.rejects(request, { message: 'Timeout' });
+    await assert.rejects(request, { message: 'Timeout', deliveryUnknown: true });
     assert.equal(checks, 1);
     assert.equal(proxy.pendingRequests.size, 0);
   });

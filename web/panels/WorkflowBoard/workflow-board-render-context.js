@@ -1,3 +1,5 @@
+import { boardCardProjectId, isBoardCardVisible, parentsOfUnfinishedWork } from './workflow-board-visibility.js';
+
 function asArray(value) {
   return Array.isArray(value) ? value : [];
 }
@@ -73,22 +75,42 @@ export function workflowBoardRenderScopeKey(scope = {}) {
 /**
  * @param {any} board
  * @param {any} [scope]
- * @param {{ columnTitle?: (column: any) => string }} [options] columnTitle gives the shown title of a column
+ * @param {object} [options]
+ * @param {(column: any) => string} [options.columnTitle]
+ * @param {string} [options.visibility]
+ * @param {number} [options.now]
+ * @param {Set<string>} [options.archivedProjects]
  */
-export function createWorkflowBoardRenderContext(board = null, scope = {}, { columnTitle = column => column.title } = {}) {
+export function createWorkflowBoardRenderContext(board = null, scope = {}, {
+  columnTitle = column => column.title,
+  visibility = 'all',
+  now = Date.now(),
+  archivedProjects = new Set(),
+} = {}) {
   let cards = asArray(board?.cards);
   let cardsById = buildCardIndex(cards);
+  let projectId = normalizeText(scope.projectId);
   let goalId = normalizeText(scope.goalId);
   let chatId = normalizeText(scope.chatId);
+  let parents = parentsOfUnfinishedWork(cards);
   let visibleCards = cards
+    .filter(card => {
+      let owner = boardCardProjectId(card);
+      return !projectId || !owner || owner === projectId;
+    })
     .filter(card => !goalId || card.entityRefs?.goalId === goalId)
-    .filter(card => !chatId || card.entityRefs?.chatId === chatId);
+    .filter(card => !chatId || card.entityRefs?.chatId === chatId)
+    .filter(card => parents.has(card.id) || isBoardCardVisible(card, visibility, now, archivedProjects));
   let visibleCardById = buildCardIndex(visibleCards);
-  let columns = asArray(board?.columns).map(column => ({
-    ...column,
-    title: columnTitle(column),
-    cards: asArray(column.cards).filter(card => visibleCardById.has(normalizeText(card?.id))),
-  }));
+  let columns = asArray(board?.columns).map(column => {
+    let cards = asArray(column.cards).filter(card => visibleCardById.has(normalizeText(card?.id)));
+    return {
+      ...column,
+      title: columnTitle(column),
+      cards,
+      count: cards.length,
+    };
+  });
   let columnById = new Map(columns
     .map(column => [normalizeText(column?.id), column])
     .filter(([id]) => Boolean(id)));
@@ -114,7 +136,9 @@ export function buildWorkflowBoardProjectionFromContext(context = {}) {
     let raw = asObject(card.raw);
     return {
       id: card.id,
-      columnId: card.columnId,
+      columnId: card.displayColumnId || card.columnId,
+      parentCardId: card.parentCardId ?? raw.parentCardId,
+      waiting: card.waiting,
       title: card.title,
       priority: card.priority,
       status: card.status,
@@ -177,7 +201,9 @@ export function workflowBoardGraphTopologySignature(context = {}) {
       return {
         id: normalizeText(card.id),
         title: normalizeText(card.title),
-        columnId: normalizeText(card.columnId),
+        columnId: normalizeText(card.displayColumnId || card.columnId),
+        parentCardId: normalizeText(card.parentCardId ?? raw.parentCardId),
+        waiting: normalizeText(card.waiting?.cause || card.waiting?.reason),
         priority: normalizeText(card.priority),
         lifecycle: normalizeText(raw.lifecycle ?? card.lifecycle ?? 'idle'),
         dependsOn: asArray(raw.dependsOn ?? raw.depends_on ?? card.dependsOn).map(dependencySignature),

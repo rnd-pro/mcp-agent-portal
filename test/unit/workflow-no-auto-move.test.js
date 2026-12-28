@@ -176,6 +176,7 @@ describe('workflow board: no automatic card move', () => {
     await executed();
     await wake();
     let key = harness.runOf('task').projectOrchestrator;
+    harness.readyCard('child-1');
     await harness.finish('task', 'WAIT_FOR: child-1 | Awaiting audit evidence\nWORKFLOW_RESULT: completed');
     await wake();
     assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
@@ -215,7 +216,6 @@ describe('workflow board: no automatic card move', () => {
     await wake();
     requestPlan('\nPlan: do the work.  ');
     await harness.finish('task', 'Plan submitted.\nWORKFLOW_RESULT: completed');
-    await wake();
     assert.equal(card().metadata.orchestratorBlock.cause, 'duplicate_plan');
     assert.equal(card().metadata.plan.text, plan);
     assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
@@ -229,12 +229,20 @@ describe('workflow board: no automatic card move', () => {
       await executed();
       await wake();
       await harness.finish('task', answer);
+      assert.equal(card().metadata.orchestratorBlock.cause, scenario === 'no decision' ? 'undecided' : 'duplicate_plan');
       await wake();
       await harness.service.drainWorkflowQueue(harness.board.id, {});
-      assert.equal(card().columnId, 'in-progress');
-      assert.equal(card().metadata.awaitingHuman, undefined);
-      assert.equal(card().metadata.orchestratorBlock.cause, scenario === 'no decision' ? 'undecided' : 'duplicate_plan');
-      assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
+      // MAIN reads the stop once and names no next step either.
+      assert.equal(harness.runOf('task').projectOrchestrator, 'main');
+      await harness.finish('task', 'Looked at it.\nWORKFLOW_RESULT: completed');
+      await wake();
+      await harness.service.drainWorkflowQueue(harness.board.id, {});
+      // No card is above it, so the owner is asked. The board moves it for no other reason.
+      assert.equal(card().columnId, 'needs-decision');
+      assert.equal(card().metadata.escalation.kind, 'needs_human');
+      assert.equal(card().metadata.ownerHoldQuestion.columnId, 'in-progress');
+      assert.equal(card().metadata.orchestratorBlock.cause, 'undecided');
+      assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate', 'orchestrate']);
     });
   }
 
@@ -251,8 +259,8 @@ describe('workflow board: no automatic card move', () => {
       }
       await retryWake();
     }
-    assert.equal(card().columnId, 'in-progress');
-    assert.equal(harness.service.cardWaiting('task').reason, 'guard');
+    assert.equal(card().metadata.ownerHoldQuestion.columnId, 'in-progress');
+    assert.equal(harness.service.cardWaiting('task').reason, 'human', 'the owner is asked');
     assert.equal(stages().filter(stage => stage === 'execute').length, 1);
     assert.ok(harness.pool.calls.length < 12, 'the wakes stop');
   });

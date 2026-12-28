@@ -141,24 +141,50 @@ export function routeRequestEvent(args, { chatId, agent = null, at = Date.now() 
 
 /**
  * Session continuity of a delegation: the chat's session resumed, or not resumed because the call overrides
- * the chat's route.
+ * the chat's route or the saved conversation no longer exists.
  * @param {object} args
- * @param {{chatId: string, chatSessionId?: string|null, routingOverride?: boolean, at?: number}} context
+ * @param {{chatId: string, chatSessionId?: string|null, routingOverride?: boolean, historyMissing?: boolean, at?: number}} context
  * @returns {import('./chat-event.js').ChatEventInput|null}
  */
-export function sessionEvent(args, { chatId, chatSessionId = null, routingOverride = false, at = Date.now() }) {
+export function sessionEvent(args, { chatId, chatSessionId = null, routingOverride = false, historyMissing = false, at = Date.now() }) {
   let resumed = Boolean(args.session_id ?? args.sessionId);
-  if (!resumed && !(routingOverride && chatSessionId)) return null;
+  if (!resumed && !historyMissing && !(routingOverride && chatSessionId)) return null;
   return {
     key: `session:${chatId}:${at}`,
     class: 'config',
     kind: 'resume',
     type: resumed ? 'session_resumed' : 'session_replaced',
     source: 'portal',
-    summary: resumed ? 'Resuming the chat session' : 'New session: the call overrides the chat route',
+    summary: resumed ? 'Resuming the chat session'
+      : historyMissing ? 'New session: the saved conversation no longer exists' : 'New session: the call overrides the chat route',
     details: {
       resumed,
-      reason: resumed ? null : 'routing_override',
+      reason: resumed ? null : historyMissing ? 'history_missing' : 'routing_override',
+    },
+    links: {
+      chatId,
+    },
+  };
+}
+
+/**
+ * The end of a run whose saved conversation no longer exists, in the chat of a person.
+ * @param {string} taskId
+ * @param {{chatId: string}} context
+ * @returns {import('./chat-event.js').ChatEventInput}
+ */
+export function missingConversationEvent(taskId, { chatId }) {
+  return {
+    key: `session-missing:${taskId}`,
+    class: 'config',
+    kind: 'resume',
+    type: 'session_missing',
+    source: 'portal',
+    summary: 'The saved conversation no longer exists. Your next message starts a new one that does not know the earlier messages.',
+    status: 'error',
+    details: {
+      resumed: false,
+      reason: 'history_missing',
     },
     links: {
       chatId,
@@ -326,6 +352,7 @@ export function appendRunConfigurationEvents(stateGraph, {
   parentChatId,
   chatSessionId,
   routingOverride,
+  historyMissing,
 }) {
   if (createdChat?.id && parentChatId) {
     stateGraph.appendChatEvent(parentChatId, delegationEvent({
@@ -348,6 +375,7 @@ export function appendRunConfigurationEvents(stateGraph, {
       chatId,
       chatSessionId,
       routingOverride,
+      historyMissing,
       at,
     }),
     ...turnContextEvents(turnContext, {
