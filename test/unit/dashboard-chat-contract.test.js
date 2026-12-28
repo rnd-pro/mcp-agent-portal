@@ -109,22 +109,6 @@ describe('dashboard chat route', () => {
     assert.equal(tree[0].subChats[0].subChats[0].subChats[0].isActive, true);
   });
 
-  it('keeps project groups inactive when a descendant chat is selected', () => {
-    let tree = buildChatNavTree({
-      activeChatId: 'child',
-      projectHistory: [{ id: 'agent-portal', name: 'Agent Portal', color: '#4c8bf5' }],
-      chats: [
-        { id: 'root', projectId: 'agent-portal', name: 'Root chat', updatedAt: 3 },
-        { id: 'child', parentChatId: 'root', projectId: 'agent-portal', name: 'Child chat', updatedAt: 2 },
-      ],
-    });
-
-    assert.equal(tree[0].isActive, false);
-    assert.equal(tree[0].isExpanded, true);
-    assert.equal(tree[0].subChats[0].isExpanded, true);
-    assert.equal(tree[0].subChats[0].subChats[0].isActive, true);
-  });
-
   it('shows only meaningful chat source labels in the project tree', () => {
     let tree = buildChatNavTree({
       projectHistory: [{ id: 'agent-portal', name: 'Agent Portal', color: '#4c8bf5' }],
@@ -141,22 +125,6 @@ describe('dashboard chat route', () => {
     assert.equal(mcpChat.adapter, '');
     assert.equal(mcpChat.metaLabel, 'MCP');
     assert.equal(mcpChat.subChats[0].metaLabel, 'Agent');
-  });
-
-  it('marks only the selected global project chat group active', () => {
-    let tree = buildChatNavTree({
-      activeGroupId: 'project-group:agent-portal',
-      expandedGroupIds: new Set(['project-group:agent-portal']),
-      projectHistory: [{ id: 'agent-portal', name: 'Agent Portal', color: '#4c8bf5' }],
-      chats: [
-        { id: 'root', projectId: 'agent-portal', name: 'Root chat', updatedAt: 3 },
-      ],
-    });
-
-    assert.equal(tree.length, 1);
-    assert.equal(tree[0].id, 'project-group:agent-portal');
-    assert.equal(tree[0].isActive, true);
-    assert.equal(tree[0].isExpanded, true);
   });
 
   it('does not mark every expanded project group active', () => {

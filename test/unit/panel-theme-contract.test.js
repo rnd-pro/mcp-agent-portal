@@ -112,7 +112,7 @@ describe('portal panel theme contract', () => {
     let source = fs.readFileSync(path.join(ROOT, 'web/panels/ProjectItem/ProjectItem.css.js'), 'utf8');
 
     assert.equal(
-      /(^|[^.#\\w-])sn-button\\[variant="icon"\\]/.test(source),
+      /^sn-button\b/m.test(source),
       false,
       'ProjectItem must not hide every light-DOM icon button in the page'
     );

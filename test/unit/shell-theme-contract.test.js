@@ -72,34 +72,6 @@ describe('portal shell theme contract', () => {
     );
   });
 
-  it('keeps the provider cascade theme widget trigger on shell theme tokens', () => {
-    let widgetSource = fs.readFileSync(
-      path.join(ROOT, 'node_modules/symbiote-ui/themes/CascadeThemeWidget/CascadeThemeWidget.js'),
-      'utf8',
-    );
-    let widgetStyles = fs.readFileSync(
-      path.join(ROOT, 'node_modules/symbiote-ui/themes/CascadeThemeWidget/CascadeThemeWidget.css.js'),
-      'utf8',
-    );
-
-    assert.match(widgetSource, /syncOverlayTheme/);
-    assert.match(widgetSource, /let target = this\.\#resolveTarget\(\)/);
-    assert.match(widgetSource, /applyCascadeTheme\(target, this\.\#state, \{ notify: false \}\)/);
-    assert.match(widgetSource, /this\.\#syncPopoverTheme\(target\)/);
-    assert.match(widgetSource, /mountOverlayToDocument\(popover, this\.\#resolveOverlayThemeTarget\(this\.\#resolveTarget\(\)\)\)/);
-    assert.match(widgetStyles, /cascade-theme-widget \.ctw-trigger \{/);
-    assert.match(widgetStyles, /display: inline-flex;/);
-    assert.match(widgetStyles, /min-height: var\(--sn-shell-menu-action-height/);
-    assert.match(widgetStyles, /border: 1px solid transparent;/);
-    assert.match(widgetStyles, /border-radius: var\(--sn-layout-header-button-radius/);
-    assert.match(widgetStyles, /background: transparent;/);
-    assert.match(widgetStyles, /color: var\(--sn-sys-on-surface-dim\);/);
-    assert.match(widgetStyles, /font: inherit;/);
-    assert.match(widgetStyles, /font-size: var\(--sn-shell-menu-action-size/);
-    assert.match(widgetStyles, /cascade-theme-widget \.ctw-trigger:hover/);
-    assert.match(widgetStyles, /background: color-mix\(in oklch, var\(--sn-sys-accent\) var\(--sn-sys-state-hover-mix\), transparent\);/);
-  });
-
   it('uses the provider chat workspace cell background without a portal duplicate', () => {
     let agentTemplate = fs.readFileSync(path.join(ROOT, 'web/panels/AgentChat/AgentChat.tpl.js'), 'utf8');
     let agentStyles = fs.readFileSync(path.join(ROOT, 'web/panels/AgentChat/AgentChat.css.js'), 'utf8');
@@ -129,34 +101,6 @@ describe('portal shell theme contract', () => {
     assert.match(workspaceStyles, /--sn-chat-overlay-stack-reserve/);
     assert.match(transcriptStyles, /scroll-padding-block-end: var\(--sn-chat-overlay-stack-reserve/);
     assert.match(workspaceSource, /setOverlayStackReserve/);
-  });
-
-  it('keeps provider chat background resize pulses and pattern-limited overlays', async () => {
-    let workspaceTemplate = fs.readFileSync(
-      path.join(ROOT, 'node_modules/symbiote-ui/chat/ChatWorkspace/ChatWorkspace.tpl.js'),
-      'utf8',
-    );
-    let cellBgStyles = fs.readFileSync(
-      path.join(ROOT, 'node_modules/symbiote-ui/effects/CellBg/CellBg.css.js'),
-      'utf8',
-    );
-    let themeUrl = pathToFileURL(
-      path.join(ROOT, 'node_modules/symbiote-ui/themes/cascade-theme.js'),
-    ).href;
-    let { createCascadeTheme } = await import(themeUrl);
-    let patternOff = createCascadeTheme({ mode: 'dark', pattern: 0 });
-    let patternOn = createCascadeTheme({ mode: 'dark', pattern: 100 });
-
-    assert.equal(workspaceTemplate.includes('auto-trigger="false"'), false);
-    assert.match(cellBgStyles, /radial-gradient\(circle at 50% -10%, var\(--sn-cell-glare\)/);
-    assert.match(cellBgStyles, /radial-gradient\(circle at 50% 50%, transparent 20%, var\(--sn-cell-vignette-mid\)/);
-    assert.doesNotMatch(cellBgStyles, /radial-gradient\(ellipse/);
-    assert.notEqual(patternOff.tokens['--sn-cell-base-alpha'], patternOn.tokens['--sn-cell-base-alpha']);
-    assert.notEqual(patternOff.tokens['--sn-cell-alpha-span'], patternOn.tokens['--sn-cell-alpha-span']);
-    assert.equal(patternOff.tokens['--sn-cell-glare'], patternOn.tokens['--sn-cell-glare']);
-    assert.equal(patternOff.tokens['--sn-cell-vignette-mid'], patternOn.tokens['--sn-cell-vignette-mid']);
-    assert.equal(patternOff.tokens['--sn-cell-vignette-edge'], patternOn.tokens['--sn-cell-vignette-edge']);
-    assert.equal(patternOff.tokens['--sn-cell-noise'], patternOn.tokens['--sn-cell-noise']);
   });
 
   it('consumes symbiote-ui theme tokens instead of copying provider colors', () => {

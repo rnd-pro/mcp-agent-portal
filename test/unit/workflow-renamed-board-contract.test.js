@@ -175,18 +175,15 @@ describe('renamed-board composability contract', () => {
   it('classifies compact occupancy by archetype: success terminal is inactive, execution stages are active', async () => {
     makeCard('queue');
     makeCard('shipped');
-    let projection = service.getBoardProjection({ boardId: BOARD_ID });
-    let compact = service.compactBoardProjection
-      ? service.compactBoardProjection(projection)
-      : null;
-    if (compact) {
-      let shippedColumn = compact.columns.find(column => column.id === 'shipped');
-      assert.equal(shippedColumn.activeCount, 0, 'the renamed success terminal counts as inactive');
-      assert.ok(compact.activeCards.every(item => item.columnId !== 'shipped'));
-    } else {
-      // Compact projection is not exported directly; assert via the projection load summary instead.
-      let queueColumn = projection.columns.find(column => column.id === 'queue');
-      assert.ok(queueColumn, 'projection resolves renamed columns');
+    for (let includeCards of [true, false]) {
+      let compact = service.getBoardProjection({
+        boardId: BOARD_ID,
+        compact: true,
+        includeCards,
+      });
+      let active = Object.fromEntries(compact.columns.map(column => [column.id, column.activeCount]));
+      assert.equal(active.queue, 1, 'a card in a renamed execution stage counts as active');
+      assert.equal(active.shipped, 0, 'the renamed success terminal counts as inactive');
     }
   });
 });
