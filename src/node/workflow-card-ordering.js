@@ -213,6 +213,7 @@ function splitRefusal({ run, cardId, children }, deps) {
  * @param {string[]} [input.upstreamIds]
  * @param {string|null} [input.toColumnId]
  * @param {object[]} [input.children] the cards a decompose call creates below the card
+ * @param {boolean} [input.claim] an additive file claim for the next execution
  * @param {{verifiedTaskId?: string, verifiedScope?: object}} [input.context] the hub binding of the call
  * @param {{kind?: string, id?: string}} input.principal
  * @param {OrderingDeps} deps
@@ -224,6 +225,7 @@ export function cardOrdering({
   upstreamIds = [],
   toColumnId = null,
   children = null,
+  claim = false,
   context = {},
   principal,
 }, deps) {
@@ -233,10 +235,11 @@ export function cardOrdering({
   });
   let taskId = context.verifiedTaskId;
   let runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+  if (claim && !taskId) return refuse('A file claim requires a verified orchestrator turn.');
   if (!taskId) return runId ? refuse('The call has no verified task, so runId names no run of yours. Omit runId.') : NOT_ORDERING;
   let owned = deps.runs().filter(run => run.taskIds?.includes(taskId));
   if (!owned.length && !runId) {
-    return context.verifiedScope?.stage || deps.isRunTask(taskId)
+    return claim || context.verifiedScope?.stage || deps.isRunTask(taskId)
       ? refuse('The board knows no orchestrator turn for this task. Name the order you need in your answer.') : NOT_ORDERING;
   }
   if (args.force) return refuse('A run cannot force a move. Repeat it without force.');
@@ -253,6 +256,10 @@ export function cardOrdering({
     return refuse('Only a live orchestrator turn orders cards. Name the order you need in your answer; the orchestrator decides.');
   }
   let own = cardId === run.cardId;
+  if (claim) {
+    let denial = own ? null : scopeOf(run, deps).unavailable(cardId);
+    return denial ? refuse(denial) : { ordered: !own, refusal: null };
+  }
   if (own && toColumnId) return NOT_ORDERING;
   let refusal = children ? splitRefusal({
     run,

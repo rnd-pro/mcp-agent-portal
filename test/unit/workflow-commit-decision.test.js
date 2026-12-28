@@ -354,6 +354,97 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(headOf(dir), assignedCheckout.baseSha);
   });
 
+  it('lets the live project orchestrator extend its assigned checkout scope once with a clean file', async () => {
+    let root = path.join(fs.realpathSync(tmpDir), 'project');
+    let dir = path.join(fs.realpathSync(tmpDir), 'linked');
+    let testFile = 'test/unit/runtime-activation-view.test.js';
+    let files = ['runtime-activation-view.js'];
+    initRepo(root);
+    fs.mkdirSync(path.dirname(path.join(root, testFile)), { recursive: true });
+    for (let file of [...files, testFile, 'foreign.js', 'other.js']) {
+      fs.writeFileSync(path.join(root, file), 'export default true;\n');
+    }
+    gitIn(root, ['add', '.']);
+    gitIn(root, ['commit', '-q', '-m', 'test: prepare project files']);
+    gitIn(root, ['worktree', 'add', '-q', '-b', 'feat/versions', dir]);
+    sg.set('projects/agent-portal', { id: 'agent-portal', path: root }, 'test:project');
+    createWorkingService({ realGit: true });
+    service.updateWorkflowBoard({ mode: 'armed' });
+    let cardId = 'versions';
+    service.createOrUpdateCard({
+      id: cardId, title: 'Show the active version', body: 'Verify the version after rollback.',
+      projectId: 'agent-portal', columnId: 'ready', domain: 'backend', owner: 'orchestrator',
+      acceptanceCriteria: ['The view displays the active revision.'],
+    });
+    await service.updateWorkItem({ cardId, patch: { cwd: dir, files } });
+    let current = () => service.getCard(cardId);
+    let link = current().metadata.assignedCheckout;
+    assert.equal(link?.path, dir);
+    let { run } = await service.orchestrateWorkItem({ cardId });
+    let lease = sg.get(`workflowLeases/${cardId}`);
+    assert.equal(lease.runId, run.id);
+    assert.ok(lease.leaseExpiresAt > now);
+    assert.equal(run.roleRouting.stage, 'orchestrate');
+    assert.ok(run.projectOrchestrator && run.projectOrchestrator !== 'main');
+    let context = { principal: agentPrincipal({ slug: 'orchestrator' }), verifiedTaskId: run.taskIds[0] };
+    let claim = (file, caller = context) => service.claimFiles({ cardId, files: [file] }, caller);
+    fs.writeFileSync(path.join(dir, 'foreign.js'), 'export default false;\n');
+    let before = current();
+    assert.equal((await claim(testFile, { ...context, verifiedTaskId: 'another-task' })).ok, false);
+    assert.equal((await claim('foreign.js')).ok, false);
+    gitIn(dir, ['checkout', '-q', '-b', 'fix/moved']);
+    assert.equal((await claim(testFile)).ok, false);
+    gitIn(dir, ['checkout', '-q', 'feat/versions']);
+    assert.deepEqual(current(), before);
+
+    let stale = await service.claimFiles({ cardId, files: [testFile], expectedVersion: before.version - 1 }, context);
+    assert.equal(stale.ok, false);
+    assert.match(stale.reason, /version changed/);
+    assert.deepEqual(current(), before);
+    let added = await claim(testFile);
+    assert.equal(added.ok, true, JSON.stringify(added));
+    let extended = current();
+    assert.deepEqual(extended.files, [...files, testFile]);
+    assert.deepEqual(extended.metadata.assignedCheckout, link);
+    assert.ok(!extended.metadata.worktree);
+    assert.equal((await claim(testFile)).ok, true);
+    assert.equal(current().version, extended.version);
+    assert.deepEqual(runsOf(cardId).map(item => item.id), [run.id]);
+    assert.equal(prompts.length, 1);
+    now = lease.leaseExpiresAt + 1;
+    assert.equal((await claim('other.js')).ok, false);
+    assert.deepEqual(current(), extended);
+    assert.equal(fs.readFileSync(path.join(dir, 'foreign.js'), 'utf8'), 'export default false;\n');
+  });
+
+  it('rechecks the assigned branch at execution before sending the worker a prompt', async () => {
+    let root = path.join(fs.realpathSync(tmpDir), 'project');
+    let dir = path.join(fs.realpathSync(tmpDir), 'linked');
+    initRepo(root);
+    gitIn(root, ['worktree', 'add', '-q', '-b', 'feat/versions', dir]);
+    sg.set('projects/agent-portal', { id: 'agent-portal', path: root }, 'test:project');
+    createWorkingService({ realGit: true });
+    service.updateWorkflowBoard({ mode: 'armed' });
+    let cardId = 'checkout-handoff';
+    service.createOrUpdateCard({
+      id: cardId, title: 'Fix version display', body: 'Show the version after rollback.',
+      projectId: 'agent-portal', columnId: 'in-progress', domain: 'backend', owner: 'orchestrator',
+      acceptanceCriteria: ['The version is visible.'], assignedAgent: 'backend-engineer',
+    });
+    await service.updateWorkItem({ cardId, patch: { cwd: dir, files: ['version.js'] } });
+    assert.equal(service.getCard(cardId).metadata.assignedCheckout?.path, dir);
+    gitIn(dir, ['checkout', '-q', '-b', 'fix/moved']);
+    let stopped = await service.orchestrateWorkItem({ cardId });
+    assert.equal(stopped.run.status, 'failed');
+    assert.match(stopped.sideEffects[0].error, /assigned checkout and active handoff/);
+    assert.equal(prompts.length, 0);
+    gitIn(dir, ['checkout', '-q', 'feat/versions']);
+    let started = await service.orchestrateWorkItem({ cardId, force: true });
+    assert.equal(started.run.status, 'running');
+    assert.equal(started.run.workingDir, dir);
+    assert.equal(prompts.length, 1);
+  });
+
   for (let linked of [false, true]) {
     let checkout = linked ? 'linked' : 'registered';
     it(`delivers once in the ${checkout} checkout and preserves foreign staged and unstaged work`, () => deliverAssigned(linked));

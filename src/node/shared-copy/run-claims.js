@@ -15,10 +15,11 @@ const NO_FILES = 'This project works in one shared copy, and the card names no f
  * @param {(context: object) => any} deps.principalOf
  * @param {(card: any, principal: any) => object|null} deps.controlRefusal why the caller may not decide on the card
  * @param {(cardId: string) => any[]} deps.activeRuns
+ * @param {(card: any, files: string[], context: object) => Promise<object>} deps.extendAssigned
  * @param {(card: any, files: string[]) => void} deps.saveFiles writes the files of a card, for its next start
  * @param {(cardId: string, kind: string, detail: string, eventId: string) => void} deps.notify
  */
-export function createRunClaims({ copies, scopeOf, getCard, cardIdOf, principalOf, controlRefusal, activeRuns, saveFiles, notify }) {
+export function createRunClaims({ copies, scopeOf, getCard, cardIdOf, principalOf, controlRefusal, activeRuns, extendAssigned, saveFiles, notify }) {
   // Relative to the copy. A path outside it stays recognizable and is refused by the claim.
   function filesOf(card, args) {
     return [...new Set(scopeOf(card, args).map(file => path.relative(card.metadata.worktree.path, file)))];
@@ -77,7 +78,7 @@ export function createRunClaims({ copies, scopeOf, getCard, cardIdOf, principalO
   /**
    * The board action `claim_files`: a run holds more files for its card, or the orchestrator gives files to a card. The
    * files are also saved on the card, so its next start needs no new list.
-   * @param {{ files?: unknown, adopt?: unknown, replace?: unknown }} args
+   * @param {{ files?: unknown, adopt?: unknown, replace?: unknown, expectedVersion?: number, expected_version?: number }} args
    * @param {{ verifiedTaskId?: string, callerContext?: { verifiedTaskId?: string } }} [context]
    */
   async function claimFiles(args = {}, context = {}) {
@@ -97,6 +98,14 @@ export function createRunClaims({ copies, scopeOf, getCard, cardIdOf, principalO
         + 'name the files in your answer');
     }
     let files = args.files.map(file => file.trim());
+    if (card.metadata?.assignedCheckout && !card.metadata.worktree) {
+      let expected = args.expectedVersion ?? args.expected_version;
+      if (expected != null && Number(expected) !== card.version) {
+        return refuse('files_refused', 'The card version changed. Reload the card before adding files.');
+      }
+      if (args.adopt || args.replace) return refuse('files_refused', 'Add named files without replacing the assigned scope or adopting changes.');
+      return extendAssigned(card, files, context);
+    }
     let save = () => {
       let latest = getCard(card.id);
       saveFiles(latest, args.replace === true ? files : [...new Set([...latest.files ?? [], ...files])]);
@@ -119,5 +128,5 @@ export function createRunClaims({ copies, scopeOf, getCard, cardIdOf, principalO
     return refuse({ wait: 'files_held', cycle: 'files_held_in_a_cycle', refused: 'files_refused' }[answer.kind], answer.reason);
   }
 
-  return { admit, begin, claimFiles };
+  return { admit, begin, claimFiles, notStarted };
 }

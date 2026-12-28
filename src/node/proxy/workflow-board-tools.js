@@ -68,7 +68,7 @@ const ACTIONS = {
   },
   claim_files: {
     method: 'claimFiles',
-    description: 'Hold more files for a card whose project works in one shared copy. A run calls it for its own card before it changes another file; the orchestrator calls it for any card, also before its first run. All of the files or none: a file another card holds is refused with that card, and it is free after the commit of that card. Files are exact paths relative to the repository, new files too; no folders and no patterns. Orchestrator only: adopt=true also gives the card changed files that no card holds, replace=true sets the listed files as the whole list for its next start.',
+    description: 'Add named files for the next execution. On an owner-assigned checkout an authorized orchestrator adds clean files without adopt or replace. In one shared copy, hold files for the card. A run calls it for its own card before it changes another file; the orchestrator calls it for any card, also before its first run. All of the files or none: a file another card holds is refused with that card, and it is free after the commit of that card. Files are exact paths relative to the repository, new files too; no folders and no patterns. Orchestrator only: adopt=true also gives the card changed files that no card holds, replace=true sets the listed files as the whole list for its next start.',
     required: ['cardId', 'files'],
     mutates: true,
   },

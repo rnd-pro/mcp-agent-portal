@@ -123,7 +123,7 @@ import {
 } from './workflow-orchestrator-return.js';
 import { changedOf } from './shared-copy/copy-files.js';
 import { publishedPinRefusal } from './workflow-submodule-history.js';
-import { assignedReviewTarget, assignedRevision, linkedCheckout, matchesCheckout, reusableReview } from './workflow-assigned-checkout.js';
+import { assignedFileProblem, assignedReviewTarget, assignedRevision, linkedCheckout, matchesCheckout, reusableReview } from './workflow-assigned-checkout.js';
 import { sameFileSet } from './workflow-commit-changes.js';
 import { commitAuditOf, independentReviewer } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/principal.js';
@@ -1208,6 +1208,7 @@ export function createWorkflowBoardService(opts = {}) {
   let runClaims = createRunClaims({
     copies: sharedCopies,
     scopeOf: workerFileScope,
+    extendAssigned,
     getCard,
     cardIdOf: normalizeCardId,
     principalOf: resolvePrincipal,
@@ -1219,6 +1220,42 @@ export function createWorkflowBoardService(opts = {}) {
     saveFiles: (card, files) => stateGraph.merge(`workflowCards/${card.id}`, { files }, WORKFLOW_SOURCE),
     notify: addBoardReturn,
   });
+
+  // An owner-assigned worktree has no shared-copy ledger. Use the same claim
+  // command and the board's versioned edit, without changing a running worker.
+  async function extendAssigned(card, files, context) {
+    let principal = resolvePrincipal(context);
+    let refuse = reason => ({ ok: false, error: 'files_refused', cardId: card.id, reason });
+    let check = () => {
+      if (principal.kind !== 'human') {
+        let { refusal } = cardOrdering({ cardId: card.id, context, principal, claim: true }, cardOrderingDeps);
+        if (refusal) return refusal;
+      }
+      let latest = getCard(card.id);
+      if (!latest || latest.version !== card.version || !registeredCheckout(latest)
+        || !isDeepStrictEqual(latest.metadata.assignedCheckout, card.metadata.assignedCheckout)) return 'The assignment changed.';
+      let board = boardOf(latest);
+      let active = activeRunForCard(card.id);
+      if (waitsForOwnerOrPause(card.id) || waitsForOwnerOrPause(rootIdOf(latest)) || board.mode === 'paused'
+        || classifyWorkflowGraph(board).isTerminal(latest.columnId) || active && !isOrchestratorRun(active)) return 'The card is held, finished or executing.';
+      return null;
+    };
+    let refused = check();
+    if (refused) return refuse(refused);
+    let scope = cardFileScope(card);
+    let additions = uniqueArray(files).filter(file => !scope.includes(file));
+    if (!additions.length) return { ok: true, cardId: card.id, files: scope };
+    let problem = await assignedFileProblem(card.metadata.assignedCheckout, additions);
+    if (problem) return refuse(problem);
+    let stale = check();
+    if (stale) return refuse(stale);
+    let conflicts = activeFileScopeConflicts(boardOf(card), card, { files: additions }, { assumeSharedTree: true });
+    if (conflicts.length) return refuse(fileScopeConflictReason(conflicts));
+    let patch = { files: uniqueArray([...(card.files ?? []), ...additions]) };
+    let result = await updateWorkItem({ cardId: card.id, expectedVersion: card.version, patch }, context);
+    if (!result.ok) return result;
+    return { ok: true, cardId: card.id, files: cardFileScope(result.card) };
+  }
 
   // The checkouts of every repository that works with a shared copy (shared-copy/copies-report.js).
   async function getCopiesReport() {
@@ -14783,6 +14820,19 @@ export function createWorkflowBoardService(opts = {}) {
         return refuseRecovery(routeUnavailable && !mismatch
           ? 'Cannot confirm the original provider and model for this conversation. Check the active profile before continuing.'
           : 'Recovery ownership or conversation changed. Inspect the original session before continuing.');
+      }
+    }
+    // The owner can switch branches while a handoff is queued. Check the actual
+    // checkout after preparation, before recording a prompt or starting work.
+    if (!contextRefused && assignment && !worktree && routedStage === 'execute' && !readOnly) {
+      let matches = await matchesCheckout(assignment, assignment.baseSha);
+      let live = getCard(card.id);
+      if (!matches || !live || registeredCheckout(live) !== cwd || !isDeepStrictEqual(live.metadata.assignedCheckout, assignment)
+        || heldByPause(card.id) || !RUNNING_RUN_STATUSES.has(stateGraph.get(`workflowRuns/${run.id}`)?.status)) {
+        return runClaims.notStarted(card, run, routedStage, {
+          reason: 'Cannot confirm the assigned checkout and active handoff. Check the branch, base and card before delegating.',
+          routing: 'assignment_changed',
+        });
       }
     }
     // A card that waited for capacity re-sends the same prompt: the chat keeps it once.

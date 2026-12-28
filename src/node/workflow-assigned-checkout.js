@@ -1,5 +1,7 @@
 // Owner-assigned project checkouts are never registered for managed worktree cleanup.
-import { realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
+import path from 'node:path';
+import { claimPaths } from './shared-copy/claim-paths.js';
 import { commonGitDir } from './card-worktree-location.js';
 import { copiesOf } from './shared-copy/copy-limit.js';
 import { plainGit, plainGitOver } from './git-command.js';
@@ -45,6 +47,28 @@ export async function matchesCheckout(link, head) {
   if (!link) return true;
   let current = await linkedCheckout(link.projectId, link.root, link.path);
   return Boolean(current && current.common === link.common && current.branch === link.branch && current.baseSha === head);
+}
+
+// The caller may add a clean file to its next handoff. Existing changes outside
+// the assignment belong to someone else, including staged and untracked work.
+export async function assignedFileProblem(link, files) {
+  let dir = link.path;
+  if (!await matchesCheckout(link, link.baseSha)) return 'The assigned checkout changed.';
+  if (files.some(file => path.isAbsolute(file) || file.startsWith(':') || file.includes('\\')
+    || file.split('/').some(part => !part || ['.', '..', '.git'].includes(part.toLowerCase())))) {
+    return 'Name exact paths relative to the assigned checkout.';
+  }
+  let { problem } = await claimPaths(dir, files);
+  if (problem) return problem;
+  for (let file of files) {
+    let stat = await lstat(path.join(dir, file)).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (stat && !stat.isFile()) return `${file} is not a regular file.`;
+  }
+  let changed = await changedOf(dir, files);
+  return changed.length ? `Unassigned changes in ${changed.join(', ')}.` : null;
 }
 
 async function indexClear(dir, paths, base) {
