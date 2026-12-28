@@ -360,7 +360,11 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     assert.equal(service.getCard(id).columnId, 'done');
   });
 
-  it('hands one armed review of uncommitted files to the orchestrator and closes on the linked checkout commit', async () => {
+  for (let when of ['before', 'after', 'after drift']) {
+    it(`hands one armed review to the orchestrator with checkout assigned ${when} review`, () => deliverLinked(when));
+  }
+
+  async function deliverLinked(when) {
     let cardId = 'linked-versions';
     let root = path.join(fs.realpathSync(tmpDir), 'project');
     let dir = path.join(fs.realpathSync(tmpDir), 'versions');
@@ -382,11 +386,10 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     service.updateWorkflowBoard({ mode: 'armed' });
     await createTestCard(cardId);
     let files = ['result.js'];
-    await service.updateWorkItem({ cardId, patch: { cwd: dir, files } }, { principal: owner });
+    let assign = () => service.updateWorkItem({ cardId, patch: { cwd: dir, files } }, { principal: owner });
+    if (when === 'before') await assign();
     let current = () => service.getCard(cardId);
     let card = current();
-    assert.equal(card.metadata.assignedCheckout?.branch, 'feat/versions');
-    assert.equal(card.metadata.assignedCheckout.path, dir);
     assert.ok(!card.metadata.worktree);
     fs.writeFileSync(path.join(dir, files[0]), 'export default true;\n');
     let revision = await workingRevision(dir);
@@ -395,7 +398,7 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     let runId = 'run-linked-review';
     sg.commit([
       { op: 'set', path: `workflowCards/${cardId}`, value: {
-        ...card, columnId: 'quality-audit', metadata: { ...card.metadata, implementedByAgents: ['backend-engineer'] },
+        ...card, cwd: dir, columnId: 'quality-audit', metadata: { ...card.metadata, implementedByAgents: ['backend-engineer'] },
       } },
       { op: 'set', path: `workflowRuns/${runId}`, value: {
         schema: 'workflow-run/v1', id: runId, boardId: card.boardId, cardId, status: 'running',
@@ -412,7 +415,20 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     assert.equal(checks().audit.commit, null);
     assert.equal(checks().cleanDiff, undefined);
     assert.equal(checks().hygiene, undefined);
+    if (when !== 'before') {
+      assert.equal(current().metadata.commitDecisionPending, undefined);
+      let returns = current().metadata.returns;
+      if (when === 'after drift') fs.appendFileSync(path.join(dir, files[0]), '// later change\n');
+      await assign();
+      assert.deepEqual(current().metadata.returns, returns);
+    }
+    assert.equal(current().metadata.assignedCheckout?.branch, 'feat/versions');
+    assert.equal(current().metadata.assignedCheckout.path, dir);
     let pending = current().metadata.commitDecisionPending;
+    if (when === 'after drift') {
+      assert.equal(pending, undefined);
+      return;
+    }
     assert.equal(pending?.runId, runId);
     assert.ok(!pending.resultOnly);
     service = open();
@@ -448,7 +464,7 @@ describe('the newest explicit audit verdict decides the audit check', () => {
       assert.equal(check.commit, sha);
       assert.equal(check.runId, runId);
     }
-  });
+  }
 
   it('keeps an armed review across recovery summaries but not a newer execution', async () => {
     for (let status of ['recovery_detected', 'clear', 'completed']) {

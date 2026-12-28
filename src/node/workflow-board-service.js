@@ -2328,7 +2328,19 @@ export function createWorkflowBoardService(opts = {}) {
       createdAt: current?.createdAt ?? ts,
       updatedAt: ts,
     });
-    if (write.assignment && principal.kind === 'human') card.metadata.assignedCheckout = write.assignment;
+    if (write.assignment?.link && principal.kind === 'human') {
+      card.metadata.assignedCheckout = write.assignment.link;
+      // A checkout can be confirmed after the review returned. The original audit still owns the decision.
+      let proof = getChecks(id).audit;
+      let run = proof?.runId && stateGraph.get(`workflowRuns/${proof.runId}`);
+      if (board.mode === 'armed' && proof?.artifactRevision && proof.artifactRevision === write.assignment.revision
+        && run?.workingDir === card.cwd && !run.auditRevision?.resultOnly && eligibleReview(board, card, run)
+        && !auditHolds(card) && !cardPauses(card).length && !card.blockers?.length && !unfinishedPart(card)
+        && ['audit', 'publish'].includes(cardColumnAction(board, card))) {
+        let pending = armedCommitDecision(card, proof);
+        if (pending) card.metadata.commitDecisionPending = pending;
+      }
+    }
     let link = card.metadata.assignedCheckout;
     if (link && (link.path !== card.cwd || link.projectId !== card.projectId)) {
       if (principal.kind !== 'human') return { ok: false, error: 'checkout_assigned', cardId: id, reason: 'Use the owner-assigned checkout.' };
@@ -9404,6 +9416,13 @@ export function createWorkflowBoardService(opts = {}) {
         && !(other.roleRouting?.stage === 'publish' && other.status === 'completed'))));
   }
 
+  function armedCommitDecision(card, proof) {
+    if (!checkPassed(proof) || proof.source !== 'review_run' || proof.commit || proof.scopeRevision !== scopeRevision(card)
+      || card.metadata.commitDecision || card.metadata.commitDecisionPending || reportScope(card)
+      || cardWorktree(card) || !registeredCheckout(card) || !cardFileScope(card).length) return null;
+    return { runId: proof.runId, at: proof.at, owner: 'orchestrator' };
+  }
+
   // Register the reviewer's verdict in the same transaction as its return. The orchestrator still
   // chooses the transition. A newer independent decision and a separate owner hold always stand.
   async function armedReview(board, card, run, tasks, checks, at) {
@@ -11493,13 +11512,8 @@ export function createWorkflowBoardService(opts = {}) {
               if (checkPassed(recorded.audit)) {
                 nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
                 // One review return also grants access to the existing Git decision. Armed transitions remain explicit.
-                if (!recorded.audit.commit && !reportScope(latestCard) && !cardWorktree(latestCard)
-                  && registeredCheckout(latestCard) && cardFileScope(latestCard).length) {
-                  nextMetadata = {
-                    ...nextMetadata,
-                    commitDecisionPending: { runId: run.id, at: currentNow, owner: 'orchestrator' },
-                  };
-                }
+                let pending = armedCommitDecision(latestCard, recorded.audit);
+                if (pending) nextMetadata = { ...nextMetadata, commitDecisionPending: pending };
               }
             }
           }
@@ -12431,8 +12445,10 @@ export function createWorkflowBoardService(opts = {}) {
       let runs = getRunsForCard(cardId).filter(run => ['execute', 'audit'].includes(run.roleRouting?.stage ?? run.routing?.stage));
       if (runs.every(run => run.workingDir === dir)) {
         let expectedVersion = args.expectedVersion ?? args.expected_version ?? current.version;
-        return linkedCheckout(current.projectId, root, dir)
-          .then(link => updateWorkItem({ ...args, expectedVersion }, context, handedFolders, link));
+        return linkedCheckout(current.projectId, root, dir).then(async link => {
+          let revision = link && checkPassed(getChecks(cardId).audit) ? (await workingRevision(dir))?.key : null;
+          return updateWorkItem({ ...args, expectedVersion }, context, handedFolders, { link, revision });
+        });
       }
     }
     let patchesExecuteRole = Boolean(fieldPatch.metadata?.roleChoice?.execute);
