@@ -337,6 +337,12 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     }
   }
 
+  // The page can still name a lost conversation after the chat went on in a new one.
+  if (source === 'chat' && next.session_id && !hasRoutingOverride && savedSessionOf(contextChat)
+    && isMissingConversation(sg, contextChatId, next.session_id)) {
+    next.session_id = savedSessionOf(contextChat);
+  }
+
   // The rule for finished work removed the conversation on purpose: the start says so and goes on in a fresh one. An
   // approved recovery names its session, and only another decision may replace it.
   let removed = next.session_id && options.preserveSession !== true ? await removalNotice(next.session_id) : null;

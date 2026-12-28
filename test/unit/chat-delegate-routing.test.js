@@ -66,7 +66,9 @@ describe('chat delegate routing', () => {
 
       sg.updateChatSession(chat.id, 'new-session');
       let next = await send(chat, {});
-      assert.equal(next.args.session_id, undefined, 'the gone conversation is never asked for again');
+      assert.equal(next.args.session_id, 'new-session', 'a page that still names the gone conversation goes on in the new one');
+      assert.doesNotMatch(next.args.prompt, /\[Session\]/);
+      assert.equal(eventsOf(chat).at(-1).type, 'session_resumed');
       let resumed = await prepareDelegateTaskCall(proxyManager, 'delegate_task', { chat_id: chat.id, prompt: 'And now?' }, { stateGraph: sg, source: 'chat' });
       assert.equal(resumed.args.session_id, 'new-session');
       assert.doesNotMatch(resumed.args.prompt, /\[Session\]/);
