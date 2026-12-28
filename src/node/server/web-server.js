@@ -54,6 +54,7 @@ import { workspaceView } from '../workspace-view.js';
 import { hostFeed } from '../host-feed.js';
 import { processFeed } from '../process-feed.js';
 import { closeManagedPlaywrightBrowsers } from '../browser/managed-playwright.js';
+import { createManagedPlaywrightMcp } from './managed-playwright-mcp.js';
 import {
   enableEmbeddedShutdown,
   shutdownPool,
@@ -80,6 +81,11 @@ let DIST_WEB_DIR = path.join(ROOT_DIR, 'dist', 'web');
 let PACKAGES_DIR = path.join(ROOT_DIR, 'packages');
 let NODE_MODULE_PACKAGE_NAMES = new Set(['symbiote-ui', 'symbiote-engine']);
 const INTERNAL_TASK_STATE_TIMEOUT_MS = 5_000;
+let defaultManagedPlaywrightMcp = createManagedPlaywrightMcp();
+
+function managedPlaywrightMcpOf(proxyManager) {
+  return proxyManager?.managedPlaywrightMcp || defaultManagedPlaywrightMcp;
+}
 
 /**
  * The URL of a request, or null for a target that is none, such as `//`.
@@ -436,6 +442,7 @@ function trackHttpShutdown(server, onListenError) {
 export function startWebServer(projectRoot, {
   desktopTrial = null,
   onShutdownRequested = null,
+  managedPlaywrightMcp = null,
 } = {}) {
   let webRoot = resolveWebRoot();
   let networkAccess = getNetworkAccessConfig();
@@ -449,6 +456,8 @@ export function startWebServer(projectRoot, {
   let serverDemoMode = createServerDemoMode({ projectRoot });
   let requestGuard = createRequestGuard({ publicHost: serverDemoMode.enabled });
   let proxyManager = new MCPProxyManager(projectRoot, { deferStartupEffects: Boolean(desktopTrial) });
+  let activePlaywrightMcp = managedPlaywrightMcp || createManagedPlaywrightMcp();
+  proxyManager.managedPlaywrightMcp = activePlaywrightMcp;
   toolCatalogOf(proxyManager).watch();
   proxyManager.connectedTools = () => _connectedTools(proxyManager);
   proxyManager.setToolCallRouter((toolName, args, options) => _routeToolCall(proxyManager, toolName, args, { ...options, projectRoot }));
@@ -767,10 +776,17 @@ export function startWebServer(projectRoot, {
       await settle(closeMux);
       let [, browserFailures] = await Promise.all([
         settle(releaseGateway),
-        settle(closeManagedPlaywrightBrowsers),
+        (async () => {
+          let mcpFailures = await settle(() => activePlaywrightMcp.closeAll());
+          let managedFailures = await settle(closeManagedPlaywrightBrowsers);
+          return [
+            ...(mcpFailures || []),
+            ...(managedFailures || []),
+          ];
+        })(),
         settle(() => shutdownPool('Portal shutdown')),
       ]);
-      if (browserFailures) failures.push(...browserFailures);
+      if (browserFailures.length) failures.push(...browserFailures);
       await settle(() => proxyManager.stopAll());
       await httpClosing;
       process.off('SIGINT', onSignal);
@@ -861,7 +877,14 @@ function _resultsFolder(proxyManager, context) {
 }
 
 export async function _callerTools(proxyManager, context) {
-  let tools = callableTools(await _collectAllTools(proxyManager), context);
+  let playwrightMcp = managedPlaywrightMcpOf(proxyManager);
+  let playwrightTools = context === undefined
+    ? playwrightMcp.toolDefinitions()
+    : playwrightMcp.visibleTools(context);
+  let tools = callableTools([
+    ...await _collectAllTools(proxyManager),
+    ...playwrightTools,
+  ], context);
   return _resultsFolder(proxyManager, context) ? withoutOutputSchemas(tools) : tools;
 }
 
@@ -884,6 +907,10 @@ export async function _routeToolCall(proxyManager, toolName, args, options = {})
 async function _toolResult(proxyManager, toolName, args, options) {
   let refusal = hubToolRefusal(toolName, options.context);
   if (refusal) return refusedToolResult(refusal);
+  let playwrightMcp = managedPlaywrightMcpOf(proxyManager);
+  if (playwrightMcp.isToolName(toolName)) {
+    return playwrightMcp.callTool(toolName, args, options);
+  }
   if (META_TOOLS.some(t => t.name === toolName)) {
     if (options.browserOrigin && !BROWSER_META_TOOLS.has(toolName)) return browserToolBlockedResult(`tool ${toolName} is not available to the browser`);
     return _routePortalToolCall(proxyManager, toolName, args, options);
@@ -950,7 +977,10 @@ async function _callerMeta(proxyManager, serverName, options) {
 
 async function _routePortalToolCall(proxyManager, toolName, args = {}, options = {}) {
   if (toolName === 'discover_tools') {
-    let children = await _collectChildTools(proxyManager);
+    let children = [
+      ...await _collectChildTools(proxyManager),
+      ...managedPlaywrightMcpOf(proxyManager).discoverEntries(options.context, options),
+    ];
     let callable = new Set(callableTools(children.map(item => item.tool), options.context));
     let tools = children.filter(item => callable.has(item.tool));
     let query = (args.query || '').toLowerCase();
@@ -1096,7 +1126,11 @@ async function _collectChildTools(proxyManager) {
 async function _connectedTools(proxyManager) {
   let { tools, failed } = await toolCatalogOf(proxyManager).snapshot();
   return {
-    tools: filterPublicMcpTools([...withProposalActions(META_TOOLS), ...tools]),
+    tools: filterPublicMcpTools([
+      ...withProposalActions(META_TOOLS),
+      ...managedPlaywrightMcpOf(proxyManager).toolDefinitions(),
+      ...tools,
+    ]),
     failed,
   };
 }
