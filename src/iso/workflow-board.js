@@ -1499,11 +1499,23 @@ function objectOrNull(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
+/**
+ * Route a new root using the column policy and the origin established by the service.
+ * @param {{automation?: {action?: string, coordinator?: string}} | undefined} column
+ * @param {boolean} [fromTracker] supplied by the trusted dispatcher
+ * @returns {boolean}
+ */
+export function mainCoordinatesRoot(column, fromTracker = false) {
+  let policy = column?.automation;
+  return policy?.action === 'orchestrate'
+    && (policy.coordinator === 'main' || (policy.coordinator === 'tracker_main' && fromTracker));
+}
+
 export function normalizeWorkflowAutomation(input = {}) {
   let automation = objectOrEmpty(input);
   let normalized = {
     trigger: textOrNull(automation.trigger),
-    coordinator: automation.coordinator === 'main' ? 'main' : undefined,
+    coordinator: ['main', 'tracker_main'].includes(automation.coordinator) ? automation.coordinator : undefined,
     executionTarget: textOrNull(automation.executionTarget),
     consultation: textOrNull(automation.consultation),
     escalation: textOrNull(automation.escalation),

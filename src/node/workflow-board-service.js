@@ -23,6 +23,7 @@ import {
   gateIsHygiene,
   getWorkflowTransition,
   hasActiveEscalation,
+  mainCoordinatesRoot,
   normalizeRecoveryFlags,
   normalizeWorkflowEscalation,
   normalizeWorkflowEscalationState,
@@ -82,7 +83,7 @@ import { getAgentList } from './adapters/index.js';
 import { readConfig } from './config-store.js';
 import { pluginServices } from './plugins/plugin-services.js';
 import { googleIdsIn } from './google-workspace/agent-scope.js';
-import { trustedLinks, withLinkedFiles } from './google-workspace/linked-files.js';
+import { TRACKER_ROW, trustedLinks, withLinkedFiles } from './google-workspace/linked-files.js';
 import { resolveTaskScope } from './google-workspace/task-scope.js';
 import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
@@ -2159,8 +2160,10 @@ export function createWorkflowBoardService(opts = {}) {
       ?? DEFAULT_WORKFLOW_BOARD_ID;
     let board = ensureBoard(boardId);
     let intake = board.columns.find(column => column.id === (input.columnId ?? input.column_id ?? entryPointColumnId(board)));
+    let daemonWrite = isDaemonPrincipal(principal);
+    let trackerWrite = daemonWrite && write.textSource === TRACKER_ROW;
     let mainRequest = current ? isMainCard(current) : !input.parentCardId && !input.parent_card_id
-      && intake?.automation?.coordinator === MAIN_SCOPE && intake.automation.action === 'orchestrate';
+      && mainCoordinatesRoot(intake, trackerWrite);
     // An unscoped MAIN request carries no project permissions from the service directory.
     if (!current) input = withRegistryProject(input, mainRequest ? null : write.fallbackRepo);
     let expectedVersion = input.expectedVersion ?? input.expected_version;
@@ -2173,7 +2176,6 @@ export function createWorkflowBoardService(opts = {}) {
 
     // Gate the card-body write (non-rights fields). A daemon self-heal/seed commit is bookkeeping
     // (DAEMON); a human/agent edit is card.write (WRITE_CARD).
-    let daemonWrite = isDaemonPrincipal(principal);
     let bodyGate = gate(daemonWrite ? 'daemon.bookkeeping' : 'card.write', principal, { boardId: board.id, cardId: id });
     if (!bodyGate.ok) return { ...bodyGate, board, card: current ? clone(current) : null, checks: getChecks(id) };
 
@@ -2259,6 +2261,13 @@ export function createWorkflowBoardService(opts = {}) {
       } else if (!daemonWrite) {
         delete merged.metadata[field];
       }
+    }
+    // The dispatcher locates a claimed card by its stored identity on the next poll.
+    if (!trackerWrite) {
+      let tracker = current?.metadata?.tracker;
+      if (tracker) merged.metadata.tracker = clone(tracker);
+      else if (!current && write.importedTaskNumber) merged.metadata.tracker = { taskNumber: write.importedTaskNumber };
+      else delete merged.metadata.tracker;
     }
     if (handsFolders) {
       merged.metadata.readFolders = write.handedFolders.map(folder => ({ path: folder, by: write.caller.name ?? null, at: ts }));
@@ -12539,7 +12548,7 @@ export function createWorkflowBoardService(opts = {}) {
         if (!cwd) throw new Error('Workspace Coordinator requires a registered project directory.');
       }
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
-      for (let field of [...SERVICE_OWNED_CARD_METADATA, 'executedBy', 'mainRequest']) delete metadata[field];
+      for (let field of [...SERVICE_OWNED_CARD_METADATA, 'executedBy', 'mainRequest', 'tracker']) delete metadata[field];
       let handOver = projectId === parent.projectId ? parent.metadata?.callerStamps?.readFolders : null;
       if (handOver) metadata.readFolders = clone(parent.metadata.readFolders);
       if (principal.kind === 'agent') delete metadata.returns;
@@ -17691,7 +17700,7 @@ export function createWorkflowBoardService(opts = {}) {
         });
         continue;
       }
-      let result = createOrUpdateCard(cardInput, principal);
+      let result = createOrUpdateCard(cardInput, principal, { importedTaskNumber: cardInput.metadata.tracker?.taskNumber });
       if (result.ok === false) {
         skipped.push({
           cardId: cardInput.id,

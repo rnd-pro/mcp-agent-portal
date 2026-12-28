@@ -30,6 +30,7 @@ it('routes a global turn to two registered project sessions and restores their o
     assert.match(pool.calls[0].prompt, /Report conflicts/);
     assert.match(pool.calls[0].system_prompt, /You are MAIN/);
     let childItems = projects.map(projectId => ({ ...contract, projectId, id: projectId, title: 'Prepare ' + projectId }));
+    childItems[0].metadata = { tracker: { taskId: 'T-1' }, mainRequest: true };
     await assert.rejects(service.decomposeWorkItem({
       cardId: 'request', childItems: [...childItems, { title: 'Unknown', projectId: 'unknown' }],
     }), /Resolve the child project/);
@@ -39,6 +40,8 @@ it('routes a global turn to two registered project sessions and restores their o
     for (let id of projects) {
       let card = service.getCard(id);
       assert.equal(card.projectId, id);
+      assert.equal(card.metadata.tracker, undefined);
+      assert.equal(card.metadata.mainRequest, undefined);
       assert.equal(card.cwd, path.join(dir, id));
       assert.equal(sg.getChat(runOf(id).sessionChatId).projectId, id);
       await finish(id, id + ' verified\nWORKFLOW_RESULT: completed');

@@ -68,8 +68,79 @@ describe('project of a tracker row before MAIN starts', () => {
     assert.match(harness.service.getCard(CARD_ID).metadata.escalation.detail, pattern);
   }
 
+  function routeTrackerToMain() {
+    let result = harness.service.updateWorkflowColumn({
+      columnId: 'ready',
+      patch: { automation: { coordinator: 'tracker_main' } },
+    });
+    assert.equal(result.ok, true);
+  }
+
+  it('routes only new Tracker roots to MAIN and preserves both owners after a policy change', async () => {
+    start('shop');
+    routeTrackerToMain();
+    await harness.close();
+    harness = createTrackerHarness({ dir: harness.dir, rows: [] });
+    let { service, runOf } = harness;
+    let manual = await service.createWorkItem({
+      id: 'manual', title: 'Review the shop', projectId: 'shop', columnId: 'ready',
+      owner: 'orchestrator', acceptanceCriteria: ['Reviewed'],
+      metadata: { mainRequest: true, tracker: { taskId: 'T-1' } },
+      textSource: 'tracker_row',
+    });
+    assert.equal(manual.ok, true);
+    assert.equal(manual.card.metadata.mainRequest, undefined);
+    assert.equal(manual.card.metadata.tracker, undefined);
+    assert.equal(manual.card.projectId, 'shop');
+    assert.equal(harness.sg.getChat(runOf('manual').sessionChatId).projectId, 'shop');
+    await harness.poll();
+    let row = service.getCard(CARD_ID);
+    assert.equal(harness.row('T-1').session, CARD_ID);
+    assert.equal(row.metadata.requestedProject, 'shop');
+    assert.equal(runOf(CARD_ID).projectOrchestrator, 'main');
+    let replacement = service.updateWorkItem({
+      cardId: CARD_ID, patch: { metadata: { tracker: { taskId: 'T-2' } } },
+    });
+    assert.equal(replacement.ok, true);
+    assert.deepEqual(service.getCard(CARD_ID).metadata.tracker, row.metadata.tracker);
+    assert.equal(harness.pool.calls.length, 2);
+    assert.equal(service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { coordinator: 'main' } } }).ok, true);
+    let edited = service.updateWorkItem({ cardId: 'manual', patch: { title: 'Review shop hours' } });
+    assert.equal(edited.ok, true);
+    assert.equal(service.getCard('manual').title, 'Review shop hours');
+    assert.equal(service.getCard('manual').projectId, 'shop');
+    assert.equal(service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { coordinator: null } } }).ok, true);
+    harness.editRow('T-1', { title: 'Review the documentation' });
+    await harness.settle();
+    assert.equal(service.getCard(CARD_ID).metadata.tracker.revision, 2);
+    assert.equal(service.getCard(CARD_ID).metadata.mainRequest, true);
+    assert.equal(harness.pool.calls.length, 2);
+  });
+
+  it('keeps a same-name manual card separate from the claim and its related links after restart', async () => {
+    start('shop');
+    routeTrackerToMain();
+    harness.readyCard(CARD_ID, { columnId: 'backlog' });
+    await harness.poll();
+    let id = harness.row('T-1').session;
+    assert.notEqual(id, CARD_ID);
+    assert.equal(harness.runOf(id).projectOrchestrator, 'main');
+    assert.equal(harness.service.getCard(CARD_ID).metadata.tracker, undefined);
+    assert.equal(harness.runOf(CARD_ID), null);
+    await harness.close();
+    harness = createTrackerHarness({ dir: harness.dir, rows: [] });
+    await harness.poll();
+    assert.equal(harness.dispatcher.locate({ taskId: 'T-1' }).card.sessionId, id);
+    assert.equal(harness.pool.calls.length, 0);
+    let related = await harness.dispatcher.start({
+      taskId: 'T-2', title: 'Review result', status: 'New', fields: { related: 'T-1' },
+    });
+    assert.deepEqual(harness.service.getCard(related.sessionId).metadata.tracker.relatedCardIds, [id]);
+  });
+
   it('asks for the project the registry does not know, and starts the same card once it is registered', async () => {
     start('docs');
+    routeTrackerToMain();
     await harness.poll();
     await tick();
     await tick();

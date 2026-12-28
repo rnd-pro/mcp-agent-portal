@@ -259,9 +259,9 @@ describe('continuing a tracker task', () => {
       taskId: TASK_ID,
       sourceId: harness.source.id,
     };
-    harness.readyCard('card-a', { columnId: 'done', metadata: { tracker } });
+    harness.trackedCard('card-a', tracker, 'done');
     harness.readyCard('card-same-title', { title: 'Write the page', columnId: 'done' });
-    harness.readyCard('card-other-source', { columnId: 'done', metadata: { tracker: { ...tracker, sourceId: 'other' } } });
+    harness.trackedCard('card-other-source', { ...tracker, sourceId: 'other' }, 'done');
     let taken = await harness.poll();
     assert.deepEqual(taken.claimed.map(item => item.sessionId), ['card-a']);
     assert.equal(harness.row(TASK_ID).start, START_DATE);
@@ -279,8 +279,8 @@ describe('continuing a tracker task', () => {
       },
     });
     tracker.sourceId = harness.source.id;
-    harness.readyCard('card-a', { columnId: 'done', metadata: { tracker } });
-    harness.readyCard('card-b', { columnId: 'done', metadata: { tracker } });
+    harness.trackedCard('card-a', tracker, 'done');
+    harness.trackedCard('card-b', tracker, 'done');
     await harness.poll();
     assert.match(harness.row(TASK_ID).notification, /Several cards belong to this task: card-a, card-b/);
     assert.equal(harness.pool.calls.length, 0);
@@ -293,7 +293,7 @@ describe('continuing a tracker task', () => {
     harness.remove();
 
     harness = createHarness();
-    harness.readyCard(CARD_ID, { columnId: 'done', metadata: { tracker: { ...tracker, sourceId: 'other' } } });
+    harness.trackedCard(CARD_ID, { ...tracker, sourceId: 'other' }, 'done');
     await harness.poll();
     assert.match(harness.row(TASK_ID).notification, /Card tracker-t-1 belongs to task "T-1" of other/);
     assert.equal(harness.pool.calls.length, 0);

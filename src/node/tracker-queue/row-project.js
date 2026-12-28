@@ -3,8 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { normalizeWorkflowEscalationState } from '../../iso/workflow-board.js';
-import { MAIN_SCOPE } from '../orchestration/checkpoint-fold.js';
+import { mainCoordinatesRoot, normalizeWorkflowEscalationState } from '../../iso/workflow-board.js';
 import { projectTabsFor } from '../project-tabs.js';
 
 const NOT_REGISTERED = 'is not a registered Portal project. Register it, or answer with the registered project this task belongs to.';
@@ -85,7 +84,7 @@ export function createRowProjects({
    * @returns {{escalation?: object}}
    */
   function openQuestion(column, projectId) {
-    if (column?.automation?.coordinator !== MAIN_SCOPE) return {};
+    if (!mainCoordinatesRoot(column, true)) return {};
     let names = unresolvedNames(projectId);
     return names.length ? { escalation: questionState(names) } : {};
   }

@@ -10,7 +10,8 @@ import '../support/skip-disk-barrier.js';
 import { recoveryFinal } from '../../../src/node/orchestration/run-recovery.js';
 import { StateGraph } from '../../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../../src/node/workflow-board-service.js';
-import { agentPrincipal, humanPrincipal } from '../../../src/node/server/principal.js';
+import { agentPrincipal, daemonPrincipal, humanPrincipal } from '../../../src/node/server/principal.js';
+import { TRACKER_ROW } from '../../../src/node/google-workspace/linked-files.js';
 import { nextStageRequest } from '../../../src/node/workflow-run-markers.js';
 
 /**
@@ -100,6 +101,15 @@ export function createBoardHarness(options = {}) {
     }).card;
   }
 
+  function trackedCard(id, tracker, columnId = 'ready') {
+    let result = service.createOrUpdateCard({
+      id, title: `Card ${id}`, columnId, projectId: 'site', owner: 'orchestrator',
+      acceptanceCriteria: ['Done'], metadata: { tracker },
+    }, daemonPrincipal(), { textSource: TRACKER_ROW });
+    if (!result.ok) throw new Error(`Could not seed tracker card ${id}`);
+    return result.card;
+  }
+
   function runOf(cardId) {
     return Object.values(sg.get('workflowRuns') || {}).filter(run => run.cardId === cardId).at(-1) ?? null;
   }
@@ -147,6 +157,7 @@ export function createBoardHarness(options = {}) {
     service,
     board,
     readyCard,
+    trackedCard,
     runOf,
     finish,
     requestFixtureStage,
