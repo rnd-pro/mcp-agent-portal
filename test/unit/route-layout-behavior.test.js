@@ -70,7 +70,9 @@ describe('Agent Portal routed layout behavior metadata', () => {
     assert.equal(root.second.panelType, 'agent-process-graph');
     assert.equal(root.second.collapsed, true);
     assert.equal(walkLayout(root).filter((node) => node.panelType === 'agent-chat').length, 1);
-    assert.equal(getHomeSections().find((section) => section.id === 'dashboard')?.label, tPortal('text.chats'));
+    let section = getHomeSections().find(({ id }) => id === 'dashboard');
+    assert.equal(section?.icon, 'forum');
+    assert.equal(section?.label, tPortal('text.chats'));
     assert.equal(panelTypes['agent-chat'].title, tPortal('text.chats'));
   });
 
