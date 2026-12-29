@@ -164,6 +164,119 @@ refuses them for an agent run, a local tool, the command line and any caller it 
 request in the caller journal. A program of the same user that forges the page headers and names no agent or tool is
 not recognized; see "Who asks for a change" in [SECURITY.md](../SECURITY.md).
 
+## Device-like responses
+
+A theme that draws a display, a lit key, an indicator, a meter or a knob can use the shared device response. The
+project's device-response rule applies to these parts; this section only describes the module.
+
+The host imports the module when the theme starts and passes it to `activate`. The theme never imports it:
+
+```js
+export function activate({ root, themeId, device }) {
+  let response = device({ root, response: { latch: 150 } });
+  // response.part(...) and response.display(...)
+}
+```
+
+- `device({ root, response })` creates one response. `root` is the theme's root element; the host also sets it, so a
+  value passed here is ignored. `response` holds the theme's own values (see below); an unknown name throws.
+- `response.part(element, { kind, state, lit, value })` gives a part its state. `kind` is `indicator`, `backlight`, `key`, `knob` or
+  `meter`. `state` is one of `available`, `selected`, `running`, `waiting`, `failed`, `paused`, `done`, `disabled`,
+  `disconnected`; any other value throws. `lit` is the accepted on/off of a key; for an indicator or a backlight, `lit: false` keeps the lamp dark whatever the state. A
+  disabled or disconnected key shows no lamp, also when it was accepted before. `value` is 0 to 1 for
+  a knob or a meter. The theme maps its own data to these states.
+- `response.display(element, apply, kind)` runs `apply`, which writes the new content, and adds the light of the change.
+  `kind` is `lcd` (rows come in from the top while the old ones drain) or `emissive` (new glyphs strike at once and the
+  old ones glow after). The new words are in the page as soon as `apply` has run.
+- `response.dispose()` is optional for the theme. The host disposes every response after `deactivate`, also when
+  `deactivate` throws, when `activate` fails and when the start is cut off by the time limit. A response asked for after
+  the removal is refused.
+- An emissive display strikes at most once in 360 ms; a change within that pause shows its words at once and its old
+  glyphs still fade where they are.
+- A theme must not read the text of its display back while a change runs: the old glyphs sit inside the display until
+  they fade, so a read gives the new words and the old ones together.
+- A key is pressed by the pointer, Enter or Space on the focused key. Its lamp follows `lit`, the accepted state, and
+  never the press. A refused action leaves `lit` unchanged, so the lamp stays off.
+- Calm motion runs only for `running` and `waiting`. In a hidden page, out of view or with reduced motion nothing is
+  drawn: each part shows its true state at once, and a state changed meanwhile is final on return.
+
+### Which kind serves which control
+
+- Lit key with travel and latch: `key`. Pad lamp and lamp on a switch face: `backlight` (driven by `lit`).
+- Display light on and off: `backlight`. Small status lamp: `indicator`.
+- Slide, lever and fader: `knob` (eases to its value). Jog: `knob`.
+- Meter needle: `meter`.
+- Continuous ladder fill: `knob`, with `value` as the fill level from 0 to 1, eased to the new value. A ladder of
+  separate lamps that switch one by one is not served; a theme needs one `indicator` per lamp for that.
+- Stepped run bar: gap by design; a theme uses `running` on an indicator.
+- Reel: not in the module.
+
+### Values the theme supplies
+
+Times are milliseconds until a change is 95 % done. Any value not given keeps its default.
+
+| Value | Default | Meaning |
+|---|---|---|
+| `display` | `{ rise: 110, fall: 300, sweep: 70 }` | new rows or glyphs come in; old ones fade; LCD row sweep |
+| `lamp` | `{ rise: 140, fall: 300, curve: 1.6 }` | key lamp; a curve above 1 is a filament |
+| `indicator` | `{ rise: 40, fall: 90, curve: 1 }` | small indicator lamp |
+| `backlight` | `{ rise: 180, fall: 320, curve: 1 }` | display light on and off, driven by `lit` |
+| `press` | `{ down: 100, up: 150 }` | key travel |
+| `latch` | `170` | key latch |
+| `value` | `210` | knob easing to a new value |
+| `needle` | `{ time: 420, damping: 0.8 }` | meter needle on a spring |
+| `running`, `waiting` | `{ period: 2800, depth: 0.3 }`, `{ period: 2200, depth: 0.45 }` | calm patterns; `period` is at least 1000 ms and finite, otherwise the theme fails at start |
+| `rate` | `15` | pictures per second of a calm pattern |
+
+A lamp turns at most once in 360 ms and always ends in its true state; a sooner change waits, while the sign and the word change at once.
+
+The module also writes these times as custom properties on the theme root (`--device-display-rise`, `--device-lamp-rise`,
+`--device-lamp-fall`, `--device-indicator-rise`, `--device-indicator-fall`, `--device-backlight-rise`, `--device-backlight-fall`, `--device-press-down`, `--device-press-up`,
+`--device-latch`), zero under reduced motion. Each part element carries `data-device-part`, `data-device-state` and,
+for a key, `data-device-key`, plus `--device-light`, `--device-press`, `--device-latch` and `--device-value` in 0 to 1.
+The sample puts the light on its own lamp area (a `::before` in the lamp colour of its theme), not behind the word or in it,
+so the word keeps its text colour on the canvas in light and dark. A key states accepted, unavailable and disconnected by sign
+and word, and by `aria-pressed` and `aria-disabled`.
+The theme's CSS uses them; the sample theme shows how. A remnant of a display is an element with `aria-hidden` and
+`data-device-remnant`, and takes no pointer. A remnant is a child of its display, placed over the display's own box, so it
+moves with the display and does not change the page size. A display keeps one set of remnants of its own; a change of
+another display does not end them. A remnant copies the text appearance of the old glyphs (font, size, spacing,
+alignment, colour, padding) but no background or border, so it does not cover the new words.
+
+### Sample state-to-response table
+
+The sample theme in the test fixtures drives every part from one state. The rows describe what the module does; the
+reduced-motion column is the result for the state under reduced motion.
+
+| State | Part | Response | Sign or word | Reduced motion |
+|---|---|---|---|---|
+| `available` | indicator | lamp off; a lit lamp goes out in 80 ms | `○ Ready` | off at once |
+| `selected` | indicator | lamp rises in 30 ms, then steady | `◆ Selected` | on at once |
+| `running` | indicator | lamp on with a calm cycle of 2800 ms, eased in and out over 600 ms | `▶ Running` | on at once; no cycle |
+| `waiting` | indicator | lamp on with a calm cycle of 2200 ms, eased in and out over 600 ms | `? Waiting for you` | on at once; no cycle |
+| `failed` | indicator | lamp on, steady | `× Failed` | on at once |
+| `paused` | indicator | lamp on, steady | `Ⅱ Paused` | on at once |
+| `done` | indicator | lamp off; a lit lamp goes out in 80 ms | `✓ Done` | off at once |
+| `disabled` | indicator | lamp off; a lit lamp goes out in 80 ms | `– Unavailable` | off at once |
+| `disconnected` | indicator | lamp off; a lit lamp goes out in 80 ms | `⌁ Disconnected` | off at once |
+| any open state, while pressed | key | travels down in 100 ms and back in 150 ms; the press itself does not change the lamp | the word of the accepted state | pressed and released at once |
+| any open state, not accepted | key | lamp off and no ring; when the acceptance is withdrawn, the lamp goes out in 300 ms and the ring in 150 ms | `○ Not accepted` | off, without ring, at once |
+| any open state, accepted | key | lamp rises in 140 ms and the ring latches in 150 ms; in `running` and `waiting` the lamp also follows the calm cycle of that state | `✓ Accepted` | on and latched at once; no cycle |
+| `disabled` | key | refuses a press; lamp off, a lit lamp goes out in 300 ms; a latched ring stays | `○ Not accepted, unavailable` or `✓ Accepted, unavailable` | off at once; the ring stays |
+| `disconnected` | key | refuses a press; lamp off, a lit lamp goes out in 300 ms; a latched ring stays | `○ Not accepted, disconnected` or `✓ Accepted, disconnected` | off at once; the ring stays |
+| any, when the state changes | display (LCD) | rows `Status: …` and `Task: …` come in, the old rows drain | the rows | the new rows at once |
+| any open state, when the key is accepted | display (emissive) | the counted value strikes at once, the old glyphs glow after | `N done` | the new value at once |
+| any, when the value changes | meter | needle on a spring, 420 ms | `Level N %` | the value at once |
+
+The open states of the sample key are `available`, `selected`, `running`, `waiting`, `failed`, `paused` and `done`.
+
+### What the host removes
+
+When the theme is removed, the host disposes the responses and the module removes what it added: the times on the theme
+root, the state attributes and custom properties on the parts, the key listeners, the frame loop, the animations of the
+displays, the remnants and the positions it set on display elements, and the observers. The way-back control and the
+standard interface are unchanged.
+
 ## Checklist before delivery
 
 - The manifest validates: `contract`, `interfaceVersion`, `id` equal to the folder name, every file listed, `entry` and
@@ -173,3 +286,5 @@ not recognized; see "Who asks for a change" in [SECURITY.md](../SECURITY.md).
 - `activate` and `deactivate` leave the page as they found it.
 - The theme works with the standard data, in both languages, with a section it does not list.
 - Switching to the theme and back keeps the project, the open chat and the standard layouts.
+- A device-like part uses the shared device response and its values; the theme's state-to-response table matches its
+  running parts, also under reduced motion.

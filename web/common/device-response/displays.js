@@ -1,0 +1,240 @@
+// How a display changes its picture. The theme writes its new words with `apply` at once; this module only adds the
+// light. An LCD takes its new rows from the top while the old dots drain away; an emissive display strikes at once and
+// its old glyphs glow after. Each display keeps its own remnants and its own strike time. A change inside the pause of
+// an emissive display shows its words at once and lets the running glyphs fade. Remnants are overlays with aria-hidden
+// that take no pointer; one set per display, removed when that display changes again, when the page is quiet or when
+// the response is disposed.
+
+import { LIGHT_TURN_MS } from './values.js';
+
+/**
+ * @typedef {object} DisplayLive
+ * @property {ReturnType<typeof import('./values.js').responseOf>} response
+ * @property {() => boolean} quiet true when nothing may move
+ * @property {Set<Animation>} animations
+ * @property {Map<HTMLElement, Map<HTMLElement, Animation>>} remnants the remnants of each display with their fade
+ * @property {Array<() => void>} restore
+ * @property {Map<HTMLElement, number>} lastStrike the time of the last strike of each emissive display, in ms
+ */
+
+/** Text appearance a remnant keeps, so the old glyphs lie over the same place. No background or border. */
+const TEXT_STYLE = [
+  'fontFamily',
+  'fontSize',
+  'fontWeight',
+  'fontStyle',
+  'letterSpacing',
+  'lineHeight',
+  'textAlign',
+  'whiteSpace',
+  'color',
+  'boxSizing',
+  'paddingTop',
+  'paddingRight',
+  'paddingBottom',
+  'paddingLeft',
+];
+
+/**
+ * Rows of a display: its element children, or the element itself when it has none. Remnants of an earlier change are
+ * never rows.
+ * @param {HTMLElement} el
+ */
+function rowsOf(el) {
+  let children = /** @type {HTMLElement[]} */ ([...el.children]).filter((node) => !node.hasAttribute('data-device-remnant'));
+  let textOnly = children.length === 0;
+  /** @type {HTMLElement[]} */
+  let nodes = textOnly ? [el] : children;
+  return nodes.map((node) => ({
+    key: textWithoutRemnants(node),
+    node,
+    textOnly,
+    clone: plainCopy(node),
+    top: textOnly ? 0 : node.offsetTop,
+    left: textOnly ? 0 : node.offsetLeft,
+    width: node.offsetWidth,
+    height: node.offsetHeight,
+  }));
+}
+
+/**
+ * The text of a node without the remnants that the module placed inside it.
+ * @param {HTMLElement} node
+ */
+function textWithoutRemnants(node) {
+  let copy = /** @type {HTMLElement} */ (node.cloneNode(true));
+  for (let remnant of copy.querySelectorAll('[data-device-remnant]')) remnant.remove();
+  return copy.textContent;
+}
+
+/**
+ * A copy of a row for a remnant: no id and no data attributes, so it duplicates nothing on the page and no theme
+ * selector reaches it. The text appearance is copied as inline values, so the old glyphs keep their look.
+ * @param {HTMLElement} node
+ * @returns {HTMLElement}
+ */
+function plainCopy(node) {
+  let copy = /** @type {HTMLElement} */ (node.cloneNode(true));
+  for (let remnant of copy.querySelectorAll('[data-device-remnant]')) remnant.remove();
+  for (let el of [copy, ...copy.querySelectorAll('*')]) {
+    el.removeAttribute('id');
+    for (let name of [...el.getAttributeNames()]) {
+      if (name.startsWith('data-')) el.removeAttribute(name);
+    }
+  }
+  let computed = getComputedStyle(node);
+  for (let name of TEXT_STYLE) copy.style[name] = computed[name];
+  return copy;
+}
+
+/**
+ * The content of a display without its own remnants, to tell a real change from an apply that changes nothing.
+ * @param {HTMLElement} el
+ */
+function contentOf(el) {
+  let copy = /** @type {HTMLElement} */ (el.cloneNode(true));
+  for (let node of copy.querySelectorAll('[data-device-remnant]')) node.remove();
+  return copy.innerHTML;
+}
+
+/**
+ * Puts back the still running remnants of a display that a text write has detached.
+ * @param {DisplayLive} live
+ * @param {HTMLElement} el
+ */
+function keepRemnants(live, el) {
+  let owned = live.remnants.get(el);
+  if (!owned) return;
+  for (let remnant of owned.keys()) {
+    if (remnant.parentNode !== el) el.append(remnant);
+  }
+}
+
+/**
+ * Makes the words of a display a containing block for its remnants; only where it is static.
+ * @param {HTMLElement} el
+ * @param {DisplayLive} live
+ */
+function ensurePositioned(el, live) {
+  if (getComputedStyle(el).position !== 'static') return;
+  let before = el.style.position;
+  el.style.position = 'relative';
+  live.restore.push(() => { el.style.position = before; });
+}
+
+/**
+ * Removes the remnants of one display and cancels their animations.
+ * @param {DisplayLive} live
+ * @param {HTMLElement} el
+ */
+export function clearRemnants(live, el) {
+  let owned = live.remnants.get(el);
+  if (!owned) return;
+  for (let [remnant, animation] of owned) {
+    live.animations.delete(animation);
+    animation.cancel();
+    remnant.remove();
+  }
+  live.remnants.delete(el);
+}
+
+/**
+ * Plays the change of one display. Unchanged content, a quiet page and a change inside the pause only write `apply`.
+ * @param {HTMLElement} el
+ * @param {() => void} apply writes the new content
+ * @param {'lcd'|'emissive'} kind
+ * @param {DisplayLive} live
+ */
+export function changeDisplay(el, apply, kind, live) {
+  if (live.quiet()) {
+    settleDisplays(live);
+    apply();
+    return;
+  }
+  if (!el.isConnected || !el.offsetWidth) {
+    clearRemnants(live, el);
+    apply();
+    return;
+  }
+  ensurePositioned(el, live);
+  let old = rowsOf(el);
+  let before = contentOf(el);
+  apply();
+  if (contentOf(el) === before) {
+    keepRemnants(live, el);
+    return;
+  }
+  let time = performance.now();
+  if (kind === 'emissive' && time - (live.lastStrike.get(el) ?? -Infinity) < LIGHT_TURN_MS) {
+    keepRemnants(live, el);
+    return;
+  }
+  clearRemnants(live, el);
+  if (kind === 'emissive') live.lastStrike.set(el, time);
+  let now = rowsOf(el);
+  let oldKeys = new Set(old.map((row) => row.key));
+  let nowKeys = new Set(now.map((row) => row.key));
+  let { rise, fall, sweep } = live.response.display;
+  let height = Math.max(el.clientHeight, 1);
+  let late = (row) => (kind === 'lcd' ? (sweep * row.top) / height : 0);
+  let fadingOld = old.some((row) => !nowKeys.has(row.key));
+  for (let row of now) {
+    if (oldKeys.has(row.key)) continue;
+    /** @type {Array<Record<string, any>>} */
+    let frames = kind === 'lcd'
+      ? [{ opacity: 0.08, clipPath: 'inset(-2px -4px 70% -4px)' }, { opacity: 0.8, clipPath: 'inset(-2px -4px 0% -4px)', offset: 0.6 }, { opacity: 1, clipPath: 'inset(-2px -4px -2px -4px)' }]
+      : [{ opacity: 0.35, filter: 'brightness(1.1)' }, { opacity: 1, filter: 'brightness(1.75)', offset: 0.35 }, { opacity: 1, filter: 'brightness(1)' }];
+    if (kind === 'emissive' && row.textOnly && fadingOld) frames = frames.map(({ filter, offset }) => ({ filter, offset }));
+    track(live, row.node.animate(frames, { duration: rise, delay: late(row), fill: 'backwards' }));
+  }
+  let owned = new Map();
+  live.remnants.set(el, owned);
+  for (let row of old) {
+    if (nowKeys.has(row.key)) continue;
+    let remnant = row.clone;
+    remnant.setAttribute('aria-hidden', 'true');
+    remnant.setAttribute('data-device-remnant', '');
+    Object.assign(remnant.style, {
+      position: 'absolute', top: `${row.top}px`, left: `${row.left}px`, width: `${row.width}px`, height: `${row.height}px`,
+      margin: '0', pointerEvents: 'none', userSelect: 'none',
+    });
+    if (row.textOnly) {
+      Object.assign(remnant.style, { top: '0px', left: '0px', width: `${el.clientWidth}px`, height: `${el.clientHeight}px`, boxSizing: 'border-box' });
+    }
+    el.append(remnant);
+    let frames = kind === 'lcd'
+      ? [{ opacity: 1 }, { opacity: 0.22, offset: 0.25 }, { opacity: 0.1, offset: 0.6 }, { opacity: 0 }]
+      : [{ opacity: 0.5 }, { opacity: 0.2, offset: 0.2 }, { opacity: 0.08, offset: 0.55 }, { opacity: 0 }];
+    let animation = remnant.animate(frames, { duration: fall, fill: 'both' });
+    owned.set(remnant, animation);
+    track(live, animation, () => { remnant.remove(); owned.delete(remnant); });
+  }
+}
+
+/**
+ * @param {DisplayLive} live
+ * @param {Animation} animation
+ * @param {() => void} [done]
+ */
+function track(live, animation, done = () => {}) {
+  live.animations.add(animation);
+  animation.finished.then(() => { live.animations.delete(animation); done(); }, () => { live.animations.delete(animation); });
+}
+
+/**
+ * Ends every display change and removes its remnants; used at disposal and when the page goes quiet.
+ * @param {DisplayLive} live
+ */
+export function settleDisplays(live) {
+  for (let animation of live.animations) animation.cancel();
+  live.animations.clear();
+  for (let el of [...live.remnants.keys()]) clearRemnants(live, el);
+}
+
+/**
+ * Restores the position that the display had before the response made it a containing block; used at disposal.
+ * @param {DisplayLive} live
+ */
+export function restoreDisplays(live) {
+  for (let restore of live.restore.splice(0)) restore();
+}
