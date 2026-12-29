@@ -741,6 +741,28 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     }
   }
 
+  for (let mode of ['autonomous', 'armed']) {
+    for (let lost of [true, false]) {
+      it(`tells a card on an ${mode} board its result when a blocker is removed after hours, turn ${lost ? 'lost' : 'ended'}`, async () => {
+        harness.service.updateWorkflowBoard({ patch: { mode }, actor: 'test', reason: 'pickup' });
+        apply('update');
+        if (lost) await loseDuringDrain();
+        else await harness.finish('task', UNDECIDED);
+        harness.service.updateWorkItem({ cardId: 'task', patch: { blockers: ['Wait for the vendor'] } }, HUMAN);
+        report('update', 'committed');
+        for (let step = 0; step < 24; step++) {
+          harness.clock.value += 1_800_000;
+          await harness.tick();
+        }
+        assert.equal(turns(), 1);
+        assert.notEqual(harness.card('task').metadata.escalation?.kind, 'needs_human', 'the blocker is no question');
+        harness.service.updateWorkItem({ cardId: 'task', patch: { blockers: [] } }, HUMAN);
+        await harness.tick();
+        toldOnce();
+      });
+    }
+  }
+
   it('keeps the stop for missing credits despite an effective change', async () => {
     apply('update');
     await loseDuringDrain();

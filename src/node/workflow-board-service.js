@@ -3924,7 +3924,7 @@ export function createWorkflowBoardService(opts = {}) {
   // dependencies, for MAIN or for the board to resume. A stop that no result can follow stays a question for the owner.
   function withoutStopOfOwnChange(board, card, principal) {
     let block = card.metadata?.orchestratorBlock;
-    if (block?.cause !== 'run_recovery' || hasOwnerQuestion(card)
+    if (!isMainCard(card) || block?.cause !== 'run_recovery' || hasOwnerQuestion(card)
       || heldByPause(card.id) || activeRunForCard(card.id)) return card;
     let resumed = ['armed', 'manual', 'passive'].includes(board.mode) ? board : { ...board, mode: 'autonomous' };
     if (!startsForOwnChange(resumed, card) || !lostToOwnChange(card, block)) return card;
@@ -5306,6 +5306,8 @@ export function createWorkflowBoardService(opts = {}) {
         hasActiveRun: false,
       });
       if (waiting) continue;
+      // The result of its own change starts this card once the blocker is gone.
+      if (card.blockers?.length && ownChangeState(card) === 'ended') continue;
       let budget = resolveColumnStaleAgeMs(cardAutomation(board, card));
       if (!(budget > 0)) continue;
       let enteredAt = Number(card.metadata?.enteredColumnAt);
