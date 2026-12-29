@@ -372,7 +372,7 @@ commits the change in the card worktree, then fetches the card's submodule
 branch into the base checkout's submodule, merges the card branch into the base
 checkout and runs `git submodule update`.
 
-Use `complete_card` with `cardId` and `reason` after the audit. This records
+Use `complete_card` with only `action`, `cardId`, `reason` and optionally `boardId` after the audit. This records
 the decision with zero, one or several recorded commits for that review.
 A retry with the same reason returns the same decision. The action makes no
 commit. The board closes the card after result delivery, preserving a worktree
@@ -494,6 +494,38 @@ OUTPUT_FILE: tmp/report.md
   ([rules](#reaping-each-drive-pass)).
 - A new declaration replaces the earlier one. What the card delivered before stays on disk and is listed under
   `metadata.outputs.earlier`. A rejected card delivers no files.
+
+## Checks from the host
+
+The authorized host can submit technical results to `POST /api/workflow-board/cards/update`.
+Send them separately from card edits and approval checks. Use the card version and the execution
+and artifact identifiers from the same work. The following example uses placeholder identifiers.
+
+```json
+{
+  "cardId": "example",
+  "expectedVersion": 7,
+  "checks": {
+    "tests": {
+      "runId": "run-example",
+      "artifactRevision": "current-artifact",
+      "status": "failed",
+      "text": "The version shown after rollback was stale."
+    }
+  }
+}
+```
+
+Use `passed` or `failed` and a short result safe to share with the assigned agents.
+A correction requires the current version. The board checks the latest execution, the work
+and the assigned checkout before recording a result. It preserves the independent verdict.
+New evidence returns to the orchestrator through the card inbox. A duplicate cannot wake it twice.
+Normal pauses and owner decisions stay in effect.
+
+The orchestrator and reviewer can read `executionEvidence` through `workflow_board` using
+`get_board` with `boardId`, `projectId` and `cardId`. It identifies the assigned branch and
+base when verified. Use those facts when the session runs in a different checkout.
+The host runs the checks separately. Submitting evidence grants no directory or command access.
 
 ## Large results and full reports
 

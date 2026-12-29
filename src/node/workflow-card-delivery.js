@@ -118,6 +118,8 @@ export function createCardDelivery(deps) {
     normalizeCardId,
     cardWorktree,
     reportScope,
+    assignedChanges,
+    cardFileScope,
     deliveryCheckout = cardWorktree,
     cardBaseRepo,
     cardArtifactRevision,
@@ -496,6 +498,16 @@ export function createCardDelivery(deps) {
       || publicationCommits(card).some(entry => Number(entry.at) >= Number(pending.at)))) {
       return { ok: false, error: 'approval_stale', cardId: card.id };
     }
+    if (!committed && !cardWorktree(card) && (cardFileScope(card).length || card.metadata.assignedCheckout) && !reportScope(card)) {
+      let changes = await assignedChanges(card);
+      if (changes === null) {
+        return { ok: false, error: 'checkout_unverified', cardId: card.id, reason: 'verify the assigned checkout and declare the reviewed files' };
+      }
+      if (changes) {
+        return { ok: false, error: 'decision_required', cardId: card.id, reason: 'review the changed files or explicitly record no_commit and its reason through commit_card' };
+      }
+    }
+    if (getCard(card.id).version !== card.version) return { ok: false, error: 'card_changed', cardId: card.id };
     return recordCommitDecision(card, principal, {
       decision: committed ? 'finish' : 'no_commit', reason, artifactRevision: revision,
     });

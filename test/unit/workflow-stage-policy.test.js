@@ -41,6 +41,21 @@ it('offers the close commands only while the close decision of the card is open'
     assert.match(closed, /finish the card, also without changes, request the audit stage/);
   }
   let armedDelivery = { publishColumnId: 'deliver', closeColumnId: 'finished' };
+  let code = block({ commitDecisionPending: { runId: 'audit-run' } }, { armedDelivery });
+  assert.match(code, /Use `commit_review` and `commit_card`/);
+  assert.match(code, /clean diff and hygiene checks.*from "deliver" to "finished"/);
+  assert.match(code, /record it with `complete_card`/);
+  assert.doesNotMatch(code, /not open/);
+  let landed = block({
+    commitDecisionPending: { runId: 'audit-run' },
+    commitApproval: { committedSha: 'a'.repeat(40) },
+  }, { armedDelivery, columnId: 'deliver' });
+  let call = JSON.parse(landed.split('\n').find(line => line.startsWith('{"action":"complete_card"')));
+  assert.deepEqual(Object.keys(call), ['action', 'cardId', 'reason']);
+  assert.equal(call.cardId, 'card');
+  assert.match(landed, /Do not repeat Git operations/);
+  assert.match(landed, /from "deliver" to "finished"/);
+  assert.doesNotMatch(landed, /from "quality-audit" to "deliver"|commit_review/);
   let armed = block({}, { armedDelivery });
   assert.match(armed, /Reuse a current PASS/);
   assert.match(armed, /from "quality-audit" to "deliver"/);

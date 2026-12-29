@@ -66,6 +66,79 @@ let decompose = (cardId, childItems, childColumnId = 'backlog') => ({
 });
 
 describe('an orchestrator restarts a card once', () => {
+  let denied = [
+    'WORKFLOW_RESULT: blocked',
+    'ESCALATION_KIND: insufficient_permission',
+    'ESCALATION_DETAIL: No authorized checkout of the target revision.',
+    'ESCALATION_SUGGESTION: Supply the verified checkout.',
+  ].join('\n');
+
+  async function stoppedProject(siblings = []) {
+    let harness = openBoard();
+    harness.service.updateWorkflowBoard({ mode: 'armed' }, HUMAN);
+    await split(harness, [item('b', 'shop'), ...siblings]);
+    assert.equal((await harness.call('task', move('b'))).status, 'accepted');
+    await harness.finish('b', denied);
+    await harness.tick();
+    let stop = harness.card('b').metadata.orchestratorBlock;
+    assert.equal(stop.cause, 'insufficient_permission');
+    assert.equal(stop.runId, harness.runOf('b').id);
+    assert.equal(harness.turns('b').length, 1);
+    return harness;
+  }
+
+  function resumeOrder(harness) {
+    return {
+      ...move('b'),
+      boardId: harness.board.id,
+      expectedVersion: harness.card('b').version,
+      reason: 'The assigned checkout now contains the verified revision.',
+    };
+  }
+
+  it('MAIN passes the changed condition to the stopped project once and a repeated refusal stays stopped', async () => {
+    let harness = await stoppedProject();
+    let before = harness.card('b');
+    let order = resumeOrder(harness);
+    assertRefused(await harness.call('task', move('b')), /expectedVersion/, 'missing version');
+    for (let patch of [
+      { expectedVersion: before.version - 1 }, { boardId: 'other' },
+      { reason: ' ' }, { reason: before.metadata.orchestratorBlock.detail },
+    ]) {
+      assertRefused(await harness.call('task', { ...order, ...patch }), /expectedVersion|what changed/, JSON.stringify(patch));
+    }
+    assert.deepEqual(harness.card('b'), before);
+    let result = await harness.call('task', order, { route: 'call_tool' });
+    assert.equal(result.status, 'accepted', JSON.stringify(result));
+    assert.equal(result.reason, order.reason);
+    await harness.tick();
+    let current = harness.card('b');
+    assert.equal(current.metadata.orchestratorBlock, undefined);
+    assert.equal(current.metadata.escalation, undefined);
+    assert.equal(current.approvalMode, before.approvalMode);
+    assert.equal(harness.runOf('b').roleRouting.stage, 'orchestrate');
+    assert.match(harness.pool.calls.at(-1).prompt, /No authorized checkout[^]*assigned checkout now contains the verified revision/);
+    assertRefused(await harness.call('task', order), /active run/, 'duplicate during the turn');
+    await harness.finish('b', denied);
+    await harness.tick();
+    assertRefused(await harness.call('task', resumeOrder(harness)), /already restarted/, 'same refusal at a new version');
+    assert.equal(harness.card('b').metadata.orchestratorBlock.cause, 'insufficient_permission');
+    assert.equal(harness.turns('b').length, 2);
+  });
+
+  it('a technical restart respects the owner decision, pause and actual parent chain', async () => {
+    let harness = await stoppedProject([item('a', 'shop')]);
+    assert.equal((await harness.call('task', move('a'))).status, 'accepted');
+    assertRefused(await harness.call('a', resumeOrder(harness)), /responsible parent/, 'same-project sibling');
+    harness.patchCard('b', {}, { awaitingHuman: { stage: 'ready', at: 1 } });
+    assertRefused(await harness.call('task', resumeOrder(harness)), /waits for the owner/, 'owner decision');
+    harness.patchCard('b', {}, { awaitingHuman: null });
+    await harness.service.controlWorkItem({ cardId: 'b', action: 'pause', reason: 'Paused.' }, HUMAN);
+    assertRefused(await harness.call('task', resumeOrder(harness)), /is paused/, 'owner pause');
+    assert.equal(harness.card('b').metadata.orchestratorBlock.cause, 'insufficient_permission');
+    assert.equal(harness.turns('b').length, 1);
+  });
+
   it('two cards of a project do not restart each other in a loop', async () => {
     let harness = openBoard();
     for (let id of ['a', 'b']) {

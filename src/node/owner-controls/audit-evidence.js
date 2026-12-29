@@ -1,7 +1,17 @@
-import { checkFailed, checkPassed } from '../../iso/workflow-board.js';
+import { checkFailed } from '../../iso/workflow-board.js';
 import { boundedAnswer } from '../run-answer-turns.js';
 
 const TEXT_LIMIT = 4000;
+
+/**
+ * Technical verification needs a positive result. A waiver can satisfy a policy gate only.
+ * @param {VerificationCheck} check
+ * @returns {boolean}
+ */
+export function technicalCheckPassed(check) {
+  return check?.ok !== false && typeof check?.status === 'string'
+    && ['passed', 'pass', 'ok', 'clean'].includes(check.status.trim().toLowerCase());
+}
 
 /**
  * @typedef {object} ExecutionRun
@@ -11,7 +21,7 @@ const TEXT_LIMIT = 4000;
  * @property {number} [completedAt]
  * @property {{stage?: string}} [roleRouting]
  * @property {{stage?: string}} [routing]
- * @property {{artifactRevision?: string|null, text?: string}|null} [verification]
+ * @property {{artifactRevision?: string|null, scopeRevision?: string, text?: string}|null} [verification]
  */
 
 /**
@@ -48,11 +58,14 @@ export function latestCompletedExecution(runs) {
  * @param {string|null} revision
  * @param {string} [cardId]
  * @param {boolean} [includeFailures] Include failed host reports for inspection.
+ * @param {string} [scope] Current task revision.
  * @returns {object[]} bounded reports for this artifact
  */
-export function auditEvidence(runs, updates, revision, cardId, includeFailures = false) {
+export function auditEvidence(runs, updates, revision, cardId, includeFailures = false, scope) {
   if (!revision) return [];
   let executor = latestCompletedExecution(runs);
+  if (scope && executor?.verification?.scopeRevision && executor.verification.scopeRevision !== scope) return [];
+  if (scope && runs.findLast(run => (run.roleRouting?.stage ?? run.routing?.stage) === 'execute')?.id !== executor?.id) return [];
   let host = updates?.hostVerification;
   if (cardId && executor?.cardId !== cardId) return [];
   if (cardId && (updates?.cardId !== cardId || host?.cardId !== cardId)) host = null;
@@ -76,7 +89,9 @@ export function auditEvidence(runs, updates, revision, cardId, includeFailures =
       text: boundedAnswer(executor.verification.text, TEXT_LIMIT),
     });
   }
-  let visibleChecks = checks.filter(([, check]) => checkPassed(check) || (includeFailures && failed(check)));
+  let visibleChecks = checks.filter(([, check]) => technicalCheckPassed(check) || (includeFailures && failed(check)));
+  // Keep the prompt bounded. A later failure must not disappear behind earlier successes.
+  if (visibleChecks.length > 5) visibleChecks.sort((a, b) => Number(failed(b[1])) - Number(failed(a[1])));
   for (let [name, check] of visibleChecks) {
     reports.push({
       source: 'verified_update',
@@ -84,8 +99,9 @@ export function auditEvidence(runs, updates, revision, cardId, includeFailures =
       runId: String(check.runId).slice(0, 100),
       artifactRevision: revision,
       check: name.slice(0, 100),
-      passed: !hasFailure && checkPassed(check),
+      passed: technicalCheckPassed(check),
       text: JSON.stringify(check).slice(0, TEXT_LIMIT),
+      ...(visibleChecks.length > 5 ? { additionalChecks: visibleChecks.length - 5 } : {}),
     });
     if (reports.length >= 5) break;
   }

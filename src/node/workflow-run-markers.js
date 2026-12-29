@@ -1,7 +1,8 @@
-import { CONTINUE_RUNS_PATTERN, decidingTurn } from './run-answer-turns.js';
+import { CONTINUE_RUNS_PATTERN, answerTurns, decidingTurn } from './run-answer-turns.js';
 
 const RESULT_LINE_PATTERN = /^[ \t]*WORKFLOW_RESULT:[ \t]*([a-z_]+)/gim;
 const PROOF_LINE_PATTERN = /^[ \t]*(?:COMPLETION_PROOF|RELEASE_AUTH_PACKET)[ \t]*:[ \t]*(PASS|FAIL)\b/gim;
+const AUDIT_HEADING = /^ {0,3}#{1,6}[ \t]+(?:Quality[ \t]+)?Audit[ \t]+Verdict:[ \t]+(.*)$/;
 const NEXT_STAGE_LINE_PATTERN = /^NEXT_STAGE[ \t]*:[ \t]*(execute|audit)$/i;
 const PASS_RESULT_VALUES = ['pass', 'passed', 'ok', 'success'];
 const FAIL_RESULT_VALUES = ['fail', 'failed', 'blocked', 'rejected'];
@@ -31,6 +32,41 @@ export function auditVerdict(text) {
   if (PASS_RESULT_VALUES.includes(result)) verdicts.add('pass');
   if (FAIL_RESULT_VALUES.includes(result)) verdicts.add('fail');
   return verdicts.size === 1 ? [...verdicts][0] : null;
+}
+
+/**
+ * Only a correlated final response may use an opening audit heading. A later turn supersedes that
+ * heading, even when the later turn has no control markers. Keep the existing protocol for other answers.
+ * @param {string} text
+ * @returns {'pass'|'fail'|null}
+ */
+export function finalAuditVerdict(text) {
+  let turns = answerTurns(text.replaceAll('\r\n', '\n'));
+  let turn = turns.at(-1);
+  let lines = turn.split('\n');
+  let first = lines.findIndex(line => line.trim());
+  let heading = lines[first]?.match(AUDIT_HEADING);
+  let rest = outsideFences(lines.slice(heading ? first + 1 : 0));
+  if (rest.lines.some(line => AUDIT_HEADING.test(line))) return null;
+  if (!heading) {
+    // A superseded heading must not expose a protocol verdict from an even older turn.
+    let priorHeading = turns.slice(0, -1).some(part => outsideFences(part.split('\n')).lines.some(line => AUDIT_HEADING.test(line)));
+    return auditVerdict(priorHeading ? turn : text);
+  }
+  if (rest.open) return null;
+  let value = heading[1].trimEnd().match(/^(\*\*|)(PASS|FAIL)\1$/)?.[2];
+  if (!value) return null;
+  let verdict = value === 'PASS' ? 'pass' : 'fail';
+  let compatible = verdict === 'pass' ? PASS_RESULT_VALUES : FAIL_RESULT_VALUES;
+  for (let line of rest.lines) {
+    let marker = line.match(/^[ \t]*(COMPLETION_PROOF|RELEASE_AUTH_PACKET|WORKFLOW_RESULT)[ \t]*:[ \t]*(.*)$/i);
+    if (!marker) continue;
+    let result = marker[2].trimEnd().toLowerCase();
+    if (marker[1].toUpperCase() !== 'WORKFLOW_RESULT') {
+      if (result !== verdict) return null;
+    } else if (result !== 'completed' && !compatible.includes(result)) return null;
+  }
+  return verdict;
 }
 
 /**
