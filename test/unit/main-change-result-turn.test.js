@@ -682,7 +682,7 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     assert.equal(harness.runOf('other')?.status, 'running');
     report('update', 'committed');
     await harness.tick();
-    assert.deepEqual([turns(), block()], [1, 'run_recovery'], 'the result waits for MAIN');
+    assert.deepEqual([turns(), block()], [1, undefined], 'the result waits for MAIN');
     await harness.finish('other', UNDECIDED);
     await harness.tick();
     await harness.tick();
@@ -695,7 +695,7 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     harness.service.updateWorkflowBoard({ patch: { mode }, actor: 'test', reason: 'pause' });
     report('update', 'committed');
     await harness.tick();
-    assert.deepEqual([turns(), block()], [1, 'run_recovery']);
+    assert.deepEqual([turns(), block()], [1, undefined]);
     harness.service.updateWorkflowBoard({ patch: { mode: 'autonomous' }, actor: 'test', reason: 'resume' });
     await harness.tick();
     toldOnce();
@@ -709,6 +709,37 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     await harness.tick();
     toldOnce();
   });
+
+  for (let mode of ['autonomous', 'armed']) {
+    for (let end of ['done', 'rejected', 'deleted']) {
+      for (let first of ['result', 'dependency']) {
+        it(`tells a lost turn on an ${mode} board its result with a dependency that is ${end}, ${first} first`, async () => {
+          harness.service.updateWorkflowBoard({ patch: { mode: 'paused' }, actor: 'test', reason: 'setup' });
+          await harness.service.createWorkItem({ id: 'dep', title: 'Dependency', columnId: 'backlog', autoOrchestrate: false });
+          harness.patchCard('dep', { recoveryFlags: ['blocked'] });
+          harness.service.updateWorkflowBoard({ patch: { mode }, actor: 'test', reason: 'pickup' });
+          apply('update');
+          harness.service.linkDependency({ cardId: 'task', dependsOn: ['dep'] }, HUMAN);
+          await loseDuringDrain();
+          let settle = () => (end === 'deleted'
+            ? harness.sg.commit([{ op: 'delete', path: 'workflowCards/dep' }], 'test')
+            : harness.patchCard('dep', { columnId: end, lifecycle: 'idle' }));
+          let steps = [() => report('update', 'committed'), settle];
+          if (first === 'dependency') steps.reverse();
+          for (let step of steps) {
+            step();
+            await harness.tick();
+            await harness.tick();
+          }
+          for (let hour = 0; hour < 30 && turns() < 2; hour++) {
+            harness.clock.value += 3_600_000;
+            await harness.tick();
+          }
+          toldOnce();
+        });
+      }
+    }
+  }
 
   it('keeps the stop for missing credits despite an effective change', async () => {
     apply('update');

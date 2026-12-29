@@ -3899,7 +3899,7 @@ export function createWorkflowBoardService(opts = {}) {
    * @returns {boolean} whether the same conversation can take the outcome
    */
   function lostToOwnChange(card, block) {
-    if (block.cause !== 'run_recovery' || block.code === 'provider_credits') return false;
+    if (block.code === 'provider_credits') return false;
     let run = storedRunsOf(card.id).findLast(item => !isRecoveryRecord(item));
     if (!run || run.id !== block.runId || run.id !== block.sourceRunId || run.status !== 'error'
       || run.projectOrchestrator !== MAIN_SCOPE || !isOrchestratorRun(run) || run.taskIds.length !== 1
@@ -3920,14 +3920,25 @@ export function createWorkflowBoardService(opts = {}) {
       && pause.taskIds.includes(id)) && hasInterruptedChange(stateGraph, run);
   }
 
-  // The result starts the next turn, at the latest when the board resumes or MAIN is free. The owner has nothing to decide.
-  function waitsForOwnResult(board, card, block) {
+  // The result of the change explains the loss and ends its stop. From here on the card waits like any other: for its
+  // dependencies, for MAIN or for the board to resume. A stop that no result can follow stays a question for the owner.
+  function withoutStopOfOwnChange(board, card, principal) {
+    let block = card.metadata?.orchestratorBlock;
+    if (block?.cause !== 'run_recovery' || hasOwnerQuestion(card)
+      || heldByPause(card.id) || activeRunForCard(card.id)) return card;
     let resumed = ['armed', 'manual', 'passive'].includes(board.mode) ? board : { ...board, mode: 'autonomous' };
-    return lostToOwnChange(card, block) && startsForOwnChange(resumed, card);
+    if (!startsForOwnChange(resumed, card) || !lostToOwnChange(card, block)) return card;
+    let { orchestratorBlock, ...metadata } = card.metadata;
+    metadata.returns = metadata.returns?.filter(item => item.consumedAt || !item.eventId?.startsWith(`guard-${card.id}-`)
+      || item.payload?.cause !== block.cause || item.payload?.runId !== block.runId);
+    let next = cardWithMetadata(card, { metadata }, now(), principal);
+    stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: next }], sourceForPrincipal(principal));
+    return next;
   }
 
   // The turn that reads the result is due where the card rests. Unrelated holds stay as they are.
   function withOwnResultDue(board, card, principal) {
+    card = withoutStopOfOwnChange(board, card, principal);
     if (ownChangeState(card) !== 'ended' || !startsForOwnChange(board, card)) return card;
     if (activeRunForCard(card.id) || hasRuntimeAdvanceOwner(card) || liveQueueEntryForCard(board.id, card.id)
       || heldByPause(card.id) || card.blockers?.length || card.lifecycle === 'blocked'
@@ -3937,13 +3948,9 @@ export function createWorkflowBoardService(opts = {}) {
     let rested = isRestEscalation(card);
     let block = metadata.orchestratorBlock;
     if (block) {
-      let interrupted = block.cause === 'run_recovery';
-      if (interrupted) {
-        if (metadata.awaitingHuman || hasActiveEscalation(card) || !lostToOwnChange(card, block)) return card;
-      } else if (block.cause !== 'undecided' && !(block.cause === 'reengagement_cap' && rested && !stoppedAtStart(metadata))) return card;
+      if (block.cause !== 'undecided' && !(block.cause === 'reengagement_cap' && rested && !stoppedAtStart(metadata))) return card;
       delete metadata.orchestratorBlock;
-      metadata.returns = (metadata.returns ?? []).filter(item => item.consumedAt || !item.eventId?.startsWith(`guard-${card.id}-`)
-        || (interrupted && (item.payload?.cause !== block.cause || item.payload?.runId !== block.runId)));
+      metadata.returns = (metadata.returns ?? []).filter(item => item.consumedAt || !item.eventId?.startsWith(`guard-${card.id}-`));
     }
     if (rested) delete metadata.escalation;
     let ts = now();
@@ -5252,6 +5259,7 @@ export function createWorkflowBoardService(opts = {}) {
     // MAIN last: a child that this pass sends back to its orchestrator is no stop.
     for (let card of boardWorkCards(board.id).sort((a, b) => Number(isMainCard(a)) - Number(isMainCard(b)))) {
       if (classifier.isTerminal(card.columnId) || stopLadder.isTaskOver(card)) continue;
+      card = withoutStopOfOwnChange(board, card, principal);
       // A queued turn of MAIN reads the state itself.
       let ownerDecides = !stopLadder.levelAbove(card);
       if (ownerDecides) {
@@ -5426,7 +5434,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (liveQueueEntryForCard(board.id, card.id) || heldByPause(card.id) || pauseOver(card)) return null;
     let runs = storedRunsOf(card.id);
     if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) return null;
-    if (startedChanges(stateGraph, runs).pending || waitsForOwnResult(board, card, block)) return null;
+    if (startedChanges(stateGraph, runs).pending) return null;
     if (allCardsBelow(card.id, { open: true }).some(child => progressOf(child).proof === 'works')) return null;
     let readByMain = block.actor === 'MAIN' && !isMainCard(card);
     if (block.byControl || !(readByMain || ['route_stopped', 'run_recovery'].includes(block.cause))) {
