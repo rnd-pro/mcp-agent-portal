@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const GATE = fileURLToPath(new URL('../../../scripts/test-gate.js', import.meta.url));
 const POOL = fileURLToPath(new URL('../../../packages/agent-pool-mcp/src/operations/cli.js', import.meta.url));
+const BROWSER_STUB = new URL('./managed-browser-stub.js', import.meta.url).href;
 export const SECRET = 'fixture-secret-value';
 
 const SIGNALS = {
@@ -149,6 +150,7 @@ export function createGateFixture(test) {
 
   let env = {
     ...process.env,
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${BROWSER_STUB}`.trim(),
     PORTAL_CONFIG_PATH: config,
     AGENT_POOL_LEDGER_DIR: path.join(folder, 'ledger'),
     AGENT_POOL_INJECTED_SIGNALS: JSON.stringify(SIGNALS),
