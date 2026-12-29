@@ -4,9 +4,12 @@ import {
   deferDesktopHandover,
   DevelopmentRequestError,
   discoverDevelopment,
+  displayVersion,
   fetchDesktopUpdateStatus,
+  formatHandoverContext,
   planDesktopHandover,
   readDesktopCommand,
+  displayCommit,
   stageDevelopment,
   startDesktopHandover,
 } from '../services/runtime-continuity.js';
@@ -14,11 +17,6 @@ import { notifyDesktopUpdateChanged, onDesktopUpdateChanged } from '../services/
 import { stateSync } from '../state-sync.js';
 
 const POLL_INTERVAL_MS = 5 * 60_000;
-
-/** @param {string|null|undefined} sha @returns {string} */
-function shortCommit(sha) {
-  return sha ? sha.slice(0, 12) : '-';
-}
 
 /**
  * Bind the topbar version menu, manual update check, and confirmation popover.
@@ -74,10 +72,12 @@ export function bindDesktopUpdateControl(panel) {
 
   function render() {
     if (disposed) return;
-    let version = state?.identity?.version ?? '';
+    let unknown = tPortal('desktopRelease.unknownValue');
+    let version = displayVersion(state?.identity?.version, '');
+    let displayVer = displayVersion(version, unknown);
     let offer = state?.offer ?? null;
     let highlightOffer = Boolean((offer && offer.digest !== deferredDigest) || preview || pending || started);
-    let visible = Boolean(version || highlightOffer);
+    let visible = Boolean(state?.identity || highlightOffer);
     panel.hidden = !visible;
     if (!visible) {
       panel.open = false;
@@ -89,26 +89,43 @@ export function bindDesktopUpdateControl(panel) {
     iconEl.textContent = highlightOffer ? 'system_update' : 'info';
 
     let badgeText = highlightOffer && active
-      ? tPortal('desktopRelease.badge', { version: active.version })
-      : tPortal('desktopRelease.versionBadge', { version: version || '-' });
+      ? tPortal('desktopRelease.badge', { version: displayVersion(active.version, unknown) })
+      : (version
+        ? tPortal('desktopRelease.versionBadge', { version })
+        : tPortal('desktopRelease.versionBadgeUnknown'));
     badgeEl.textContent = badgeText;
     panel.querySelector('summary')?.setAttribute('aria-label', badgeText);
 
     titleEl.textContent = active
-      ? tPortal('desktopRelease.availableTitle', { version: active.version })
-      : tPortal('desktopRelease.versionTitle', { version: version || '-' });
+      ? tPortal('desktopRelease.availableTitle', { version: displayVersion(active.version, unknown) })
+      : (version
+        ? tPortal('desktopRelease.versionTitle', { version })
+        : tPortal('desktopRelease.versionTitleUnknown'));
 
     let metaParts = [];
     if (state?.identity) {
       metaParts.push(tPortal('desktopRelease.currentBuild', {
-        version: state.identity.version || '-',
-        commit: shortCommit(state.identity.commit),
+        version: displayVer,
+        commit: displayCommit(state.identity.commit, unknown),
       }));
+      let agentPool = state.identity.agentPool;
+      metaParts.push(agentPool?.source === 'configured'
+        ? tPortal('desktopRelease.currentAgentPoolConfigured')
+        : tPortal('desktopRelease.currentAgentPool', {
+          version: displayVersion(agentPool?.version, unknown),
+          commit: displayCommit(agentPool?.commit, unknown),
+        }));
     }
-    if (active) metaParts.push(shortCommit(active.commit));
-    else if (state) {
+    if (active) {
+      metaParts.push(tPortal('desktopRelease.candidateBuild', {
+        version: displayVersion(active.version, unknown),
+        commit: displayCommit(active.commit, unknown),
+      }));
+    } else if (state) {
       metaParts.push(tPortal(state.managed ? 'desktopRelease.managedMode' : 'desktopRelease.unmanagedMode'));
     }
+    let handoverNote = formatHandoverContext(state?.handover, state?.identity, tPortal);
+    if (handoverNote) metaParts.push(handoverNote);
     metaEl.textContent = metaParts.join(' · ');
 
     let checkedParts = [];
@@ -225,7 +242,10 @@ export function bindDesktopUpdateControl(panel) {
       if (next) state = next;
       else if (state) state = { ...state, offer: found, checkedAt: Date.now(), error: null };
       statusText = found
-        ? tPortal('desktopRelease.available', found)
+        ? tPortal('desktopRelease.available', {
+          version: displayVersion(found.version, tPortal('desktopRelease.unknownValue')),
+          commit: displayCommit(found.commit, tPortal('desktopRelease.unknownValue')),
+        })
         : tPortal('desktopRelease.upToDate');
       notifyDesktopUpdateChanged();
     });

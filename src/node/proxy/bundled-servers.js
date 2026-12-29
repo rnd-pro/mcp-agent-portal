@@ -1,7 +1,10 @@
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  PORTAL_ROOT,
+  readBundledPackageIdentity,
+} from '../runtime-continuity/build-identity.js';
 
 let PACKAGES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../packages');
 
@@ -65,12 +68,13 @@ export function resolveServerLaunch(serverName, settings, env = process.env) {
 
 /**
  * What a started server runs, for the status route and the start-up log: the bundled package's version and
- * pinned revision, or the configured command.
+ * pinned revision (from release.json in an installed bundle or git HEAD in a source checkout), or the configured command.
  * @param {string} serverName
  * @param {{ command: string, args: string[], bundled: boolean }} launch
+ * @param {{ portalRoot?: string }} [options]
  * @returns {{ source: 'bundled' | 'configured', version: string | null, revision: string | null, command: string }}
  */
-export function describeServerRuntime(serverName, launch) {
+export function describeServerRuntime(serverName, launch, { portalRoot = PORTAL_ROOT } = {}) {
   let command = [launch.command, ...launch.args].join(' ');
   if (!launch.bundled) {
     return {
@@ -80,11 +84,20 @@ export function describeServerRuntime(serverName, launch) {
       command,
     };
   }
-  let packageDir = path.join(PACKAGES_DIR, BUNDLED_SERVER_PACKAGES[serverName]);
+  let packageName = BUNDLED_SERVER_PACKAGES[serverName];
+  if (!packageName) {
+    return {
+      source: 'bundled',
+      version: null,
+      revision: null,
+      command,
+    };
+  }
+  let identity = readBundledPackageIdentity(portalRoot, packageName);
   return {
     source: 'bundled',
-    version: readPackageJson(packageDir)?.version || null,
-    revision: readRevision(packageDir),
+    version: identity.version,
+    revision: identity.commit,
     command,
   };
 }
@@ -102,33 +115,6 @@ function readPackageJson(packageDir) {
 }
 
 /**
- * The checked-out commit of a submodule; null for an installed package without Git metadata.
- * @param {string} packageDir
- * @returns {string | null}
- */
-function readRevision(packageDir) {
-  if (!fs.existsSync(path.join(packageDir, '.git'))) return null;
-  try {
-    return execFileSync('git', [
-      '-C',
-      packageDir,
-      'rev-parse',
-      'HEAD',
-    ], {
-      encoding: 'utf8',
-      stdio: [
-        'ignore',
-        'pipe',
-        'ignore',
-      ],
-      timeout: 3000,
-    }).trim() || null;
-  } catch {
-    return null;
-  }
-}
-
-/**
  * @param {string} packageDir
  * @param {string} packageName
  * @returns {string | null}
@@ -137,4 +123,66 @@ function readBinEntry(packageDir, packageName) {
   let pkg = readPackageJson(packageDir);
   let bin = typeof pkg?.bin === 'string' ? pkg.bin : pkg?.bin?.[packageName];
   return bin ? path.join(packageDir, bin) : null;
+}
+
+/**
+ * Report the launched Pool only while its process is present.
+ * @param {any} proxyManager
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {{source: 'bundled'|'configured'|null, version: string|null, commit: string|null}}
+ */
+export function resolveAgentPoolIdentity(proxyManager, env = process.env) {
+  let server = proxyManager?.servers?.get?.('agent-pool');
+  if (!server) {
+    return {
+      source: null,
+      version: null,
+      commit: null,
+    };
+  }
+  if (server.isRemote || server.inProcess) {
+    return {
+      source: 'configured',
+      version: null,
+      commit: null,
+    };
+  }
+  let runtime = server.launchInfo;
+  if (!runtime) {
+    if (typeof server.command !== 'string') {
+      return {
+        source: null,
+        version: null,
+        commit: null,
+      };
+    }
+    let launch = resolveServerLaunch('agent-pool', server, {
+      ...env,
+      ...server.env,
+    });
+    return {
+      source: launch.bundled ? 'bundled' : 'configured',
+      version: null,
+      commit: null,
+    };
+  }
+  if (runtime.source === 'configured') {
+    return {
+      source: 'configured',
+      version: null,
+      commit: null,
+    };
+  }
+  if (runtime.source !== 'bundled') {
+    return {
+      source: null,
+      version: null,
+      commit: null,
+    };
+  }
+  return {
+    source: 'bundled',
+    version: server.process ? runtime.version ?? null : null,
+    commit: server.process ? runtime.revision ?? null : null,
+  };
 }

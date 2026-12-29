@@ -1,18 +1,24 @@
 import { requestJson } from '../common/http.js';
 
+import { applyCardControl } from './workflow-card-controls.js';
+
 const CONTINUITY_ENDPOINT = '/api/runtime/continuity';
 const DESKTOP_ENDPOINT = `${CONTINUITY_ENDPOINT}/desktop`;
+const COMMIT_PATTERN = /^[0-9a-f]{40}$/i;
 
 /**
+ * @typedef {{source?: 'bundled'|'configured'|null, version: string|null, commit: string|null}} AgentPoolIdentity
  * @typedef {{digest: string, commit: string, version: string, notes: string}} DesktopCandidate
  * @typedef {{previewId: string, candidate: DesktopCandidate,
  *   plan: {generation: number, previousCommit: string|null, snapshotId: string|null}}} DesktopPreview
  * @typedef {{digest: string, commit: string, version: string, previewId: string,
  *   snapshotId: string|null, commandId: string}} DesktopCommand
  * @typedef {{
- *   identity: {commit: string|null, version: string, stateSchema: number, generation: number|null},
+ *   identity: {commit: string|null, version: string|null, agentPool?: AgentPoolIdentity, stateSchema: number, generation: number|null},
  *   handover: {phase: string, outcome: string|null, failure: string|null, intakePausedAt?: number|null,
- *     updatedAt?: number|null, intakePauseMs?: number|null}|null,
+ *     updatedAt?: number|null, intakePauseMs?: number|null,
+ *     candidate?: {version: string|null, commit: string|null}|null,
+ *     previous?: {version: string|null, commit: string|null, agentPool?: {version: string|null, commit: string|null}}|null}|null,
  *   channel: string,
  *   managed: boolean,
  *   unmanagedReason: 'unsupported_platform'|'not_managed_bundle'|null,
@@ -25,6 +31,84 @@ const DESKTOP_ENDPOINT = `${CONTINUITY_ENDPOINT}/desktop`;
  *   rateLimitedUntil: number|null,
  * }} DesktopUpdateStatus
  */
+
+function isFullCommit(sha) {
+  return typeof sha === 'string' && COMMIT_PATTERN.test(sha) && !/^0{40}$/.test(sha);
+}
+
+/**
+ * @param {string|null|undefined} sha
+ * @param {string} [unknownLabel]
+ * @returns {string}
+ */
+export function displayCommit(sha, unknownLabel = '-') {
+  return isFullCommit(sha) ? sha : unknownLabel;
+}
+
+/**
+ * @param {string|null|undefined} version
+ * @param {string} [unknownLabel]
+ * @returns {string}
+ */
+export function displayVersion(version, unknownLabel = '-') {
+  let semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+  if (typeof version !== 'string' || version.length > 128) return unknownLabel;
+  let match = semver.exec(version);
+  return match && !match[4]?.split('.').some(part => /^0\d+$/.test(part)) ? version : unknownLabel;
+}
+
+/**
+ * @param {{cardId: string, version: number, commit: string, snapshotId: string}} candidate
+ * @returns {Promise<any>}
+ */
+export function activateRuntimeCandidate({ cardId, version, commit, snapshotId }) {
+  if (!Number.isSafeInteger(version) || version < 0) {
+    throw new Error('The runtime candidate revision is unavailable. Refresh the candidate.');
+  }
+  if (!isFullCommit(commit)) {
+    throw new Error('The runtime candidate commit is unavailable. Refresh the candidate.');
+  }
+  return applyCardControl({
+    cardId,
+    action: 'activate_runtime',
+    commandId: globalThis.crypto.randomUUID(),
+    expectedVersion: version,
+    params: {
+      candidateSha: commit,
+      snapshotId,
+    },
+  });
+}
+
+/**
+ * Format a handover's distinct candidate or previous build label relative to the active runtime.
+ * Never labels the restored active commit as Previous after a rollback or cancellation.
+ * @param {DesktopUpdateStatus['handover']|null|undefined} handover
+ * @param {DesktopUpdateStatus['identity']|null|undefined} identity
+ * @param {(key: string, params?: Record<string, any>) => string} translate
+ * @returns {string|null}
+ */
+export function formatHandoverContext(handover, identity, translate) {
+  if (!handover) return null;
+  let unknown = translate('desktopRelease.unknownValue');
+  if (handover.outcome === 'rolled_back' || handover.outcome === 'cancelled') {
+    if (!handover.candidate?.commit && !handover.candidate?.version) return null;
+    let key = handover.outcome === 'rolled_back'
+      ? 'desktopRelease.rolledBackCandidate'
+      : 'desktopRelease.cancelledCandidate';
+    return translate(key, {
+      version: displayVersion(handover.candidate.version, unknown),
+      commit: displayCommit(handover.candidate.commit, unknown),
+    });
+  }
+  if (handover.previous?.commit && handover.previous.commit !== identity?.commit) {
+    return translate('desktopRelease.previousBuild', {
+      version: displayVersion(handover.previous.version, unknown),
+      commit: displayCommit(handover.previous.commit, unknown),
+    });
+  }
+  return null;
+}
 
 /** @returns {Promise<object>} */
 export function fetchRuntimeContinuity() {
