@@ -93,31 +93,55 @@ export function withOrchestratorTurn(metadata, outcome, at) {
   };
 }
 
+/**
+ * The same minimal completion call in help, argument refusals and the orchestrator brief.
+ * @param {string} cardId
+ * @returns {{action: string, cardId: string, reason: string}}
+ */
+export function completionExample(cardId = 'card-id') {
+  return {
+    action: 'complete_card',
+    cardId,
+    reason: '<describe the verified result and any required delivery evidence>',
+  };
+}
+
 // The run guard admits the close commands, and the board accepts them, only after a passed audit opened the decision.
-function closeInstructions(card, { auditColumnId, isMain, armedDelivery }) {
-  if (card.metadata?.commitDecisionPending?.resultOnly) {
-    return ['- This independently reviewed report needs only `complete_card` with a reason. No Git, publish or transition request.'];
+function closeInstructions(card, { columnId, auditColumnId, isMain, armedDelivery }) {
+  let pending = card.metadata?.commitDecisionPending;
+  let call = '- Call `workflow_board` with only these fields (boardId optional). Correct rejected arguments in this turn.\n'
+    + JSON.stringify(completionExample(card.id));
+  if (pending?.resultOnly) {
+    return [
+      '- This independently reviewed report needs only `complete_card` with a reason. No Git, publish or transition request.',
+      call,
+    ];
   }
-  if (card.metadata?.commitDecisionPending && !armedDelivery) {
+  if (pending && !armedDelivery) {
     return [
       '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
       '- verify any remaining acceptance criteria, including remote delivery only when required, before calling `complete_card` with a reason;',
       '- `complete_card` also closes a no-commit result;',
       '- if interrupted after committing, verify outstanding delivery evidence before retrying `complete_card` on this card. Do not repeat Git operations;',
+      call,
     ];
   }
   if (isMain) return [];
   let closed = '- the close decision is not open in this turn: do not call `commit_review`, `commit_card` or `complete_card`;';
   if (armedDelivery) {
     let { publishColumnId, closeColumnId } = armedDelivery;
+    let committed = card.metadata?.commitApproval?.committedSha;
+    let entry = columnId === publishColumnId ? ''
+      : `With the independent audit check, use gated \`transition\` from "${auditColumnId}" to "${publishColumnId}". `;
     return [
-      card.metadata?.commitDecisionPending
-        ? '- Use `commit_review` and `commit_card` for the reviewed files before moving. Reuse a recorded commit. Verify required delivery, record it with `complete_card`, then finish by the board transitions below.'
-        : closed,
+      !pending ? closed : committed
+        ? '- Reuse the recorded commit. Do not repeat Git operations. Verify required delivery and record it with `complete_card`.'
+        : '- Use `commit_review` and `commit_card` for the reviewed files before moving. Reuse a recorded commit. Verify required delivery, record it with `complete_card`, then finish by the board transitions below.',
+      pending ? call : '',
       '- This board is armed. Reuse a current PASS on unchanged work. Read the recorded checks before requesting more work.',
       '- Do not ask the owner to repeat a recorded review. Resolve missing evidence with the responsible role. Never sign your own checks.',
       publishColumnId && closeColumnId
-        ? `- With the independent audit check, use gated \`transition\` from "${auditColumnId}" to "${publishColumnId}". `
+        ? `- ${entry}`
           + `Only after authorized delivery and clean diff and hygiene checks, transition from "${publishColumnId}" `
           + `to "${closeColumnId}". Stop on refusal. These transitions grant no Git or publication authority.`
         : '- Inspect the configured transitions and report any missing delivery route.',
@@ -153,6 +177,7 @@ export function orchestratorPositionBlock(card, position) {
     stageProtocol !== 'tool'
       ? '- On a handoff, put `WORKFLOW_RESULT:` before the final standalone stage directive.' : '',
     ...closeInstructions(card, {
+      columnId,
       armedDelivery,
       auditColumnId,
       isMain,

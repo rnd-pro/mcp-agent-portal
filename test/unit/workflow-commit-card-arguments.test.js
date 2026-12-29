@@ -36,9 +36,24 @@ describe('commit_card decision argument', () => {
         },
       },
     });
-    assert.equal((await invoke({})).isError, true);
-    assert.equal((await invoke({ reason: 'Ready', commitReview: {} })).isError, true);
-    await invoke({ reason: 'Reviewed' });
+    let help = payloadOf(await handleWorkflowBoardTool({}, 'workflow_board', { action: 'help' }, 'test-source'));
+    let example = help.actions.complete_card.example;
+    assert.deepEqual(Object.keys(example), ['action', 'cardId', 'reason']);
+    for (let args of [
+      {},
+      { reason: ' ' },
+      { reason: 'Ready', boardId: {} },
+      { reason: 'Ready', commitReview: {}, runId: 'run' },
+    ]) {
+      let refused = await invoke(args);
+      assert.equal(refused.isError, true);
+      let payload = payloadOf(refused);
+      assert.match(payload.error, /only action, cardId and a non-empty reason, optionally boardId/);
+      assert.deepEqual(payload.example, { ...example, cardId: 'card-1' });
+      if (args.runId) assert.deepEqual(payload.rejected, ['commitReview', 'runId']);
+    }
+    assert.equal(calls.length, 0);
+    await invoke({ reason: 'Reviewed', boardId: 'board-1' });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].reason, 'Reviewed');
     assert.equal(calls[0].cardId, 'card-1');

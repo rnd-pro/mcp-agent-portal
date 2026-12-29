@@ -90,8 +90,20 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return undelivered.length < children.length ? undelivered.filter(child => !isRejected(child)) : undelivered;
   }
 
+  // A completed orchestrator turn can discard an unused route. A cancellation by the owner,
+  // a branch that produced work and an incomplete history still belong in the summary.
+  function unusedRoute(child) {
+    let { resolution, implementedByAgents, commitDecision, independentAudit, publication } = child.metadata ?? {};
+    if (resolution?.status !== 'rejected' || resolution.by !== 'daemon' || !Number.isFinite(resolution.at)) return false;
+    if (childrenOf(child.id).length || implementedByAgents?.length || commitDecision || publication?.commits?.length
+      || independentAudit || auditPassed(child.id)) return false;
+    let runs = runsOf(child.id);
+    let last = runs.at(-1);
+    return last?.status === 'completed' && last.completedAt === resolution.at && runs.every(isOrchestratorRun);
+  }
+
   function rejectedNote(children) {
-    let titles = children.filter(isRejected).map(child => `"${child.title}"`);
+    let titles = children.filter(child => isRejected(child) && !unusedRoute(child)).map(child => `"${child.title}"`);
     return titles.length ? `Closed as rejected, not delivered: ${titles.join(', ')}.\n\n` : '';
   }
 
@@ -167,7 +179,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   /**
    * The result a finished turn leaves for the owner, or null: MAIN reported `completed` without a wait, after it
    * could read the outcome of every child, and every child was delivered with a passed audit. Children closed as
-   * rejected are allowed beside a delivered one; the summary names them.
+   * rejected are allowed beside a delivered one. The summary names them except for unused routes.
    * @param {object} card
    * @param {object} run
    * @param {string|null} answer

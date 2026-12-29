@@ -296,10 +296,12 @@ export function cardReport(service, card) {
   let column = board.columns?.find(item => item.id === card.columnId);
   let pending = service.pendingResult(card);
   if (pending) {
+    let delivery = service.trackerDelivery(card);
     return {
       state: 'done',
       revision: card.metadata?.tracker?.revision ?? null,
       output: `Board ${board.id}, card ${card.id} (${columnTitle(column)}), open until the owner accepts it\n\n${pending.summary}`,
+      ...(delivery ? { commitId: delivery.noCommit ? '' : delivery.commits.join(', ') } : {}),
       ...resultAnswer(card),
     };
   }
@@ -317,7 +319,9 @@ export function cardReport(service, card) {
   let answerChatId = service.getRunsForCard(card.id)
     .filter(run => run.status === 'completed' && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute' && run.chatId)
     .at(-1)?.chatId ?? card.entityRefs?.chatId ?? null;
-  let excerpt = answerExcerpt(answerChatId);
+  let decision = !failed && answerChatId && card.metadata?.commitDecision && service.trackerDelivery(card)
+    ? card.metadata.commitDecision : null;
+  let excerpt = answerExcerpt(answerChatId, decision);
   let header = `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}${answerChatId ? `; answer in chat ${answerChatId}` : ''}`;
   return {
     state: failed ? 'failed' : 'done',

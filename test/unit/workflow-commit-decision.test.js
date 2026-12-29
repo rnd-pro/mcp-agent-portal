@@ -1003,7 +1003,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
       tests: { status: 'passed', runId: recorded.id, artifactRevision: revision },
     } }, agentPrincipal({ slug: 'worker' }));
     assert.doesNotMatch(await render(), /verified_update/);
-    service.createOrUpdateCard({ cardId: card.id, checks: { tests: {
+    await service.updateWorkItem({ cardId: card.id, checks: { tests: {
       status: 'passed', runId: recorded.id, artifactRevision: revision, text: 'Mac 58/58 passed',
     } } });
     updates = sg.get(`workflowChecks/${card.id}`);
@@ -1109,7 +1109,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     let prompt = await service.prepareWorkItemPrompt(service.getCard('late'), { stage: 'orchestrate' });
     assert.match(prompt, /workflow_board get_board with boardId=/);
     let checks = { tests: { status: 'passed', runId: run.id, artifactRevision: revision, text: 'host pass' } };
-    service.updateWorkItem({ cardId: 'late', checks });
+    await service.updateWorkItem({ cardId: 'late', checks });
     let after = await read('orchestrator', 'route-task');
     assert.equal(after.hostChecks[0].runId, run.id);
     assert.deepEqual(after.executorClaims, []);
@@ -1135,12 +1135,31 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
       { requestedBy: 'human' }, {});
     assert.match(dispatched, /host pass/);
     assert.doesNotMatch(dispatched, /ps EPERM/);
-    service.updateWorkItem({ cardId: 'late', checks: { tests: { ...checks.tests, status: 'failed' } } });
+    await service.updateWorkItem({
+      cardId: 'late',
+      expectedVersion: service.getCard('late').version,
+      checks: {
+        tests: {
+          ...checks.tests,
+          status: 'failed',
+          text: 'Mac verification failed',
+        },
+      },
+    });
     assert.equal((await read('orchestrator', 'route-task')).hostChecks[0].passed, false);
-    assert.doesNotMatch(await service.prepareWorkItemPrompt(service.getCard('late'), { stage: 'audit' }), /host pass/);
-    service.updateWorkItem({ cardId: 'late', checks: { tests: { ...checks.tests, runId: 'foreign' } } });
-    assert.deepEqual((await read('orchestrator', 'route-task')).hostChecks, []);
-    service.updateWorkItem({ cardId: 'late', checks });
+    let failed = await service.prepareWorkItemPrompt(service.getCard('late'), { stage: 'audit' });
+    assert.match(failed, /Mac verification failed/);
+    assert.doesNotMatch(failed, /host pass/);
+    await assert.rejects(service.updateWorkItem({
+      cardId: 'late',
+      checks: { tests: { ...checks.tests, runId: 'foreign' } },
+    }), /latest execution/);
+    assert.equal((await read('orchestrator', 'route-task')).hostChecks[0].passed, false);
+    await service.updateWorkItem({
+      cardId: 'late',
+      expectedVersion: service.getCard('late').version,
+      checks,
+    });
     fs.writeFileSync(path.join(repo, 'changed.txt'), 'changed');
     assert.deepEqual((await read('orchestrator', 'route-task')).hostChecks, []);
     assert.doesNotMatch(await service.prepareWorkItemPrompt(service.getCard('late'), { stage: 'audit' }), /host pass/);

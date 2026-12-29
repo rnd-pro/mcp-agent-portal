@@ -1,19 +1,22 @@
 import { openPreview } from '../../iso/design-preview.js';
 import { getChat } from '../config-store.js';
+import { lastWorkflowResult } from '../workflow-run-markers.js';
 
 const OUTPUT_EXCERPT_LIMIT = 3500;
 
 /**
  * @param {string|null} chatId
+ * @param {{reason?: string}|null} [decision] reviewed delivery that supersedes a request for more work
  * @returns {string}
  */
-export function answerExcerpt(chatId) {
+export function answerExcerpt(chatId, decision = null) {
   if (!chatId) return '';
   try {
     let chat = getChat(chatId);
     let messages = Array.isArray(chat?.messages) ? chat.messages : [];
     let last = messages.filter(m => m?.role === 'agent' || m?.role === 'assistant').at(-1);
     let raw = String(last?.text ?? last?.content ?? '').trim();
+    if (decision && lastWorkflowResult(raw) === 'needs_follow_up') raw = String(decision.reason ?? '').trim();
     if (!raw) return '';
     let cleaned = raw.replace(/\n*WORKFLOW_RESULT:\s*\S+[\s\S]*$/i, '').trim();
     if (!cleaned) return '';

@@ -13,6 +13,7 @@ import { getStateGraph } from '../state-graph.js';
 import { listBackends } from '../server/backend-lifecycle.js';
 import { callProposalAction, isProposalAction } from '../improvement-proposals/proposal-tool.js';
 import { TESTING_MODES, VERIFICATION_PLAN } from '../workflow-stage-prompt.js';
+import { completionExample } from '../workflow-orchestrator-return.js';
 
 const WORKFLOW_BOARD_TOOL_NAME = 'workflow_board';
 const WORKFLOW_BOARD_TOOL_SCHEMA = 'workflow-board-tool/v1';
@@ -85,7 +86,7 @@ const ACTIONS = {
   },
   complete_card: {
     method: 'completeCard',
-    description: 'Finish an audited card with the reason and any recorded commits. Never runs Git.',
+    description: 'Record the decision for an audited card. Use only action, cardId and reason, optionally boardId. Reuses recorded commits without creating one.',
     required: ['cardId', 'reason'],
     mutates: true,
   },
@@ -224,6 +225,7 @@ const ACTION_ORDER = Object.keys(ACTIONS);
 
 const ACTION_EXAMPLES = {
   help: { action: 'help' },
+  complete_card: completionExample(),
   request_stage: {
     action: 'request_stage', cardId: 'card-id', runId: 'run-id', stage: 'execute', plan: 'Plan',
   },
@@ -614,7 +616,7 @@ export const WORKFLOW_BOARD_TOOLS = [
           type: 'object',
           description: 'commit_card only, without decision, before the final decision: publish the audited design preview of this card. {slug, title, path, permission}: path is the preview folder inside the card worktree, permission quotes word for word the whole Agent Permissions entry Design previews of the project context.md with Mode: allowed within stated scope that names the site repository. The Portal looks the entry up in the current document and records it; without an entry that covers this case, ask the owner. {remove: true, permission} takes the preview off the site. inProgress in the answer means repeat the same call to wait; a later audited revision keeps the link.',
         },
-        reason: { type: 'string', description: 'Required for complete_card and a commit_card no_commit decision. Optional for finish.' },
+        reason: { type: 'string', description: 'For complete_card send only action, cardId, reason and optional boardId. Required for commit_card no_commit. Optional for finish.' },
         commitShas: { type: 'array', items: { type: 'string' }, description: 'Optional commit SHAs for reconcile_delivered; each is verified against the repo and the card target branch and recorded as the release record.' },
         checks: { type: 'object', description: 'Optional gate checks for update_item.' },
         fromColumnId: { type: 'string', description: 'Expected current column for transition.' },
@@ -751,6 +753,25 @@ function validateActionArgs(action, args = {}) {
     };
   }
 
+  if (action === 'complete_card') {
+    let allowed = new Set(['action', 'boardId', 'cardId', 'reason']);
+    let rejected = Object.keys(args).filter(key => !allowed.has(key) && args[key] !== undefined);
+    let cardId = typeof args.cardId === 'string' ? args.cardId.trim() : '';
+    let invalidBoard = args.boardId !== undefined && (typeof args.boardId !== 'string' || !args.boardId.trim());
+    if (rejected.length || !cardId || invalidBoard || typeof args.reason !== 'string' || !args.reason.trim()) {
+      let unexpected = rejected.length ? `Unexpected completion arguments: ${rejected.join(', ')}. ` : '';
+      return {
+        ok: false,
+        message: unexpected + 'Use only action, cardId and a non-empty reason, optionally boardId. Correct the call in this turn.',
+        details: {
+          action,
+          required: config.required,
+          rejected,
+          example: completionExample(cardId || undefined),
+        },
+      };
+    }
+  }
   let missing = config.required.filter(field => !hasValue(args[field]));
   if (missing.length > 0) {
     return {
@@ -770,13 +791,6 @@ function validateActionArgs(action, args = {}) {
     if (rejected.length || !['execute', 'audit'].includes(args.stage)
       || (args.testingMode !== undefined && !TESTING_MODES.includes(args.testingMode))) {
       return { ok: false, message: 'request_stage accepts cardId, runId, stage, plan and optional testingMode.' };
-    }
-  }
-  if (action === 'complete_card') {
-    let allowed = new Set(['action', 'boardId', 'cardId', 'reason']);
-    let rejected = Object.keys(args).filter(key => !allowed.has(key) && args[key] !== undefined);
-    if (rejected.length) {
-      return { ok: false, message: 'Unexpected completion arguments: ' + rejected.join(', ') };
     }
   }
   if (action === 'commit_card') {

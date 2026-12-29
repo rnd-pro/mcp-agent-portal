@@ -13,6 +13,8 @@ import { createGroup } from '../../packages/agent-pool-mcp/src/tools/groups.js';
 import { TaskRouter } from '../../src/node/proxy/task-router.js';
 import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
+import { appendChatMessage, createChat, deleteChat, flushChatWrites } from '../../src/node/config-store.js';
+import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import { agentPrincipal, callerRefusal, humanPrincipal } from '../../src/node/server/principal.js';
 import { callerFromTaskSecret } from '../../src/node/server/agent-identity-resolver.js';
 import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
@@ -956,7 +958,126 @@ async function delivered(options = {}) {
   return harness;
 }
 
+function reviewedResult(h, id, commits) {
+  h.closeChild(id);
+  let artifactRevision = 'reviewed';
+  let proof = {
+    runId: 'review-' + id,
+    artifactRevision,
+    scopeRevision: scopeRevision(h.card(id)),
+    at: h.clock.value++,
+  };
+  h.sg.set('workflowChecks/' + id, {
+    cardId: id,
+    checks: {
+      audit: {
+        ...proof,
+        status: 'passed',
+        source: 'review_run',
+        signedBy: 'code-reviewer',
+      },
+    },
+  });
+  h.patchCard(id, {
+    commitDecision: {
+      ...proof,
+      decision: commits.length ? 'committed' : 'no_commit',
+      reason: 'Accepted the verified result.',
+      commits,
+    },
+    releasedArtifactRevision: artifactRevision,
+    publication: { commits: commits.map(sha => ({ sha })) },
+    ...(commits.length ? { commitApproval: { artifactRevision, committedSha: commits.at(-1) } } : {}),
+  });
+}
+
 describe('the result of a MAIN task on its row', () => {
+  it('reports reviewed commits once and omits only the unused route rejected by the orchestrator', async () => {
+    let h = await started(['a', 'b', 'c'], {
+      rows: [{ ...LAYOUT, 'Git commit ID': '' }],
+    });
+    let first = 'a'.repeat(40);
+    let second = 'b'.repeat(40);
+    reviewedResult(h, 'a', [first, first, second]);
+    for (let [id, stages] of [['b', ['orchestrate']], ['c', ['execute', 'orchestrate']]]) {
+      for (let stage of stages) {
+        let runId = stage + '-' + id;
+        h.sg.set('workflowRuns/' + runId, {
+          id: runId,
+          boardId: h.board.id,
+          cardId: id,
+          status: 'completed',
+          roleRouting: { stage },
+          startedAt: h.clock.value++,
+          completedAt: h.clock.value++,
+        });
+      }
+      h.closeChild(id, { column: 'rejected', audit: null });
+      h.patchCard(id, {
+        resolution: { status: 'rejected', by: 'daemon', at: h.runOf(id).completedAt },
+      });
+    }
+    await h.tick();
+    await h.finish(MAIN, REPORT);
+    await h.tick();
+    await h.poll();
+    let row = h.row('T-1');
+    assert.equal(row.status, 'Ready for Review');
+    assert.equal(row['Git commit ID'], first + ', ' + second);
+    assert.doesNotMatch(row.output, /Part b/);
+    assert.match(row.output, /"Part c"\.\s+Both parts are in place\./);
+    assert.equal(h.card('b').metadata.resolution.status, 'rejected');
+    assert.equal(h.service.cardWaiting(MAIN).reason, 'acceptance');
+    assert.deepEqual((await h.poll()).finished, []);
+  });
+
+  it('distinguishes an explicit no-commit delivery from missing commit evidence on the row', async () => {
+    for (let explicit of [true, false]) {
+      let h = await started(['a'], {
+        rows: [{ ...LAYOUT, 'Git commit ID': 'previous' }],
+      });
+      if (explicit) reviewedResult(h, 'a', []);
+      else h.closeChild('a');
+      await h.tick();
+      await h.finish(MAIN, REPORT);
+      await h.tick();
+      await h.poll();
+      assert.equal(h.row('T-1').status, 'Ready for Review');
+      assert.equal(h.row('T-1')['Git commit ID'], explicit ? '' : 'previous');
+    }
+  });
+
+  it('uses the accepted decision instead of a stale follow-up and keeps a normal executor answer', async t => {
+    let { id } = createChat();
+    t.after(async () => {
+      deleteChat(id);
+      await flushChatWrites();
+    });
+    for (let [marker, expected] of [
+      ['needs_follow_up', 'Accepted the verified result.'],
+      ['completed', 'Current executor report.'],
+    ]) {
+      let h = open({ projectBoard: true, autoStatuses: [] });
+      await h.poll();
+      appendChatMessage(id, { role: 'agent', text: 'Current executor report.\nWORKFLOW_RESULT: ' + marker });
+      h.sg.set('workflowRuns/execute', {
+        id: 'execute',
+        boardId: h.board.id,
+        cardId: MAIN,
+        status: 'completed',
+        chatId: id,
+        roleRouting: { stage: 'execute' },
+        startedAt: h.clock.value++,
+        completedAt: h.clock.value++,
+      });
+      reviewedResult(h, MAIN, ['c'.repeat(40)]);
+      await h.poll();
+      let row = h.row('T-1');
+      assert.equal(row.status, 'Ready for Review');
+      assert.equal(row.output.split('\n\n').at(-1), expected);
+    }
+  });
+
   it('writes the done status with MAIN\'s report and keeps the card open for the owner', async () => {
     let harness = await delivered();
     let row = harness.row('T-1');
