@@ -3,3 +3,121 @@
   block-size: 100%;
   min-block-size: 0;
 }
+
+[data-sample-response] {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  justify-items: start;
+  font: 14px/1.4 system-ui, sans-serif;
+  color: CanvasText;
+  background: Canvas;
+  --sample-lamp: light-dark(#0b57d0, #a8c7fa);
+}
+
+[data-sample-controls] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+[data-sample-controls] button[aria-pressed="true"] {
+  outline: 2px solid CanvasText;
+}
+
+[data-sample-lcd] {
+  display: grid;
+  gap: 2px;
+  min-inline-size: 220px;
+  padding: 8px 10px;
+  background: Canvas;
+  border: 1px solid CanvasText;
+  font: 500 16px/1.2 ui-monospace, monospace;
+  overflow: hidden;
+  position: relative;
+}
+
+[data-sample-lcd] > span {
+  display: block;
+  white-space: pre;
+}
+
+[data-sample-emissive] {
+  min-inline-size: 220px;
+  padding: 6px 10px;
+  font: 600 22px/1.2 ui-monospace, monospace;
+  color: CanvasText;
+}
+
+[data-sample-key] {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 300px;
+  padding: 8px 16px;
+  border: 1px solid CanvasText;
+  border-radius: 4px;
+  background: Canvas;
+  color: CanvasText;
+  font: inherit;
+  translate: 0 calc(var(--device-press, 0) * 2px);
+}
+
+[data-sample-key]::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border: 2px solid var(--sample-lamp);
+  border-radius: 6px;
+  opacity: var(--device-latch, 0);
+}
+
+[data-sample-indicator] {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: Canvas;
+  color: CanvasText;
+}
+
+[data-sample-key]::before,
+[data-sample-indicator]::before {
+  content: "";
+  flex: none;
+  inline-size: 12px;
+  block-size: 12px;
+  border: 1px solid CanvasText;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--sample-lamp) calc(var(--device-light, 0) * 100%), Canvas);
+}
+
+[data-sample-meter] {
+  position: relative;
+  inline-size: 180px;
+  block-size: 64px;
+  border: 1px solid CanvasText;
+  border-radius: 90px 90px 0 0;
+  margin-block-end: 26px;
+  overflow: visible;
+}
+
+[data-sample-meter] [data-sample-meter-word] {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-start: calc(100% + 6px);
+  text-align: center;
+}
+
+[data-sample-meter] i {
+  position: absolute;
+  inset-inline-start: 50%;
+  inset-block-end: 0;
+  inline-size: 2px;
+  block-size: 56px;
+  background: CanvasText;
+  transform-origin: 50% 100%;
+  rotate: calc(var(--device-value, 0) * 180deg - 90deg);
+}
