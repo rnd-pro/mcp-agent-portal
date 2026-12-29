@@ -82,7 +82,7 @@ Rules:
 - Limits enforced by `src/node/server/theme-gallery-catalog.js`: `name` up to 60 characters, `description` up to 240 characters, `catalog.json` up to 512 KB, a picture up to 4 MB. Text over its limit is not cut: the record is invalid and skipped with the notice. A manifest over 512 KB is treated as unreadable.
 - Pictures are `.webp`, `.png` or `.jpg` files directly in the folder, up to 4 MB, whose bytes match the extension. Paths, links out of the folder and symbolic links are refused.
 - `preview` must be an `https` link or absent.
-- The server always gives folder entries the state `concept` and never accepts an apply field. Only the Portal can make a look usable. Invalid records are skipped and counted in a notice on the gallery; a manifest that cannot be read leaves the built-in looks and shows one notice.
+- The server always gives folder entries the state `concept` and never accepts an apply field. Only the Portal can make a look usable. Invalid records are skipped and counted in a notice on the gallery; an entry with a missing or refused thumbnail stays listed without a picture and is not counted. A manifest that cannot be read leaves the built-in looks and shows one notice.
 
 Pictures are served by `GET /api/theme-gallery/picture?entry=<id>&index=<n>`, where index 0 is the thumbnail and 1 and up are the listed pictures. The client never sends a file path.
 
