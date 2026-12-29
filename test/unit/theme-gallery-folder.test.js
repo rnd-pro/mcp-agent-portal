@@ -73,7 +73,7 @@ test('invalid required fields and non-https links skip the entry with a notice',
   assert.equal(result.skipped.length, 2);
 });
 
-test('a bad or missing picture keeps the entry without a thumbnail and adds a picture notice', () => {
+test('a bad or missing picture keeps the entry without a thumbnail and is not counted as skipped', () => {
   let dir = makeFolder({
     contract: 1,
     families: [],
@@ -84,8 +84,8 @@ test('a bad or missing picture keeps the entry without a thumbnail and adds a pi
   });
   let result = readThemeGallery({ dir, demo: false });
   assert.deepEqual(result.entries.map((entry) => [entry.id, entry.thumbnail]), [['bad-thumb', null], ['no-file', null]]);
-  assert.deepEqual(result.skipped.map((item) => item.kind), ['picture', 'picture']);
-  assert.equal(result.notice, 'entries-skipped');
+  assert.deepEqual(result.skipped, []);
+  assert.equal(result.notice, null);
 });
 
 test('options are kept with their labels and values; duplicate ids are skipped', () => {
