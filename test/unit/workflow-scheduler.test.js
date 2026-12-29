@@ -1708,6 +1708,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     let result = await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'WORKFLOW_RESULT: pass'), { drive: true },
     );
+    assert.match(JSON.stringify(service.getCard(cardId).metadata.returns), /Changes could not be determined/);
     result = await decideClose(cardId);
 
     let card = service.getCard(cardId);
