@@ -43,3 +43,19 @@ export function hasInterruptedChange(sg, run) {
     && ((result.applied?.right === MAIN_RIGHT.UPDATE && result.channel === RUNTIME_CHANNEL.HANDOVER && result.outcome === 'cancelled')
       || (result.applied?.right === MAIN_RIGHT.RESTART && result.channel === RUNTIME_CHANNEL.RESTART && result.outcome === 'failed')));
 }
+
+const TOOK_EFFECT = {
+  [MAIN_RIGHT.UPDATE]: new Set(['committed', 'rolled_back']),
+  [MAIN_RIGHT.RESTART]: new Set(['done']),
+};
+
+/**
+ * The backend of this request really ended through the change it ordered, which explains the loss of its turn.
+ * @param {object} sg state graph
+ * @param {object} run lost MAIN turn
+ * @returns {boolean}
+ */
+export function hasEffectiveChange(sg, run) {
+  let { pending, results } = startedChanges(sg, [run]);
+  return !pending && results.some(result => TOOK_EFFECT[result.applied?.right]?.has(result.outcome));
+}

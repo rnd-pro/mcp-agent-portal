@@ -185,7 +185,7 @@ import { createOrchestrationState } from './orchestration/orchestration-state.js
 import { taskHistory } from './orchestration/task-history.js';
 import { createChatLifecycle } from './orchestration/chat-lifecycle.js';
 import { createOrchestratorInboxes } from './orchestration/orchestrator-inbox.js';
-import { hasInterruptedChange, startedChanges } from './main-rights/started-change.js';
+import { hasEffectiveChange, hasInterruptedChange, startedChanges } from './main-rights/started-change.js';
 import { isRuntimeSignal } from './orchestration/runtime-signals.js';
 import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
@@ -3871,12 +3871,12 @@ export function createWorkflowBoardService(opts = {}) {
     return pending ? 'pending' : results.length ? 'ended' : null;
   }
 
-  // Whether the board itself starts an orchestrator turn on the card where it rests, once the change it started has ended.
   function orderedChange(run) {
     let { pending, results } = startedChanges(stateGraph, [run]);
     return Boolean(pending) || results.length > 0;
   }
 
+  // Whether the board itself starts an orchestrator turn on the card where it rests, once the change it started has ended.
   function startsForOwnChange(board, card) {
     let columnId = columnIdByAction(board, 'orchestrate');
     if (!columnId || classifyWorkflowGraph(board).isTerminal(card.columnId)) return false;
@@ -3892,22 +3892,19 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   /**
-   * A crash during drain can leave MAIN without a checkpoint. Keep the interrupted run
+   * A restart or an update can end MAIN without a checkpoint. Keep the interrupted run
    * failed and deliver the outcome as new evidence without replaying its action.
    * @param {object} card initiating MAIN card
    * @param {object} block unresolved failure of a turn
    * @returns {boolean} whether the same conversation can take the outcome
    */
-  function interruptedDuringDrain(card, block) {
+  function lostToOwnChange(card, block) {
     let run = storedRunsOf(card.id).findLast(item => !isRecoveryRecord(item));
     if (!run || run.id !== block.runId || run.id !== block.sourceRunId || run.status !== 'error'
       || run.projectOrchestrator !== MAIN_SCOPE || !isOrchestratorRun(run) || run.taskIds.length !== 1
       || run.recoveryFor || run.diagnostic || run.deliveryUnknown || run.stopped || run.stageIntent
       || run.stageScopeRevision !== stageScopeRevision(card)) return false;
-    let pause = run.suspension;
     let [id] = run.taskIds;
-    if (!pause?.requestedAt || pause.reachedAt || pause.settledAt || pause.supersededByRevision
-      || !pause.taskIds.includes(id)) return false;
     let task = stateGraph.get(`tasks/${id}`);
     if (task?.status !== 'lost' || task.continuity?.outcome !== 'lost' || taskWorkerState(task) !== WORKER_EXITED
       || task.workflowRunId !== run.id || task.workflowCardId !== card.id || task.resumeFailure || task.deliveryUnknown
@@ -3915,7 +3912,11 @@ export function createWorkflowBoardService(opts = {}) {
     let chat = stateGraph.readWorkingChat(task.chatId);
     if (!chat || (run.requestedSessionId && run.requestedSessionId !== chat.sessionId)
       || (chat.sessionId && task.sessionId && chat.sessionId !== task.sessionId)) return false;
-    return hasInterruptedChange(stateGraph, run);
+    if (hasEffectiveChange(stateGraph, run)) return true;
+    // A change without effect explains the loss only when the backend died during its drain.
+    let pause = run.suspension;
+    return Boolean(pause?.requestedAt && !pause.reachedAt && !pause.settledAt && !pause.supersededByRevision
+      && pause.taskIds.includes(id)) && hasInterruptedChange(stateGraph, run);
   }
 
   // The turn that reads the result is due where the card rests. Unrelated holds stay as they are.
@@ -3931,7 +3932,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (block) {
       let interrupted = block.cause === 'run_recovery';
       if (interrupted) {
-        if (metadata.awaitingHuman || hasActiveEscalation(card) || !interruptedDuringDrain(card, block)) return card;
+        if (metadata.awaitingHuman || hasActiveEscalation(card) || !lostToOwnChange(card, block)) return card;
       } else if (block.cause !== 'undecided' && !(block.cause === 'reengagement_cap' && rested && !stoppedAtStart(metadata))) return card;
       delete metadata.orchestratorBlock;
       metadata.returns = (metadata.returns ?? []).filter(item => item.consumedAt || !item.eventId?.startsWith(`guard-${card.id}-`)
@@ -16721,12 +16722,14 @@ export function createWorkflowBoardService(opts = {}) {
     let capacity = stageCapacityAvailable(board, card, automation);
     let boardCapacity = boardCapacityAvailable(board, card);
     let limitRefusal = explicitLimitRefusal(capacity, boardCapacity);
-    if (limitRefusal && !activeRunForCard(card.id)) {
-      if (stageAction === 'audit') replacePassedAudit(card, principal);
+    // The order counts from here: a stop by a person is lifted and an earlier audit no longer applies.
+    let waitAtLimit = (currentBoard, refusal) => {
+      if (stageAction === 'audit') replacePassedAudit(getCard(card.id), principal);
       let released = startedByPersonOps(card.id, principal);
       if (released.length) stateGraph.commit(released, sourceForPrincipal(principal));
-      return waitForExplicitLimit(board, getCard(card.id), limitRefusal, args, principal);
-    }
+      return waitForExplicitLimit(currentBoard, getCard(card.id), refusal, args, principal);
+    };
+    if (limitRefusal && !activeRunForCard(card.id)) return waitAtLimit(board, limitRefusal);
     let occupancy = columnOccupancyAvailable(board, card, automation);
     if (!occupancy.ok && !args.force) {
       throw transientAdmissionError(occupancy.reason);
@@ -16779,7 +16782,7 @@ export function createWorkflowBoardService(opts = {}) {
     boardCapacity = boardCapacityAvailable(liveBoard, liveCard);
     capacity = stageCapacityAvailable(liveBoard, liveCard, cardStageAutomation(liveBoard, liveCard));
     limitRefusal = explicitLimitRefusal(capacity, boardCapacity);
-    if (limitRefusal) return waitForExplicitLimit(liveBoard, liveCard, limitRefusal, args, principal);
+    if (limitRefusal) return waitAtLimit(liveBoard, limitRefusal);
     // Resolve the scope after every async check, immediately before reserving this run.
     if (!inPlace && !args.force) {
       let conflicts = activeFileScopeConflicts(liveBoard, liveCard, effectiveArgs, { assumeSharedTree });

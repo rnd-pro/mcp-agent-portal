@@ -598,27 +598,30 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.notEqual(orchestratorReview.error, 'executor_may_not_commit');
   });
 
-  it('reaps the worktree of a rejected card on the next drive pass', async () => {
-    autonomous();
-    let card = createCard('rej-1', 'in-progress');
-    let metadata = {
-      ...card.metadata,
-      worktree: { path: '/wt/rej-1', branch: 'agent-portal/rej-1', baseRef: 'main', repoRoot: tmpDir, provisionedAt: 900 },
-    };
-    sg.commit([
-      { op: 'set', path: `workflowCards/rej-1`, value: { ...card, columnId: 'rejected', lifecycle: 'idle', metadata } },
-      { op: 'set', path: `workflowRuns/run-rej-1`, value: {
-        schema: 'workflow-run/v1', id: 'run-rej-1', boardId: DEFAULT_WORKFLOW_BOARD_ID, cardId: 'rej-1',
-        status: 'completed', taskIds: ['task-rej-1'], startedAt: 900, updatedAt: 950, completedAt: 950,
-      } },
-    ], 'test:plant-rejected');
+  for (let isolated of [true, false]) {
+    it(`reaps the worktree of a rejected card on the next drive pass with isolation ${isolated ? 'on' : 'off'}`, async () => {
+      autonomous();
+      service.updateWorkflowBoard({ patch: { automation: { worktreeIsolation: isolated } }, reason: 'test' });
+      let card = createCard('rej-1', 'in-progress');
+      let metadata = {
+        ...card.metadata,
+        worktree: { path: '/wt/rej-1', branch: 'agent-portal/rej-1', baseRef: 'main', repoRoot: tmpDir, provisionedAt: 900 },
+      };
+      sg.commit([
+        { op: 'set', path: `workflowCards/rej-1`, value: { ...card, columnId: 'rejected', lifecycle: 'idle', metadata } },
+        { op: 'set', path: `workflowRuns/run-rej-1`, value: {
+          schema: 'workflow-run/v1', id: 'run-rej-1', boardId: DEFAULT_WORKFLOW_BOARD_ID, cardId: 'rej-1',
+          status: 'completed', taskIds: ['task-rej-1'], startedAt: 900, updatedAt: 950, completedAt: 950,
+        } },
+      ], 'test:plant-rejected');
 
-    await drive();
+      await drive();
 
-    assert.ok(calls.some(c => c.op === 'remove' && c.worktreePath === '/wt/rej-1'), 'the rejected worktree is removed');
-    assert.equal(calls.find(c => c.op === 'remove' && c.worktreePath === '/wt/rej-1').branch, 'agent-portal/rej-1', 'the removal checks the card branch it would leave behind');
-    assert.equal(service.getCard('rej-1').metadata?.worktree, undefined, 'the worktree pointer is cleared');
-  });
+      assert.ok(calls.some(c => c.op === 'remove' && c.worktreePath === '/wt/rej-1'), 'the rejected worktree is removed');
+      assert.equal(calls.find(c => c.op === 'remove' && c.worktreePath === '/wt/rej-1').branch, 'agent-portal/rej-1', 'the removal checks the card branch it would leave behind');
+      assert.equal(service.getCard('rej-1').metadata?.worktree, undefined, 'the worktree pointer is cleared');
+    });
+  }
 
   it('reaps orphans in every repo cards use, counting live cards of every board, own worktrees only', async () => {
     let reaps = [];

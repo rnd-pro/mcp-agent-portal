@@ -12,10 +12,8 @@ import { DEAD_RUN_STATUSES } from './card-replies.js';
  * @property {string} detail
  * @property {string} [eventId] original guard event for a restart stop
  * @property {boolean} [delivered] only the child receipt is missing
- * @property {object} [payload] original reason and source run
- * @property {number} at
- * @property {boolean} [delivered]
  * @property {{cause: string, runId: string}} [payload] the stop at the restart limit and its run
+ * @property {number} at
  */
 
 /**

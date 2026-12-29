@@ -637,6 +637,35 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     });
   }
 
+  for (let [right, phase] of [['restart', 'done'], ['update', 'committed'], ['update', 'rolled_back']]) {
+    for (let drained of [true, false]) {
+      for (let early of [true, false]) {
+        it(`tells a lost turn once that its ${right} is ${phase}, ${drained ? 'with' : 'without'} a drain, report ${early ? 'before' : 'after'} the loss`, async () => {
+          apply(right);
+          if (early) report(right, phase);
+          await loseDuringDrain({
+            drainId: `${right === 'update' ? 'desktop' : 'restart'}-${CHANGE}`,
+            runPatch: drained ? {} : { suspension: null },
+          });
+          if (!early) {
+            await harness.tick();
+            assert.deepEqual([turns(), block()], [1, 'run_recovery'], 'the order is not repeated');
+            report(right, phase);
+          }
+          await harness.tick();
+          assert.deepEqual([turns(), block()], [2, undefined]);
+          assert.equal(prompt().split('\n').filter(line => line.includes(`${CHANGE}: ${phase}`)).length, 1);
+          assert.notEqual(harness.card('task').metadata.escalation?.kind, 'needs_human', 'the owner is not asked');
+          await harness.finish('task', UNDECIDED);
+          await reload();
+          report(right, phase);
+          await harness.tick();
+          assert.deepEqual([turns(), block()], [2, 'undecided']);
+        });
+      }
+    }
+  }
+
   for (let [name, pid] of [['a live worker', process.pid], ['an unknown worker', null]]) {
     it(`starts no turn beside ${name} despite a cancelled update`, async () => {
       apply('update');

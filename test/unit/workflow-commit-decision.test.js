@@ -1333,7 +1333,6 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
   }
 
-  // MAIN diagnoses the turn that died. Its prompt holds no reply or result of the card, and it reads none.
   // The board works until the card rests; its turns decide nothing.
   async function workOff(id) {
     for (let pass = 0; pass < 6; pass++) {

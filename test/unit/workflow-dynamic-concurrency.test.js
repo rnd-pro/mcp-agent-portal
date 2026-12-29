@@ -337,6 +337,48 @@ describe('dynamic board concurrency', () => {
     assert.equal(service.getCard('two').metadata.returns[0].id, 'late-reply');
   });
 
+  it('starts a card that a person starts again also when the last slot fills during the preflight', async () => {
+    let { promise, resolve } = Promise.withResolvers();
+    let checks = 0;
+    service = makeService({
+      isGitRepo: () => {
+        checks += 1;
+        return promise;
+      },
+    });
+    service.updateWorkflowBoard({
+      patch: {
+        mode: 'autonomous',
+        automation: {
+          worktreeIsolation: true,
+          globalParallelLimit: 2,
+        },
+      },
+      reason: 'Check admission race',
+    });
+    addCard('one');
+    addCard('two');
+    sg.merge('workflowCards/two', {
+      metadata: {
+        ...service.getCard('two').metadata,
+        orchestratorBlock: {
+          cause: 'stopped_by_person',
+          byControl: true,
+          detail: 'Stopped by the owner.',
+          at: 1,
+        },
+      },
+    });
+    let second = service.orchestrateWorkItem({ cardId: 'two' });
+    assert.ok(checks > 0);
+    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 1 } }, reason: 'One slot' });
+    sg.merge('workflowRuns/peer', { id: 'peer', boardId: BOARD, cardId: 'one', status: 'running', taskIds: ['peer-task'] });
+    resolve(false);
+    assert.equal((await second).waiting, true);
+    assert.equal(service.getCard('two').metadata.orchestratorBlock, undefined, 'the stop is lifted while the card waits');
+    assert.ok(entryOf('two'));
+  });
+
   it('keeps a live slot through a pause request and scopes force to the requested card', async () => {
     setSingleSlot();
     let [first, second] = queueCards(2);
