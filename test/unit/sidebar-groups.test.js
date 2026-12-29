@@ -46,6 +46,7 @@ describe('Agent Portal sidebar groups', () => {
       assert.equal(isGlobalSection(sectionId), false);
     }
     assert.ok(home.includes('dashboard'));
+    assert.equal(project.includes('dashboard'), false);
     assert.ok(project.includes('agent-chat'));
     assert.ok(project.includes('explorer'));
     assert.equal(sectionBelongsToWorkspace('explorer', null), false);

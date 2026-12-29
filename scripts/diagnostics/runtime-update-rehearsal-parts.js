@@ -8,7 +8,7 @@ import path from 'node:path';
 import { buildRelease, stubAgentSource } from './runtime-continuity-rehearsal-parts.js';
 
 /** In place of the signed candidate from the Development channel. */
-function candidateSource(candidate) {
+export function candidateSource(candidate) {
   return `const CANDIDATE = ${JSON.stringify(candidate)};
 export async function discoverDevelopmentWithMeta() {
   return { candidate: CANDIDATE, etag: null, notModified: false };
@@ -36,7 +36,7 @@ export function desktopTrustFingerprint() {
 }
 
 /** In place of GitHub: the main branch contains the candidate. */
-function releasesSource(candidate) {
+export function releasesSource(candidate) {
   return `export class DevelopmentRateLimitError extends Error {}
 export async function developmentReleases() {
   throw new Error('Not part of the rehearsal.');

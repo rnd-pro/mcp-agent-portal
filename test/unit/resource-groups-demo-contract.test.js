@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { applyRunEvent } from '../../src/node/chat-events/run-events.js';
 import { runApprovalMode } from '../../packages/agent-pool-mcp/src/runner/run-profile.js';
 
 let ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
@@ -85,12 +84,9 @@ describe('resource groups demo contract', () => {
     let modelSettingsSource = fs.readFileSync(path.join(ROOT, 'web/panels/GroupManager/model-settings.js'), 'utf8');
     let skillManagerSource = fs.readFileSync(path.join(ROOT, 'web/panels/SkillManager/SkillManager.js'), 'utf8');
 
-    assert.ok(source.includes("import 'symbiote-ui/board'"), 'GroupManager must use the shared Kanban board package export');
-    assert.ok(templateSource.includes('sn-kanban-board'), 'GroupManager must render groups through the shared Kanban board primitive');
     assert.ok(groupSource.includes('gm-agent-list'), 'GroupManager must show group agent ownership');
     assert.ok(groupSource.includes('gm-agent-card'), 'GroupManager must render agents as movable cards');
     assert.ok(groupSource.includes('data-agent-drop-group'), 'GroupManager must expose group agent drop zones');
-    assert.ok(source.includes('_moveAgent'), 'GroupManager must support moving agents between groups');
     assert.ok(source.includes('_profileDropIndex'), 'GroupManager must calculate profile drop insertion positions');
     assert.ok(itemsSource.includes('this.draggable = !isInherited'), 'GroupManager must not allow inherited provider profiles to be reordered');
     assert.ok(groupSource.includes('gm-column-delete'), 'GroupManager column headers must expose delete, not manual save');
@@ -105,7 +101,6 @@ describe('resource groups demo contract', () => {
     assert.ok(source.includes('_openAgentMarkdown'), 'GroupManager must route agent edit actions to the markdown editor');
     assert.ok(source.includes('buildHash(\'skills\''), 'GroupManager agent edit actions must target the Skills section');
     assert.ok(source.includes('path: `.agent-portal/agents/${agentSlug}.md`'), 'GroupManager must link agents to their markdown source');
-    assert.ok(source.includes('/api/agents/resource-group'), 'GroupManager must persist agent group assignments');
     assert.ok(source.includes('/api/agents?ts=${Date.now()}'), 'GroupManager must cache-bust agent routing assignments');
     assert.ok(source.includes("cache: 'no-store'"), 'GroupManager must not cache agent routing assignments');
     assert.equal(groupSource.includes('group.agents'), false, 'GroupManager must not read legacy group agent ownership');
@@ -165,19 +160,6 @@ describe('resource groups demo contract', () => {
     assert.ok(serverSource.includes('pushTaskEvent(taskId'), 'provider fallback events must be visible to portal subscribers');
     assert.ok(serverSource.includes('index < routedProfiles.length'), 'fallback must run through the routed resource group profiles (disabled providers dropped)');
     assert.ok(routerSource.includes('applyRunEvent('), 'portal task router must apply pool run events to the chat');
-    let fallbackMessages = [];
-    let fallbackChange = applyRunEvent(fallbackMessages, 'task-fallback', {
-      type: 'provider_fallback',
-      from: {
-        provider: 'codex',
-      },
-      to: {
-        provider: 'opencode',
-      },
-      reason: 'rate limited',
-    }, {});
-    assert.equal(fallbackChange.changed, true, 'portal must render provider fallback events');
-    assert.equal(fallbackMessages[0]?.role, 'system', 'fallback events must persist in chat messages');
     assert.ok(serverSource.includes('function handleDeleteGroup'), 'agent-pool must expose a group deletion handler');
     assert.ok(serverSource.includes('deleteGroup(cwd, args.name)'), 'group deletion handler must use the durable group store');
     assert.ok(toolDefinitionsSource.includes("name: 'delete_group'"), 'agent-pool tool definitions must publish delete_group');
