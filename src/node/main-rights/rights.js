@@ -31,8 +31,8 @@ export const MAIN_RIGHTS = Object.freeze({
     undoNote: 'A restart has no undo: the process is replaced, and nothing can be restored afterwards.',
   }),
   [MAIN_RIGHT.UPDATE]: Object.freeze({
-    label: 'Update the Portal app to the signed Development candidate of an audited commit, and publish that prerelease first when it is missing',
-    fields: Object.freeze(['cardId']),
+    label: 'Install a signed Development candidate. Only an authorized release request may set publishIfMissing to publish a missing prerelease first.',
+    fields: Object.freeze(['cardId', 'publishIfMissing']),
     undo: UNDO.NONE,
     undoNote: 'A failed start rolls back by itself; there is no undo after a successful update. A published prerelease stays public.',
   }),

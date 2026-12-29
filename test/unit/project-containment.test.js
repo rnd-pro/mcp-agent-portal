@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { knownProjectRoots, resolveContainedPath, resolveProjectDir } from '../../src/node/server/project-containment.js';
-import { browserMcpCallRefusal, browserToolRefusal } from '../../src/node/server/browser-tool-policy.js';
+import {
+  browserMcpCallRefusal,
+  browserToolRefusal,
+} from '../../src/node/server/browser-tool-policy.js';
 
 let base;
 let portalRoot;

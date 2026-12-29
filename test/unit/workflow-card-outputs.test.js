@@ -20,6 +20,13 @@ describe('output files of a card', () => {
 
   beforeEach(() => {
     harness = openBoard();
+    harness.service.updateWorkflowBoard({
+      automation: {
+        worktreeIsolation: true,
+      },
+    }, {
+      gatedBy: 'board.control',
+    });
     repo = initAuditRepository(path.join(harness.dir, 'shop'));
     fs.appendFileSync(path.join(repo, '.git/info/exclude'), 'tmp/\n');
   });

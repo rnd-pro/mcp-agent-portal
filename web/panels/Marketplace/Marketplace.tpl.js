@@ -22,6 +22,8 @@ export default html`
     </sn-field>
   </div>
 
+  <div class="mp-form-status warning" role="status" ${{ textContent: 'managedWarning', hidden: '!managedWarning' }}></div>
+
   <div class="mp-scrollable">
     <div class="mp-tab-content" ref="installedTab">
       <sn-empty-state process-inner-html="false" ${{ '@hidden': '!installedEmptyMessage' }}>

@@ -26,6 +26,7 @@ export const MAIN_RIGHTS_TOOL = {
       key: { type: 'string', description: 'settings: the setting key, e.g. reconcileMinutes.' },
       value: { type: 'number', description: 'settings: the new value.' },
       cardId: { type: 'string', description: 'roles_skills: the card. update: the done release card whose audit and tests cover the commit to install. restart: the card that asks for it, if any.' },
+      publishIfMissing: { type: 'boolean', description: 'update preview only. Default false installs an offered candidate only. Set true only for an authorized public Development prerelease if the audited commit is missing.' },
       columnId: { type: 'string', description: 'roles_skills with items, and workflow: the stage column.' },
       items: { type: 'array', items: { type: 'string' }, description: 'roles_skills: the skills of the stage, each "name: reason"; an empty list clears them.' },
       agent: { type: 'string', description: 'roles_skills without columnId and items: the new executor role.' },

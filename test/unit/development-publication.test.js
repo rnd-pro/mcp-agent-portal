@@ -12,6 +12,36 @@ import { COMMIT, RELEASE_WRITES, UPDATE, VERSION, publicationSuite } from './fix
 describe('publication of an audited commit', () => {
   let suite = publicationSuite();
 
+  it('never plans a publication for a plain update, even when a publisher is configured', async () => {
+    let calls = [];
+    let publisher = suite.publication;
+    suite.harness.stubs.publication = () => ({
+      assertIdle: () => publisher.assertIdle(),
+      plan: () => calls.push('publication'),
+    });
+    let request = { action: 'preview', right: 'update', cardId: 'release' };
+    for (let fields of [{}, { publishIfMissing: false }]) {
+      let answer = await suite.harness.call({ ...request, ...fields });
+      assert.deepEqual([answer.ok, suite.reason()], [false, 'no_update']);
+    }
+    for (let value of ['false', 'true', 1, null]) {
+      let answer = await suite.harness.call({ ...request, publishIfMissing: value });
+      assert.deepEqual([answer.ok, suite.reason()], [false, 'invalid_value']);
+    }
+    suite.world.offer = { version: VERSION, commit: 'a'.repeat(40), digest: 'a'.repeat(64) };
+    assert.equal((await suite.harness.call(request)).ok, false);
+    assert.equal(suite.reason(), 'audit_other_commit');
+    suite.world.offer.commit = COMMIT;
+    for (let fields of [{}, { publishIfMissing: true }]) {
+      let preview = await suite.harness.call({ ...request, ...fields });
+      assert.equal(preview.ok, true, preview.error);
+      assert.equal(preview.change.actions, undefined);
+      let changed = await suite.harness.call({ action: 'apply', previewId: preview.previewId, publishIfMissing: true });
+      assert.deepEqual([changed.ok, suite.reason()], [false, 'field_not_allowed']);
+    }
+    assert.deepEqual([calls, suite.github.writes(), suite.record()], [[], [], null]);
+  });
+
   it('previews what it will do and changes nothing', async () => {
     let preview = await suite.harness.call({ action: 'preview', ...UPDATE });
     assert.equal(preview.ok, true, preview.error);

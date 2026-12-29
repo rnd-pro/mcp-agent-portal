@@ -27,9 +27,10 @@ function repliesOf(card) {
 export function unreadReplies(card, runs) {
   let replies = repliesOf(card);
   if (!replies.length) return replies;
-  let dead = new Set(runs.filter(run => DEAD_RUN_STATUSES.has(run.status)).map(run => run.id));
-  let turns = runs.filter(run => isDecidingTurn(run) && run.taskIds?.length && !dead.has(run.id));
-  return replies.filter(reply => reply.readAt ? dead.has(reply.readBy)
+  // A diagnostic prompt never received the inbox, including on cards saved by older versions.
+  let nonReaders = new Set(runs.filter(run => run.diagnostic || DEAD_RUN_STATUSES.has(run.status)).map(run => run.id));
+  let turns = runs.filter(run => isDecidingTurn(run) && run.taskIds?.length && !nonReaders.has(run.id));
+  return replies.filter(reply => reply.readAt ? nonReaders.has(reply.readBy)
     : !reply.consumedAt || !turns.some(turn => turn.startedAt >= reply.consumedAt));
 }
 

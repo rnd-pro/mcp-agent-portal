@@ -18,7 +18,16 @@ if (isIDEMode) {
 }
 
 import process from 'node:process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { ensureBackend, startStdioProxy, writePortFile, removePortFile } from './src/node/server/backend-lifecycle.js';
+
+const PORT_PUBLICATION_FILE = join(
+  process.env.PORTAL_LOCAL_GATEWAY_DIR
+    || join(process.env.HOME || process.env.USERPROFILE || '/tmp', '.local-gateway'),
+  'backends',
+  'portal.json',
+);
 
 let isMaster = process.argv.includes('--master');
 let connectArgIndex = process.argv.indexOf('--connect');
@@ -87,6 +96,42 @@ async function fallbackProjectRoot() {
   const { fileURLToPath } = await import('node:url');
   const { dirname } = await import('node:path');
   return dirname(fileURLToPath(import.meta.url));
+}
+
+function createStandaloneShutdown(shutdownWeb, stopLocalServices) {
+  let exitCode = 0;
+  let exitPromise = null;
+
+  function stopAndExit(code) {
+    exitCode = Math.max(exitCode, code);
+    if (exitPromise) return exitPromise;
+    exitPromise = Promise.resolve().then(shutdownWeb).then(
+      () => process.exit(exitCode),
+      error => {
+        console.error('[portal] Shutdown cleanup failed:', error);
+        process.exit(1);
+      },
+    );
+    if (!stopLocalServices()) exitCode = 1;
+    return exitPromise;
+  }
+
+  function onSignal() {
+    return stopAndExit(0);
+  }
+
+  return {
+    stopAndExit,
+    onSignal,
+  };
+}
+
+function readPortPublication() {
+  try {
+    return readFileSync(PORT_PUBLICATION_FILE, 'utf8');
+  } catch {
+    return null;
+  }
 }
 
 async function main() {
@@ -171,8 +216,68 @@ async function main() {
       process.env.PORTAL_MODE = 'standalone';
     }
 
-    let { server, proxyManager, networkAccess, startBackgroundServices } =
-      startWebServer(projectRoot, { desktopTrial });
+    let standaloneShutdown;
+    let {
+      server,
+      proxyManager,
+      networkAccess,
+      startBackgroundServices,
+      shutdown: shutdownWeb,
+    } = startWebServer(projectRoot, {
+      desktopTrial,
+      onShutdownRequested: code => standaloneShutdown.stopAndExit(code),
+    });
+    let stopping = false;
+    let stopTrialWatch;
+    let checkInterval;
+    let localFailures = [];
+    let ownedPublication = null;
+    let usesLocalGateway = process.env.PORTAL_LOCAL_GATEWAY !== 'off';
+    function stopLocalServices() {
+      if (stopping) return localFailures.length === 0;
+      stopping = true;
+      clearInterval(checkInterval);
+      let release = (operation) => {
+        try {
+          operation();
+        } catch (error) {
+          localFailures.push(error);
+          console.error('[portal] Standalone cleanup failed:', error);
+        }
+      };
+      release(() => stopTrialWatch?.());
+      release(() => continuity?.runtimeContinuity()?.stop());
+      if (ownedPublication && usesLocalGateway && !desktopTrial?.held) {
+        release(() => {
+          if (readPortPublication() === ownedPublication) removePortFile(projectRoot);
+          ownedPublication = null;
+        });
+      }
+      return localFailures.length === 0;
+    }
+    function publishPort(port) {
+      if (stopping || !usesLocalGateway || desktopTrial?.held) return;
+      writePortFile(projectRoot, port, networkAccess, continuity?.runtimePortFields());
+      let publication = readPortPublication();
+      let record;
+      try {
+        record = JSON.parse(publication);
+      } catch (error) {
+        throw new Error('Could not verify the portal port publication.', { cause: error });
+      }
+      if (record?.pid !== process.pid || record.port !== port) {
+        throw new Error('The portal port publication is missing or belongs to another process.');
+      }
+      ownedPublication = publication;
+    }
+    standaloneShutdown = createStandaloneShutdown(shutdownWeb, stopLocalServices);
+    let {
+      stopAndExit,
+      onSignal,
+    } = standaloneShutdown;
+    process.on('exit', stopLocalServices);
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
     try {
       let { localToolToken } = await import('./src/node/server/local-tool-token.js');
       localToolToken();
@@ -191,12 +296,14 @@ async function main() {
 
     let workStarted = false;
     async function startAttachedWork() {
-      if (workStarted || desktopTrial?.held || (!server.listening && (desktopTrial || !connectUrl))) return;
+      if (stopping || workStarted || desktopTrial?.held
+        || (!server.listening && (desktopTrial || !connectUrl))) return;
       workStarted = true;
       if (desktopTrial) proxyManager.resumeStartupEffects();
       startBackgroundServices();
       if (connectUrl) {
         const { startWSClient } = await import('./src/node/discovery/ws-client.js');
+        if (stopping) return;
         startWSClient(connectUrl, proxyManager);
       } else {
         // Child agents use this installation's listener even without the shared gateway.
@@ -209,19 +316,19 @@ async function main() {
     function startWork() {
       startAttachedWork().catch(error => {
         console.error(`[portal] Startup failed: ${error.message}`);
-        process.exit(1);
+        void stopAndExit(1);
       });
     }
     if (server.listening || (connectUrl && !desktopTrial)) startWork();
     else server.once('listening', startWork);
-    let stopTrialWatch = desktopTrial?.watch(startWork);
+    if (!stopping) stopTrialWatch = desktopTrial?.watch(startWork);
 
     // A host-run installation with its own state (the desktop app) sets PORTAL_LOCAL_GATEWAY=off: it must not
     // become the backend that IDE clients and portal.local find, nor remove theirs on exit.
-    let usesLocalGateway = process.env.PORTAL_LOCAL_GATEWAY !== 'off';
     let reportedEndpoint = false;
-    const checkInterval = setInterval(() => {
-      const addr = server.address();
+    if (!stopping) checkInterval = setInterval(() => {
+      if (stopping) return;
+      let addr = server.address();
       if (addr) {
         if (!reportedEndpoint) {
           reportEndpoint?.(addr.port);
@@ -229,28 +336,16 @@ async function main() {
         }
         if (desktopTrial?.held) return;
         clearInterval(checkInterval);
-        if (usesLocalGateway) {
-          writePortFile(projectRoot, addr.port, networkAccess, continuity?.runtimePortFields());
+        try {
+          publishPort(addr.port);
+        } catch (error) {
+          console.error('[portal] Port publication failed:', error);
+          void stopAndExit(1);
+          return;
         }
         console.log(`✅ mcp-agent-portal started. Web UI: http://portal.local/`);
       }
     }, 50);
-
-    let shuttingDown = false;
-    function cleanup() {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      stopTrialWatch?.();
-      continuity?.runtimeContinuity()?.stop();
-      console.error('\n🛑 Shutting down...');
-      if (usesLocalGateway && !desktopTrial?.held) removePortFile(projectRoot);
-      proxyManager.stopAll();
-      setTimeout(() => process.exit(0), 500);
-    }
-    
-    process.on('exit', cleanup);
-    process.on('SIGINT', cleanup);
-    process.on('SIGTERM', cleanup);
 
     // The supervising desktop shell is gone (even after a force quit): stop the backend and the agents it runs.
     if (supervisor) {
@@ -258,7 +353,7 @@ async function main() {
         pid: supervisor,
         onGone: () => {
           console.error(`[portal] desktop shell ${supervisor} is gone`);
-          cleanup();
+          void stopAndExit(0);
         },
       });
     }

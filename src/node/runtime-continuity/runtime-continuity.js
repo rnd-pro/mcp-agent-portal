@@ -4,11 +4,18 @@
 import path from 'node:path';
 
 import { portalStateDir } from '../ops/portal-paths.js';
-import { currentBuildIdentity } from './build-identity.js';
+import { resolveAgentPoolIdentity } from '../proxy/bundled-servers.js';
+export { resolveAgentPoolIdentity } from '../proxy/bundled-servers.js';
+import { currentBuildIdentity, hasRecoverableBuild } from './build-identity.js';
 import { admissionHold } from './admission-hold.js';
 import { candidateOf, createRuntimeActivation } from './activation.js';
 import { listActivations } from './activation-record.js';
-import { cancelInterruptedDrain, removeAbandonedCopies } from './desktop-handover.js';
+import {
+  cancelInterruptedDrain,
+  formatHandoverSummary,
+  removeAbandonedCopies,
+} from './desktop-handover.js';
+export { formatHandoverSummary } from './desktop-handover.js';
 import { readHandover } from './desktop-recovery.js';
 import { createDesktopUpdateMonitor } from './desktop-update-monitor.js';
 import { createRuntimeDrain } from './drain.js';
@@ -65,7 +72,16 @@ export function runtimeFence() {
 
 /**
  * The build identity with the generation this process runs as (null outside a backend).
- * @returns {{commit: string|null, version: string, stateSchema: number, releaseDir: string, generation: number|null, activationId: string|null, process: object|null}}
+ * @returns {{
+ *   commit: string|null,
+ *   version: string|null,
+ *   agentPool: import('./build-identity.js').BundledPackageIdentity,
+ *   stateSchema: number,
+ *   releaseDir: string,
+ *   generation: number|null,
+ *   activationId: string|null,
+ *   process: object|null,
+ * }}
  */
 export function runtimeIdentity() {
   return {
@@ -74,6 +90,27 @@ export function runtimeIdentity() {
     activationId: claimed?.activationId ?? null,
     process: claimed?.process ?? null,
   };
+}
+
+/**
+ * @param {ReturnType<typeof runtimeIdentity>} identity
+ * @param {import('./generation.js').GenerationRecord|null} owner
+ * @param {boolean} fenceCurrent
+ * @returns {{reason: string, detail: null}|null}
+ */
+export function recoveryRefusal(identity, owner, fenceCurrent) {
+  let checks = identityChecks({
+    identity,
+    owner,
+    fenceCurrent,
+  });
+  if (checks.some(check => check.state !== 'ok') || !hasRecoverableBuild(identity)) {
+    return {
+      reason: 'previous_runtime_unrecoverable',
+      detail: null,
+    };
+  }
+  return null;
 }
 
 /** @returns {ReturnType<typeof createService>|null} */
@@ -102,7 +139,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       resume: resumeIntake,
     },
   });
-  let activation = createRuntimeActivation({
+  let runtimeActivation = createRuntimeActivation({
     stateDir,
     stateGraph,
     drain,
@@ -114,6 +151,24 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     getPort,
     reportLast: () => results.report(),
   });
+  function readOwner() {
+    try {
+      return readGeneration(stateDir);
+    } catch {
+      return null;
+    }
+  }
+  let recoveryBlocked = () => recoveryRefusal(runtimeIdentity(), readOwner(), fence?.isCurrent() ?? false);
+  let activation = {
+    ...runtimeActivation,
+    refusal(candidate) {
+      return recoveryBlocked() ?? runtimeActivation.refusal(candidate);
+    },
+    start(input) {
+      let blocked = recoveryBlocked();
+      return blocked ? { ok: false, ...blocked } : runtimeActivation.start(input);
+    },
+  };
   let managedRestart = createManagedRestart({
     stateDir,
     stateGraph,
@@ -128,14 +183,18 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       return activation.inProgress()?.fromGeneration === claimed?.generation ? 'activation_in_progress' : null;
     },
     reportLast: () => results.report(),
-    replaceSelf: onError => scheduleBackendRestart({
+    replaceSelf: (onError, options) => scheduleBackendRestart({
       proxyManager,
       projectRoot,
       getPort,
       onError,
+      signal: options?.signal,
     }),
   });
-  let desktopUpdates = createDesktopUpdateMonitor({ stateDir });
+  let desktopUpdates = createDesktopUpdateMonitor({
+    stateDir,
+    identity: runtimeIdentity,
+  });
   desktopUpdates.start();
 
   function desktopTrialHeld() {
@@ -161,13 +220,9 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
   }
 
   function ownershipChecks(needsCommit = true) {
-    let owner = null;
-    try {
-      owner = readGeneration(stateDir);
-    } catch { /* An unreadable generation cannot prove ownership. */ }
     return identityChecks({
       identity: runtimeIdentity(),
-      owner,
+      owner: readOwner(),
       fenceCurrent: Boolean(fence?.isCurrent()),
       needsCommit,
     });
@@ -180,22 +235,27 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     } catch {
       return { phase: 'unavailable', outcome: null, failure: 'record_unavailable' };
     }
-    if (!record) return null;
-    let terminal = DESKTOP_HANDOVER_ENDED.includes(record.phase);
-    let failure = record.detail || record.reason || record.phase === 'rolled_back';
-    return {
-      phase: record.phase,
-      intakePausedAt: Number.isFinite(record.intakePausedAt) ? record.intakePausedAt : null,
-      updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : null,
-      intakePauseMs: Number.isFinite(record.intakePauseMs) ? record.intakePauseMs : null,
-      outcome: terminal ? record.phase : null,
-      failure: failure ? 'handover_failed' : null,
-    };
+    return formatHandoverSummary(record);
   }
 
   function reportIdentity() {
-    let { commit, version, stateSchema, generation, activationId, process: processIdentity } = runtimeIdentity();
-    return { commit, version, stateSchema, generation, activationId, process: processIdentity };
+    let {
+      commit,
+      version,
+      stateSchema,
+      generation,
+      activationId,
+      process: processIdentity,
+    } = runtimeIdentity();
+    return {
+      commit,
+      version,
+      agentPool: resolveAgentPoolIdentity(proxyManager),
+      stateSchema,
+      generation,
+      activationId,
+      process: processIdentity,
+    };
   }
 
   let results = createChangeResults({
@@ -320,6 +380,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
 
   // The cards that carry a staged release, with the reason one cannot be activated now.
   function candidates() {
+    let blocked = recoveryBlocked();
     return Object.values(stateGraph.get('workflowCards') ?? {})
       .map(card => ({
         card,
@@ -333,7 +394,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
         title: card.title ?? card.id,
         version: card.version,
         ...candidate,
-        refusal: activation.refusal(candidate),
+        refusal: blocked ?? runtimeActivation.refusal(candidate),
       }));
   }
 
@@ -383,6 +444,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     desktopHandover,
     publication,
     health,
+    identity: reportIdentity,
     status() {
       return {
         identity: reportIdentity(),
@@ -399,6 +461,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     stop() {
       clearInterval(recheck);
       desktopUpdates.stop();
+      managedRestart.stop();
     },
   };
 }

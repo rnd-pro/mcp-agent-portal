@@ -19,6 +19,7 @@ import { isPublicMcpToolServer } from '../../proxy/mcp-tool-visibility.js';
 import { screenDelegationArguments } from '../../orchestration/caller-stamp.js';
 import { appendDirectRunEvents, appendDirectWait, directMessages } from '../../chat-events/direct-run.js';
 import { publicHistory } from '../../chat-events/public-history.js';
+import * as managedPlaywright from '../../browser/managed-playwright.js';
 
 const KNOWN_DELEGATION_TOOLS = new Set([
   'delegate_task',
@@ -32,6 +33,43 @@ const KNOWN_DELEGATION_TOOLS = new Set([
   'workflow_board',
 ]);
 
+function managedBrowserRefusal(req) {
+  return callerRefusal(resolveRequestCaller(req, { ownPage: localOwnerPage }), 'settings.limits');
+}
+
+function managedPlaywrightRoute(browserInstaller) {
+  return async (req, res) => {
+    try {
+      let { action } = await parseBody(req);
+      let refusal = managedBrowserRefusal(req);
+      if (refusal) return json(res, { error: refusal }, 403);
+      let actions = {
+        enable: () => browserInstaller.enableManagedPlaywright(true),
+        disable: () => browserInstaller.enableManagedPlaywright(false),
+        remove: () => browserInstaller.removeManagedPlaywright({
+          isInUse: browserInstaller.managedPlaywrightInUse,
+        }),
+      };
+      if (!Object.hasOwn(actions, action)) {
+        return json(res, { error: 'Choose enable, disable, or remove.' }, 400);
+      }
+      let runAction = actions[action];
+      let status = await runAction();
+      let warning = status?.warning
+        ? managedPlaywright.sanitizedManagedPlaywrightFailure(new Error(status.warning))
+        : undefined;
+      json(res, {
+        ok: true,
+        removalPending: Boolean(status?.removalPending),
+        ...(warning ? { warning } : {}),
+      });
+    } catch (error) {
+      let status = /in use/i.test(error.message) ? 409 : 400;
+      json(res, { error: managedPlaywright.sanitizedManagedPlaywrightFailure(error) }, status);
+    }
+  };
+}
+
 /**
  * @param {object} ctx
  * @param {any} ctx.proxyManager
@@ -43,6 +81,7 @@ const KNOWN_DELEGATION_TOOLS = new Set([
  */
 export function createOperationRoutes(ctx) {
   let { proxyManager, projectRoot, getServerAddress } = ctx;
+  let browserInstaller = ctx.managedPlaywright || managedPlaywright;
   let projectDirFor = (projectId) => resolveProjectDir(projectId, {
     stateGraph: ctx.stateGraph || getStateGraph(),
     projectRoot,
@@ -160,8 +199,24 @@ export function createOperationRoutes(ctx) {
         if (!name) throw new Error('Missing server name');
         let entry = findInRegistry(name);
         if (!entry) throw new Error(`"${name}" not found in registry`);
-        let refusal = poolRefusal(req, name);
+        let managed = entry.managedInstaller === 'playwright';
+        let refusal = managed ? managedBrowserRefusal(req) : poolRefusal(req, name);
         if (refusal) return json(res, { error: refusal }, 403);
+        if (managed) {
+          try {
+            let status = await browserInstaller.provisionManagedPlaywright();
+            let warning = status.warning
+              ? managedPlaywright.sanitizedManagedPlaywrightFailure(new Error(status.warning))
+              : undefined;
+            return json(res, {
+              ok: true,
+              name,
+              ...(warning ? { warning } : {}),
+            });
+          } catch (error) {
+            return json(res, { error: managedPlaywright.sanitizedManagedPlaywrightFailure(error) }, 503);
+          }
+        }
         proxyManager.addServer(name, { command: entry.command, args: entry.args });
         json(res, { ok: true, name, hot: true });
       } catch (err) {
@@ -195,6 +250,8 @@ export function createOperationRoutes(ctx) {
         json(res, { error: err.message }, 400);
       }
     },
+
+    'POST /api/marketplace/playwright': managedPlaywrightRoute(browserInstaller),
 
     'POST /api/lint-file': async (req, res) => {
       try {

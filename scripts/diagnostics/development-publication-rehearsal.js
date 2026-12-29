@@ -96,7 +96,7 @@ async function backend(dir) {
   if (has('real-start')) Object.assign(runtime.updates, await realStart({ dir, stateDir, sg }));
   let request = async () => {
     let deps = { sg, runtime, caller: { taskId: 'task-main' }, assertMain() {} };
-    let { change } = await updateRight.preview(deps, { cardId: 'release' });
+    let { change } = await updateRight.preview(deps, { cardId: 'release', publishIfMissing: true });
     await updateRight.apply(deps, { change }, {
       announce() {
         let id = randomUUID();

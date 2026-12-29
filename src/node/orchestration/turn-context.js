@@ -127,15 +127,20 @@ export function checkpointPromptBlock(checkpoint, { allowanceTokens, card }) {
   };
 }
 
-/** Results of the running turn's own restarts and updates that the turn of another card has taken from the inbox. */
-function ownResultsTaken(stateGraph, inboxes, events) {
+// A journal write may succeed before its inbox write. Either can be read first.
+// Mark delivery per card, even for a shared notice that arrived a turn later.
+function mainTurnEvents(stateGraph, inbox) {
   let runs = Object.values(stateGraph.get('workflowRuns') ?? {});
-  let current = runs.find(run => run.id === inboxes.read(MAIN_SCOPE).runId);
-  if (!current) return [];
+  let current = runs.find(run => run.id === inbox.runId);
+  if (!current) return { events: inbox.events, own: [] };
   let earlier = runs.filter(run => run.cardId === current.cardId && run.id !== current.id)
     .sort((a, b) => a.startedAt - b.startedAt);
-  return startedChanges(stateGraph, earlier).results
-    .filter(result => !events.some(event => event.payload?.journalId === result.journalId));
+  let { results, delivered } = startedChanges(stateGraph, earlier);
+  let events = inbox.events.filter(event => !isRuntimeSignal(event)
+    || (inbox.turnIds.includes(event.id) && !delivered.has(event.payload.journalId)));
+  // A notice arriving after admission belongs to the next turn, including its journal result.
+  let own = results.filter(result => !inbox.events.some(event => event.payload?.journalId === result.journalId));
+  return { events, own };
 }
 
 // How MAIN treats conditions between tasks. Project orchestrators never read it.
@@ -158,6 +163,7 @@ const START_CONDITIONS = [
  * @property {string|null} rebuilt why the checkpoint was rebuilt, else null
  * @property {{reason: string, replacedSessionId: string|null, historyTokens: number}|null} compacted
  * @property {boolean} restored the turn starts a session with the checkpoint
+ * @property {string[]} [runtimeResultIds] journal results included in this MAIN turn
  * @property {{history: number, turn: number, checkpoint: number}} tokens estimates (measured only)
  */
 
@@ -207,14 +213,14 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let prompt = lastConversationMessage(messages);
   let current = prompt?.role === 'user' && prompt.text === chatPrompt ? messages.lastIndexOf(prompt) : messages.length;
   let historyTokens = estimateTokens(messages.slice(target.session.startIndex ?? 0, current).map(message => message.text ?? '').join('\n'));
-  let events = orchestration.inboxes?.pending(target.scope) ?? [];
+  let { events, own } = main && orchestration.inboxes
+    ? mainTurnEvents(stateGraph, orchestration.inboxes.read(MAIN_SCOPE))
+    : { events: orchestration.inboxes?.pending(target.scope) ?? [], own: [] };
   let eventLines = events.map(event => {
     if (main && isRuntimeSignal(event)) return line(runtimeSignalText(event.payload));
     return line(`${event.type}${event.taskId ? ` (${event.taskId})` : ''}: ${event.id}`);
   });
-  if (main && orchestration.inboxes) {
-    eventLines.push(...ownResultsTaken(stateGraph, orchestration.inboxes, events).map(result => line(runtimeSignalText(result))));
-  }
+  eventLines.push(...own.map(result => line(runtimeSignalText(result))));
   let eventsText = eventLines.length ? `New events for this turn:\n${eventLines.join('\n')}\n\n` : '';
   let runtimeText = runtimeSnapshot.promptText(main ? { kind: 'main' } : { kind: 'project', projectId: target.projectId ?? '' });
   let turnTokens = estimateTokens(runtimeText) + estimateTokens(eventsText) + estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context) + estimateTokens(args.prompt);
@@ -251,6 +257,10 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let block = mainBlock ?? (restored ? checkpointPromptBlock(checkpoint, { allowanceTokens: budget.tokens - turnTokens, card }) : null);
   let turnContext = {
     scope: target.scope,
+    ...(main ? { runtimeResultIds: [
+      ...events.filter(isRuntimeSignal).map(event => event.payload.journalId),
+      ...own.map(result => result.journalId),
+    ] } : {}),
     budget,
     replayed,
     rebuilt,

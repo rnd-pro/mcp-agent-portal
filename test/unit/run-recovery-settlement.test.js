@@ -6,6 +6,7 @@ import fs from 'node:fs';
 
 import { unreadReplies } from '../../src/node/orchestration/card-replies.js';
 import { choosesNewMain } from '../../src/node/orchestration/missing-main.js';
+import { recoveryFinal } from '../../src/node/orchestration/run-recovery.js';
 import { NEW_LINES } from '../../src/node/orchestration/owner-answers.js';
 import { NOTHING, PARENTS, fail } from './fixtures/board-stops.js';
 import {
@@ -648,5 +649,22 @@ describe('a missing conversation of MAIN', () => {
     assert.equal(h.turns().length, turns);
     assert.equal(h.row('T-1').status, 'Waiting for user');
     assert.equal(questions(h), 1);
+  });
+});
+
+describe('the decision of a recovery turn that a run limit stopped', () => {
+  it('counts only when the answer was complete before the stop', () => {
+    let response = 'RECOVERY_DECISION: {"runId":"earlier"}';
+    let result = {
+      response,
+      exitCode: null,
+      signal: 'SIGTERM',
+      stopped: {
+        reason: 'inactivity',
+      },
+    };
+    assert.deepEqual(recoveryFinal(result, 'task'), {});
+    assert.deepEqual(recoveryFinal({ ...result, answeredBeforeStop: true }, 'task'), { recoveryFinal: response });
+    assert.deepEqual(recoveryFinal({ ...result, answeredBeforeStop: true, cancelled: true }, 'task'), {});
   });
 });

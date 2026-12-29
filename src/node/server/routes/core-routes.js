@@ -13,7 +13,8 @@ import {
 } from '../../adapters/index.js';
 import { REGISTRY, getRegistryByCategory } from '../marketplace-registry.js';
 import { json, parseBody } from './http.js';
-import { runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
+import { resolveAgentPoolIdentity, runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
+import { managedPlaywrightHealth } from '../../browser/managed-playwright.js';
 
 function normalizeAgentSlug(value) {
   let slug = String(value || '').trim();
@@ -83,11 +84,12 @@ async function updateAgentResourceGroup(slug, group) {
 }
 
 /**
- * @param {{ proxyManager: any, projectRoot: string }} ctx
+ * @param {{ proxyManager: any, projectRoot: string, readManagedPlaywrightHealth?: () => any }} ctx
  * @returns {Record<string, (req: any, res: any) => void>}
  */
 export function createCoreRoutes(ctx) {
   let { proxyManager, projectRoot, getNetworkAccessStatus } = ctx;
+  let readManagedPlaywrightHealth = ctx.readManagedPlaywrightHealth || managedPlaywrightHealth;
   return {
     'GET /api/instances': (_req, res) => {
       json(res, proxyManager.getInstances());
@@ -119,13 +121,20 @@ export function createCoreRoutes(ctx) {
         installed: config.mcpServers || {},
         available: REGISTRY,
         categories: getRegistryByCategory(),
+        managed: {
+          playwright: readManagedPlaywrightHealth(),
+        },
       });
     },
 
     'GET /api/health': (_req, res) => {
+      let identity = runtimeIdentity();
       json(res, {
         ...proxyManager.getHealthStatus(),
-        runtime: runtimeIdentity(),
+        runtime: {
+          ...identity,
+          agentPool: resolveAgentPoolIdentity(proxyManager),
+        },
       });
     },
 

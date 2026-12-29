@@ -1,4 +1,5 @@
 import { orchestratorViewMessages } from '../../iso/orchestrator-views.js';
+import { cardPauses } from './card-pause.js';
 
 /**
  * @param {object} card
@@ -12,7 +13,7 @@ export function taskPresentation(card) {
   return {
     title: prefix && !title.startsWith(prefix) ? prefix + title : title,
     goalId: card.entityRefs?.goalId,
-    paused: Boolean(card.blockers?.some(reason => /^Owner pause\b/i.test(String(reason)))),
+    paused: cardPauses(card).length > 0 || Boolean(card.blockers?.some(reason => /^Owner pause\b/i.test(String(reason)))),
   };
 }
 

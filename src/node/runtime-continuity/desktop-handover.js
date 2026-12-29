@@ -9,7 +9,12 @@ import { readProcessIdentity } from '../../../packages/agent-pool-mcp/src/operat
 import { tryFileLock } from '../ops/file-lock.js';
 import { resumeIntake } from '../plugins/tracker-queue/index.js';
 import { admissionHold, clearAdmissionHold } from './admission-hold.js';
-import { currentBuildIdentity } from './build-identity.js';
+import {
+  currentBuildIdentity,
+  hasRecoverableBuild,
+  validCommit,
+  validVersion,
+} from './build-identity.js';
 import { verifyDesktopCandidate } from './desktop-candidate.js';
 import { takeHelperLock } from './desktop-helper-lock.js';
 import { handoverFile, readHandover, treeDigest, writeDurable } from './desktop-recovery.js';
@@ -21,12 +26,14 @@ import { processState } from './release-launch.js';
 /** @type {Map<string, DesktopHandoverPlan>} */
 const previews = new Map();
 const exec = promisify(execFile);
+const desktopDrainId = id => `desktop-${id}`;
 /** What the detached recovery helper needs; it runs from a copy outside the app. */
 export const HELPER_FILES = Object.freeze([
   'desktop-helper.js',
   'desktop-recovery.js',
   'desktop-helper-lock.js',
   'desktop-process.js',
+  'runtime-health.js',
 ]);
 /**
  * The helper waits a limited time for the app to exit. When it has ended before that, nothing else can end the handover:
@@ -167,7 +174,7 @@ export function cancelInterruptedDrain({ stateDir, own }) {
   }
   try {
     record = interrupted();
-    if (record) recordCancelled(record, 'The backend ended during the drain.');
+    if (record) recordCancelled({ ...record, interruptedDrainId: desktopDrainId(record.id) }, 'The backend ended during the drain.');
     return Boolean(record);
   } finally {
     release();
@@ -192,6 +199,9 @@ function desktopOwner(stateDir) {
   let pid = Number(process.env.PORTAL_DESKTOP_PID);
   let generation = readGeneration(stateDir);
   let identity = currentBuildIdentity();
+  if (!hasRecoverableBuild(identity)) {
+    throw new Error('The previous desktop has no recoverable runtime.');
+  }
   if (process.platform !== 'darwin' || process.env.PORTAL_DESKTOP_MANAGED !== '1'
     || !bundle || !path.isAbsolute(bundle) || !bundle.endsWith('.app')
     || !identity.releaseDir.startsWith(bundle + path.sep) || !process.execPath.startsWith(bundle + path.sep)
@@ -218,7 +228,12 @@ function desktopOwner(stateDir) {
     throw new Error('Desktop state and bundle must use their canonical paths.');
   }
   fsSync.accessSync(path.dirname(bundle), fsSync.constants.W_OK);
-  return { bundle, desktopProcess, generation };
+  return {
+    bundle,
+    desktopProcess,
+    generation,
+    identity,
+  };
 }
 
 /**
@@ -295,7 +310,7 @@ export async function startDesktopHandover(input, runtime) {
   let held = false;
   let draining = false;
   let transferring = false;
-  let drainId = `desktop-${commandId}`;
+  let drainId = desktopDrainId(commandId);
   async function releaseHold() {
     if (drain.active?.id === drainId && admissionHold()?.drainId === drainId) await drain.release();
     if (admissionHold()?.drainId === drainId) {
@@ -335,6 +350,13 @@ export async function startDesktopHandover(input, runtime) {
       desktopProcess: owner.desktopProcess,
       previousProcess: owner.generation.process,
       previousCommit: owner.generation.commit,
+      previousVersion: owner.generation.version ?? null,
+      previousAgentPool: owner.identity?.agentPool
+        ? {
+          version: owner.identity.agentPool.version ?? null,
+          commit: owner.identity.agentPool.commit ?? null,
+        }
+        : null,
       previousSchema: owner.generation.stateSchema,
       previousDigest: treeDigest(owner.bundle),
       fromGeneration: owner.generation.generation,
@@ -417,4 +439,41 @@ export async function startDesktopHandover(input, runtime) {
   } finally {
     unlock();
   }
+}
+
+/**
+ * Sanitized public summary of a desktop handover record (never includes paths or commands).
+ * @param {any} record
+ */
+export function formatHandoverSummary(record) {
+  if (!record) return null;
+  let terminal = TERMINAL.has(record.phase);
+  let failure = record.detail || record.reason || record.phase === 'rolled_back';
+  let previousPool = record.previousAgentPool && typeof record.previousAgentPool === 'object'
+    ? {
+      version: validVersion(record.previousAgentPool.version),
+      commit: validCommit(record.previousAgentPool.commit),
+    }
+    : null;
+  return {
+    phase: record.phase,
+    intakePausedAt: Number.isFinite(record.intakePausedAt) ? record.intakePausedAt : null,
+    updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : null,
+    intakePauseMs: Number.isFinite(record.intakePauseMs) ? record.intakePauseMs : null,
+    outcome: terminal ? record.phase : null,
+    failure: failure ? 'handover_failed' : null,
+    candidate: (record.version || record.commit)
+      ? {
+        version: validVersion(record.version),
+        commit: validCommit(record.commit),
+      }
+      : null,
+    previous: (record.previousVersion || record.previousCommit || previousPool)
+      ? {
+        version: validVersion(record.previousVersion),
+        commit: validCommit(record.previousCommit),
+        ...(previousPool ? { agentPool: previousPool } : {}),
+      }
+      : null,
+  };
 }

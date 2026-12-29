@@ -84,7 +84,12 @@ beforeEach(() => {
     defaultPrincipal: PERSON.principal,
     branchPushOptions: { repositoryOf: url => (url.startsWith(place.root) ? 'example/demo' : null) },
   });
-  service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
+  service.updateWorkflowBoard({
+    mode: 'autonomous',
+    automation: {
+      worktreeIsolation: true,
+    },
+  }, { gatedBy: 'board.control' });
 });
 
 afterEach(async () => {
@@ -408,7 +413,8 @@ describe('board with one shared copy', () => {
     assert.equal(runOf('one').status, 'running');
   });
 
-  it('gives cards of a project with own copies a copy each, as before', async () => {
+  it('gives a card its own copy when the board explicitly requests isolation', async () => {
+    service.updateWorkflowBoard({ mode: 'autonomous', automation: { worktreeIsolation: true } }, { gatedBy: 'board.control' });
     stateGraph.updateProject('demo', { workingCopy: 'own' }, 'test');
     createCard('one', []);
     assert.equal((await start('one')).ok, true);

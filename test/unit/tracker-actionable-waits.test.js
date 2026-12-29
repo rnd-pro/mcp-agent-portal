@@ -40,6 +40,26 @@ afterEach(async () => {
 });
 
 describe('a claimed row and the return to its orchestrator', () => {
+  it('shows a denied permission and remedy after restart without looping', async () => {
+    await open();
+    await harness.finish(CARD, [
+      'WORKFLOW_RESULT: blocked',
+      'ESCALATION_KIND: insufficient_permission',
+      'ESCALATION_DETAIL: ' + WHY,
+      'ESCALATION_SUGGESTION: Return a scoped browser result.',
+    ].join('\n'));
+    await tick();
+    assert.equal(card().metadata.orchestratorBlock.cause, 'insufficient_permission');
+    let dir = harness.dir;
+    await harness.close();
+    await open(dir);
+    await tick();
+    assert.equal(row().status, 'In progress');
+    assert.match(row().notification, /process guard.*MAIN.*scoped browser result/);
+    assert.equal(harness.pool.calls.length, 0);
+    assert.equal(harness.alerts.length, 0);
+  });
+
   for (let target of ['card', 'run', 'task', 'foreign', 'missing', 'malformed']) {
     it(`surfaces ${target} instead of silently waiting or asking the owner`, async () => {
       await open();

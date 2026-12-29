@@ -236,9 +236,11 @@ describe('managed restart', () => {
       let unhealthy = { ok: false, checks: [{ name: 'pool', state: 'unavailable' }] };
       let late = await restart().settle(runtime(unhealthy, Date.now() - 61_000));
       assert.deepEqual([late.phase, late.reason], ['failed', 'The restarted backend is not healthy: pool.']);
+      assert.equal(late.interruptedDrainId, undefined);
       await interrupted('draining', endedProcess());
       let crashed = await restart().settle(runtime());
       assert.deepEqual([crashed.phase, crashed.reason], ['failed', 'The backend ended during the drain.']);
+      assert.equal(crashed.interruptedDrainId, `restart-${crashed.id}`);
       assert.equal(restart().refusal(), null);
     });
   });

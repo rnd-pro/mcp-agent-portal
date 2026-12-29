@@ -103,7 +103,7 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
       card,
       agent: audit.reviewer,
       prompt: reviewerPrompt(card, audit, auditEvidence(
-        state.runs, deps.checksOf?.(card.id), audit.artifactRevision, card.id,
+        state.runs, deps.checksOf?.(card.id), audit.artifactRevision, card.id, true, audit.scopeRevision,
       )),
       context,
     });

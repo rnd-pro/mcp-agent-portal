@@ -18,7 +18,7 @@ import { createRightsHarness } from './main-rights.js';
 
 export const COMMIT = '1'.repeat(40);
 export const VERSION = '99.0.0-alpha.2';
-export const UPDATE = Object.freeze({ right: 'update', cardId: 'release' });
+export const UPDATE = Object.freeze({ right: 'update', cardId: 'release', publishIfMissing: true });
 export const TEST_RUN = Object.freeze({
   leaseId: 'op-1', commit: COMMIT, commandHash: commandHash(['npm', 'test']), exitReason: 'success', exitCode: 0, endedAt: 500,
 });

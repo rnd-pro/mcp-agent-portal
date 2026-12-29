@@ -35,6 +35,13 @@ describe('independent audit evidence', () => {
     assert.deepEqual(reports.map(report => report.source), ['verified_update']);
     assert.deepEqual(auditEvidence(runs, updates, 'other'), []);
     assert.deepEqual(auditEvidence(runs, updates, null), []);
+    for (let status of ['WAIVED', 'waiver', 'skipped', 'complete']) {
+      let stored = {
+        ...updates,
+        checks: { tests: { ...updates.checks.tests, status } },
+      };
+      assert.deepEqual(auditEvidence(runs, stored, 'rev', 'card', true), []);
+    }
     for (let status of ['failed', 'fail', 'error', ' BLOCKED ', 'rejected']) {
       assert.deepEqual(auditEvidence(runs, {
         ...updates, checks: { tests: { ...updates.checks.tests, status } },

@@ -505,7 +505,8 @@ export function cardEvidence(card) {
       evidence.push({
         kind: 'suspension',
         ref: text(run.id) || '-',
-        detail: suspension.reachedAt ? `suspended at a safe checkpoint${suspension.sessionId ? `, session ${suspension.sessionId}` : ''}` : 'suspension requested, the next safe checkpoint not reached yet',
+        detail: suspension.settledAt ? 'task finished before the requested checkpoint'
+          : suspension.reachedAt ? `suspended at a safe checkpoint${suspension.sessionId ? `, session ${suspension.sessionId}` : ''}` : 'suspension requested, the next safe checkpoint not reached yet',
       });
     }
   }

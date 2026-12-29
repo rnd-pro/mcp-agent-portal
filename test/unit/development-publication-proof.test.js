@@ -43,32 +43,32 @@ describe('proof of a publication', () => {
     assert.deepEqual([suite.github.writes(), suite.record()], [[], null]);
   });
 
-  it('is off without a safe key pair, and names the reason with and without an offered release', async () => {
-    let off = async (expected) => {
+  it('checks the signer only for a missing release and reports its exact refusal', async () => {
+    let off = async (reason, expected) => {
       suite.world.offer = null;
       let answer = await suite.harness.call({ action: 'preview', ...UPDATE });
-      assert.deepEqual([answer.ok, suite.reason()], [false, 'no_update']);
+      assert.deepEqual([answer.ok, suite.reason()], [false, reason]);
       assert.match(answer.error, expected);
       suite.world.offer = { version: VERSION, commit: COMMIT, digest: 'a'.repeat(64) };
       let offered = await suite.harness.call({ action: 'preview', ...UPDATE });
       assert.equal(offered.ok, true);
-      assert.match(offered.publication, expected);
+      assert.equal(offered.change.publish, undefined);
       suite.world.offer.commit = 'e'.repeat(40);
       let other = await suite.harness.call({ action: 'preview', ...UPDATE });
-      assert.deepEqual([other.ok, suite.reason()], [false, 'audit_other_commit']);
+      assert.deepEqual([other.ok, suite.reason()], [false, reason]);
       assert.match(other.error, expected);
     };
     fs.chmodSync(suite.keyFile, 0o644);
-    await off(/publication is off\..*mode 0600/);
+    await off('key_permissions', /mode 0600/);
     fs.chmodSync(suite.keyFile, 0o600);
     fs.renameSync(suite.keyFile, `${suite.keyFile}.moved`);
-    await off(/publication is off\..*no signing key/);
+    await off('key_missing', /no signing key/);
     createSigningKey(suite.keyFile);
-    await off(/publication is off\..*does not belong/);
+    await off('key_mismatch', /does not belong/);
     fs.rmSync(path.join(suite.stateDir, 'runtime-continuity', 'desktop-updates', 'trusted-public-key.pem'));
-    await off(/publication is off\..*no trusted public key/);
+    await off('public_key_missing', /no trusted public key/);
     suite.world.managed = false;
-    await off(/publication is off\..*not the managed desktop app/);
+    await off('not_managed', /not the managed desktop app/);
     assert.deepEqual(suite.github.calls().filter(call => !call.name.startsWith('GET compare/')), []);
   });
 

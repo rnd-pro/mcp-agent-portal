@@ -53,15 +53,15 @@ describe('the turn that follows a restart or an update MAIN started', () => {
   }
 
   /** The real report of a healthy backend, whose clock is later than the result from here on. */
-  function report(right, phase) {
-    let authorization = { cardId: TARGET, taskId: 'any', commit: COMMIT };
+  function report(right, phase, { interruptedDrainId, taskId = harness.sg.get(`${MAIN_RIGHTS_STATE_PATH}/${CHANGE}`)?.taskId } = {}) {
+    let authorization = { cardId: TARGET, taskId, commit: COMMIT };
     if (right === 'restart') {
       writeDurable(managedRestartFile(harness.dir), {
-        id: CHANGE, phase, authorization, requestedAt: 1000, updatedAt: 3000, drain: { suspended: 0 }, reason: null,
+        id: CHANGE, phase, authorization, interruptedDrainId, requestedAt: 1000, updatedAt: 3000, drain: { suspended: 0 }, reason: null,
       });
     } else {
       writeDurable(handoverFile(harness.dir), {
-        id: CHANGE, phase, authorization, stateDir: harness.dir, previousCommit: COMMIT, commit: COMMIT, fromGeneration: 1, generation: 2,
+        id: CHANGE, phase, authorization, interruptedDrainId, stateDir: harness.dir, previousCommit: COMMIT, commit: COMMIT, fromGeneration: 1, generation: 2,
       });
     }
     createChangeResults({
@@ -358,6 +358,204 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     for (let text of ['A child found something.', CHANGE]) assert.ok(prompt().includes(text), text);
   });
 
+  it('does not replay a journal result when the interrupted inbox write succeeds later', async t => {
+    harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'Armed pickup' });
+    apply();
+    await harness.finish('task', UNDECIDED);
+    let commit = harness.sg.commit.bind(harness.sg);
+    let write = t.mock.method(harness.sg, 'commit', (ops, ...args) => {
+      if (ops.some(op => op.path === 'orchestratorInboxes/main')) throw new Error('Inbox unavailable');
+      return commit(ops, ...args);
+    });
+    assert.throws(() => report('restart', 'done'), /Inbox unavailable/);
+    write.mock.restore();
+    harness.clock.value = Date.now() + 1000;
+    await harness.tick();
+    assert.equal(turns(), 2);
+    assert.equal(prompt().split(CHANGE).length, 2);
+    await harness.finish('task', UNDECIDED);
+    report('restart', 'done');
+    await harness.tick();
+    assert.equal(turns(), 2);
+    harness.service.replyToCard({ cardId: 'task', body: 'Check the other part.' }, HUMAN);
+    await harness.tick();
+    assert.equal(turns(), 3);
+    assert.ok(!prompt().includes(CHANGE));
+  });
+
+  it('keeps a result arriving after inbox admission for exactly the next MAIN turn', async t => {
+    apply();
+    await harness.finish('task', UNDECIDED);
+    let { inboxes } = harness.service.orchestration;
+    let start = inboxes.startTurn;
+    t.mock.method(inboxes, 'startTurn', (...args) => {
+      let admitted = start(...args);
+      report('restart', 'done');
+      return admitted;
+    }, { times: 1 });
+    harness.service.replyToCard({ cardId: 'task', body: 'Check the other part.' }, HUMAN);
+    await harness.tick();
+    assert.equal(turns(), 2);
+    assert.ok(!prompt().includes(CHANGE));
+    await harness.finish('task', UNDECIDED);
+    await harness.tick();
+    assert.equal(prompt().split(CHANGE).length, 2);
+    await harness.finish('task', UNDECIDED);
+    await harness.tick();
+    assert.equal(turns(), 3);
+    assert.deepEqual(inboxes.pending('main'), []);
+  });
+
+  it('recognizes a journal result in the prompt even when its timestamp follows the start of the turn', async () => {
+    harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'Armed pickup' });
+    apply();
+    await harness.finish('task', UNDECIDED);
+    let beforeReport = harness.clock.value;
+    report('restart', 'done');
+    harness.clock.value = beforeReport;
+    await harness.tick();
+    assert.equal(prompt().split(CHANGE).length, 2);
+    await harness.finish('task', UNDECIDED);
+    harness.clock.value = Date.now() + 1000;
+    await harness.tick();
+    assert.deepEqual([turns(), block()], [2, 'undecided']);
+  });
+
+  function refusePoolStart(error) {
+    let attempts = 0;
+    let { proxy } = harness.pool;
+    let { requestFromChild } = proxy;
+    proxy.requestFromChild = async (server, method, payload, ...rest) => {
+      if (server === 'agent-pool' && payload?.name === 'delegate_task') {
+        attempts++;
+        throw error;
+      }
+      return requestFromChild.call(proxy, server, method, payload, ...rest);
+    };
+    return () => attempts;
+  }
+
+  async function reload() {
+    let { dir } = harness;
+    await stopBoard(harness);
+    harness = openBoard({ dir, load: true });
+    harness.clock.value = Date.now() + 5000;
+  }
+
+  it('keeps an uncertain MAIN delivery for diagnosis even when its message mentions capacity', async () => {
+    apply('update');
+    await harness.finish('task', UNDECIDED);
+    let attempts = refusePoolStart(Object.assign(new Error('Connection lost while at capacity'), { deliveryUnknown: true }));
+    report('update', 'rolled_back');
+    await harness.tick();
+    let run = harness.runOf('task');
+    assert.equal(run.deliveryUnknown, true);
+    assert.equal(block(), 'run_recovery');
+    assert.equal(harness.card('task').metadata.orchestratorBlock.runId, run.id);
+    harness.clock.value += 3_600_000;
+    await harness.tick();
+    assert.deepEqual([turns(), attempts(), queued().length], [2, 1, 0]);
+  });
+
+  it('keeps the rollback result queued until Agent Pool is running and delivers it once across restarts', async () => {
+    harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'Armed pickup' });
+    apply('update');
+    await harness.finish('task', UNDECIDED);
+    await reload();
+    let attempts = refusePoolStart(Object.assign(new Error('Server not running'), {
+      code: 'server_not_running',
+      server: 'agent-pool',
+    }));
+    report('update', 'rolled_back');
+    await harness.tick();
+    let [entry] = queued();
+    assert.deepEqual([turns(), attempts(), harness.pool.calls.length, queued().length], [1, 1, 0, 1]);
+    assert.equal(entry.capacityWait.reason, 'server_not_running');
+    assert.ok(entry.notBefore > harness.clock.value);
+    assert.equal(harness.service.orchestration.inboxes.read('main').runId, null);
+    await harness.tick();
+    assert.equal(attempts(), 1);
+    await reload();
+    harness.clock.value = entry.notBefore + 1;
+    await harness.tick();
+    let run = harness.runOf('task');
+    assert.deepEqual([turns(), harness.pool.calls.length, run.launch.trigger], [2, 1, 'runtime']);
+    assert.equal(prompt().split(CHANGE).length, 2);
+    assert.match(prompt(), /rolled_back/);
+    assert.deepEqual(run.runtimeResultIds, [prompt().match(/\(journal:([^)]+)\)/)[1]]);
+    await harness.finish('task', UNDECIDED);
+    await reload();
+    report('update', 'rolled_back');
+    await harness.tick();
+    assert.deepEqual([turns(), harness.pool.calls.length, queued().length], [2, 0, 0]);
+  });
+
+  for (let peer of ['paused', 'deferred', 'already notified']) {
+    it(`restores the initiating armed turn once after rollback when another card is ${peer}`, async () => {
+      harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'Armed pickup' });
+      apply('update');
+      await harness.finish('task', UNDECIDED);
+      let queuedPeer = peer !== 'already notified';
+      let notBefore = peer === 'deferred' ? Date.now() + 86_400_000 : null;
+      if (queuedPeer) {
+        let other = harness.readyCard('other', { projectId: null, metadata: { mainRequest: true } });
+        let entry = harness.service.enqueueWorkItem(harness.service.ensureBoard(), other, { notBefore });
+        assert.equal(entry.ok, true);
+        if (peer === 'paused') harness.patchCard('other', { recoveryFlags: ['blocked'] });
+      }
+      let { dir } = harness;
+      let previous = 'b'.repeat(40);
+      await reload();
+      writeDurable(handoverFile(dir), {
+        id: CHANGE, phase: 'rolled_back', authorization: { cardId: TARGET, commit: COMMIT },
+        stateDir: dir, previousCommit: previous, commit: COMMIT, fromGeneration: 1, generation: 3,
+        reason: 'Unhealthy candidate',
+      });
+      let wakes = 0;
+      let notify = (commit, generation) => createChangeResults({
+        stateDir: dir,
+        stateGraph: harness.sg,
+        claimed: () => /** @type {any} */ ({ commit, generation, activationId: CHANGE }),
+        wake: () => { wakes++; },
+      }).report();
+      notify(previous, 2);
+      notify(COMMIT, 3);
+      await harness.tick();
+      assert.deepEqual([wakes, turns()], [0, 1]);
+      notify(previous, 3);
+      notify(previous, 3);
+      if (!queuedPeer) {
+        await harness.task('other');
+        await harness.finish('other', UNDECIDED);
+        assert.deepEqual(harness.service.orchestration.inboxes.pending('main'), []);
+        let expires = harness.clock.value + 60_000;
+        record('workflowLeases', { id: 'task', cardId: 'task', leaseOwner: 'other', leaseExpiresAt: expires });
+        await harness.tick();
+        assert.equal(turns(), 1);
+        assert.equal(queued().length, 0);
+        harness.clock.value = expires + 1;
+      }
+      await harness.tick();
+      assert.deepEqual([wakes, turns()], [1, 2]);
+      assert.equal(harness.runOf('task').launch.trigger, 'runtime');
+      assert.equal(prompt().split(CHANGE).length, 2);
+      assert.match(prompt(), /rolled_back/);
+      assert.match(prompt(), /Unhealthy candidate/);
+      await harness.finish('task', UNDECIDED);
+      await reload();
+      notify(previous, 3);
+      await harness.tick();
+      assert.deepEqual([wakes, turns(), harness.pool.calls.length], [1, 2, 0]);
+      assert.equal(harness.sg.get(`${MAIN_RIGHTS_STATE_PATH}/${CHANGE}`).failed, true);
+      if (queuedPeer) {
+        let entries = Object.values(harness.sg.get('workflowQueueEntries'));
+        assert.deepEqual(entries.map(entry => [entry.cardId, entry.notBefore]), [['other', notBefore]]);
+        assert.equal(harness.turns('other').length, 0);
+        if (peer === 'paused') assert.ok(harness.card('other').recoveryFlags.includes('blocked'));
+      }
+    });
+  }
+
   it('starts no further turn after another backend start', async () => {
     apply();
     await harness.finish('task', UNDECIDED);
@@ -371,6 +569,241 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     await harness.tick();
     assert.deepEqual([turns(), block()], [2, 'undecided']);
   });
+
+  // The durable task left by load-reconcile when the backend died before a suspension receipt.
+  async function loseDuringDrain({ drainId = `desktop-${CHANGE}`, runPatch = {}, taskPatch = {}, held = false } = {}) {
+    let run = harness.runOf('task');
+    let [id] = run.taskIds;
+    harness.sg.merge(`workflowRuns/${run.id}`, {
+      suspension: { drainId, requestedAt: harness.clock.value, taskIds: [id] }, ...runPatch,
+    });
+    let task = {
+      status: 'lost', completedAt: harness.clock.value, continuity: { outcome: 'lost', at: harness.clock.value },
+      pid: 2_147_483_647, workflowRunId: run.id, workflowCardId: run.cardId, chatId: run.sessionChatId,
+      error: 'Server restarted', events: [], ...taskPatch,
+    };
+    harness.sg.commit([{ op: 'set', path: `tasks/${id}`, value: task }], 'test');
+    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id });
+    assert.deepEqual([harness.runOf('task').status, block()], held ? ['running', undefined] : ['error', 'run_recovery']);
+    return run;
+  }
+
+  for (let [mode, right, phase] of [['armed', 'update', 'cancelled'], ['autonomous', 'restart', 'failed']]) {
+    it(`delivers the interrupted ${right} once after a crash during drain on an ${mode} board`, async () => {
+      harness.service.updateWorkflowBoard({ patch: { mode }, actor: 'test', reason: 'pickup' });
+      apply(right);
+      let drainId = `${right === 'update' ? 'desktop' : 'restart'}-${CHANGE}`;
+      let notify = () => report(right, phase, { interruptedDrainId: drainId });
+      if (mode === 'armed') notify();
+      let lost = await loseDuringDrain({ drainId });
+      if (mode === 'autonomous') {
+        await harness.tick();
+        assert.deepEqual([turns(), block()], [1, 'run_recovery'], 'no wake on loss alone');
+        notify();
+      }
+      harness.patchCard('task', { recoveryFlags: ['blocked'] });
+      await reload();
+      await harness.tick();
+      assert.deepEqual([turns(), block()], [1, 'run_recovery'], 'respect a pause across restart');
+      harness.patchCard('task', { recoveryFlags: [] });
+      await harness.tick();
+      let next = harness.runOf('task');
+      assert.deepEqual([turns(), block(), next.sessionChatId], [2, undefined, lost.sessionChatId]);
+      assert.equal(harness.sg.get(`workflowRuns/${lost.id}`).status, 'error');
+      assert.equal(next.runtimeResultIds.length, 1);
+      assert.equal(prompt().split('\n').filter(line => line.includes(`${CHANGE}: ${phase}`)).length, 1);
+      await harness.finish('task', UNDECIDED);
+      await reload();
+      notify();
+      await harness.tick();
+      assert.deepEqual([turns(), block(), queued().length], [2, 'undecided', 0]);
+    });
+  }
+
+  for (let [name, patch] of [
+    ['no suspension', { runPatch: { suspension: null } }],
+    ['another drain', { drainId: 'desktop-previous' }],
+    ['uncertain delivery', { runPatch: { deliveryUnknown: true } }],
+    ['another conversation', { taskPatch: { chatId: 'other' } }],
+    ['a different scope', { runPatch: { stageScopeRevision: 'other' } }],
+    ['unverified loss', { taskPatch: { continuity: null } }],
+  ]) {
+    it(`preserves the MAIN stop for ${name} despite a cancelled update`, async () => {
+      apply('update');
+      await loseDuringDrain(patch);
+      report('update', 'cancelled', { interruptedDrainId: `desktop-${CHANGE}` });
+      await harness.tick();
+      assert.deepEqual([turns(), block(), queued().length], [1, 'run_recovery', 0]);
+    });
+  }
+
+  for (let [right, phase] of [['restart', 'done'], ['update', 'committed'], ['update', 'rolled_back']]) {
+    for (let drained of [true, false]) {
+      for (let early of [true, false]) {
+        it(`tells a lost turn once that its ${right} is ${phase}, ${drained ? 'with' : 'without'} a drain, report ${early ? 'before' : 'after'} the loss`, async () => {
+          apply(right);
+          if (early) report(right, phase);
+          await loseDuringDrain({
+            drainId: `${right === 'update' ? 'desktop' : 'restart'}-${CHANGE}`,
+            runPatch: drained ? {} : { suspension: null },
+          });
+          if (!early) {
+            await harness.tick();
+            assert.deepEqual([turns(), block()], [1, 'run_recovery'], 'the order is not repeated');
+            report(right, phase);
+          }
+          await harness.tick();
+          assert.deepEqual([turns(), block()], [2, undefined]);
+          assert.equal(prompt().split('\n').filter(line => line.includes(`${CHANGE}: ${phase}`)).length, 1);
+          assert.notEqual(harness.card('task').metadata.escalation?.kind, 'needs_human', 'the owner is not asked');
+          await harness.finish('task', UNDECIDED);
+          await reload();
+          report(right, phase);
+          await harness.tick();
+          assert.deepEqual([turns(), block()], [2, 'undecided']);
+        });
+      }
+    }
+  }
+
+  let toldOnce = () => {
+    assert.deepEqual([turns(), block()], [2, undefined]);
+    assert.equal(harness.pool.calls.filter(call => call.prompt.includes(`${CHANGE}: committed`)).length, 1);
+    assert.notEqual(harness.card('task').metadata.escalation?.kind, 'needs_human', 'the owner is not asked');
+  };
+
+  it('tells a lost turn its result after the turn of another card on an armed board', async () => {
+    harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'pickup' });
+    apply('update');
+    await loseDuringDrain();
+    await harness.task('other');
+    harness.service.replyToCard({ cardId: 'other', body: 'Start.' }, HUMAN);
+    await harness.tick();
+    assert.equal(harness.runOf('other')?.status, 'running');
+    report('update', 'committed');
+    await harness.tick();
+    assert.deepEqual([turns(), block()], [1, undefined], 'the result waits for MAIN');
+    await harness.finish('other', UNDECIDED);
+    await harness.tick();
+    await harness.tick();
+    toldOnce();
+  });
+
+  for (let mode of ['paused', 'draining']) it(`tells a lost turn its result when the ${mode} board resumes`, async () => {
+    apply('update');
+    await loseDuringDrain();
+    harness.service.updateWorkflowBoard({ patch: { mode }, actor: 'test', reason: 'pause' });
+    report('update', 'committed');
+    await harness.tick();
+    assert.deepEqual([turns(), block()], [1, undefined]);
+    harness.service.updateWorkflowBoard({ patch: { mode: 'autonomous' }, actor: 'test', reason: 'resume' });
+    await harness.tick();
+    toldOnce();
+  });
+
+  it('tells a lost turn its result also when the queue is drained before the next tick', async () => {
+    apply('update');
+    await loseDuringDrain();
+    report('update', 'committed');
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    await harness.tick();
+    toldOnce();
+  });
+
+  for (let mode of ['autonomous', 'armed']) {
+    for (let end of ['done', 'rejected', 'deleted']) {
+      for (let first of ['result', 'dependency']) {
+        it(`tells a lost turn on an ${mode} board its result with a dependency that is ${end}, ${first} first`, async () => {
+          harness.service.updateWorkflowBoard({ patch: { mode: 'paused' }, actor: 'test', reason: 'setup' });
+          await harness.service.createWorkItem({ id: 'dep', title: 'Dependency', columnId: 'backlog', autoOrchestrate: false });
+          harness.patchCard('dep', { recoveryFlags: ['blocked'] });
+          harness.service.updateWorkflowBoard({ patch: { mode }, actor: 'test', reason: 'pickup' });
+          apply('update');
+          harness.service.linkDependency({ cardId: 'task', dependsOn: ['dep'] }, HUMAN);
+          await loseDuringDrain();
+          let settle = () => (end === 'deleted'
+            ? harness.sg.commit([{ op: 'delete', path: 'workflowCards/dep' }], 'test')
+            : harness.patchCard('dep', { columnId: end, lifecycle: 'idle' }));
+          let steps = [() => report('update', 'committed'), settle];
+          if (first === 'dependency') steps.reverse();
+          for (let step of steps) {
+            step();
+            await harness.tick();
+            await harness.tick();
+          }
+          for (let hour = 0; hour < 30 && turns() < 2; hour++) {
+            harness.clock.value += 3_600_000;
+            await harness.tick();
+          }
+          toldOnce();
+        });
+      }
+    }
+  }
+
+  for (let mode of ['autonomous', 'armed']) {
+    for (let lost of [true, false]) {
+      it(`tells a card on an ${mode} board its result when a blocker is removed after hours, turn ${lost ? 'lost' : 'ended'}`, async () => {
+        harness.service.updateWorkflowBoard({ patch: { mode }, actor: 'test', reason: 'pickup' });
+        apply('update');
+        if (lost) await loseDuringDrain();
+        else await harness.finish('task', UNDECIDED);
+        harness.service.updateWorkItem({ cardId: 'task', patch: { blockers: ['Wait for the vendor'] } }, HUMAN);
+        report('update', 'committed');
+        for (let step = 0; step < 24; step++) {
+          harness.clock.value += 1_800_000;
+          await harness.tick();
+        }
+        assert.equal(turns(), 1);
+        assert.notEqual(harness.card('task').metadata.escalation?.kind, 'needs_human', 'the blocker is no question');
+        harness.service.updateWorkItem({ cardId: 'task', patch: { blockers: [] } }, HUMAN);
+        await harness.tick();
+        toldOnce();
+      });
+    }
+  }
+
+  it('keeps the stop for missing credits despite an effective change', async () => {
+    apply('update');
+    await loseDuringDrain();
+    harness.patchCard('task', {}, {
+      orchestratorBlock: {
+        ...harness.card('task').metadata.orchestratorBlock,
+        code: 'provider_credits',
+      },
+    });
+    report('update', 'committed');
+    await harness.tick();
+    assert.deepEqual([turns(), block()], [1, 'run_recovery']);
+  });
+
+  for (let [name, pid] of [['a live worker', process.pid], ['an unknown worker', null]]) {
+    it(`starts no turn beside ${name} despite a cancelled update`, async () => {
+      apply('update');
+      await loseDuringDrain({ taskPatch: { pid }, held: true });
+      report('update', 'cancelled', { interruptedDrainId: `desktop-${CHANGE}` });
+      await harness.tick();
+      assert.deepEqual([turns(), harness.runOf('task').status, queued().length], [1, 'running', 0]);
+    });
+  }
+
+  for (let [reason, right, details] of [
+    ['a different operation', 'restart', { interruptedDrainId: `desktop-${CHANGE}` }],
+    ['a foreign authorization', 'update', { interruptedDrainId: `desktop-${CHANGE}`, taskId: 'other' }],
+    ['a withdrawal', 'update', {}],
+    ['an expired drain', 'update', { interruptedDrainId: `desktop-${CHANGE}` }],
+  ]) {
+    it(`keeps the stop after ${reason} under the same id`, async () => {
+      apply('update');
+      if (reason === 'an expired drain') {
+        harness.sg.commit([{ op: 'set', path: `runtimeContinuity/drains/desktop-${CHANGE}`, value: { outcome: 'deadline' } }], 'test');
+      }
+      await loseDuringDrain();
+      report(right, right === 'restart' ? 'failed' : 'cancelled', details);
+      await harness.tick();
+      assert.deepEqual([turns(), block(), queued().length], [1, 'run_recovery', 0]);
+    });
+  }
 
   for (let [name, early] of [['before', false], ['after', true]]) {
     it(`gives a suspended run that resumes ${name} the report one turn with the result`, async () => {

@@ -16,6 +16,7 @@ import { environmentHash, git, neededGates, readContent } from './test-gate/cont
 import { GateRecords, isConclusive, recordsFolder } from './test-gate/records.js';
 import { EXIT_CHANGED, EXIT_INTERRUPTED, runGate } from './test-gate/run.js';
 import { GATES, suitesOf } from './test-gate/suites.js';
+import { managedPlaywrightStatus, withManagedPlaywrightGate } from '../src/node/browser/managed-playwright.js';
 
 const USAGE = `Usage: npm run test:gate -- [<gate>...] [<test file>...] [options]
   no gate              every gate the changes since the base need
@@ -35,6 +36,21 @@ const EXIT_TIMEOUT = 124;
 const JOIN_ATTEMPTS = 3;
 const SHOWN_NAMES = 20;
 const SCRIPT = fileURLToPath(import.meta.url);
+
+function selectManagedBrowser() {
+  let managed = managedPlaywrightStatus();
+  if (!managed.available || !managed.browserExecutable) {
+    return {
+      executable: null,
+      reason: managed.reason ?? 'browser executable missing',
+    };
+  }
+  return {
+    executable: managed.browserExecutable,
+    identity: `${managed.version}:${managed.browserRevision}`,
+    reason: null,
+  };
+}
 
 /** @param {string} text */
 function say(text) {
@@ -237,7 +253,19 @@ async function main(args) {
   let records = new GateRecords(recordsFolder(root));
   if (args[0] === 'inside-operation') {
     let [, operation, key, environment, caller, gate, ...files] = args;
-    return runGate({
+    if (gate === 'browser') {
+      let managed = selectManagedBrowser();
+      if (!managed.executable) {
+        say(`browser: managed Playwright is unavailable: ${managed.reason}`);
+        return 1;
+      }
+      if (process.env.CHROME_PATH !== managed.executable
+        || process.env.PORTAL_MANAGED_PLAYWRIGHT_IDENTITY !== managed.identity) {
+        say('browser: managed Playwright changed after the gate input was recorded; rerun the gate');
+        return EXIT_CHANGED;
+      }
+    }
+    let run = () => runGate({
       root,
       records,
       gate,
@@ -247,6 +275,7 @@ async function main(args) {
       environment,
       caller,
     });
+    return gate === 'browser' ? withManagedPlaywrightGate(run) : run();
   }
   let { values, positionals } = parseArgs({
     args,
@@ -290,6 +319,15 @@ async function main(args) {
   for (let signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { interrupted = true; });
   let status = 0;
   for (let gate of gates) {
+    if (gate === 'browser') {
+      let managed = selectManagedBrowser();
+      if (!managed.executable) {
+        say(`browser: managed Playwright is unavailable: ${managed.reason}`);
+        return 1;
+      }
+      process.env.CHROME_PATH = managed.executable;
+      process.env.PORTAL_MANAGED_PLAYWRIGHT_IDENTITY = managed.identity;
+    }
     let exitCode = await passGate({
       root,
       records,

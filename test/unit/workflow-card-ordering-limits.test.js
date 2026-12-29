@@ -66,6 +66,79 @@ let decompose = (cardId, childItems, childColumnId = 'backlog') => ({
 });
 
 describe('an orchestrator restarts a card once', () => {
+  let denied = [
+    'WORKFLOW_RESULT: blocked',
+    'ESCALATION_KIND: insufficient_permission',
+    'ESCALATION_DETAIL: No authorized checkout of the target revision.',
+    'ESCALATION_SUGGESTION: Supply the verified checkout.',
+  ].join('\n');
+
+  async function stoppedProject(siblings = []) {
+    let harness = openBoard();
+    harness.service.updateWorkflowBoard({ mode: 'armed' }, HUMAN);
+    await split(harness, [item('b', 'shop'), ...siblings]);
+    assert.equal((await harness.call('task', move('b'))).status, 'accepted');
+    await harness.finish('b', denied);
+    await harness.tick();
+    let stop = harness.card('b').metadata.orchestratorBlock;
+    assert.equal(stop.cause, 'insufficient_permission');
+    assert.equal(stop.runId, harness.runOf('b').id);
+    assert.equal(harness.turns('b').length, 1);
+    return harness;
+  }
+
+  function resumeOrder(harness) {
+    return {
+      ...move('b'),
+      boardId: harness.board.id,
+      expectedVersion: harness.card('b').version,
+      reason: 'The assigned checkout now contains the verified revision.',
+    };
+  }
+
+  it('MAIN passes the changed condition to the stopped project once and a repeated refusal stays stopped', async () => {
+    let harness = await stoppedProject();
+    let before = harness.card('b');
+    let order = resumeOrder(harness);
+    assertRefused(await harness.call('task', move('b')), /expectedVersion/, 'missing version');
+    for (let patch of [
+      { expectedVersion: before.version - 1 }, { boardId: 'other' },
+      { reason: ' ' }, { reason: before.metadata.orchestratorBlock.detail },
+    ]) {
+      assertRefused(await harness.call('task', { ...order, ...patch }), /expectedVersion|what changed/, JSON.stringify(patch));
+    }
+    assert.deepEqual(harness.card('b'), before);
+    let result = await harness.call('task', order, { route: 'call_tool' });
+    assert.equal(result.status, 'accepted', JSON.stringify(result));
+    assert.equal(result.reason, order.reason);
+    await harness.tick();
+    let current = harness.card('b');
+    assert.equal(current.metadata.orchestratorBlock, undefined);
+    assert.equal(current.metadata.escalation, undefined);
+    assert.equal(current.approvalMode, before.approvalMode);
+    assert.equal(harness.runOf('b').roleRouting.stage, 'orchestrate');
+    assert.match(harness.pool.calls.at(-1).prompt, /No authorized checkout[^]*assigned checkout now contains the verified revision/);
+    assertRefused(await harness.call('task', order), /active run/, 'duplicate during the turn');
+    await harness.finish('b', denied);
+    await harness.tick();
+    assertRefused(await harness.call('task', resumeOrder(harness)), /already restarted/, 'same refusal at a new version');
+    assert.equal(harness.card('b').metadata.orchestratorBlock.cause, 'insufficient_permission');
+    assert.equal(harness.turns('b').length, 2);
+  });
+
+  it('a technical restart respects the owner decision, pause and actual parent chain', async () => {
+    let harness = await stoppedProject([item('a', 'shop')]);
+    assert.equal((await harness.call('task', move('a'))).status, 'accepted');
+    assertRefused(await harness.call('a', resumeOrder(harness)), /responsible parent/, 'same-project sibling');
+    harness.patchCard('b', {}, { awaitingHuman: { stage: 'ready', at: 1 } });
+    assertRefused(await harness.call('task', resumeOrder(harness)), /waits for the owner/, 'owner decision');
+    harness.patchCard('b', {}, { awaitingHuman: null });
+    await harness.service.controlWorkItem({ cardId: 'b', action: 'pause', reason: 'Paused.' }, HUMAN);
+    assertRefused(await harness.call('task', resumeOrder(harness)), /is paused/, 'owner pause');
+    assert.equal(harness.card('b').metadata.orchestratorBlock.cause, 'insufficient_permission');
+    assert.equal(harness.turns('b').length, 1);
+  });
+
   it('two cards of a project do not restart each other in a loop', async () => {
     let harness = openBoard();
     for (let id of ['a', 'b']) {
@@ -127,25 +200,70 @@ describe('an orchestrator restarts a card once', () => {
     assert.equal(harness.turns('b').length, 2);
   });
 
-  it('tells the open parent card of a project once', async () => {
+  for (let result of ['completed', 'needs_follow_up']) {
+    it(`tells the open project parent once after ${result}`, async () => {
+      let harness = openBoard();
+      await projectTurn(harness);
+      let created = await harness.service.createWorkItem({ ...item('part', 'shop'), columnId: 'ideas', parentCardId: 'b' }, HUMAN);
+      assert.equal(created.ok, true, JSON.stringify(created));
+      harness.patchCard('part', { columnId: 'ready' }, {
+        reportedOutcome: 'stopped:1',
+        orchestratorReturns: {
+          count: 1,
+          restartedAt: 1,
+        },
+      });
+      await harness.finish('a', 'WAIT_FOR: external-1 | x\nWORKFLOW_RESULT: completed');
+      await harness.service.orchestrateWorkItem({ cardId: 'part', force: true });
+      await harness.finish('part', 'No next step.\nWORKFLOW_RESULT: ' + result);
+      await harness.tick();
+      let told = () => (harness.card('b').metadata.returns ?? []).filter(entry => /Card part stopped again/.test(entry.detail));
+      assert.equal(told().length, 1);
+      let stop = harness.card('part').metadata.orchestratorBlock;
+      assert.equal(told()[0].payload.runId, stop.runId);
+      assert.equal(harness.card('part').metadata.reportedOutcome, `stopped:restart_cap:${stop.at}`);
+      await harness.tick();
+      assert.equal(told().length, 1);
+      assert.equal(harness.turns('part').length, 1);
+    });
+  }
+
+  it('delivers an older stop on reconciliation without clearing a newer permission refusal', async () => {
     let harness = openBoard();
     await projectTurn(harness);
-    let created = await harness.service.createWorkItem({ ...item('part', 'shop'), columnId: 'ideas', parentCardId: 'b' }, HUMAN);
-    assert.equal(created.ok, true, JSON.stringify(created));
-    harness.patchCard('part', { columnId: 'ready' }, {
-      orchestratorReturns: {
-        count: 1,
-        restartedAt: 1,
-      },
+    let refusal = { cause: 'insufficient_permission', detail: 'No authorized test host', at: 300 };
+    harness.patchCard('task', {}, { orchestratorBlock: refusal });
+    harness.patchCard('b', {}, {
+      reportedOutcome: 'stopped:100',
+      orchestratorBlock: { cause: 'restart_cap', detail: 'No next step', at: 200, runId: 'run-old' },
     });
-    await harness.finish('a', 'WAIT_FOR: external-1 | x\nWORKFLOW_RESULT: completed');
-    await harness.service.orchestrateWorkItem({ cardId: 'part', force: true });
-    await harness.finish('part', UNDECIDED);
-    let told = () => harness.card('b').metadata.returns.filter(entry => /Card part stopped again/.test(entry.detail));
     await harness.tick();
-    assert.equal(told().length, 1);
+    let parent = harness.card('task');
+    assert.equal(parent.metadata.orchestratorBlock?.cause, refusal.cause);
+    assert.equal(parent.metadata.returns.filter(entry => entry.payload?.runId === 'run-old').length, 1);
+    assert.ok(parent.metadata.returns.some(entry => entry.runId === 'run-old'));
+    assert.equal(harness.turns('task').length, 1);
+  });
+
+  it('recognizes an old direct delivery after the child history rotated', async () => {
+    let harness = openBoard();
+    await projectTurn(harness);
+    let stop = { cause: 'restart_cap', detail: 'No next step', at: 200, runId: 'run-old' };
+    harness.patchCard('b', {}, { orchestratorBlock: stop, returns: [] });
+    harness.patchCard('task', {}, {
+      returns: [{
+        eventId: 'routed-previous', correlationId: 'task', kind: 'discovered',
+        payload: { fromCardId: 'b', cause: stop.cause, runId: stop.runId },
+        detail: stop.detail, raisedAt: 200, consumedAt: 201,
+      }],
+    });
     await harness.tick();
-    assert.equal(told().length, 1);
+    assert.equal(harness.card('task').metadata.returns.length, 1);
+    assert.equal(harness.card('b').metadata.reportedOutcome, 'stopped:restart_cap:200');
+    harness.patchCard('task', {}, { returns: [] });
+    await harness.tick();
+    assert.equal(harness.card('task').metadata.returns.length, 0);
+    assert.equal(harness.turns('task').length, 1);
   });
 
   it('counts again after an owner reply, before or after the stop, and after a stage request', async () => {

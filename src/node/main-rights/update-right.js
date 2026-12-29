@@ -123,24 +123,11 @@ export function publicationSteps({ sg, runtime }) {
   };
 }
 
-/** @returns {Promise<string|null>} why publishing is off */
-async function publicationOff(publication) {
-  try {
-    await publication.assertReady();
-    return null;
-  } catch (error) {
-    if (!(error instanceof RightRefusal)) throw error;
-    return `Automatic publication is off. ${error.message.replace(/\.$/, '')}.`;
-  }
-}
-
-/** The publication of the commit the card's audit passed, or null when the signed candidate of that commit is offered. */
-async function publicationPreview(deps, publication, { cardId, candidate }) {
-  let commit = auditedCommit(deps.sg, cardId);
-  if (candidate?.commit === commit) return null;
+async function publicationPreview(deps, publication, cardId, commit) {
+  if (!publication) throw new RightRefusal('publication_off', 'Automatic publication is off');
   let authorization = await authorizeUpdate(deps, { cardId, commit });
   let { version, publicKey, actions } = await publication.plan(commit);
-  return { target: 'portal.development', change: { version, commit, authorization, publicKey, actions } };
+  return { target: 'portal.development', change: { publish: true, version, commit, authorization, publicKey, actions } };
 }
 
 async function candidatePreview(deps, { cardId, candidate }) {
@@ -173,32 +160,24 @@ async function publish(deps, { version, commit, authorization, publicKey }, anno
   });
 }
 
-/**
- * MAIN names the release card only: the candidate comes from the signed Development channel, the proof for its commit
- * from the server, and apply is bound to the ones shown. When the channel does not have the audited commit yet, the
- * server publishes it first (development-publication.js).
- * @type {import('./main-rights-service.js').RightHandler}
- */
+/** @type {import('./main-rights-service.js').RightHandler} */
 export const updateRight = {
-  async preview(deps, { cardId }) {
+  async preview(deps, { cardId, publishIfMissing = false }) {
+    if (typeof publishIfMissing !== 'boolean') {
+      throw new RightRefusal('invalid_value', 'publishIfMissing must be a boolean');
+    }
     let candidate = await deps.runtime.updates.check();
     let publication = deps.runtime.publication();
     publication?.assertIdle();
-    let off = publication && await publicationOff(publication);
-    if (publication && !off) {
-      let preview = await publicationPreview(deps, publication, { cardId, candidate });
-      if (preview) return preview;
+    if (publishIfMissing) {
+      let commit = auditedCommit(deps.sg, cardId);
+      if (candidate?.commit !== commit) return publicationPreview(deps, publication, cardId, commit);
     }
-    try {
-      let preview = await candidatePreview(deps, { cardId, candidate });
-      return off ? { ...preview, notes: { publication: off } } : preview;
-    } catch (error) {
-      throw off && error instanceof RightRefusal ? new RightRefusal(error.code, `${error.message}. ${off}`) : error;
-    }
+    return candidatePreview(deps, { cardId, candidate });
   },
 
   async apply(deps, { change }, { announce }) {
-    if (change.actions) return publish(deps, change, announce);
+    if (change.publish === true) return publish(deps, change, announce);
     let { authorization, ...offered } = change;
     let { cardId, commit } = authorization;
     deps.runtime.publication()?.assertIdle();

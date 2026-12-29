@@ -53,6 +53,12 @@ import { runtimeSnapshot } from '../runtime-snapshot/index.js';
 import { workspaceView } from '../workspace-view.js';
 import { hostFeed } from '../host-feed.js';
 import { processFeed } from '../process-feed.js';
+import { closeManagedPlaywrightBrowsers } from '../browser/managed-playwright.js';
+import { createManagedPlaywrightMcp } from './managed-playwright-mcp.js';
+import {
+  enableEmbeddedShutdown,
+  shutdownPool,
+} from '../../../packages/agent-pool-mcp/src/runner/process-manager.js';
 import { createChatRunRoute } from './routes/chat-run.js';
 import { runHandler } from './routes/http.js';
 import { createServerDemoMode } from './demo-mode.js';
@@ -77,6 +83,11 @@ let DIST_WEB_DIR = path.join(ROOT_DIR, 'dist', 'web');
 let PACKAGES_DIR = path.join(ROOT_DIR, 'packages');
 let NODE_MODULE_PACKAGE_NAMES = new Set(['symbiote-ui', 'symbiote-engine']);
 const INTERNAL_TASK_STATE_TIMEOUT_MS = 5_000;
+let defaultManagedPlaywrightMcp = createManagedPlaywrightMcp();
+
+function managedPlaywrightMcpOf(proxyManager) {
+  return proxyManager?.managedPlaywrightMcp || defaultManagedPlaywrightMcp;
+}
 
 /**
  * The URL of a request, or null for a target that is none, such as `//`.
@@ -333,27 +344,122 @@ function proxyToBackend(req, res, url, proxyManager) {
   res.end(JSON.stringify({ error: 'Unknown API endpoint or server not found' }));
 }
 
+function trackHttpShutdown(server, onListenError) {
+  let sockets = new Set();
+  let phase = 'starting';
+  let stopping = false;
+  let closeStarted = false;
+  let finishShutdown;
+
+  function destroySockets() {
+    for (let socket of sockets) socket.destroy();
+  }
+
+  function requestClose() {
+    if (closeStarted || phase === 'closed' || phase === 'failed') return;
+    closeStarted = true;
+    try {
+      server.close(error => {
+        if (error) destroySockets();
+        finishShutdown?.(error);
+      });
+    } catch (error) {
+      destroySockets();
+      finishShutdown?.(error);
+    }
+  }
+
+  function removeStartupListeners() {
+    server.off('listening', onListening);
+    server.off('error', onError);
+  }
+
+  function onListening() {
+    phase = 'listening';
+    removeStartupListeners();
+    if (stopping) requestClose();
+  }
+
+  function failListen(error) {
+    phase = 'failed';
+    removeStartupListeners();
+    server.off('connection', onConnection);
+    if (stopping) finishShutdown?.(error);
+  }
+
+  function onError(error) {
+    failListen(error);
+    if (!stopping) onListenError(error);
+  }
+
+  function onConnection(socket) {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    if (stopping) socket.destroy();
+  }
+
+  function onClose() {
+    phase = 'closed';
+    removeStartupListeners();
+    server.off('connection', onConnection);
+    finishShutdown?.();
+  }
+
+  server.on('connection', onConnection);
+  server.once('listening', onListening);
+  server.once('error', onError);
+  server.once('close', onClose);
+
+  function closeHttpServer() {
+    stopping = true;
+    if (phase === 'closed' || phase === 'failed') return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let timer = setTimeout(() => {
+        finishShutdown(new Error('HTTP shutdown timed out; remaining sockets were terminated.'));
+        destroySockets();
+      }, 10_000);
+      finishShutdown = (error) => {
+        clearTimeout(timer);
+        finishShutdown = null;
+        if (error) reject(error);
+        else resolve();
+      };
+      if (phase === 'listening') requestClose();
+    });
+  }
+
+  return { close: () => closeHttpServer(), failListen };
+}
+
 /**
  * Start the web server with HTTP API + static file serving.
  * @param {string} projectRoot
  * @param {object} [options]
  * @param {ReturnType<typeof import('../runtime-continuity/desktop-trial.js').beginDesktopTrial>}
  *   [options.desktopTrial]
+ * @param {(code: number) => Promise<void>} [options.onShutdownRequested]
  * @returns {{server: http.Server, proxyManager: MCPProxyManager, networkAccess: object,
- *   startBackgroundServices: () => void}}
+ *   startBackgroundServices: () => void, shutdown: () => Promise<void>}}
  */
-export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
+export function startWebServer(projectRoot, {
+  desktopTrial = null,
+  onShutdownRequested = null,
+  managedPlaywrightMcp = null,
+} = {}) {
   let webRoot = resolveWebRoot();
   let networkAccess = getNetworkAccessConfig();
   let requestedPort = resolveRequestedPort();
   if (desktopTrial && requestedPort !== desktopTrial.port) {
     throw new Error('Desktop handover requires the recorded listening port.');
   }
+  enableEmbeddedShutdown();
   let networkAccessStatus = { ...networkAccess, localUrl: null, lanUrls: [] };
   let networkAuth = createNetworkAuthController();
   let serverDemoMode = createServerDemoMode({ projectRoot });
   let requestGuard = createRequestGuard({ publicHost: serverDemoMode.enabled });
   let proxyManager = new MCPProxyManager(projectRoot, { deferStartupEffects: Boolean(desktopTrial) });
+  let activePlaywrightMcp = managedPlaywrightMcp || createManagedPlaywrightMcp();
+  proxyManager.managedPlaywrightMcp = activePlaywrightMcp;
   toolCatalogOf(proxyManager).watch();
   proxyManager.connectedTools = () => _connectedTools(proxyManager);
   proxyManager.setToolCallRouter((toolName, args, options) => _routeToolCall(proxyManager, toolName, args, { ...options, projectRoot }));
@@ -591,9 +697,19 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
   }
 
   let stopWorkspaceReconciler = () => {};
+  let disposeGateway = null;
   let servicesStarted = false;
   function startBackgroundServices() {
-    if (servicesStarted || desktopTrial?.held || !server.listening) return;
+    try {
+      initializeBackgroundServices();
+    } catch (error) {
+      void cleanup().catch(cleanupError => console.error('[portal] Startup cleanup failed:', cleanupError));
+      throw error;
+    }
+  }
+
+  function initializeBackgroundServices() {
+    if (cleanupPromise || servicesStarted || desktopTrial?.held || !server.listening) return;
     servicesStarted = true;
     let port = server.address().port;
     if (desktopTrial) projectTabsFor(getPortalStateGraph()).watchChildCards();
@@ -601,11 +717,14 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     let projectName = path.basename(projectRoot);
     Object.assign(networkAccessStatus, createNetworkAccessStatus(port, networkAccess));
     if (process.env.PORTAL_LOCAL_GATEWAY !== 'off') {
-      registerService('portal', port, {
+      let registration = registerService('portal', port, {
+        embedded: true,
         projectName,
         projectPath: projectRoot,
         host: networkAccessStatus.bindHost,
       });
+      disposeGateway = registration.cleanup;
+      process.once('exit', releaseGatewayOnExit);
     }
     stopWorkspaceReconciler = startWorkspaceReconciler(
       createPortalWorkspaceLifecycle(),
@@ -619,22 +738,127 @@ export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
     server.once('close', stopRuntimeSnapshot);
     process.once('exit', stopRuntimeSnapshot);
   }
-  server.listen(requestedPort, networkAccess.bindHost, startBackgroundServices);
-
-  if (mux) server.on('close', () => mux.close());
-
-  function shutdown() {
-    stopWorkspaceReconciler();
-    if (mux) mux.close();
-    proxyManager.stopAll();
-    server.close();
-    process.exit(0);
+  let muxClosed = false;
+  function closeMux() {
+    if (!mux || muxClosed) return;
+    muxClosed = true;
+    mux.close();
   }
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  function releaseGateway() {
+    process.off('exit', releaseGatewayOnExit);
+    let dispose = disposeGateway;
+    disposeGateway = null;
+    return dispose?.();
+  }
 
-  return { server, proxyManager, networkAccess: networkAccessStatus, startBackgroundServices };
+  function releaseGatewayOnExit() {
+    try {
+      releaseGateway();
+    } catch (error) {
+      console.error('[portal] Gateway exit cleanup failed:', error);
+    }
+  }
+
+  let httpLifecycle = trackHttpShutdown(server, error => {
+    console.error('[portal] HTTP startup failed:', error);
+    void exitAfterCleanup(1);
+  });
+
+  let cleanupPromise = null;
+  function cleanup() {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = Promise.resolve().then(async () => {
+      let failures = [];
+      let settle = async (operation) => {
+        try {
+          return await operation();
+        } catch (error) {
+          failures.push(error);
+          return null;
+        }
+      };
+      let httpClosing = settle(httpLifecycle.close);
+      await settle(stopWorkspaceReconciler);
+      await settle(closeMux);
+      let [, browserFailures] = await Promise.all([
+        settle(releaseGateway),
+        (async () => {
+          let mcpFailures = await settle(() => activePlaywrightMcp.closeAll());
+          let managedFailures = await settle(closeManagedPlaywrightBrowsers);
+          return [
+            ...(mcpFailures || []),
+            ...(managedFailures || []),
+          ];
+        })(),
+        settle(() => shutdownPool('Portal shutdown')),
+      ]);
+      if (browserFailures.length) failures.push(...browserFailures);
+      await settle(() => proxyManager.stopAll());
+      await httpClosing;
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      if (failures.length) throw new AggregateError(failures, 'Portal shutdown cleanup failed.');
+    });
+    return cleanupPromise;
+  }
+
+  let exitPromise = null;
+  let requestedExitCode = 0;
+  function exitAfterCleanup(exitCode) {
+    if (onShutdownRequested) return onShutdownRequested(exitCode);
+    requestedExitCode = Math.max(requestedExitCode, exitCode);
+    if (exitPromise) return exitPromise;
+    exitPromise = cleanup().then(
+      () => process.exit(requestedExitCode),
+      error => {
+        console.error('[portal] Shutdown cleanup failed:', error);
+        process.exit(1);
+      },
+    );
+    return exitPromise;
+  }
+
+  function onSignal() {
+    return exitAfterCleanup(0);
+  }
+
+  server.once('close', () => {
+    cleanup().catch(error => console.error('[portal] Server cleanup failed:', error));
+  });
+  if (!onShutdownRequested) {
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+  }
+
+  function startServices() {
+    try {
+      startBackgroundServices();
+    } catch (error) {
+      console.error('[portal] Background service startup failed:', error);
+      void exitAfterCleanup(1);
+    }
+  }
+  try {
+    server.listen(requestedPort, networkAccess.bindHost, startServices);
+  } catch (error) {
+    httpLifecycle.failListen(error);
+    if (onShutdownRequested) {
+      console.error('[portal] HTTP startup failed:', error);
+      queueMicrotask(() => exitAfterCleanup(1));
+    } else {
+      void cleanup().catch(cleanupError => console.error('[portal] Startup cleanup failed:', cleanupError));
+      throw error;
+    }
+  }
+
+  return {
+    server,
+    proxyManager,
+    networkAccess: networkAccessStatus,
+    startBackgroundServices,
+    shutdown: cleanup,
+  };
 }
 
 export default startWebServer;
@@ -660,7 +884,14 @@ function _resultsFolder(proxyManager, context) {
 }
 
 export async function _callerTools(proxyManager, context) {
-  let tools = callableTools(await _collectAllTools(proxyManager), context);
+  let playwrightMcp = managedPlaywrightMcpOf(proxyManager);
+  let playwrightTools = context === undefined
+    ? playwrightMcp.toolDefinitions()
+    : playwrightMcp.visibleTools(context);
+  let tools = callableTools([
+    ...await _collectAllTools(proxyManager),
+    ...playwrightTools,
+  ], context);
   return _resultsFolder(proxyManager, context) ? withoutOutputSchemas(tools) : tools;
 }
 
@@ -683,6 +914,10 @@ export async function _routeToolCall(proxyManager, toolName, args, options = {})
 async function _toolResult(proxyManager, toolName, args, options) {
   let refusal = hubToolRefusal(toolName, options.context);
   if (refusal) return refusedToolResult(refusal);
+  let playwrightMcp = managedPlaywrightMcpOf(proxyManager);
+  if (playwrightMcp.isToolName(toolName)) {
+    return playwrightMcp.callTool(toolName, args, options);
+  }
   if (META_TOOLS.some(t => t.name === toolName)) {
     if (options.browserOrigin && !BROWSER_META_TOOLS.has(toolName)) return browserToolBlockedResult(`tool ${toolName} is not available to the browser`);
     return _routePortalToolCall(proxyManager, toolName, args, options);
@@ -749,7 +984,10 @@ async function _callerMeta(proxyManager, serverName, options) {
 
 async function _routePortalToolCall(proxyManager, toolName, args = {}, options = {}) {
   if (toolName === 'discover_tools') {
-    let children = await _collectChildTools(proxyManager);
+    let children = [
+      ...await _collectChildTools(proxyManager),
+      ...managedPlaywrightMcpOf(proxyManager).discoverEntries(options.context, options),
+    ];
     let callable = new Set(callableTools(children.map(item => item.tool), options.context));
     let tools = children.filter(item => callable.has(item.tool));
     let query = (args.query || '').toLowerCase();
@@ -895,7 +1133,11 @@ async function _collectChildTools(proxyManager) {
 async function _connectedTools(proxyManager) {
   let { tools, failed } = await toolCatalogOf(proxyManager).snapshot();
   return {
-    tools: filterPublicMcpTools([...withProposalActions(META_TOOLS), ...tools]),
+    tools: filterPublicMcpTools([
+      ...withProposalActions(META_TOOLS),
+      ...managedPlaywrightMcpOf(proxyManager).toolDefinitions(),
+      ...tools,
+    ]),
     failed,
   };
 }

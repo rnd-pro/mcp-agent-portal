@@ -9,9 +9,12 @@ import {
   deferDesktopHandover,
   DevelopmentRequestError,
   discoverDevelopment,
+  displayVersion,
   fetchDesktopUpdateStatus,
+  formatHandoverContext,
   planDesktopHandover,
   readDesktopCommand,
+  displayCommit,
   stageDesktopCandidate,
   stageDevelopment,
   startDesktopHandover,
@@ -20,9 +23,12 @@ import { notifyDesktopUpdateChanged, onDesktopUpdateChanged } from '../../servic
 import './desktop-release-locales.js';
 import css from './RuntimeControl.css.js';
 
-/** @param {string|null|undefined} sha @returns {string} */
-function shortCommit(sha) {
-  return sha ? sha.slice(0, 12) : '-';
+function displayRelease(candidate) {
+  let unknown = tPortal('desktopRelease.unknownValue');
+  return {
+    version: displayVersion(candidate.version, unknown),
+    commit: displayCommit(candidate.commit, unknown),
+  };
 }
 
 export class DesktopRelease extends Symbiote {
@@ -78,12 +84,22 @@ export class DesktopRelease extends Symbiote {
       let info = await fetchDesktopUpdateStatus();
       this._managed = Boolean(info.managed);
       let parts = [];
+      let unknown = tPortal('desktopRelease.unknownValue');
       if (info.identity) {
         parts.push(tPortal('desktopRelease.currentBuild', {
-          version: info.identity.version || '-',
-          commit: shortCommit(info.identity.commit),
+          version: displayVersion(info.identity.version, unknown),
+          commit: displayCommit(info.identity.commit, unknown),
         }));
+        let agentPool = info.identity.agentPool;
+        parts.push(agentPool?.source === 'configured'
+          ? tPortal('desktopRelease.currentAgentPoolConfigured')
+          : tPortal('desktopRelease.currentAgentPool', {
+            version: displayVersion(agentPool?.version, unknown),
+            commit: displayCommit(agentPool?.commit, unknown),
+          }));
       }
+      let handoverNote = formatHandoverContext(info.handover, info.identity, tPortal);
+      if (handoverNote) parts.push(handoverNote);
       parts.push(tPortal(info.managed ? 'desktopRelease.managedMode' : 'desktopRelease.unmanagedMode'));
       parts.push(info.checkedAt
         ? tPortal('desktopRelease.lastChecked', { time: new Date(info.checkedAt).toLocaleTimeString() })
@@ -108,7 +124,7 @@ export class DesktopRelease extends Symbiote {
         this._offer = info.offer ?? null;
         if (this._offer) {
           updates.notes = this._offer.notes || '';
-          updates.status = tPortal('desktopRelease.available', this._offer);
+          updates.status = tPortal('desktopRelease.available', displayRelease(this._offer));
         }
       }
       this.set$(updates);
@@ -172,7 +188,7 @@ export class DesktopRelease extends Symbiote {
       this._offer = candidate;
       this.set$({
         notes: candidate?.notes || '',
-        status: candidate ? tPortal('desktopRelease.available', candidate) : tPortal('desktopRelease.none'),
+        status: candidate ? tPortal('desktopRelease.available', displayRelease(candidate)) : tPortal('desktopRelease.none'),
       });
       notifyDesktopUpdateChanged();
     });
@@ -191,7 +207,7 @@ export class DesktopRelease extends Symbiote {
       let { candidate } = await stageDevelopment(offer);
       this._candidate = candidate;
       this.set$({
-        stagedText: tPortal('desktopRelease.staged', candidate),
+        stagedText: tPortal('desktopRelease.staged', displayRelease(candidate)),
         notes: candidate.notes,
       });
       if (!this._managed) {
@@ -222,7 +238,7 @@ export class DesktopRelease extends Symbiote {
       let { candidate } = offer ? await stageDevelopment(offer) : await stageDesktopCandidate({ source });
       this._candidate = candidate;
       this.set$({
-        stagedText: tPortal('desktopRelease.staged', candidate),
+        stagedText: tPortal('desktopRelease.staged', displayRelease(candidate)),
         notes: candidate.notes,
         status: tPortal('desktopRelease.stagedOnly'),
       });

@@ -1,7 +1,7 @@
 import { extractChatTitleFromAgentText } from 'symbiote-ui/chat/chat-title.js';
 import { portalCycleEnabled } from '../ops/isolation.js';
 import { getStateGraph } from '../state-graph.js';
-import { recoveryFinal, resumeEvidence } from '../orchestration/run-recovery.js';
+import { exitEvidence, recoveryFinal, resumeEvidence } from '../orchestration/run-recovery.js';
 import { validSessionId } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import { noteMissingConversation } from './missing-conversation.js';
@@ -179,7 +179,8 @@ export class TaskRouter {
         if (result?.unpackFailed) taskUpdate.unpackFailed = true;
         if (result?.stopped) taskUpdate.stopped = result.stopped;
         Object.assign(taskUpdate, resumeEvidence(result));
-        if (type === 'done') Object.assign(taskUpdate, recoveryFinal(result));
+        if (type === 'error') Object.assign(taskUpdate, exitEvidence(result, taskId));
+        if (type === 'done') Object.assign(taskUpdate, { reviewFinal: null }, recoveryFinal(data?.error ? null : result, taskId));
         if (validSessionId(result?.sessionId)) taskUpdate.sessionId = result.sessionId;
         if (type === 'error' && typeof data?.error === 'string') taskUpdate.error = data.error.slice(0, 400);
         if (result?.suspended) taskUpdate.suspended = { ...result.suspended, sessionId: result.sessionId ?? null };

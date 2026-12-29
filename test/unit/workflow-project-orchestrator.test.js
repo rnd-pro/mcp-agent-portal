@@ -482,11 +482,9 @@ describe('project orchestrator sessions', () => {
   });
 
   it('adds no directory for other stages, without a worktree or for a removed worktree', async () => {
-    let worktreePath = path.join(tmpDir, 'card-worktree');
-    fs.mkdirSync(worktreePath);
     readyCard('no-worktree', { projectId: 'first' });
     cardWithWorktree('removed', path.join(tmpDir, 'removed-worktree'), { projectId: 'second' });
-    cardWithWorktree('executed', worktreePath, {
+    readyCard('executed', {
       projectId: 'third',
       assignedAgent: 'backend-engineer',
       columnId: 'in-progress',
@@ -500,6 +498,21 @@ describe('project orchestrator sessions', () => {
       assert.equal(Object.hasOwn(call, 'include_dirs'), false, cardId);
     }
     assert.deepEqual(stages, ['orchestrate', 'orchestrate', 'execute']);
+  });
+
+  it('starts nothing for a card whose recorded worktree has no repository any more', async () => {
+    let worktreePath = path.join(tmpDir, 'card-worktree');
+    fs.mkdirSync(worktreePath);
+    cardWithWorktree('orphan', worktreePath, {
+      assignedAgent: 'backend-engineer',
+      columnId: 'in-progress',
+    });
+    let started = await service.orchestrateWorkItem({
+      cardId: 'orphan',
+      force: true,
+    });
+    assert.match(started.run.error, /base repository of the recorded working copy is unavailable/);
+    assert.equal(pool.calls.length, 0);
   });
 
   it('runs one turn of a project session at a time: the next card waits, then starts', async () => {
@@ -522,12 +535,22 @@ describe('project orchestrator sessions', () => {
   });
 
   it('preserves an authenticated testing decision through handoff and renders it for workers', async () => {
+    let checkRequest = run => {
+      let prompt = pool.calls.at(-1).prompt;
+      let requests = prompt.split('\n').filter(line => line.startsWith('{"action":"request_stage"'));
+      assert.equal(requests.length, 1);
+      assert.deepEqual(JSON.parse(requests[0]), {
+        action: 'request_stage', cardId: 'testing-decision', runId: run.id, stage: 'execute', plan: '<complete plan>',
+      });
+      assert.match(prompt, /revision and scope.*who will verify what and when/);
+    };
     readyCard('testing-decision');
     await service.orchestrateWorkItem({ cardId: 'testing-decision', force: true });
     let run = runOf('testing-decision');
+    checkRequest(run);
     let args = {
       action: 'request_stage', cardId: 'testing-decision', runId: run.id,
-      stage: 'execute', plan: 'Review the source. Tests are required in this text only.', testingMode: 'none',
+      stage: 'execute', plan: 'Review the source. Parser passed on R1. QA checks the build after integration. Tests are required in this text only.', testingMode: 'none',
     };
     let context = { verifiedSlug: run.roleRouting.agent, verifiedTaskId: run.taskIds[0] };
     let call = async input => {
@@ -552,6 +575,7 @@ describe('project orchestrator sessions', () => {
     assert.equal(service.getCard('testing-decision').metadata.testingDecision.mode, 'none');
     await service.drainWorkflowQueue(board.id, {});
     assert.match(pool.calls.at(-1).prompt, /Testing decision: no tests/);
+    assert.ok(pool.calls.at(-1).prompt.includes(args.plan));
     await finish('testing-decision', 'Source reviewed.\nWORKFLOW_RESULT: completed');
     let card = service.getCard('testing-decision');
     sg.merge('workflowCards/testing-decision', {
@@ -559,9 +583,11 @@ describe('project orchestrator sessions', () => {
     }, 'test');
     await service.orchestrateWorkItem({ cardId: 'testing-decision', force: true });
     let returned = runOf('testing-decision');
+    checkRequest(returned);
+    assert.match(pool.calls.at(-1).prompt, /Card position:/);
     assert.match(pool.calls.at(-1).prompt, /Testing decision: no tests/);
     let revision = {
-      cardId: 'testing-decision', runId: returned.id, stage: 'audit', plan: 'Review the change.',
+      cardId: 'testing-decision', runId: returned.id, stage: 'audit', plan: 'Check the integrated build against the R1 parser result.',
       testingMode: 'required',
     };
     let principal = agentPrincipal({ slug: returned.roleRouting.agent });
@@ -575,8 +601,13 @@ describe('project orchestrator sessions', () => {
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, auditTasks);
     assert.equal(service.getCard('testing-decision').metadata.testingDecision.mode, 'required');
     let auditPrompt = service.buildWorkItemPrompt(service.getCard('testing-decision'), { stage: 'audit' });
+    assert.ok(auditPrompt.includes(revision.plan));
+    assert.match(auditPrompt, /current evidence for this revision/);
     assert.match(auditPrompt, /Testing decision: tests are required/);
     assert.match(auditPrompt, /Quality audit task:/);
+    assert.match(auditPrompt, /before it can commit or publish.*pending for the orchestrator/);
+    assert.match(auditPrompt, /final delivery review require actual delivery evidence/);
+    assert.doesNotMatch(auditPrompt, /when the work meets every acceptance criterion/);
   });
 
   it('binds a stage intent to its verified task and settles it once', async () => {
@@ -657,6 +688,26 @@ describe('project orchestrator sessions', () => {
     });
   }
 
+  it('allows an explicit parent fix during pending child delivery but keeps assembled review closed', async () => {
+    let parent = readyCard('backend', { files: ['backend.js'] });
+    let child = readyCard('server', { parentCardId: parent.id, files: ['server.js'] });
+    let ref = { id: child.id, createdAt: child.createdAt, projectId: child.projectId };
+    sg.merge('workflowCards/backend', {
+      columnId: 'in-progress',
+      metadata: { ...parent.metadata, executionChildren: [ref], orchestratorTurn: { at: clock } },
+    }, 'test');
+    await service.orchestrateWorkItem({ cardId: parent.id, force: true });
+    assert.equal(requestStage(parent.id, 'audit').reason, 'child_delivery_pending');
+    let request = requestStage(parent.id, 'execute');
+    assert.equal(request.ok, true, JSON.stringify(request));
+    await settleTurn(parent.id);
+    assert.equal(service.getCard(parent.id).columnId, 'in-progress');
+    assert.deepEqual(service.getCard(parent.id).metadata.executionChildren, [ref]);
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(runOf(parent.id).roleRouting.stage, 'execute');
+    assert.equal(runOf(child.id), null);
+  });
+
   it('refuses an audit of a card whose work was never executed, and records nothing', async () => {
     readyCard('unexecuted');
     await service.orchestrateWorkItem({ cardId: 'unexecuted', force: true });
@@ -717,7 +768,7 @@ describe('project orchestrator sessions', () => {
   });
 
   async function reworkFromAudit(cardId, auditStatus, { blocker = false } = {}) {
-    await executedCardInReady(cardId);
+    await executedCardForReview(cardId);
     sg.merge(`workflowCards/${cardId}`, {
       columnId: 'quality-audit',
       ...(blocker ? { blockers: [{ id: 'blocker-1', reason: 'Open dependency' }] } : {}),
@@ -737,7 +788,7 @@ describe('project orchestrator sessions', () => {
     await settleTurn('reworked-plain');
     assert.equal(service.getCard('reworked-plain').columnId, 'in-progress');
 
-    await executedCardInReady('reworked-engineer');
+    await executedCardForReview('reworked-engineer');
     service.updateWorkItem({
       cardId: 'reworked-engineer',
       patch: { metadata: { roleChoice: { execute: { agent: 'ui-engineer', reason: 'CSS-only change' } } } },
@@ -753,7 +804,7 @@ describe('project orchestrator sessions', () => {
 
   it('a card resting in another execute column without an edge to the target continues there', async () => {
     addDesignStage();
-    await executedCardInReady('resting');
+    await executedCardForReview('resting');
     sg.merge('workflowCards/resting', { columnId: 'design' });
     let requested = requestStage('resting', 'execute');
     assert.equal(requested.ok, true, requested.message);
@@ -933,7 +984,7 @@ describe('project orchestrator sessions', () => {
     assert.ok(refused.failures.some(failure => failure.gate === 'no_active_blocker'), JSON.stringify(refused.failures));
   });
 
-  async function executedCardInReady(cardId) {
+  async function executedCardForReview(cardId, columnId = 'ready') {
     readyCard(cardId);
     await service.orchestrateWorkItem({ cardId, force: true });
     await finish(cardId, 'Implement it.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
@@ -941,7 +992,7 @@ describe('project orchestrator sessions', () => {
     await finish(cardId, 'Implemented.\nWORKFLOW_RESULT: completed');
     let card = service.getCard(cardId);
     sg.merge(`workflowCards/${cardId}`, {
-      columnId: 'ready', metadata: { ...card.metadata, orchestratorTurn: { at: clock } },
+      columnId, metadata: { ...card.metadata, orchestratorTurn: { at: clock } },
     }, 'test');
     await service.orchestrateWorkItem({ cardId, force: true });
   }
@@ -954,8 +1005,19 @@ describe('project orchestrator sessions', () => {
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
   }
 
+  it('returns executed work from publication to independent audit on an explicit request', async () => {
+    await executedCardForReview('delivered', 'commit-publish');
+    let request = requestStage('delivered', 'audit');
+    assert.equal(request.ok, true, JSON.stringify(request));
+    await settleTurn('delivered');
+    let card = service.getCard('delivered');
+    assert.equal(card.columnId, 'quality-audit');
+    assert.equal(card.metadata.auditPlan.text, 'Review the finished change.');
+    assert.equal(card.metadata.commitDecision, undefined);
+  });
+
   it('audits an executed card that returned to the orchestrate stage', async () => {
-    await executedCardInReady('returned');
+    await executedCardForReview('returned');
     assert.equal(requestStage('returned', 'audit').ok, true);
     await settleTurn('returned');
     let card = service.getCard('returned');
@@ -999,7 +1061,7 @@ describe('project orchestrator sessions', () => {
   });
 
   it('records why a stage request could not be applied at the end of the turn', async () => {
-    await executedCardInReady('paused');
+    await executedCardForReview('paused');
     assert.equal(requestStage('paused', 'audit').ok, true);
     sg.merge(`workflowBoards/${board.id}`, { mode: 'paused' }, 'test');
     await settleTurn('paused');

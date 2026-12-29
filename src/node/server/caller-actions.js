@@ -69,6 +69,7 @@ export const CALLER_ACTIONS = {
   'POST /api/marketplace/install': record('POST /api/marketplace/install'),
   'POST /api/marketplace/install-custom': record('POST /api/marketplace/install-custom'),
   'POST /api/marketplace/remove': record('POST /api/marketplace/remove'),
+  'POST /api/marketplace/playwright': limits('POST /api/marketplace/playwright'),
   'POST /api/tracker-queue/pause': record('POST /api/tracker-queue/pause'),
   'POST /api/tracker-queue/resume': record('POST /api/tracker-queue/resume'),
   'POST /api/tracker-queue/restore': record('POST /api/tracker-queue/restore'),

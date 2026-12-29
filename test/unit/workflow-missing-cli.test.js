@@ -51,6 +51,7 @@ describe('a missing agent CLI', () => {
   let clock;
   let minute;
   let starts;
+  let stages;
   let answer;
   let service;
 
@@ -68,6 +69,7 @@ describe('a missing agent CLI', () => {
         requestFromChild: async (server, _method, payload) => {
           if (payload?.name === 'delegate_task') {
             starts.push(minute);
+            stages.push(payload.arguments.stage);
             let refused = answer(payload.arguments);
             if (refused) return refused;
             return { content: [{ type: 'text', text: `Started task ${String(starts.length).padStart(8, '0')}-0000-4000-8000-000000000000` }] };
@@ -94,6 +96,7 @@ describe('a missing agent CLI', () => {
     clock = 1e12;
     minute = 0;
     starts = [];
+    stages = [];
     answer = () => MISSING_CLI;
     service = createService();
     service.updateWorkflowBoard({
@@ -328,7 +331,11 @@ describe('a missing agent CLI', () => {
     });
     addCard('card', 'in-progress');
     await pass(3);
-    assert.equal(starts.length, 1);
+    // The refusal goes to the orchestrator at once; no second worker is tried.
+    assert.deepEqual(stages, [
+      'execute',
+      'orchestrate',
+    ]);
     assert.equal(service.getRunsForCard('card')[0].status, 'failed');
     assert.notEqual(service.cardWaiting('card')?.reason, 'capacity');
   });

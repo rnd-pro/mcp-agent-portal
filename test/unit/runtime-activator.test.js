@@ -11,7 +11,8 @@ import { runActivation, runOfflineRollback } from '../../src/node/runtime-contin
 import { advanceActivation, createActivation, readActivation } from '../../src/node/runtime-continuity/activation-record.js';
 import { readGeneration } from '../../src/node/runtime-continuity/generation.js';
 import { processExists, readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
-import { getJson, healthGate, processState, startRelease, stopProcess } from '../../src/node/runtime-continuity/release-launch.js';
+import { healthGate, processState, startRelease, stopProcess } from '../../src/node/runtime-continuity/release-launch.js';
+import { readRuntimeHealth } from '../../src/node/runtime-continuity/runtime-health.js';
 
 // The one-shot activator (M4) against stand-in releases: each release's backend claims the next generation and
 // answers the health route the gate reads. A broken candidate is rolled back to the previous release, and a
@@ -217,7 +218,7 @@ exec /bin/ps "$@"
     // One read names the current release; the identity of the candidate stays unknown.
     let code = await withFailingPs(1, () => runActivation(stateDir, 'act-hangs'));
     let record = readActivation(stateDir, 'act-hangs');
-    let answer = await getJson(PORT, '/');
+    let answer = await readRuntimeHealth(PORT);
     started.push(readProcessIdentity(answer.pid));
     let candidatePid = Number(fs.readFileSync(path.join(candidate.releaseDir, 'pid'), 'utf8'));
     assert.equal(processExists(candidatePid), false, 'the candidate still runs');
@@ -234,7 +235,7 @@ exec /bin/ps "$@"
     assert.equal(code, 1);
     assert.equal(readActivation(stateDir, 'act-unread').phase, 'failed');
     assert.equal(readGeneration(stateDir).generation, 1);
-    assert.equal((await getJson(PORT, '/')).identity.commit, current.commit);
+    assert.equal((await readRuntimeHealth(PORT)).identity.commit, current.commit);
   });
 
   it('rolls a candidate that fails its health gate back to the previous release within the limit', async () => {
@@ -255,7 +256,7 @@ exec /bin/ps "$@"
     assert.equal(record.phase, 'rolled_back');
     assert.ok(record.result.rollbackMs <= ROLLBACK_LIMIT_MS, `rollback took ${record.result.rollbackMs} ms`);
     assert.notEqual(processState(fromProcess), 'alive', 'the previous generation was stopped first');
-    let answer = await getJson(PORT, '/api/runtime/continuity');
+    let answer = await readRuntimeHealth(PORT);
     assert.equal(answer.identity.commit, current.commit, 'the previous release serves again');
     assert.equal(answer.identity.generation, readGeneration(stateDir).generation);
   });
@@ -275,7 +276,7 @@ exec /bin/ps "$@"
     started.push(record.result.process);
     assert.equal(code, 0);
     assert.deepEqual([record.phase, record.result.generation], ['committed', 2]);
-    assert.equal((await getJson(PORT, '/api/runtime/continuity')).identity.commit, candidate.commit);
+    assert.equal((await readRuntimeHealth(PORT)).identity.commit, candidate.commit);
 
     // Portal is down (the new generation stopped); the owner rolls back from a shell.
     await stopProcess(record.result.process);
@@ -287,7 +288,7 @@ exec /bin/ps "$@"
     let elapsed = Date.now() - rollbackStart;
     assert.equal(rolledBack, 0);
     assert.ok(elapsed <= ROLLBACK_LIMIT_MS, `offline rollback took ${elapsed} ms`);
-    let answer = await getJson(PORT, '/api/runtime/continuity');
+    let answer = await readRuntimeHealth(PORT);
     started.push(readGeneration(stateDir).process);
     assert.deepEqual([answer.identity.commit, answer.identity.generation], [current.commit, 3]);
   });

@@ -236,6 +236,7 @@ describe('delivered work under a named hold', () => {
 
   it('a delivered card of an open task keeps its worktree: the orphan reaper counts it live, and a rejected card is not', async () => {
     createService({ publishMode: 'manual' });
+    service.updateWorkflowBoard({ automation: { worktreeIsolation: true } });
     let rejectId = service.ensureBoard(DEFAULT_WORKFLOW_BOARD_ID).columns.find(column => column.automation?.closeKind === 'rejected').id;
     let plantWorktreeCard = (id, column, rootCardId = id) => {
       let card = service.createOrUpdateCard({

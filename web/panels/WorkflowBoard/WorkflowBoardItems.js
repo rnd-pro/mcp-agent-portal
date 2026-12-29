@@ -202,6 +202,7 @@ WbColumnHeader.template = html`
         <span>${tPortal('workflow.column.coordinator')}</span>
         <select class="wb-setting-control" ref="coordinatorSelect" data-column-field="coordinator">
           <option value="project">${tPortal('inspector.orchestrator')}</option>
+          <option value="tracker_main">${tPortal('workflow.enum.tracker_main')}</option>
           <option value="main">${tPortal('workflow.enum.main')}</option>
         </select>
       </label>

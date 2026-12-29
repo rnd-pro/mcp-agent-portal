@@ -116,7 +116,12 @@ describe('the reports an orchestrator gets', () => {
     let call = await turn();
     let file = path.join(folderOf('a'), 'reports', `audit-${run}.md`);
     assert.equal(fs.readFileSync(file, 'utf8'), LONG_REPORT);
-    for (let part of [file, crypto.createHash('sha256').update(LONG_REPORT).digest('hex'), 'read the file in fullReport']) assert.ok(call.prompt.includes(part), part);
+    for (let part of [
+      file,
+      crypto.createHash('sha256').update(LONG_REPORT).digest('hex'),
+      'read the file in fullReport only if available and permitted',
+      'hostChecks lists recorded results',
+    ]) assert.ok(call.prompt.includes(part), part);
     assert.ok(call.read_dirs.includes(path.dirname(file)));
   });
 

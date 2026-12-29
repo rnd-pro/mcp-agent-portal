@@ -9,7 +9,7 @@
 // The session is used by one turn at a time; a second card of the project waits for the running turn.
 import crypto from 'node:crypto';
 import { projectTabsFor } from './project-tabs.js';
-import { requestStagePrompt } from './workflow-stage-prompt.js';
+import { VERIFICATION_PLAN, requestStagePrompt } from './workflow-stage-prompt.js';
 import { boundedAnswer } from './run-answer-turns.js';
 import { CARD_ORDERING_RULE } from './workflow-card-ordering.js';
 import path from 'node:path';
@@ -289,9 +289,8 @@ export function orchestratorTurnBlock(record, routes = [], stage = {}) {
     '- If this card must follow another card of the project, end with `WAIT_FOR: <card id> | <reason>` and no stage request: '
       + 'the board links it and starts your next turn when that card is done.',
     '- Keep discovery small: read what the plan needs; native sub-agents run on the routine model under a concurrency limit.',
-    '- Set verification scope and timing. Prefer one joint acceptance review after related tasks are implemented. '
-      + 'Verify earlier only for a concrete risk. Honor no-testing instructions and preserve required safeguards. '
-      + 'Reuse current evidence and avoid unnecessary checks or returns for rework.',
+    '- Verify related changes together when ready. Check earlier for a concrete risk or required safeguard. '
+      + 'Honor no-testing instructions. Reuse current evidence. ' + VERIFICATION_PLAN,
     '- For authorized Portal Development releases only, decide whether to promote after acceptance and independent review. '
       + 'Publication and activation each require their own permission.',
     '- When touching tests, review affected expectations against the current contract and consumer. '

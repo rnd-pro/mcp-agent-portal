@@ -1,12 +1,26 @@
 # Autonomous board: per-card worktree isolation
 
-In autonomous mode, each file-mutating card runs in its own Git worktree on
+By default, cards use the project directory. With autonomous isolation enabled,
+each file-mutating card runs in its own Git worktree on
 a dedicated branch. The board provisions the worktree and coordinates cleanup.
 The project orchestrator chooses the next stage and explicitly requests each
 reviewed commit. Closing a card does not merge or push its branch.
 
 Implemented in `src/node/workflow-worktree.js`; wired into the board by
 `src/node/workflow-board-service.js`.
+
+## Delivery in the project directory
+
+On a registered project, declare the exact files on the card. After an independent
+audit, the project orchestrator calls `commit_review` with all changed declared
+files in one manifest and a message, then `commit_card` and `complete_card`. Review accepts branches under
+`feat/`, `feature/`, `fix/`, `bugfix/`, `chore/`, `refactor/`, `test/`, `docs/`
+or `dev/`. Use a managed worktree for submodule updates.
+
+The commit uses a temporary Git index. Other files can stay staged. Changes
+already staged in the reviewed files require reconciliation first. Retrying
+after a lost response checks the landed commit and preserves the original
+approval. No step pushes, merges branches or removes the project directory.
 
 ## Who decides the next stage
 
@@ -164,7 +178,8 @@ fully in parallel; any real overlap surfaces — serialized — at merge time.
 
 Isolation applies in autonomous mode on a git repo for mutating stages. A
 non-git repo or non-autonomous board works in the project tree, and
-a board can opt out via `automation.worktreeIsolation: false`.
+an autonomous board can opt in via `automation.worktreeIsolation: true`.
+Changing this setting preserves existing card bindings.
 Project orchestrator turns (orchestrate and scope stages run by the orchestrator
 role) never get a worktree: they resume the project's session in the base repo
 and do not edit files. A provision
@@ -357,13 +372,23 @@ commits the change in the card worktree, then fetches the card's submodule
 branch into the base checkout's submodule, merges the card branch into the base
 checkout and runs `git submodule update`.
 
-Use `complete_card` with `cardId` and `reason` after the audit. This records
+Use `complete_card` with only `action`, `cardId`, `reason` and optionally `boardId` after the audit. This records
 the decision with zero, one or several recorded commits for that review.
 A retry with the same reason returns the same decision. The action makes no
 commit. The board closes the card after result delivery, preserving a worktree
 that still holds work. The explicit `commit_card` decisions `finish` and
 `no_commit` remain supported.
 
+On an armed board set `metadata.deliverable` to `result` on a report, including
+each report child in `childItems`. The card kind does not determine delivery.
+Tracker sets the same value when an automatic row has a configured empty code field.
+An independently approved report returns to its orchestrator for `complete_card`.
+An earlier failed read-only attempt can be superseded by a successful retry when
+the full checkout was verified unchanged. This requires an unchanged project revision across execution,
+review and delivery, no declared files, separate worktree or publication, and
+no outstanding holds or additional delivery gates. The report decision
+authorizes no Git operation. When the card names a result document, delivery
+to that document must succeed before closure.
 ## Push to a development branch
 
 After a commit is recorded on its card, the host pushes that commit to a branch of its
@@ -469,6 +494,38 @@ OUTPUT_FILE: tmp/report.md
   ([rules](#reaping-each-drive-pass)).
 - A new declaration replaces the earlier one. What the card delivered before stays on disk and is listed under
   `metadata.outputs.earlier`. A rejected card delivers no files.
+
+## Checks from the host
+
+The authorized host can submit technical results to `POST /api/workflow-board/cards/update`.
+Send them separately from card edits and approval checks. Use the card version and the execution
+and artifact identifiers from the same work. The following example uses placeholder identifiers.
+
+```json
+{
+  "cardId": "example",
+  "expectedVersion": 7,
+  "checks": {
+    "tests": {
+      "runId": "run-example",
+      "artifactRevision": "current-artifact",
+      "status": "failed",
+      "text": "The version shown after rollback was stale."
+    }
+  }
+}
+```
+
+Use `passed` or `failed` and a short result safe to share with the assigned agents.
+A correction requires the current version. The board checks the latest execution, the work
+and the assigned checkout before recording a result. It preserves the independent verdict.
+New evidence returns to the orchestrator through the card inbox. A duplicate cannot wake it twice.
+Normal pauses and owner decisions stay in effect.
+
+The orchestrator and reviewer can read `executionEvidence` through `workflow_board` using
+`get_board` with `boardId`, `projectId` and `cardId`. It identifies the assigned branch and
+base when verified. Use those facts when the session runs in a different checkout.
+The host runs the checks separately. Submitting evidence grants no directory or command access.
 
 ## Large results and full reports
 
@@ -844,7 +901,7 @@ equal to the built-in default (6, 64, 128) is not a choice of the board.
 
 ## Reaping each drive pass
 
-`reconcileWorktreeCleanup` runs every drive pass (best-effort, idempotent) and
+`reconcileWorktreeCleanup` runs every drive pass on an autonomous board, also with isolation off (best-effort, idempotent), and
 reclaims worktrees that should no longer exist, from two sources:
 
 - A **rejected** or **done** card still holding a worktree pointer: the

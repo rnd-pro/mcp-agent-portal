@@ -26,6 +26,7 @@ import {
   normalizeWorkflowRunInput,
   validateWorkflowTransitionGraph,
 } from '../../src/iso/workflow-board.js';
+import { queueEntryDropOps } from '../../src/node/workflow-queue-drop.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
@@ -127,7 +128,7 @@ describe('workflow board model and service', () => {
     // The factory board is AUTONOMOUS: recovery defaults to auto so the escalation driver can
     // re-engage audit-fail rework and typed blocks out of the box (an explicit operator value wins).
     assert.equal(board.automation.recovery, 'auto');
-    assert.equal('globalParallelLimit' in board.automation, false, 'no fixed run count by default');
+    assert.equal('globalParallelLimit' in board.automation, false, 'no explicit parallel override by default');
     assert.deepEqual(board.automation.fallbackAgents, ['orchestrator']);
     assert.equal(
       board.transitions.find(item => item.from === 'ideas' && item.to === 'backlog')?.gate,
@@ -1553,11 +1554,9 @@ title: Good
     assert.match(delegateArgs.prompt, /workflow card and workflow run as the task source of truth/);
     assert.match(delegateArgs.prompt, /workflow_board` action `decompose`/);
     assert.match(delegateArgs.prompt, /Do not ask the user to approve workflow tool calls/);
-    assert.match(delegateArgs.prompt, /mcp-agent-portal\.js" call workflow_board/);
-    assert.ok(delegateArgs.prompt.includes(`--project ${JSON.stringify(tmpDir)}`));
-    assert.match(delegateArgs.prompt, /user cancelled MCP tool call/);
-    assert.match(delegateArgs.prompt, /empty_result/);
-    assert.match(delegateArgs.prompt, /permission-blocked, approval-blocked/);
+    assert.doesNotMatch(delegateArgs.prompt, /immediately retry|call workflow_board '<json-args>'/);
+    assert.match(delegateArgs.prompt, /Respect cancellation and access decisions/);
+    assert.match(delegateArgs.prompt, /empty_result.*check the card and run/);
     assert.match(delegateArgs.prompt, /Move ready child cards through the workflow board/);
     assert.equal(delegateArgs.prompt.includes('Working directory: /workspace/agent-portal'), true);
     assert.match(delegateArgs.prompt, /File ownership scope:/);
@@ -1911,7 +1910,7 @@ title: Good
     });
     // This test exercises the file-scope blocker, not the autonomy default; pin armed mode so the
     // on-enter orchestration is the only auto path under test.
-    service.updateWorkflowBoard({ mode: 'armed' }, { gatedBy: 'board.control' });
+    service.updateWorkflowBoard({ mode: 'armed', automation: { globalParallelLimit: 2 } }, { gatedBy: 'board.control' });
     let parent = service.createOrUpdateCard({
       title: 'Parent implementation',
       columnId: 'in-progress',
@@ -2199,6 +2198,7 @@ title: Good
 
   it('reconciles errored done runtime tasks and backfills run chat id', async () => {
     let taskId = '44444444-4444-4444-8444-444444444445';
+    let diagnosticId = '44444444-4444-4444-8444-444444444446';
     let chatId = 'chat-runtime-error';
     let calls = [];
     let proxyManager = {
@@ -2206,7 +2206,8 @@ title: Good
       requestFromChild: async (_server, _method, payload) => {
         calls.push(payload);
         if (payload.name === 'list_tasks') return { content: [{ type: 'text', text: '[]' }] };
-        return { content: [{ type: 'text', text: `Started task ${taskId}` }] };
+        let id = payload.arguments?.prompt?.includes('RECOVERY_DECISION:') ? diagnosticId : taskId;
+        return { content: [{ type: 'text', text: `Started task ${id}` }] };
       },
       chatWsServer: { taskChatMap: new Map() },
     };
@@ -2252,12 +2253,17 @@ title: Good
     let run = card.runs.find(item => item.id === started.run.id);
 
     assert.equal(card.columnId, 'ready');
-    assert.deepEqual([card.metadata.runRecovery.phase, card.metadata.runRecovery.runId], ['diagnose', run.id]);
+    assert.equal(card.recoveryFlags.includes('needs_audit'), false);
     assert.equal(run.status, 'error');
     assert.equal(run.chatId, chatId);
+    let diagnosis = card.runs.find(item => item.recoveryFor === run.id);
+    assert.equal(diagnosis.projectOrchestrator, 'main');
+    assert.equal(diagnosis.diagnostic, true);
+    assert.equal(diagnosis.readOnly, true);
+    assert.deepEqual(diagnosis.taskIds, [diagnosticId]);
+    assert.equal(card.lease.runId, diagnosis.id);
     assert.deepEqual(reconciled.driven, [], 'an errored execution does not auto-launch a quality-audit run');
-    let followOns = calls.filter(payload => payload.name === 'delegate_task').map(payload => payload.arguments);
-    assert.deepEqual(followOns.map(item => [item.read_only, item.recovery_attempt]), [[true, true]], 'only its read-only diagnosis starts');
+    assert.equal(calls.filter(payload => payload.name === 'delegate_task').length, 1);
   });
 
   it('creates a stage child chat when column routing chooses a different agent', async () => {
@@ -3047,7 +3053,7 @@ title: Good
     return chat.id;
   }
 
-  it('hands the error text of a failed run to one diagnosis instead of a further attempt', () => {
+  it('keeps the error text of a failed run for diagnosis without scheduling a blind retry', async () => {
     let { card } = service.createOrUpdateCard({
       title: 'Run ended on a provider error',
       columnId: 'in-progress',
@@ -3078,15 +3084,18 @@ title: Good
       },
     }], 'test');
 
-    service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-    let { escalation, runRecovery } = service.getCard(card.id).metadata;
-
-    assert.deepEqual([runRecovery.phase, runRecovery.runId, runRecovery.error], ['diagnose', 'run-env-1', 'Sandbox rejected the command']);
-    assert.equal(escalation, undefined, 'no retry timer runs beside the diagnosis');
+    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+    let { metadata } = service.getCard(card.id);
+    assert.equal(metadata.runRecovery.error, 'Sandbox rejected the command');
+    assert.equal(metadata.runRecovery.phase, 'diagnose');
+    assert.equal(metadata.runRecovery.owner, 'project');
+    assert.equal(metadata.runRecovery.runId, 'run-env-1');
+    assert.equal(metadata.escalation, undefined);
+    assert.equal(metadata.returns.at(-1).kind, 'failed');
   });
 
-  it('diagnoses a run that only quotes a limit, and waits for one its provider limited', () => {
-    let settle = (id, detail, providerLimit = null, failures = 12) => {
+  it('distinguishes a quoted limit from a provider wait with bounded free attempts', async () => {
+    let settle = async (id, detail, providerLimit = null, failures = 12) => {
       let { card } = service.createOrUpdateCard({
         title: id,
         columnId: 'in-progress',
@@ -3106,25 +3115,33 @@ title: Good
         history: Array.from({ length: failures }, (_, index) => ({ kind: 'needs_decision', detail, runId: `run-${index}`, at: now - 1000 })),
       };
       sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: { ...stored, metadata: { ...stored.metadata, escalation } } }], 'test');
-      service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-      let { metadata } = service.getCard(card.id);
-      return metadata.runRecovery ?? metadata.escalation;
+      await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      return service.getCard(card.id).metadata;
     };
     let minutes = ({ nextAttemptAt }) => Math.round((nextAttemptAt - now) / 60_000);
-    let limited = settle('limited', 'usage limit', { until: now + 5 * 3_600_000 });
+    let { escalation: limited, runRecovery } = await settle('limited', 'usage limit', { until: now + 5 * 3_600_000 });
+    assert.equal(runRecovery, undefined);
     assert.equal(limited.attemptCount, 4, 'the attempt goes back');
     assert.equal(minutes(limited), 60);
-    let brief = [0, 1, 11, 12].map(failures => settle(`brief-${failures}`, 'usage limit', { until: now + 2000 }, failures));
+    let brief = [];
+    for (let failures of [0, 1, 11, 12]) {
+      let result = await settle(`brief-${failures}`, 'usage limit', { until: now + 2000 }, failures);
+      brief.push(result.escalation);
+    }
     assert.deepEqual(brief.map(minutes), [5, 10, 60, 60], 'repeated limits grow the wait');
     assert.deepEqual(brief.map(item => item.attemptCount), [4, 4, 4, 5], 'short waits spend attempts after the free ones');
-    for (let text of ['AssertionError: rate limit middleware should answer 429', 'expected usage limit banner, resets in 9h', 'npm ERR! HTTP 429']) {
-      let quoted = settle(`quoted-${text.length}`, text);
-      assert.deepEqual([quoted.phase, quoted.error], ['diagnose', text]);
+    for (let text of ['AssertionError: rate limit middleware should answer 429', 'expected usage limit banner, resets in 9h']) {
+      let quoted = await settle(`quoted-${text.length}`, text);
+      assert.deepEqual([quoted.runRecovery.phase, quoted.runRecovery.error], ['diagnose', text]);
     }
+    let tool = await settle('npm', 'npm ERR! HTTP 429');
+    assert.equal(tool.escalation, undefined);
+    assert.equal(tool.runRecovery.owner, 'project');
+    assert.equal(tool.runRecovery.error, 'npm ERR! HTTP 429');
   });
 
-  it('tells a parent about a failed run of a child only when nothing restarts the child', () => {
-    let returnsAfter = (id, providerLimit, automation = {}, column = {}) => {
+  it('tells a parent about a failed run of a child only when nothing restarts the child', async () => {
+    let returnsAfter = async (id, providerLimit, automation = {}, column = {}) => {
       service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', pickup: 'auto', ...automation } }, actor: 'test', reason: 'test' });
       service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: column }, actor: 'test', reason: 'test' });
       let make = (cardId, extra) => service.createOrUpdateCard({
@@ -3141,20 +3158,26 @@ title: Good
       let parent = make(`parent-${id}`);
       let child = make(`child-${id}`, { parentCardId: parent.id });
       seedTerminalRun({ card: child, runId: `run-${id}`, taskId: `task-${id}`, text: null, taskError: "You've hit your session limit", providerLimit });
-      service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      if (!providerLimit && id.endsWith('-error')) {
+        await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
+        let held = service.getCard(child.id);
+        assert.equal(held.lifecycle, 'idle', id);
+        assert.equal(held.metadata.runRecovery.phase, 'diagnose', id);
+      }
       return (service.getCard(parent.id).metadata.returns ?? []).map(item => item.kind);
     };
     let limit = { until: now + 3_600_000 };
-    assert.deepEqual(returnsAfter('limited', limit), []);
-    assert.deepEqual(returnsAfter('failed', null), [], 'its own orchestrator takes the failure');
+    assert.deepEqual(await returnsAfter('limited', limit), []);
+    assert.deepEqual(await returnsAfter('failed', null), [], 'its own orchestrator takes the failure');
     for (let [id, ...rules] of [
       ['recovery', { recovery: 'manual' }],
       ['pickup', { pickup: 'manual' }],
       ['advance', {}, { autoAdvance: false }],
       ['disabled', {}, { autoAdvance: true, enabled: false }],
     ]) {
-      assert.deepEqual(returnsAfter(id, limit, ...rules), ['failed'], `nothing restarts the child: ${id}`);
-      assert.deepEqual(returnsAfter(`${id}-error`, null, ...rules), ['failed'], `nothing restarts the child: ${id}`);
+      assert.deepEqual(await returnsAfter(id, limit, ...rules), ['failed'], `nothing restarts the child: ${id}`);
+      assert.deepEqual(await returnsAfter(`${id}-error`, null, ...rules), ['failed'], `nothing restarts the child: ${id}`);
     }
   });
 
@@ -3276,28 +3299,31 @@ title: Good
     seedTerminalRun({ card, runId: 'run-cap', taskId: 'task-cap', text: 'Blocked.\nESCALATION_KIND: needs_context\nESCALATION_DETAIL: missing API spec\nWORKFLOW_RESULT: blocked' });
     service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
 
-    // Below the hard ceiling every round just RETURNS THE CARD TO THE ORCHESTRATOR — the board never
-    // fabricates a needs_human ask, never parks it in the decision lane, never auto-rejects it. Deciding
-    // to ask a human or reject is the orchestrator's job (WORKFLOW_RESULT), not the board's.
-    let counts = [];
-    for (let round = 0; round < 5; round++) {
-      now += 60 * 60 * 1000; // jump past the exponential backoff window
-      let res = await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-      let c = service.getCard(card.id);
-      counts.push(c.metadata.escalation.attemptCount);
-      assert.equal(res.escalatedToHuman.length, 0, `round ${round}: the board never fabricates a human park`);
-      assert.equal(res.terminated.length, 0, `round ${round}: below the hard ceiling nothing is terminated`);
-      assert.notEqual(c.metadata.escalation.kind, 'needs_human', `round ${round}: kind never flips to a board-fabricated needs_human`);
-      assert.notEqual(c.columnId, 'needs-decision', `round ${round}: never parked in the decision lane by the board`);
-      assert.notEqual(c.columnId, 'rejected', `round ${round}: not retired below the ceiling`);
+    let args = { boardId: DEFAULT_WORKFLOW_BOARD_ID };
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      now += 3_600_000;
+      let result = await service.reconcileWorkflowEscalations(args);
+      let current = service.getCard(card.id);
+      assert.equal(current.metadata.escalation.attemptCount, attempt);
+      assert.equal(result.escalatedToHuman.length, 0);
+      assert.equal(result.terminated.length, 0);
+      assert.notEqual(current.metadata.escalation.kind, 'needs_human');
+      assert.equal(current.columnId, card.columnId);
+      let [entry] = service.listQueueEntries(args.boardId);
+      now = entry.notBefore + 1;
+      await service.reconcileWorkflowEscalations(args);
+      assert.equal(service.listQueueEntries(args.boardId)[0].admissionId, entry.admissionId);
+      assert.equal(service.getCard(card.id).metadata.escalation.attemptCount, attempt);
+      sg.commit([
+        ...queueEntryDropOps(sg, card.id),
+        {
+          op: 'set',
+          path: `workflowCards/${card.id}`,
+          value: { ...current, lifecycle: 'idle' },
+        },
+      ], 'test:admission-ended-without-turn');
     }
-    assert.deepEqual(counts, [1, 2, 3, 4, 5], 'attempt counter is monotonic, one bump per round — no cap-conversion at the old limit');
-
-    // The hard ceiling bounds re-engagement even if no turn completes.
     let stuck = service.getCard(card.id);
-    sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: {
-      ...stuck, metadata: { ...stuck.metadata, escalation: { ...stuck.metadata.escalation, attemptCount: 6, nextAttemptAt: 0 } },
-    } }], 'test:seed-ceiling');
     now += 60 * 60 * 1000;
     let capped = await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
     let final = service.getCard(card.id);

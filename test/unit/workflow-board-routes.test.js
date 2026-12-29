@@ -245,6 +245,7 @@ title: Route seed work item
       assert.equal(statusBoardRes.status, 200);
       assert.equal(statusBoard.ok, true);
       assert.equal(statusBoard.projection.schema, 'workflow-board-compact-projection/v1');
+      assert.equal(statusBoard.projection.load.globalParallelLimit, null);
       assert.deepEqual(statusBoard.projection.cards, []);
       assert.equal(statusBoard.projection.events.length, 1);
 

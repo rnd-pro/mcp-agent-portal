@@ -127,9 +127,10 @@ The supervisor is tested in symbiote-ui (`cargo test` in `crates/symbiote-deskto
 
 ### Development prereleases on GitHub
 
-MAIN's `update` right can publish an audited and tested commit of the default branch by itself and
-then install it: see [Automatic publication](RECOVERY.md#automatic-publication). The steps below are
-the same ones by hand. Neither way can make a normal release.
+MAIN's `update` installs an offered signed candidate. For an authorized Development release,
+set `publishIfMissing: true` in the preview to publish the audited and tested commit first if
+needed. See [Automatic publication](RECOVERY.md#automatic-publication). The steps below cover
+manual publication. Neither path can make a normal release.
 
 Protect the default branch and `release/development` against deletion and forced pushes, and
 restrict changes to the workflows and release settings. The default branch takes changes by pull

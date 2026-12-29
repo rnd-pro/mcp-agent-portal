@@ -1,22 +1,25 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { StateGraph } from '../../src/node/state-graph.js';
-import { TASK_RECORD_TTL_MS } from '../../src/node/proxy/task-record-purge.js';
-import { createLoadReconciler } from '../../src/node/runtime-continuity/load-reconcile.js';
-import { claimGeneration, createGenerationFence, readGeneration } from '../../src/node/runtime-continuity/generation.js';
+import {
+  claimGeneration,
+} from '../../src/node/runtime-continuity/generation.js';
 import { createRuntimeDrain } from '../../src/node/runtime-continuity/drain.js';
 import { admissionHold } from '../../src/node/runtime-continuity/admission-hold.js';
 import { createRuntimeActivation } from '../../src/node/runtime-continuity/activation.js';
 import { listActivations } from '../../src/node/runtime-continuity/activation-record.js';
-import { readBuildIdentity } from '../../src/node/runtime-continuity/build-identity.js';
-import { signalDesktopHandover } from '../../src/node/orchestration/runtime-signals.js';
-import { createOrchestratorInboxes } from '../../src/node/orchestration/orchestrator-inbox.js';
+import {
+  resolveAgentPoolIdentity,
+} from '../../src/node/runtime-continuity/runtime-continuity.js';
+import { describeServerRuntime } from '../../src/node/proxy/bundled-servers.js';
+import { createCoreRoutes } from '../../src/node/server/routes/core-routes.js';
+import { createRuntimeContinuityRoutes } from '../../src/node/server/routes/runtime-continuity-routes.js';
+import { buildLocalReleaseManifest, copyProduction } from '../../desktop/scripts/stage-portal.mjs';
 import { derivePrincipal, evaluateIntent } from '../../src/node/server/principal.js';
-import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 
 // Runtime continuity (M1-M3, M7): a restarted backend tells a finished, live or suspended run from a lost one,
@@ -43,6 +46,15 @@ function poolText(value) {
   };
 }
 
+async function callRoute(routes, routeKey) {
+  let body;
+  await routes[routeKey]({}, {
+    writeHead() {},
+    end(chunk) { body = JSON.parse(chunk); },
+  });
+  return body;
+}
+
 describe('runtime continuity', () => {
   let tmpDir;
 
@@ -55,202 +67,6 @@ describe('runtime continuity', () => {
       recursive: true,
       force: true,
     });
-  });
-
-  it('preserves a running task when its recorded worker cannot be verified', () => {
-    let ledgerDir = path.join(tmpDir, 'ledger');
-    let runControlsDir = path.join(tmpDir, 'controls');
-    let identity = { pid: 999999, startedAt: 1000, name: 'worker' };
-    writeJson(path.join(ledgerDir, 'slots.json'), {
-      slots: { slot: { taskId: 'task', status: 'running', identity } },
-    });
-    let reconcile = readTable => createLoadReconciler({ ledgerDir, runControlsDir, readTable });
-    let unknown = reconcile(() => { throw new Error('Unavailable'); })('task', { status: 'running' });
-    assert.equal(unknown.outcome, 'process_unverified');
-    assert.equal(unknown.task.status, 'running');
-    assert.deepEqual(unknown.task.continuity.process, identity);
-    assert.equal(reconcile(() => ({ rows: new Map() }))('task', unknown.task).outcome, 'process_unverified');
-    let table = { rows: new Map([[identity.pid, identity]]) };
-    assert.equal(reconcile(() => table)('task', unknown.task).outcome, 'process_alive');
-    table.rows.set(identity.pid, { ...identity, name: 'other' });
-    assert.equal(reconcile(() => table)('task', unknown.task).outcome, 'lost');
-  });
-
-  it('recovers a handover signal interrupted between journal and inbox writes', () => {
-    let graph = new StateGraph({
-      snapshotPath: path.join(tmpDir, 'state.json'),
-      walPath: path.join(tmpDir, 'state.wal'),
-      chatsDir: path.join(tmpDir, 'chats'),
-    });
-    let inbox = createOrchestratorInboxes({ stateGraph: graph });
-    inbox.enterWaiting('main', { consumedIds: [], reason: 'awaiting results' });
-    let interrupted = true;
-    let stateGraph = {
-      get: key => graph.get(key),
-      commit(ops, ...args) {
-        if (interrupted && ops.some(op => op.path === 'orchestratorInboxes/main')) {
-          interrupted = false;
-          throw new Error('Inbox unavailable');
-        }
-        return graph.commit(ops, ...args);
-      },
-    };
-    let handover = { id: 'handover', phase: 'committed' };
-    assert.throws(() => signalDesktopHandover(stateGraph, handover), /Inbox unavailable/);
-    assert.equal(signalDesktopHandover(stateGraph, handover), true);
-    assert.equal(signalDesktopHandover(stateGraph, handover), false);
-    assert.equal(inbox.pending('main').length, 1);
-    assert.equal(inbox.read('main').wakes, 1);
-    assert.equal(signalDesktopHandover(stateGraph, { id: 94, phase: 'committed' }), false);
-    assert.throws(
-      () => signalDesktopHandover(stateGraph, { ...handover, phase: 'rolled_back' }), /conflicts/,
-    );
-    graph.flush();
-  });
-
-  it('loads a run the previous backend left running as adopted, alive or suspended before it calls it lost', () => {
-    let stateDir = path.join(tmpDir, 'state');
-    let ledgerDir = path.join(stateDir, 'agent-pool-ledger');
-    let runControlsDir = path.join(stateDir, 'run-controls');
-    writeJson(path.join(ledgerDir, 'results', 'finished.json'), {
-      taskId: 'finished',
-      status: 'done',
-      result: {
-        sessionId: 'session-finished',
-        response: 'Built.',
-        providerLimit: { until: 9 },
-        unpackFailed: true,
-      },
-      completedAt: 5,
-    });
-    writeJson(path.join(ledgerDir, 'slots.json'), {
-      slots: {
-        'slot-1': {
-          taskId: 'alive',
-          status: 'running',
-          pid: process.pid,
-          identity: readProcessIdentity(process.pid),
-        },
-      },
-    });
-    writeJson(path.join(runControlsDir, 'parked.json.reached'), {
-      at: 7,
-      reason: 'runtime activation',
-    });
-    let sg = new StateGraph({
-      snapshotPath: path.join(stateDir, 'state.json'),
-      walPath: path.join(stateDir, 'state.wal'),
-      chatsDir: path.join(stateDir, 'chats'),
-    });
-    sg.load();
-    sg.commit(['finished', 'alive', 'parked', 'gone'].map(id => ({
-      op: 'set',
-      path: `tasks/${id}`,
-      value: {
-        status: 'running',
-        sessionId: `session-${id}`,
-      },
-    })), 'test', { durable: true });
-    sg.flush?.();
-    sg._writeSnapshotSync?.();
-
-    let restarted = new StateGraph({
-      snapshotPath: path.join(stateDir, 'state.json'),
-      walPath: path.join(stateDir, 'state.wal'),
-      chatsDir: path.join(stateDir, 'chats'),
-      reconcileRunningTask: createLoadReconciler({
-        ledgerDir,
-        runControlsDir,
-      }),
-    });
-    restarted.load();
-    let status = id => restarted.get(`tasks/${id}`)?.status;
-    assert.deepEqual(['finished', 'alive', 'parked', 'gone'].map(status), ['done', 'running', 'done', 'lost']);
-    assert.equal(restarted.get('tasks/finished').sessionId, 'session-finished', 'the finished result is adopted');
-    assert.deepEqual(restarted.get('tasks/finished').providerLimit, { until: 9 });
-    assert.equal(restarted.get('tasks/finished').unpackFailed, true);
-    assert.equal(restarted.get('tasks/parked').suspended.sessionId, 'session-parked', 'the suspended session stays resumable');
-    assert.deepEqual(restarted.loadOutcomes.map(item => item.outcome).sort(), ['adopted', 'lost', 'process_alive', 'suspended']);
-  });
-
-  it('adopts the verified final response and resume evidence only for their own tasks', () => {
-    let ledgerDir = path.join(tmpDir, 'adoption');
-    let load = createLoadReconciler({ ledgerDir, runControlsDir: tmpDir });
-    let resumeFailure = { sessionId: 'session-old', provider: 'codex', evidence: 'uncertain' };
-    let response = 'RECOVERY_DECISION: {"runId":"earlier"}';
-    let result = (id, entry) => {
-      writeJson(path.join(ledgerDir, 'results', id + '.json'), { taskId: id, ...entry });
-      return load(id, { status: 'running' }).task;
-    };
-    assert.deepEqual(result('failed', { status: 'error', result: { resumeFailure } }).resumeFailure, resumeFailure);
-    assert.equal(result('diagnosis', { status: 'done', result: { response } }).recoveryFinal, response);
-    assert.equal(result('stale', { taskId: 'other', status: 'done', result: { response } }).recoveryFinal, undefined);
-    assert.equal(result('partial', { status: 'done', result: { response, softTimeout: true } }).recoveryFinal, undefined);
-  });
-
-  it('expires finished cache records across restart while preserving work still in use', t => {
-    let now = Date.now();
-    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now });
-    let options = {
-      snapshotPath: path.join(tmpDir, 'state.json'),
-      walPath: path.join(tmpDir, 'state.wal'),
-      chatsDir: path.join(tmpDir, 'chats'),
-    };
-    let expired = { status: 'done', completedAt: now - TASK_RECORD_TTL_MS };
-    let recent = { status: 'error', completedAt: expired.completedAt + 100 };
-    let original = new StateGraph(options);
-    original.set('tasks', {
-      old: expired,
-      pending: expired,
-      noTime: { status: 'done' },
-      recent,
-      replaced: recent,
-    }, 'test');
-    original.set('workflowRuns/run', { status: 'running', taskIds: ['pending'] }, 'test');
-    original.flush();
-    let restarted = new StateGraph(options);
-    restarted.load();
-    assert.equal(restarted.get('tasks/old'), undefined);
-    assert.deepEqual(restarted.get('tasks/pending'), expired);
-    assert.deepEqual(restarted.get('tasks/noTime'), { status: 'done' });
-    restarted.set('tasks/replaced', { status: 'done', completedAt: now }, 'test');
-    restarted.flush();
-    t.mock.timers.tick(99);
-    assert.deepEqual(restarted.get('tasks/recent'), recent);
-    t.mock.timers.tick(1);
-    assert.equal(restarted.get('tasks/recent'), undefined);
-    assert.equal(restarted.get('tasks/replaced').completedAt, now);
-    restarted.flush();
-  });
-
-  it('claims a new generation per backend start and fences the older one', () => {
-    let identity = readBuildIdentity();
-    assert.match(identity.commit ?? '', /^[0-9a-f]{40}$/);
-    assert.ok(identity.version && Number.isInteger(identity.stateSchema));
-    let stateDir = path.join(tmpDir, 'state');
-    let first = claimGeneration({
-      stateDir,
-      identity,
-    });
-    let fence = createGenerationFence({
-      stateDir,
-      generation: first.generation,
-    });
-    assert.equal(fence.isCurrent(), true);
-    assert.throws(() => claimGeneration({
-      stateDir,
-      identity,
-      expected: 3,
-    }), /Generation 3 was expected/);
-    let second = claimGeneration({
-      stateDir,
-      identity,
-      expected: 2,
-    });
-    assert.deepEqual([first.generation, second.generation], [1, 2]);
-    assert.equal(readGeneration(stateDir).process.pid, process.pid, 'the generation records its process identity');
-    assert.equal(fence.isCurrent(), false);
-    assert.throws(() => fence.assertCurrent('write a tracker row'), error => error.code === 'generation_fenced');
   });
 
   it('drains: holds admission and intake, parks running tasks at their checkpoint and reports the counts', async () => {
@@ -333,6 +149,7 @@ describe('runtime continuity', () => {
             status: 'running',
           },
         },
+        { op: 'set', path: 'workflowRuns/slow', value: { id: 'slow', cardId: 'task', status: 'running', taskIds: ['slow'] } },
       ], 'test');
       let drain = createRuntimeDrain({
         stateGraph: harness.sg,
@@ -349,6 +166,10 @@ describe('runtime continuity', () => {
       assert.equal(record.outcome, 'deadline');
       assert.deepEqual(record.taskIds.unsettled, ['slow']);
       assert.equal(harness.sg.get('tasks/slow').status, 'running');
+      assert.equal(harness.sg.get('workflowRuns/slow').suspension.drainId, 'd2');
+      await drain.release();
+      await drain.drain({ drainId: 'd3', reason: 'later request', deadlineMs: 40 });
+      assert.equal(harness.sg.get('workflowRuns/slow').suspension.drainId, 'd3', 'a new drain replaces its own expired request');
       await drain.release();
     } finally {
       await harness.close();
@@ -516,5 +337,154 @@ describe('runtime continuity', () => {
       assert.equal(listActivations(stateDir).length, 0, 'a status change alone starts nothing');
       assert.deepEqual(spawned, []);
     });
+  });
+});
+
+describe('runtime delivery identity', () => {
+  it('separates running bundled identity from stopped and configured servers', async () => {
+    let launch = {
+      command: 'npx',
+      args: ['-y', 'agent-pool-mcp'],
+      bundled: false,
+    };
+    assert.deepEqual(describeServerRuntime('agent-pool', launch), {
+      source: 'configured',
+      version: null,
+      revision: null,
+      command: 'npx -y agent-pool-mcp',
+    });
+    let server = {
+      command: 'npx',
+      args: launch.args,
+      launchInfo: {
+        source: 'bundled',
+        version: '1.7.3',
+        revision: '4'.repeat(40),
+      },
+      process: {},
+    };
+    let proxy = {
+      servers: new Map([['agent-pool', server]]),
+      getHealthStatus() {
+        return { 'agent-pool': { status: server.process ? 'healthy' : 'stopped' } };
+      },
+    };
+    assert.deepEqual(resolveAgentPoolIdentity(proxy), {
+      source: 'bundled',
+      version: '1.7.3',
+      commit: '4'.repeat(40),
+    });
+    let coreRoutes = createCoreRoutes({
+      proxyManager: proxy,
+      readConfig: () => ({}),
+      networkAccess: {},
+    });
+    assert.equal((await callRoute(coreRoutes, 'GET /api/health')).runtime.agentPool.commit, '4'.repeat(40));
+    server.process = null;
+    assert.deepEqual(resolveAgentPoolIdentity(proxy), {
+      source: 'bundled',
+      version: null,
+      commit: null,
+    });
+    server.launchInfo = {
+      source: 'bundled',
+      version: '1.7.4',
+      revision: '5'.repeat(40),
+    };
+    server.process = {};
+    assert.equal(resolveAgentPoolIdentity(proxy).commit, '5'.repeat(40));
+    server.launchInfo = { source: 'configured' };
+    server.process = {};
+    assert.deepEqual(resolveAgentPoolIdentity(proxy), {
+      source: 'configured',
+      version: null,
+      commit: null,
+    });
+    assert.equal((await callRoute(coreRoutes, 'GET /api/health')).runtime.agentPool.source, 'configured');
+    server.isRemote = true;
+    assert.equal(resolveAgentPoolIdentity(proxy).source, 'configured');
+    server.isRemote = false;
+    delete server.launchInfo;
+    server.process = null;
+    assert.equal(resolveAgentPoolIdentity(proxy, { AGENT_PORTAL_BUNDLED_SERVERS: '0' }).source, 'configured');
+    assert.deepEqual(resolveAgentPoolIdentity(proxy, { AGENT_PORTAL_BUNDLED_SERVERS: '1' }), {
+      source: 'bundled',
+      version: null,
+      commit: null,
+    });
+    proxy.servers.clear();
+    assert.deepEqual(resolveAgentPoolIdentity(proxy), {
+      source: null,
+      version: null,
+      commit: null,
+    });
+
+    let health = await callRoute(coreRoutes, 'GET /api/health');
+    assert.equal(health.runtime.agentPool.source, null);
+    let continuity = await callRoute(createRuntimeContinuityRoutes(), 'GET /api/runtime/continuity');
+    assert.equal('releaseDir' in continuity.identity, false);
+    let desktop = await callRoute(createRuntimeContinuityRoutes(), 'GET /api/runtime/continuity/desktop');
+    assert.equal('releaseDir' in desktop.identity, false);
+  });
+
+  it('does not walk up to parent .git when staging a local package without its own .git', () => {
+    let repo = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-stage-git-guard-'));
+    try {
+      fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({
+        name: 'mcp-agent-portal',
+        version: '1.0.0-alpha.9',
+      }));
+      let poolDir = path.join(repo, 'packages', 'agent-pool-mcp');
+      fs.mkdirSync(poolDir, { recursive: true });
+      fs.writeFileSync(path.join(poolDir, 'package.json'), JSON.stringify({
+        name: 'agent-pool-mcp',
+        version: '1.7.3',
+      }));
+      execFileSync('git', ['-C', repo, 'init', '-q']);
+      execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com']);
+      execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test']);
+      execFileSync('git', ['-C', repo, 'add', '.']);
+      execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'init']);
+      let portalHead = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+      let manifest = buildLocalReleaseManifest(repo, ['agent-pool-mcp']);
+      assert.equal(manifest.commit, portalHead);
+      assert.equal(manifest.version, '1.0.0-alpha.9');
+      assert.deepEqual(manifest.packages['agent-pool-mcp'], {
+        version: '1.7.3',
+        commit: null,
+      });
+
+      fs.mkdirSync(path.join(repo, 'node_modules', 'prod-dep'), { recursive: true });
+      fs.mkdirSync(path.join(repo, 'node_modules', 'dev-dep'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'node_modules', 'prod-dep', 'index.js'), 'export default 1;\n');
+      fs.writeFileSync(path.join(repo, 'node_modules', 'dev-dep', 'index.js'), 'export default 2;\n');
+      fs.writeFileSync(path.join(repo, 'node_modules', '.env'), 'SECRET=1\n');
+      fs.writeFileSync(path.join(repo, 'package-lock.json'), JSON.stringify({
+        packages: {
+          'node_modules/prod-dep': {},
+          'node_modules/dev-dep': { dev: true },
+        },
+      }));
+
+      let localDest = path.join(repo, 'staged-local');
+      copyProduction(repo, 'node_modules', localDest, null, repo);
+      assert.equal(fs.existsSync(path.join(localDest, 'prod-dep', 'index.js')), true);
+      assert.equal(fs.existsSync(path.join(localDest, 'dev-dep')), false);
+
+      let candidateDest = path.join(repo, 'staged-candidate');
+      copyProduction(repo, 'node_modules', candidateDest, {
+        version: '1.0.0-alpha.9',
+        commit: portalHead,
+      }, repo);
+      assert.equal(fs.existsSync(path.join(candidateDest, 'prod-dep', 'index.js')), true);
+      assert.equal(fs.existsSync(path.join(candidateDest, 'dev-dep')), false);
+      assert.equal(fs.existsSync(path.join(candidateDest, '.env')), false);
+    } finally {
+      fs.rmSync(repo, {
+        recursive: true,
+        force: true,
+      });
+    }
   });
 });

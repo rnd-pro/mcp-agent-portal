@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { createGroup } from '../../packages/agent-pool-mcp/src/tools/groups.js';
 import { pinRecoveryRoute, recoveryDecision, recoveryRequest } from '../../src/node/orchestration/run-recovery.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
@@ -602,6 +603,50 @@ describe('rework continuity, findings and timeout chat', () => {
     let rework = delegations[1];
     assert.equal(rework.session_id, 'session-stopped');
     assert.match(rework.prompt, /Stopped: the previous run ended at its run limit \(no output for 1200 s\)/);
+  });
+
+  for (let attempt of ['resume', 'fresh start']) {
+    it(`does not let a failed ${attempt} claim a session from another provider`, async () => {
+      let delegations = [];
+      let service = makeService(makeLedgerProxy(delegations));
+      let cardId = makeExecuteCard(service, 'failed-resume');
+      let first = await runFirstExecute(service, cardId);
+      sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+      sendToRework(service, cardId, first, { kind: 'rework', detail: 'Keep working.' });
+      let second = await runFirstExecute(service, cardId);
+      assert.equal(delegations[1].session_id, 'session-first');
+      sg.merge(`workflowRuns/${second}`, {
+        routing: { provider: 'antigravity', model: 'gemini-4-neon-low' },
+        ...(attempt === 'fresh start' ? { requestedSessionId: null, sessionContinuity: { resume: false } } : {}),
+        stopped: { reason: 'inactivity', limitSeconds: 1200, elapsedSeconds: 1500 },
+      });
+      sendToRework(service, cardId, second, { kind: 'rework', detail: 'Review the handoff.' }, 'error');
+      let third = await runFirstExecute(service, cardId);
+      assert.equal(delegations[2].session_id, undefined);
+      assert.equal(sg.get(`workflowRuns/${third}`).sessionContinuity.reason, 'unconfirmed_session_owner');
+    });
+  }
+
+  it('keeps the work and findings but not the native session after a provider switch', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'changed-provider', { resourceGroup: 'switch-provider' });
+    let first = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    addAuditRun(cardId, { id: 'audit', startedAt: 5000, report: 'FAIL: fix the restart handoff.' });
+    sendToRework(service, cardId, first, { kind: 'rework', detail: 'Audit finding.' });
+    createGroup(tmpDir, {
+      name: 'switch-provider',
+      roles: { execute: { provider: 'antigravity', model: 'gemini-4-neon-low' } },
+    });
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+    let rework = delegations[1];
+    assert.equal(rework.session_id, undefined);
+    assert.equal(rework.resource_group_routes[0].provider, 'antigravity');
+    assert.match(rework.prompt, /Execute stage work item/);
+    assert.match(rework.prompt, /fix the restart handoff/);
   });
 
   it('an incompatible rework of a stopped executor starts fresh and records the reason', async () => {

@@ -90,7 +90,7 @@ describe('owner controls', () => {
     assert.equal(action(list, 'resume_branch').reason, 'not_paused');
     assert.equal(action(list, 'cancel_descendants').reason, 'no_open_descendants');
     assert.equal(action(list, 'request_audit').reason, 'nothing_to_audit');
-    harness.readyCard('t1', { metadata: { tracker: { taskId: 'ROW-1', revision: 1 } } });
+    harness.trackedCard('t1', { taskId: 'ROW-1', revision: 1 });
     assert.equal(action(controls().list({ cardId: 't1' }, {}), 'amend_scope').reason, 'tracker_row_unreachable', 'a tracker row is amended only through its queue');
     let anonymous = controls().list({ cardId: 'c1' }, { principal: derivePrincipal({ channel: 'unknown' }) });
     assert.ok(anonymous.actions.every(item => item.reason === 'not_permitted'), 'the server gate decides, not the view');

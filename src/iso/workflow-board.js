@@ -24,6 +24,14 @@ export function isDiscussionCard(card) {
   return card?.id === DISCUSSION_CARD_ID;
 }
 
+/**
+ * @param {object} card
+ * @returns {boolean}
+ */
+export function isResultOnlyCard(card) {
+  return card.metadata?.deliverable === 'result';
+}
+
 export const DEFAULT_WORKFLOW_COLUMN_IDS = [
   'ideas',
   'backlog',
@@ -313,6 +321,11 @@ export function waitsForPerson(waiting, card) {
 /** The hold of a card that a person stopped or cancelled. It asks nobody, wherever the card rests. */
 export const PERSON_STOP = 'stopped_by_person';
 
+/**
+ * @param {object} card
+ * @param {object} opts Board and runtime facts, including a prior run awaiting its checkpoint.
+ * @returns {(ReturnType<typeof deriveWaitingRecord> & {waitClass: string})|null}
+ */
 export function deriveWorkflowWaiting(card = {}, opts = {}) {
   let waiting = deriveWaitingRecord(card, opts);
   return waiting ? {
@@ -365,6 +378,19 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     return waitingRecord('human', escalation?.lastAt ?? escalation?.firstAt, null, 'human', 'human_reply', wake);
   }
 
+  let transfer = opts.projectTransfer;
+  if (transfer && !opts.pausedAbove && !cardPauses(card).length) {
+    let action = transfer.taskIds.length
+      ? 'Await the previous worker checkpoint or confirmed exit'
+      : 'Confirm the previous dispatch against its admission receipt';
+    return {
+      ...waitingRecord('guard', transfer.suspension.requestedAt, null, 'orchestrator', 'resume', wake),
+      cause: 'run_recovery',
+      actor: 'Agent Pool',
+      message: `${action} for run ${transfer.id} before starting revision ${transfer.suspension.supersededByRevision}.`,
+      nextAction: action,
+    };
+  }
   if (guard) {
     return {
       ...waitingRecord('guard', guard.at, null, 'orchestrator', 'resume', wake),
@@ -472,7 +498,7 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   let recoveryFlags = normalizeRecoveryFlags(card.recoveryFlags);
   let interrupted = opts.auditPassed === true
     ? recoveryFlags.includes('recovering') || (opts.leaseExpired === true && recoveryFlags.includes('needs_resume'))
-    : recoveryFlags.length > 0;
+    : recoveryFlags.some(flag => flag !== 'needs_audit' || !opts.childWait);
   if (opts.auditPassed === true && !interrupted && card.blockers?.length) {
     return { ...waitingRecord('hold', null, null, 'owner', 'owner_action', wake), blockers: [...card.blockers] };
   }
@@ -628,16 +654,16 @@ export function returnEventSupersedes(incoming, prior) {
 // aged out an unconsumed needsResponse / hard-interrupt return when enough newer sibling returns arrived
 // (fan-in of up to 64 children), silently dropping a question that must be answered. Keep every unconsumed
 // two-way return, then fill the remaining budget with the most recent others, preserving order. If the
-// unanswered questions alone exceed the limit they are all kept — a question never auto-vanishes. Nor does a reply no
-// orchestrator turn has read, or whose reading turn (`readBy`) may still die.
+// outstanding questions or routed results exceed the limit, keep them through admission.
+// An unread reply or one whose reading turn may still die stays in addition to the history.
 function capReturnInbox(list, limit) {
   if (!Array.isArray(list) || list.length <= limit) return Array.isArray(list) ? list.slice(-limit) : [];
   let isProtected = (r) => Boolean(r && (isCardReply(r) ? !r.readAt || r.readBy
-    : !r.consumedAt && (r.needsResponse || r.hardInterrupt)));
+    : r.awaitingTurn || (!r.consumedAt && (r.needsResponse || r.hardInterrupt || (r.routed && r.actionable)))));
   // Replies stay in addition to the limit: they must not push out a result that no turn has read.
   let protectedCount = list.filter(r => isProtected(r) && !isCardReply(r)).length;
   let budget = Math.max(0, limit - protectedCount);
-  let keptOthers = new Set(list.filter(r => !isProtected(r)).slice(-budget));
+  let keptOthers = new Set(budget ? list.filter(r => !isProtected(r)).slice(-budget) : []);
   return list.filter(r => isProtected(r) || keptOthers.has(r));
 }
 
@@ -1069,12 +1095,9 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   fallbackAgents: ['orchestrator'],
   // Only intake ideas can close on decomposition. Execution cards wait for audited delivery.
   decompositionClosesParent: true,
-  // Per-card git worktree isolation (autonomous mode). Each file-mutating card runs in its own worktree
-  // on a dedicated branch; after its audit the project orchestrator commits that branch through /commit. With isolation on,
-  // the file-scope blocker only reserves files for a RUNNING run, so independent cards run in parallel
-  // and real overlaps surface as merge conflicts the board escalates. Opt out per board to fall back to
-  // the shared-working-tree model (a finished-but-uncommitted card reserves its files until merge).
-  worktreeIsolation: true,
+  // Autonomous boards may opt into a branch per card. In the project directory,
+  // unfinished changes continue to reserve their files between runs.
+  worktreeIsolation: false,
 };
 
 const DEFAULT_WORKFLOW_TRANSITIONS = [
@@ -1484,11 +1507,23 @@ function objectOrNull(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
+/**
+ * Route a new root using the column policy and the origin established by the service.
+ * @param {{automation?: {action?: string, coordinator?: string}} | undefined} column
+ * @param {boolean} [fromTracker] supplied by the trusted dispatcher
+ * @returns {boolean}
+ */
+export function mainCoordinatesRoot(column, fromTracker = false) {
+  let policy = column?.automation;
+  return policy?.action === 'orchestrate'
+    && (policy.coordinator === 'main' || (policy.coordinator === 'tracker_main' && fromTracker));
+}
+
 export function normalizeWorkflowAutomation(input = {}) {
   let automation = objectOrEmpty(input);
   let normalized = {
     trigger: textOrNull(automation.trigger),
-    coordinator: automation.coordinator === 'main' ? 'main' : undefined,
+    coordinator: ['main', 'tracker_main'].includes(automation.coordinator) ? automation.coordinator : undefined,
     executionTarget: textOrNull(automation.executionTarget),
     consultation: textOrNull(automation.consultation),
     escalation: textOrNull(automation.escalation),
@@ -2090,7 +2125,17 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     /** @type {string|null} Admission identity supplied when the run was dispatched. */
     admissionId: textOrNull(input.admissionId ?? input.admission_id),
     transitionId: textOrNull(input.transitionId ?? input.transition_id),
+    ...(Array.isArray(input.runtimeResultIds) ? { runtimeResultIds: textArray(input.runtimeResultIds) } : {}),
+    launch: input.launch ? {
+      trigger: textOrNull(input.launch.trigger),
+      actor: textOrNull(input.launch.actor),
+      runId: textOrNull(input.launch.runId),
+      ...(input.launch.wakeActor ? { wakeActor: textOrNull(input.launch.wakeActor) } : {}),
+      ...(input.launch.runIds?.length ? { runIds: textArray(input.launch.runIds) } : {}),
+      ...(input.launch.eventIds?.length ? { eventIds: textArray(input.launch.eventIds) } : {}),
+    } : null,
     leaseOwner: textOrNull(input.leaseOwner ?? input.lease_owner),
+    dispatchPrincipal: textOrNull(input.dispatchPrincipal),
     taskIds: textArray(input.taskIds ?? input.task_ids),
     status: textOrNull(input.status) ?? 'running',
     startedAt: input.startedAt ?? input.started_at ?? now,
@@ -2250,9 +2295,14 @@ function normalizeRunSuspension(value) {
   if (!value || typeof value !== 'object') return null;
   return {
     reason: textOrNull(value.reason),
+    ...(textOrNull(value.drainId) ? { drainId: textOrNull(value.drainId) } : {}),
     requestedAt: value.requestedAt ?? null,
     taskIds: textArray(value.taskIds),
     reachedAt: value.reachedAt ?? null,
+    ...(value.pendingRequest === true ? { pendingRequest: true } : {}),
+    ...(Number.isInteger(value.supersededByRevision)
+      ? { supersededByRevision: value.supersededByRevision } : {}),
+    ...(value.settledAt ? { settledAt: value.settledAt } : {}),
     sessionId: textOrNull(value.sessionId),
   };
 }

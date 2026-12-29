@@ -4,7 +4,7 @@
 import { hasActiveEscalation } from '../../iso/workflow-board.js';
 import { auditHolds } from '../owner-controls/independent-audit.js';
 import { boundedAnswer, decidingTurn } from '../run-answer-turns.js';
-import { isDecidingTurn } from '../workflow-orchestrator-return.js';
+import { isDecidingTurn, isOrchestratorRun } from '../workflow-orchestrator-return.js';
 import { lastWorkflowResult } from '../workflow-run-markers.js';
 import { isStoppedByPerson } from './next-actor.js';
 
@@ -102,9 +102,21 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return undelivered.length < children.length ? undelivered.filter(child => !isRejected(child)) : undelivered;
   }
 
+  // A completed orchestrator turn can discard an unused route. A cancellation by the owner,
+  // a branch that produced work and an incomplete history still belong in the summary.
+  function unusedRoute(child) {
+    let { resolution, implementedByAgents, commitDecision, independentAudit, publication } = child.metadata ?? {};
+    if (resolution?.status !== 'rejected' || resolution.by !== 'daemon' || !Number.isFinite(resolution.at)) return false;
+    if (childrenOf(child.id).length || implementedByAgents?.length || commitDecision || publication?.commits?.length
+      || independentAudit || auditPassed(child.id)) return false;
+    let runs = runsOf(child.id);
+    let last = runs.at(-1);
+    return last?.status === 'completed' && last.completedAt === resolution.at && runs.every(isOrchestratorRun);
+  }
+
   function rejectedNote(children) {
     let note = (name, cards) => (cards.length ? `${name}, not delivered: ${cards.map(child => `"${child.title}"`).join(', ')}.\n\n` : '');
-    let dropped = children.filter(isRejected);
+    let dropped = children.filter(child => isRejected(child) && !unusedRoute(child));
     return note('Closed as rejected', dropped.filter(child => !isStoppedByPerson(child)))
       + note('Stopped by the owner', dropped.filter(isStoppedByPerson));
   }
@@ -137,7 +149,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return Object.assign(result, {
       reason: stop ? `"${stop.title}" below it stopped: ${stop.reason}`
         : root ? `It waits for "${root.title}", which cannot go on: ${root.reason}`
-        : held ? `It waits for "${held.title}" in a circle of cards that wait for each other.` : own.reason,
+          : held ? `It waits for "${held.title}" in a circle of cards that wait for each other.` : own.reason,
       circle: Boolean(held?.circle),
       root,
     });
@@ -180,7 +192,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   /**
    * The result a finished turn leaves for the owner, or null: MAIN reported `completed` without a wait, after it
    * could read the outcome of every child, and every child was delivered with a passed audit. Children closed as
-   * rejected are allowed beside a delivered one; the summary names them.
+   * rejected are allowed beside a delivered one. The summary names them except for unused routes.
    * @param {object} card
    * @param {object} run
    * @param {string|null} answer

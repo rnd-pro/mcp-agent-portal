@@ -689,7 +689,7 @@ describe('tool record of a run', () => {
     failing = null;
 
     writeGroup({
-      execute: ['discover_tools', ...READ_TOOLS],
+      execute: ['discover_tools', 'call_tool', ...READ_TOOLS],
     });
     let { scope } = await prepare();
     let { secret } = getTaskSecretStore().mint({
@@ -697,17 +697,29 @@ describe('tool record of a run', () => {
       serverAssignedSlug: 'engineer',
       scope,
     });
-    let listed = await hubTools(server.address().port, secret);
-    assert.ok(listed.includes('google_docs_read_doc'));
-    assert.equal(listed.includes('google_drive_search_files'), false);
-    assert.ok((await hubTools(server.address().port)).includes('google_drive_search_files'), 'a caller without a record');
-    let found = await _routeToolCall(proxyManager, 'discover_tools', {}, {
-      context: contextOf(scope),
-    });
-    assert.deepEqual(JSON.parse(found.content[0].text).tools.map(tool => tool.name).sort(), [...READ_TOOLS].sort());
+    let run = await hubTools(server.address().port, secret, [
+      { name: 'discover_tools', arguments: {} },
+      { name: 'google_docs_read_doc', arguments: {} },
+      { name: 'call_tool', arguments: { name: 'google_docs_read_doc', arguments: {} } },
+      { name: 'google_drive_search_files', arguments: {} },
+      { name: 'call_tool', arguments: { name: 'google_drive_search_files', arguments: {} } },
+    ]);
+    assert.ok(run.names.includes('google_docs_read_doc'));
+    assert.equal(run.names.includes('google_drive_search_files'), false);
+    assert.deepEqual(
+      JSON.parse(run.calls[0].content[0].text).tools.map(tool => tool.name).sort(),
+      [...READ_TOOLS].sort(),
+    );
+    assert.equal(run.calls[1].isError, undefined);
+    assert.equal(run.calls[2].isError, undefined);
+    assert.match(run.calls[3].content[0].text, /not available to this run/);
+    assert.match(run.calls[4].content[0].text, /not available to this run/);
+    let unrestricted = await hubTools(server.address().port);
+    assert.ok(unrestricted.names.includes('google_drive_search_files'), 'a caller without a record');
+    assert.deepEqual(forwarded, ['google_docs_read_doc', 'google_docs_read_doc']);
   });
 
-  async function hubTools(port, secret) {
+  async function hubTools(port, secret, calls = []) {
     let session = null;
     let send = async (method, params = {}) => {
       let response = await fetch(`http://127.0.0.1:${port}/mcp`, {
@@ -739,7 +751,12 @@ describe('tool record of a run', () => {
     });
     let answer = await send('tools/list');
     assert.ok(answer.result, JSON.stringify(answer));
-    return answer.result.tools.map(tool => tool.name);
+    let results = [];
+    for (let call of calls) results.push((await send('tools/call', call)).result);
+    return {
+      names: answer.result.tools.map(tool => tool.name),
+      calls: results,
+    };
   }
 
   it('starts without a record when the catalog cannot be read', async () => {

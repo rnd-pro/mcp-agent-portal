@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
+import { AsyncResource } from 'node:async_hooks';
 import { resolve, join } from 'node:path';
 import { startWebServer } from './web-server.js';
+import { cancelBackendRestart, removeOwnedGatewayPid, setBackendShutdown } from './restart-backend.js';
 import { writePortFile, removePortFile, readPortFile } from './backend-lifecycle.js';
 import { ensureGatewayAlive, getGatewayPort, localGatewayDisabled } from './local-gateway.js';
 import { registerLocal } from './mdns.js';
@@ -9,6 +11,10 @@ import { getStateGraph } from '../state-graph.js';
 import { attachRuntimeContinuity, claimRuntimeGeneration, runtimePortFields } from '../runtime-continuity/runtime-continuity.js';
 
 const projectRoot = resolve(process.argv[2] || '.');
+const gatewayRoot = process.env.PORTAL_LOCAL_GATEWAY_DIR
+  || join(process.env.HOME || process.env.USERPROFILE || '/tmp', '.local-gateway');
+// Shutdown must join Pool cleanup outside any active Pool hook context.
+let shutdownScope = new AsyncResource('PortalBackendShutdown');
 
 {
   let { agentStartRefusal, reportRefusedStart } = await import('./agent-start-guard.js');
@@ -31,38 +37,129 @@ function cleanup() {
       removePortFile(projectRoot);
     }
   } catch { /* non-critical */ }
+  try {
+    removeOwnedGatewayPid(gatewayRoot);
+  } catch (error) {
+    console.error('[portal] Could not remove the owned gateway PID file:', error.message);
+  }
 }
 
 process.on('exit', cleanup);
-process.on('SIGINT', () => { cleanup(); process.exit(); });
-process.on('SIGTERM', () => { cleanup(); process.exit(); });
+process.on('SIGINT', onSignal);
+process.on('SIGTERM', onSignal);
 
 // Start the web server and MCP Proxy Manager
-const { server, proxyManager, networkAccess } = startWebServer(projectRoot);
-if (server.listening) proxyManager.startAllServers();
-else server.once('listening', () => proxyManager.startAllServers());
-attachRuntimeContinuity({
-  stateGraph: getStateGraph(),
+let stopping = false;
+let exitCode = 0;
+let exitPromise;
+let startupComplete = false;
+let checkInterval;
+let gatewayHeartbeat;
+let continuity;
+let _portalAdvert = null;
+const {
+  server,
   proxyManager,
-  projectRoot,
-  getPort: () => server.address()?.port ?? null,
+  networkAccess,
+  shutdown: shutdownWeb,
+} = startWebServer(projectRoot, {
+  onShutdownRequested: requestBackendExit,
 });
+
+function stopBackend() {
+  if (stopping) return shutdownScope.runInAsyncScope(shutdownWeb);
+  stopping = true;
+  clearInterval(checkInterval);
+  clearInterval(gatewayHeartbeat);
+  try {
+    continuity?.stop();
+  } catch (error) {
+    console.error('[portal] Could not stop runtime monitoring:', error);
+  }
+  try {
+    _portalAdvert?.cleanup?.();
+    _portalAdvert = null;
+  } catch (error) {
+    console.error('[portal] Could not release the gateway advertisement:', error);
+  }
+  return shutdownScope.runInAsyncScope(shutdownWeb);
+}
+
+function requestBackendExit(code) {
+  exitCode = Math.max(exitCode, code);
+  let closing = stopBackend();
+  let cancelled = cancelBackendRestart();
+  if (!exitPromise) {
+    exitPromise = Promise.allSettled([
+      closing,
+      cancelled,
+    ]).then(([
+      closeResult,
+      cancelResult,
+    ]) => {
+      let failed = false;
+      if (closeResult.status === 'rejected') {
+        failed = true;
+        console.error('[portal] Backend shutdown failed:', closeResult.reason);
+      }
+      if (cancelResult.status === 'rejected') {
+        failed = true;
+        console.error('[portal] Restart cancellation failed:', cancelResult.reason);
+      } else if (cancelResult.value?.ok === false) {
+        failed = true;
+      }
+      process.exit(failed ? 1 : exitCode);
+    });
+  }
+  return exitPromise;
+}
+
+function onSignal() {
+  return requestBackendExit(0);
+}
+
+setBackendShutdown(stopBackend);
+
+function startProxy() {
+  if (stopping || startupComplete) return;
+  startupComplete = true;
+  try {
+    proxyManager.startAllServers();
+  } catch (error) {
+    console.error('[portal] Proxy startup failed:', error);
+    void requestBackendExit(1);
+  }
+}
+if (server.listening) startProxy();
+else server.once('listening', startProxy);
+if (!stopping) {
+  continuity = attachRuntimeContinuity({
+    stateGraph: getStateGraph(),
+    proxyManager,
+    projectRoot,
+    getPort: () => server.address()?.port ?? null,
+  });
+}
 
 // Start Telegram Gateway (will naturally skip if no token)
-import('../gateways/telegram.js').then(m => {
-  m.startTelegramGateway(proxyManager);
-}).catch(err => {
-  console.error('[portal] Failed to load Telegram gateway:', err.message);
-});
+if (!stopping) {
+  import('../gateways/telegram.js').then(m => {
+    if (stopping) return;
+    m.startTelegramGateway(proxyManager);
+  }).catch(err => {
+    console.error('[portal] Failed to load Telegram gateway:', err.message);
+  });
 
-try {
-  localToolToken();
-} catch (err) {
-  console.error('[portal] Local tool token unavailable, the CLI will act unidentified:', err.message);
+  try {
+    localToolToken();
+  } catch (err) {
+    console.error('[portal] Local tool token unavailable, the CLI will act unidentified:', err.message);
+  }
 }
 
 // Wait for port to be assigned, then write port file
-const checkInterval = setInterval(() => {
+if (!stopping) checkInterval = setInterval(() => {
+  if (stopping) return;
   const addr = server.address();
   if (addr) {
     clearInterval(checkInterval);
@@ -75,7 +172,7 @@ const checkInterval = setInterval(() => {
 // that happened to host the gateway dies, the next surviving backend re-hosts it within one heartbeat — and
 // routes stay fresh across backend restarts (portal.local no longer drops with the backend).
 // With PORTAL_LOCAL_GATEWAY=off the backend neither hosts the gateway nor announces portal.local.
-let usesLocalGateway = !localGatewayDisabled();
+let usesLocalGateway = !stopping && !localGatewayDisabled();
 if (usesLocalGateway) ensureGatewayAlive();
 
 // Keep portal.local advertised whenever THIS backend hosts the gateway. The gateway-host setup only
@@ -84,9 +181,6 @@ if (usesLocalGateway) ensureGatewayAlive();
 // while :80 kept serving (the observed "up but unreachable by name" split-brain). Close that gap: own
 // the advert while we own the gateway pid, drop it when we don't, and re-assert if the advertiser was
 // reaped while we still host. Best-effort — advert maintenance must never crash the backend.
-let _portalAdvert = null;
-const gatewayRoot = process.env.PORTAL_LOCAL_GATEWAY_DIR
-  || join(process.env.HOME || process.env.USERPROFILE || '/tmp', '.local-gateway');
 function _gatewayHostPid() {
   try {
     return JSON.parse(readFileSync(join(gatewayRoot, 'gateway.pid'), 'utf8'))?.pid ?? null;
@@ -109,6 +203,10 @@ function maintainPortalAdvert() {
 }
 if (usesLocalGateway) {
   maintainPortalAdvert();
-  const gatewayHeartbeat = setInterval(() => { ensureGatewayAlive(); maintainPortalAdvert(); }, 10000);
+  gatewayHeartbeat = setInterval(() => {
+    if (stopping) return;
+    ensureGatewayAlive();
+    maintainPortalAdvert();
+  }, 10000);
   gatewayHeartbeat.unref();
 }

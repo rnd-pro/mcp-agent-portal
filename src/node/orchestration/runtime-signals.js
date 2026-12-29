@@ -46,11 +46,17 @@ export function runtimeResultOf(stateGraph, changeId) {
 }
 
 /** What MAIN was told when it applied the change. The turn that reads the result can be a new session. */
-function appliedFacts(stateGraph, changeId) {
+function appliedFacts(stateGraph, change) {
+  let changeId = change.id;
   let event = journalEvent(stateGraph, journalEventId(NOTICE_PREFIX, changeId));
   if (!event) return {};
   let { right, commit, runs } = eventRecords(event, 'notification')[0];
+  let taskId = change.authorization?.taskId;
+  let applied = stateGraph.get(`${MAIN_RIGHTS_STATE_PATH}/${changeId}`);
+  let interrupted = change.interruptedDrainId && taskId && applied?.taskId === taskId
+    && applied.action === 'apply' && applied.right === right && applied.failed && !applied.pending;
   return {
+    ...(interrupted ? { interruptedDrainId: change.interruptedDrainId } : {}),
     applied: {
       right,
       commit,
@@ -125,7 +131,7 @@ function ended(record, phases) {
 /**
  * Publish a verified desktop handover.
  * @param {object} stateGraph
- * @param {{id: string, phase: string, reason?: string|null}} handover
+ * @param {{id: string, phase: string, reason?: string|null, interruptedDrainId?: string, authorization?: object|null}} handover
  * @returns {boolean} whether the inbox accepted a new signal
  */
 export function signalDesktopHandover(stateGraph, handover) {
@@ -137,7 +143,7 @@ export function signalDesktopHandover(stateGraph, handover) {
     outcome: handover.phase,
     reason: 'The desktop handover has ended. MAIN should review interrupted work.',
     facts: {
-      ...appliedFacts(stateGraph, handover.id),
+      ...appliedFacts(stateGraph, handover),
       ...(handover.phase !== 'committed' && handover.reason ? { detail: handover.reason } : {}),
     },
   });
@@ -162,7 +168,7 @@ export function signalManagedRestart(stateGraph, restart) {
       durationMs: restart.updatedAt - restart.requestedAt,
       suspended: restart.drain?.suspended ?? 0,
       detail: restart.reason,
-      ...appliedFacts(stateGraph, restart.id),
+      ...appliedFacts(stateGraph, restart),
     },
   });
 }
