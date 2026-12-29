@@ -10046,6 +10046,8 @@ export function createWorkflowBoardService(opts = {}) {
     let dir = registeredCheckout(card);
     let link = card.metadata.assignedCheckout;
     if (!scope.length && (reportScope(card) || !card.cwd)) return false;
+    // The board commits only in a checkout of the project. Elsewhere a card without declared files has nothing to commit.
+    if (!scope.length && !dir && !link) return false;
     try {
       if (!dir || !await repoIsGit(dir) || !await matchesCheckout(link, link?.baseSha)) return null;
       if (!scope.length) return (await workingRevision(dir))?.dirty === false ? false : null;

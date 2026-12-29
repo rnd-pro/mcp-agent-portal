@@ -56,7 +56,7 @@ let timer = setInterval(() => {
 /**
  * @param {string} probe a module that runs before the entry point
  * @param {string[]} entry
- * @param {Record<string, string|undefined>} [env]
+ * @param {Record<string, string>} [env] set after the isolated home, which clears the variables of a running Portal
  * @returns {Promise<string>} what the process printed
  */
 async function run(probe, [file, ...args], env = {}) {
@@ -64,7 +64,7 @@ async function run(probe, [file, ...args], env = {}) {
     '--import',
     url('test/setup/isolated-home.js'),
     '--import',
-    `data:text/javascript,${encodeURIComponent(probe)}`,
+    `data:text/javascript,${encodeURIComponent(`${probe}\nObject.assign(process.env, ${JSON.stringify(env)});`)}`,
     fileURLToPath(url(file)),
     ...args,
   ], {
@@ -74,7 +74,6 @@ async function run(probe, [file, ...args], env = {}) {
     env: {
       ...process.env,
       [PARENT_PID_ENV]: undefined,
-      ...env,
     },
   });
   let output = '';

@@ -344,7 +344,8 @@ describe('a card its provider limited', () => {
     await board.pass(11 * HOUR, 30 * MINUTE);
     assert.equal(board.turns('b').length, 1);
     board.service.resumeWorkItem({ cardId: 'b' }, HUMAN);
-    await board.pass(10 * MINUTE);
+    // The pause kept the return unread, so it is counted from here.
+    await board.pass(20 * MINUTE);
     assert.equal(board.turns('b').length, 2);
     assert.equal(board.runOf('b').status, 'running');
     assertWaits(board);
