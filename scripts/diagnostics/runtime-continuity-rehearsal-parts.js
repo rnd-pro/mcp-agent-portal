@@ -166,7 +166,8 @@ export function buildRelease(from, to, manifest) {
   }
   let packageFile = path.join(to, 'package.json');
   let packageJson = JSON.parse(fs.readFileSync(packageFile, 'utf8'));
-  fs.writeFileSync(packageFile, `${JSON.stringify({ ...packageJson, version: manifest.version }, null, 2)}\n`);
+  packageJson.version = manifest.version;
+  fs.writeFileSync(packageFile, `${JSON.stringify(packageJson, null, 2)}\n`);
   fs.writeFileSync(path.join(to, 'release.json'), JSON.stringify(manifest));
 }
 

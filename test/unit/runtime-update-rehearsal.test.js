@@ -52,9 +52,17 @@ describe('update rehearsal', () => {
     let from = path.join(root, 'from');
     let to = path.join(root, 'to');
     fs.mkdirSync(from);
-    fs.writeFileSync(path.join(from, 'package.json'), JSON.stringify({ name: 'portal', version: '1.0.0-alpha.1' }));
-    buildRelease(from, to, { commit: candidate.commit, version: '1.0.0-alpha.1.1', stateSchema: 1 });
-    let { commit, version } = readBuildIdentity(to);
-    assert.deepEqual({ commit, version }, { commit: candidate.commit, version: '1.0.0-alpha.1.1' });
+    fs.writeFileSync(path.join(from, 'package.json'), JSON.stringify({
+      name: 'portal',
+      version: '1.0.0-alpha.1',
+    }));
+    buildRelease(from, to, {
+      commit: candidate.commit,
+      version: '1.0.0-alpha.1.1',
+      stateSchema: 1,
+    });
+    let identity = readBuildIdentity(to);
+    assert.equal(identity.commit, candidate.commit);
+    assert.equal(identity.version, '1.0.0-alpha.1.1');
   });
 });
