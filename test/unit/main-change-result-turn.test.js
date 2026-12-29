@@ -666,6 +666,64 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     }
   }
 
+  let toldOnce = () => {
+    assert.deepEqual([turns(), block()], [2, undefined]);
+    assert.equal(harness.pool.calls.filter(call => call.prompt.includes(`${CHANGE}: committed`)).length, 1);
+    assert.notEqual(harness.card('task').metadata.escalation?.kind, 'needs_human', 'the owner is not asked');
+  };
+
+  it('tells a lost turn its result after the turn of another card on an armed board', async () => {
+    harness.service.updateWorkflowBoard({ patch: { mode: 'armed' }, actor: 'test', reason: 'pickup' });
+    apply('update');
+    await loseDuringDrain();
+    await harness.task('other');
+    harness.service.replyToCard({ cardId: 'other', body: 'Start.' }, HUMAN);
+    await harness.tick();
+    assert.equal(harness.runOf('other')?.status, 'running');
+    report('update', 'committed');
+    await harness.tick();
+    assert.deepEqual([turns(), block()], [1, 'run_recovery'], 'the result waits for MAIN');
+    await harness.finish('other', UNDECIDED);
+    await harness.tick();
+    await harness.tick();
+    toldOnce();
+  });
+
+  for (let mode of ['paused', 'draining']) it(`tells a lost turn its result when the ${mode} board resumes`, async () => {
+    apply('update');
+    await loseDuringDrain();
+    harness.service.updateWorkflowBoard({ patch: { mode }, actor: 'test', reason: 'pause' });
+    report('update', 'committed');
+    await harness.tick();
+    assert.deepEqual([turns(), block()], [1, 'run_recovery']);
+    harness.service.updateWorkflowBoard({ patch: { mode: 'autonomous' }, actor: 'test', reason: 'resume' });
+    await harness.tick();
+    toldOnce();
+  });
+
+  it('tells a lost turn its result also when the queue is drained before the next tick', async () => {
+    apply('update');
+    await loseDuringDrain();
+    report('update', 'committed');
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    await harness.tick();
+    toldOnce();
+  });
+
+  it('keeps the stop for missing credits despite an effective change', async () => {
+    apply('update');
+    await loseDuringDrain();
+    harness.patchCard('task', {}, {
+      orchestratorBlock: {
+        ...harness.card('task').metadata.orchestratorBlock,
+        code: 'provider_credits',
+      },
+    });
+    report('update', 'committed');
+    await harness.tick();
+    assert.deepEqual([turns(), block()], [1, 'run_recovery']);
+  });
+
   for (let [name, pid] of [['a live worker', process.pid], ['an unknown worker', null]]) {
     it(`starts no turn beside ${name} despite a cancelled update`, async () => {
       apply('update');

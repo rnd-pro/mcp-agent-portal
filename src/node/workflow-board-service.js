@@ -3899,6 +3899,7 @@ export function createWorkflowBoardService(opts = {}) {
    * @returns {boolean} whether the same conversation can take the outcome
    */
   function lostToOwnChange(card, block) {
+    if (block.cause !== 'run_recovery' || block.code === 'provider_credits') return false;
     let run = storedRunsOf(card.id).findLast(item => !isRecoveryRecord(item));
     if (!run || run.id !== block.runId || run.id !== block.sourceRunId || run.status !== 'error'
       || run.projectOrchestrator !== MAIN_SCOPE || !isOrchestratorRun(run) || run.taskIds.length !== 1
@@ -3917,6 +3918,12 @@ export function createWorkflowBoardService(opts = {}) {
     let pause = run.suspension;
     return Boolean(pause?.requestedAt && !pause.reachedAt && !pause.settledAt && !pause.supersededByRevision
       && pause.taskIds.includes(id)) && hasInterruptedChange(stateGraph, run);
+  }
+
+  // The result starts the next turn, at the latest when the board resumes or MAIN is free. The owner has nothing to decide.
+  function waitsForOwnResult(board, card, block) {
+    let resumed = ['armed', 'manual', 'passive'].includes(board.mode) ? board : { ...board, mode: 'autonomous' };
+    return lostToOwnChange(card, block) && startsForOwnChange(resumed, card);
   }
 
   // The turn that reads the result is due where the card rests. Unrelated holds stay as they are.
@@ -5419,7 +5426,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (liveQueueEntryForCard(board.id, card.id) || heldByPause(card.id) || pauseOver(card)) return null;
     let runs = storedRunsOf(card.id);
     if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) return null;
-    if (startedChanges(stateGraph, runs).pending) return null;
+    if (startedChanges(stateGraph, runs).pending || waitsForOwnResult(board, card, block)) return null;
     if (allCardsBelow(card.id, { open: true }).some(child => progressOf(child).proof === 'works')) return null;
     let readByMain = block.actor === 'MAIN' && !isMainCard(card);
     if (block.byControl || !(readByMain || ['route_stopped', 'run_recovery'].includes(block.cause))) {
