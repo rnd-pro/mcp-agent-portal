@@ -29,9 +29,6 @@ export async function verifyDesktopCandidate({ digest }) {
 export async function stageDesktopCandidate() {
   throw new Error('Not part of the rehearsal.');
 }
-export function verifyCandidateSignature() {
-  throw new Error('Not part of the rehearsal.');
-}
 export function desktopTrustFingerprint() {
   return 'rehearsal';
 }
@@ -42,9 +39,6 @@ export function desktopTrustFingerprint() {
 export function releasesSource(candidate) {
   return `export class DevelopmentRateLimitError extends Error {}
 export async function developmentReleases() {
-  throw new Error('Not part of the rehearsal.');
-}
-export function containedInMain() {
   throw new Error('Not part of the rehearsal.');
 }
 export async function commitOnMain(commit) {
