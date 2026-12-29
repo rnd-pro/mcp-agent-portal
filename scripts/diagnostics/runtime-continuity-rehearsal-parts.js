@@ -150,10 +150,11 @@ if (stage === 'orchestrate') {
 }
 
 /**
- * A release folder: a clone-on-write copy of a Portal tree without its Git links, with its manifest.
+ * A release folder: a clone-on-write copy of a Portal tree without its Git links, with its manifest. A build whose
+ * package.json names another version than its manifest has no identity, so the copy gets the version of the manifest.
  * @param {string} from
  * @param {string} to
- * @param {object} manifest
+ * @param {{commit: string, version: string, stateSchema: number}} manifest
  */
 export function buildRelease(from, to, manifest) {
   execFileSync('cp', ['-Rc', from, to]);
@@ -163,6 +164,9 @@ export function buildRelease(from, to, manifest) {
       force: true,
     });
   }
+  let packageFile = path.join(to, 'package.json');
+  let packageJson = JSON.parse(fs.readFileSync(packageFile, 'utf8'));
+  fs.writeFileSync(packageFile, `${JSON.stringify({ ...packageJson, version: manifest.version }, null, 2)}\n`);
   fs.writeFileSync(path.join(to, 'release.json'), JSON.stringify(manifest));
 }
 
