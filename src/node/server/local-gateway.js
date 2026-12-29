@@ -6,9 +6,210 @@ function p(){try{return JSON.parse(r.readFileSync(c,"utf8"))}catch{return{}}}
 function l(t){r.mkdirSync(s,{recursive:!0}),r.writeFileSync(c,JSON.stringify(t,null,2))}
 export function reconcileBackendRoutes(){if(!r.existsSync(a))return;const t=r.readdirSync(a).filter(t=>t.endsWith(".json"));let e=!1;const n=p();n["portal.local"]=n["portal.local"]||{name:"mcp-agent-portal",routes:{}};n["portal.local"].routes=n["portal.local"].routes||{};const liveRoutes=new Set,liveProjects=new Map;for(const s of t)try{const t=JSON.parse(r.readFileSync(o.join(a,s),"utf8"));try{process.kill(t.pid,0)}catch{try{r.unlinkSync(o.join(a,s))}catch{}continue}const c=t.projectName||t.project&&o.basename(t.project)||t.name||"root",i=`/${c}`;liveRoutes.add(i);t.project&&liveProjects.set(t.project,i);const route=n["portal.local"].routes[i];(!route||route.port!==t.port||route.pid!==t.pid||route.projectPath!==t.project)&&(n["portal.local"].routes[i]={port:t.port,pid:t.pid,projectPath:t.project,projectName:c},e=!0)}catch(err){console.error("[gateway] Error parsing backend", err)}for(const[t,e2]of Object.entries(n["portal.local"].routes)){if(liveRoutes.has(t))continue;const r2=e2.projectPath&&liveProjects.get(e2.projectPath);if(r2&&r2!==t){delete n["portal.local"].routes[t];e=!0;continue}try{process.kill(e2.pid,0)}catch{delete n["portal.local"].routes[t];e=!0}}e&&l(n)}
 function d(){reconcileBackendRoutes()}
-export function registerService(t,e,r={}){if(localGatewayDisabled())return{cleanup:()=>{},url:null,directUrl:`http://localhost:${e}/`};const o=`${t}.local`,s=p();if(r.projectName){s[o]||(s[o]={name:t,routes:{}});const n=`/${r.projectName}`;s[o].routes=s[o].routes||{},s[o].routes[n]={port:e,pid:process.pid,projectPath:r.projectPath,projectName:r.projectName}}else s[o]={port:e,pid:process.pid,name:t};l(s);f();const gwPort=getGatewayPort();const c=n(o,gwPort,gatewayDir);const i=()=>{c.cleanup()};process.on("exit",i),process.on("SIGINT",()=>{i(),process.exit()}),process.on("SIGTERM",()=>{i(),process.exit()});const d=80===gwPort?"":`:${gwPort}`,u=r.projectName?`http://${o}${d}/${r.projectName}/`:`http://${o}${d}/`;return{cleanup:i,url:u,directUrl:`http://localhost:${e}/`}}
-function u(t,e,r){const o=r[t];if(!o)return null;if(o.routes){const t=Object.keys(o.routes).sort((t,e)=>e.length-t.length);for(const r of t)if(e===r||e.startsWith(r+"/")){const t=o.routes[r];try{process.kill(t.pid,0)}catch{if(t.projectPath){_autoRestart(t.projectPath);return{port:t.port,rewritePath:"/restarting",restarting:true,prefix:r}}continue}const n=e.slice(r.length)||"/";return{port:t.port,rewritePath:n,prefix:r}}const n=t.includes("/agent-portal")?["/agent-portal",...t.filter(t=>"/agent-portal"!==t)]:t;for(const r of n)try{const t=o.routes[r];process.kill(t.pid,0);const n="/"===e||""===e?"/":e;return{port:t.port,rewritePath:n,prefix:r}}catch{continue}}if(o.port){const t="/"===e||""===e?"/":e;return{port:o.port,rewritePath:t}}return null}
-export function resolveGatewayRoute(t,e,r){return u(t,e,r)}
+const registrations = new Map();
+const adverts = new Map();
+
+function removeRegisteredRoute(host, routePath, route) {
+  let current = p();
+  let entry = current[host];
+  let currentRoute = routePath ? entry?.routes?.[routePath] : entry;
+  if (!currentRoute || currentRoute.pid !== process.pid || currentRoute.port !== route.port
+    || currentRoute.projectPath !== route.projectPath || currentRoute.name !== route.name
+    || currentRoute.projectName !== route.projectName) return;
+
+  if (routePath) {
+    delete entry.routes[routePath];
+    if (!Object.keys(entry.routes).length) delete entry.routes;
+  } else {
+    delete entry.port;
+    delete entry.pid;
+  }
+  if (!entry.port && !entry.routes && Object.keys(entry).every((key) => key === 'name')) {
+    delete current[host];
+  }
+  l(current);
+}
+
+function releaseAdvert(host, key, cleanup) {
+  let shared = adverts.get(host);
+  if (shared?.owners.get(key) !== cleanup) return;
+  shared.owners.delete(key);
+  if (shared.owners.size) return;
+  adverts.delete(host);
+  shared.advert.cleanup();
+}
+
+function cleanGatewayResource(release, resource) {
+  try {
+    release();
+  } catch {
+    console.error(`[gateway] Could not release ${resource}; check gateway state before restarting.`);
+  }
+}
+
+/**
+ * @param {string} name
+ * @param {number} port
+ * @param {{ embedded?: boolean, projectName?: string, projectPath?: string }} [options]
+ * @returns {{ cleanup: () => void, url: string | null, directUrl: string }}
+ */
+export function registerService(name, port, options = {}) {
+  let directUrl = `http://localhost:${port}/`;
+  if (localGatewayDisabled()) return {
+    cleanup: () => {},
+    url: null,
+    directUrl,
+  };
+
+  let host = `${name}.local`;
+  let routePath = options.projectName ? `/${options.projectName}` : null;
+  let key = JSON.stringify([
+    host,
+    routePath,
+  ]);
+  let services = p();
+  let route = options.projectName
+    ? {
+      port,
+      pid: process.pid,
+      projectPath: options.projectPath,
+      projectName: options.projectName,
+    }
+    : {
+      port,
+      pid: process.pid,
+      name,
+    };
+  if (routePath) {
+    services[host] ||= {
+      name,
+      routes: {},
+    };
+    services[host].routes ||= {};
+    services[host].routes[routePath] = route;
+  } else {
+    services[host] = {
+      ...services[host],
+      ...route,
+    };
+  }
+  l(services);
+  f();
+  let gatewayPort = getGatewayPort();
+  let shared = adverts.get(host);
+  if (!shared) {
+    shared = {
+      advert: n(host, gatewayPort, gatewayDir),
+      owners: new Map(),
+    };
+    adverts.set(host, shared);
+  }
+  let disposed = false;
+
+  function cleanup() {
+    if (disposed) return;
+    disposed = true;
+    process.off('exit', cleanup);
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    cleanGatewayResource(() => releaseAdvert(host, key, cleanup), 'advertisement');
+    if (registrations.get(key) !== cleanup) return;
+    registrations.delete(key);
+    cleanGatewayResource(() => removeRegisteredRoute(host, routePath, route), 'route');
+  }
+
+  function onSignal() {
+    try {
+      cleanup();
+    } finally {
+      process.exit();
+    }
+  }
+
+  let previous = registrations.get(key);
+  registrations.set(key, cleanup);
+  shared.owners.set(key, cleanup);
+  previous?.();
+  if (!options.embedded) {
+    process.on('exit', cleanup);
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+  }
+  let authority = gatewayPort === 80 ? host : `${host}:${gatewayPort}`;
+  let url = `http://${authority}${routePath || ''}/`;
+  return {
+    cleanup,
+    url,
+    directUrl,
+  };
+}
+function resolveNestedRoute(routes, prefix, pathname, restartMissing) {
+  let route = routes[prefix];
+  try {
+    process.kill(route.pid, 0);
+  } catch {
+    if (restartMissing && route.projectPath) {
+      _autoRestart(route.projectPath);
+      return {
+        port: route.port,
+        rewritePath: '/restarting',
+        restarting: true,
+        prefix,
+      };
+    }
+    return null;
+  }
+  return {
+    port: route.port,
+    rewritePath: pathname || '/',
+    prefix,
+  };
+}
+
+function resolvePathRoute(host, pathname, services) {
+  let entry = services[host];
+  if (!entry) return null;
+
+  let routes = entry.routes;
+  let prefixes = Object.keys(routes || {}).sort((a, b) => b.length - a.length);
+  for (let prefix of prefixes) {
+    if (pathname !== prefix && !pathname.startsWith(prefix + '/')) continue;
+    let match = resolveNestedRoute(routes, prefix, pathname.slice(prefix.length), true);
+    if (match) return match;
+  }
+
+  if (entry.port) return {
+    port: entry.port,
+    rewritePath: pathname || '/',
+  };
+
+  if (prefixes.includes('/agent-portal')) {
+    prefixes = [
+      '/agent-portal',
+      ...prefixes.filter((prefix) => prefix !== '/agent-portal'),
+    ];
+  }
+  for (let prefix of prefixes) {
+    let match = resolveNestedRoute(routes, prefix, pathname, false);
+    if (match) return match;
+  }
+  return null;
+}
+function u(host, requestUrl, services) {
+  let queryStart = requestUrl.indexOf('?');
+  let pathname = queryStart < 0 ? requestUrl : requestUrl.slice(0, queryStart);
+  let query = queryStart < 0 ? '' : requestUrl.slice(queryStart);
+  let route = resolvePathRoute(host, pathname, services);
+  if (!route) return null;
+  return {
+    ...route,
+    rewritePath: route.rewritePath + query,
+  };
+}
+
+export function resolveGatewayRoute(host, requestUrl, services) {
+  return u(host, requestUrl, services);
+}
 const _restarts=new Map();function _autoRestart(projectPath){const now=Date.now();if(_restarts.has(projectPath)&&now-_restarts.get(projectPath)<15e3)return;_restarts.set(projectPath,now);console.error(`[gateway] Auto-restarting backend for ${projectPath}`);import("node:child_process").then(({spawn:s})=>{const b=o.join(o.dirname(new URL(import.meta.url).pathname),"backend.js");s(process.execPath,[b,projectPath],{detached:true,stdio:"ignore",env:{...process.env,PORTAL_BACKEND:"1"}}).unref()}).catch(e=>console.error(`[gateway] Auto-restart failed: ${e.message}`))}
 function h(){try{const t=r.readFileSync(i,"utf8");return t.trim().startsWith("{")?JSON.parse(t):{pid:parseInt(t,10),port:80}}catch{return null}}
 export function getGatewayPort(){const t=h();return t?.port||80}

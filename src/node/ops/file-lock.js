@@ -20,12 +20,12 @@ function pidIsAlive(pid) {
 }
 
 /**
- * Take an exclusive lockfile without waiting. A lock left by a dead process on this host, one older than
- * `staleMs`, one without a readable holder for 10 seconds, or one the caller's `isStale` rejects, is broken
- * first. Local filesystems only.
+ * Take an exclusive lockfile without waiting. Dead local owners, unreadable holders after 10 seconds,
+ * caller-rejected holders, and age-expired holders are broken first. Local filesystems only.
  * @param {string} lockPath
  * @param {object} [options]
  * @param {number} [options.staleMs]
+ * @param {boolean} [options.expireLiveOwnerByAge] whether a live holder can expire by age
  * @param {Record<string, any>} [options.info] extra fields recorded with the holder
  * @param {(info: Record<string, any>) => boolean} [options.isStale] whether a live holder's lock is stale anyway
  * @returns {(() => void) | null} release function, or null when another live process holds the lock
@@ -45,7 +45,8 @@ export function tryFileLock(lockPath, options = {}) {
     if (!Number.isInteger(info?.pid)) return true;
     if (info.host === HOST && !pidIsAlive(info.pid)) return true;
     if (options.isStale?.(info)) return true;
-    return Date.now() - (info.acquiredAt || 0) > staleMs;
+    return Date.now() - (info.acquiredAt || 0) > staleMs
+      && (options.expireLiveOwnerByAge !== false || info.host !== HOST);
   });
 }
 
@@ -57,6 +58,7 @@ export function tryFileLock(lockPath, options = {}) {
  * @param {object} [options]
  * @param {number} [options.timeoutMs]
  * @param {number} [options.staleMs]
+ * @param {boolean} [options.expireLiveOwnerByAge]
  * @returns {Promise<T>}
  */
 export async function withFileLock(lockPath, fn, options = {}) {

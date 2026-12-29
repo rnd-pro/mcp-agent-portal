@@ -128,11 +128,12 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       return activation.inProgress()?.fromGeneration === claimed?.generation ? 'activation_in_progress' : null;
     },
     reportLast: () => results.report(),
-    replaceSelf: onError => scheduleBackendRestart({
+    replaceSelf: (onError, options) => scheduleBackendRestart({
       proxyManager,
       projectRoot,
       getPort,
       onError,
+      signal: options?.signal,
     }),
   });
   let desktopUpdates = createDesktopUpdateMonitor({ stateDir });
@@ -399,6 +400,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     stop() {
       clearInterval(recheck);
       desktopUpdates.stop();
+      managedRestart.stop();
     },
   };
 }

@@ -10,11 +10,12 @@ import { supervisorPid } from '../server/desktop-service.js';
 import { admissionHold } from './admission-hold.js';
 import { writeDurable } from './desktop-recovery.js';
 import { continuityDir, readGeneration } from './generation.js';
-import { untilRecorded } from './record-retry.js';
 import { processState } from './release-launch.js';
 
 export const DRAIN_DEADLINE_MS = 5 * 60_000;
 const STOP_DEADLINE_MS = 15_000;
+const FAILURE_RECORD_TIMEOUT_MS = 5_000;
+const RECORD_RETRY_MS = 1000;
 const HEALTH_DEADLINE_MS = 60_000;
 const restartDrainId = id => `restart-${id}`;
 const TERMINAL_PHASES = new Set([
@@ -42,6 +43,7 @@ const TERMINAL_PHASES = new Set([
  */
 
 const REFUSALS = Object.freeze({
+  backend_shutting_down: 'The backend is shutting down.',
   desktop_restart_unsupported: 'The installed desktop app cannot restart the backend safely. Update the app, or use its menu to restart the backend.',
   runtime_identity_unavailable: 'The process identity of this backend is unknown. It is read again every half minute: try later.',
   restart_in_progress: 'A restart is already in progress.',
@@ -81,12 +83,14 @@ export function readManagedRestart(stateDir) {
  * @param {ReturnType<typeof import('./drain.js').createRuntimeDrain>} options.drain
  * @param {() => {commit: string|null, generation: number, process: object|null}} options.identity
  * @param {() => string|null} options.otherHandover the refusal reason of a handover that is in progress
- * @param {(onError: (error: Error) => void) => void} options.replaceSelf starts the successor and exits, without the app
+ * @param {(onError: (error: Error) => Promise<void>, options?: {signal: AbortSignal}) => (() => void)|void} options.replaceSelf starts the successor and exits, without the app
  * @param {NodeJS.ProcessEnv} [options.env]
  * @param {() => number} [options.now]
  * @param {number} [options.stopDeadlineMs] how long the starter has to stop this process
  * @param {number} [options.recordRetryMs]
+ * @param {number} [options.failureRecordTimeoutMs] bounded retry window for failure persistence during shutdown
  * @param {() => void} [options.reportLast] delivers the result of the last restart, whose record a new one replaces
+ * @returns {{refusal: () => {reason: string, message: string}|null, stop: () => void, start: (request: object) => {ok: true, id: string}|{ok: false, reason: string, message: string}, settle: (runtime: object) => Promise<RestartRecord|null>}}
  */
 export function createManagedRestart({
   stateDir,
@@ -99,8 +103,18 @@ export function createManagedRestart({
   now = Date.now,
   stopDeadlineMs = STOP_DEADLINE_MS,
   recordRetryMs,
+  failureRecordTimeoutMs = FAILURE_RECORD_TIMEOUT_MS,
   reportLast = () => {},
 }) {
+  let stopping = false;
+  let activeStopTimer = null;
+
+  function clearActiveStopTimer() {
+    if (activeStopTimer === null) return;
+    clearTimeout(activeStopTimer);
+    activeStopTimer = null;
+  }
+
   function open() {
     let record = readManagedRestart(stateDir);
     return record && !TERMINAL_PHASES.has(record.phase) ? record : null;
@@ -109,7 +123,8 @@ export function createManagedRestart({
   /** @returns {{reason: string, message: string}|null} why no restart can start now */
   function refusal() {
     let reason = null;
-    if (underDesktop(env) && env.PORTAL_DESKTOP_RESTART !== '1') reason = 'desktop_restart_unsupported';
+    if (stopping) reason = 'backend_shutting_down';
+    else if (underDesktop(env) && env.PORTAL_DESKTOP_RESTART !== '1') reason = 'desktop_restart_unsupported';
     else if (!identity().process) reason = 'runtime_identity_unavailable';
     else if (open()) reason = 'restart_in_progress';
     else reason = otherHandover() ?? (admissionHold() ? 'runtime_drain_active' : null);
@@ -125,31 +140,74 @@ export function createManagedRestart({
     writeDurable(managedRestartFile(stateDir), record);
   }
 
-  // The record first: the app must not stop a backend that has taken up work again. While the record cannot be
-  // written, the request to stop is still open, so the hold stays too.
-  async function giveUp(record, drainId, phase, reason) {
-    console.error(`[managed-restart] ${record.id} ${phase}: ${reason}`);
-    await untilRecorded(() => advance(record, { phase, reason }), {
-      label: `[managed-restart] ${record.id} ${phase}`,
-      retryMs: recordRetryMs,
-    });
-    if (drain.active?.id === drainId) await drain.release();
+  function errorMessage(error) {
+    return error instanceof Error ? error.message : String(error);
   }
 
-  // Resolves only while this process still runs, so an answer means the restart did not happen.
-  function notReplaced() {
-    return new Promise(resolve => {
-      let timer = setTimeout(() => resolve('The backend was not stopped in time.'), stopDeadlineMs);
-      if (underDesktop(env)) return;
-      replaceSelf(error => {
-        clearTimeout(timer);
-        resolve(error.message);
+  // Attempt #1 runs synchronously so a healthy-disk terminal record is durable before returning.
+  // Retries stay unbounded while !stopping (holding drain until written) and bounded once stopping.
+  function persistTerminal(record, phase, reason) {
+    let label = `[managed-restart] ${record.id} ${phase}`;
+    console.error(`${label}: ${reason}`);
+    try {
+      advance(record, {
+        phase,
+        reason,
       });
-    });
+      return Promise.resolve();
+    } catch (firstError) {
+      console.error(`${label} not recorded, trying again:`, errorMessage(firstError));
+      let retryMs = recordRetryMs ?? RECORD_RETRY_MS;
+      let stoppingSince = stopping ? now() : null;
+      return (async () => {
+        let lastError = firstError;
+        for (;;) {
+          if (stopping) {
+            if (stoppingSince === null) stoppingSince = now();
+            if (now() - stoppingSince >= failureRecordTimeoutMs) {
+              console.error(`${label} not recorded before shutdown timeout:`, errorMessage(lastError));
+              throw lastError;
+            }
+          }
+          let waitMs = stopping
+            ? Math.min(retryMs, Math.max(0, failureRecordTimeoutMs - (now() - stoppingSince)))
+            : retryMs;
+          await new Promise(resolve => setTimeout(resolve, waitMs));
+          try {
+            advance(record, {
+              phase,
+              reason,
+            });
+            return;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+      })();
+    }
   }
 
-  async function handOver(record, deadlineMs) {
+  async function handOver(record, deadlineMs, onNotRestarted) {
     let drainId = restartDrainId(record.id);
+    let ackPromise = null;
+
+    function settleTerminal(phase, reason) {
+      clearActiveStopTimer();
+      if (ackPromise) return ackPromise;
+      ackPromise = persistTerminal(record, phase, reason);
+      ackPromise.then(async () => {
+        if (!stopping && drain.active?.id === drainId) {
+          await drain.release();
+        }
+        if (!stopping) {
+          await onNotRestarted?.(record);
+        }
+      }, () => {}).catch(error => {
+        console.error(`[managed-restart] ${record.id}:`, errorMessage(error));
+      });
+      return ackPromise;
+    }
+
     try {
       let drained = await drain.drain({
         drainId,
@@ -162,24 +220,67 @@ export function createManagedRestart({
         drainMs: drained.settledAt - drained.startedAt,
       };
       record.drain = counts;
+      if (stopping) return;
       if (drained.outcome !== 'drained') {
-        await giveUp(record, drainId, 'cancelled', `${counts.unsettled} running tasks reached no checkpoint before the deadline.`);
+        await settleTerminal(
+          'cancelled',
+          `${counts.unsettled} running tasks reached no checkpoint before the deadline.`,
+        );
         return;
       }
-      if (readGeneration(stateDir)?.generation !== record.fromGeneration) throw new Error('Another backend owns the state now.');
+      if (readGeneration(stateDir)?.generation !== record.fromGeneration) {
+        throw new Error('Another backend owns the state now.');
+      }
       stateGraph.flush?.();
+      if (stopping) return;
       advance(record, {
         phase: 'stop_backend',
         stopRequestedAt: now(),
       });
-      await giveUp(record, drainId, 'cancelled', await notReplaced());
+      let attemptAbort = new AbortController();
+      let cancelReplace = null;
+      activeStopTimer = setTimeout(() => {
+        activeStopTimer = null;
+        if (stopping) return;
+        let timeoutReason = 'The backend was not stopped in time.';
+        if (!underDesktop(env)) {
+          attemptAbort.abort(new Error(timeoutReason));
+          if (typeof cancelReplace === 'function') {
+            try {
+              cancelReplace();
+            } catch (cancelError) {
+              console.error(`[managed-restart] ${record.id} cancel failed:`, errorMessage(cancelError));
+            }
+          }
+        }
+        settleTerminal('cancelled', timeoutReason);
+      }, stopDeadlineMs);
+      if (underDesktop(env)) return;
+      let onError = error => settleTerminal(
+        stopping ? 'failed' : 'cancelled',
+        errorMessage(error),
+      );
+      try {
+        cancelReplace = replaceSelf(onError, {
+          signal: attemptAbort.signal,
+        }) ?? null;
+      } catch (error) {
+        await settleTerminal(
+          stopping ? 'failed' : 'cancelled',
+          errorMessage(error),
+        );
+      }
     } catch (error) {
-      await giveUp(record, drainId, 'failed', error.message);
+      await settleTerminal('failed', errorMessage(error));
     }
   }
 
   return {
     refusal,
+    stop() {
+      stopping = true;
+      clearActiveStopTimer();
+    },
     /**
      * Start one restart; the drain runs in the background.
      * @param {object} request
@@ -191,7 +292,14 @@ export function createManagedRestart({
      * @param {(record: RestartRecord) => void} [request.onNotRestarted] called when this process goes on
      * @returns {{ok: true, id: string}|{ok: false, reason: string, message: string}}
      */
-    start({ actor, taskId = null, id = randomUUID(), authorization = null, deadlineMs = DRAIN_DEADLINE_MS, onNotRestarted }) {
+    start({
+      actor,
+      taskId = null,
+      id = randomUUID(),
+      authorization = null,
+      deadlineMs = DRAIN_DEADLINE_MS,
+      onNotRestarted,
+    }) {
       let refused = refusal();
       if (refused) return { ok: false, ...refused };
       try {
@@ -204,7 +312,11 @@ export function createManagedRestart({
           message: REFUSALS.last_result_unreported,
         };
       }
-      let { commit, generation, process: backend } = identity();
+      let {
+        commit,
+        generation,
+        process: backend,
+      } = identity();
       let at = now();
       /** @type {RestartRecord} */
       let record = {
@@ -227,9 +339,8 @@ export function createManagedRestart({
       };
       writeDurable(managedRestartFile(stateDir), record);
       console.error(`[managed-restart] ${record.id} requested by ${actor}`);
-      handOver(record, deadlineMs)
-        .then(() => onNotRestarted?.(record))
-        .catch(error => console.error(`[managed-restart] ${record.id}:`, error.message));
+      handOver(record, deadlineMs, onNotRestarted)
+        .catch(error => console.error(`[managed-restart] ${record.id}:`, errorMessage(error)));
       return {
         ok: true,
         id: record.id,
