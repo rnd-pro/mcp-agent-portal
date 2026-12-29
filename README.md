@@ -79,6 +79,15 @@ IDE Window 3 (~/project-c) ──stdio──┘      │ (detached process)    �
 - **Projects Root** — set the folder that holds your projects in Settings; the tab bar + button opens the system folder picker there and opens the chosen project as a tab
 - **Local Gateway** — `portal.local` DNS-like service discovery for all projects
 
+### Runtime identity
+
+Runtime Control shows the running Portal and bundled Agent Pool versions and their full source
+revisions. The same identities are available in `GET /api/health` and
+`GET /api/runtime/continuity`. Unknown means the corresponding metadata could not be verified.
+Candidate and previous builds are labeled separately from the running runtime, including after a
+rollback. Configured external MCP servers are identified as external and do not inherit bundled
+versions or revisions. Source checkouts report revisions from their own clean repositories.
+
 ## Quick Start
 
 **Prerequisites:** Node.js >= 20.

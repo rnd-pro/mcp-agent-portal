@@ -45,6 +45,7 @@ function healthItemsOf(health) {
 export class RuntimeActivation extends Symbiote {
   init$ = {
     runningText: '-',
+    agentPoolText: '-',
     healthText: '-',
     errorText: '',
     candidates: [],
@@ -86,6 +87,7 @@ export class RuntimeActivation extends Symbiote {
       this.set$({
         errorText: '',
         runningText: view.runningText,
+        agentPoolText: view.agentPoolText,
         healthText: view.healthText,
         candidates: view.candidates,
         activations: view.activations,
@@ -119,6 +121,7 @@ RuntimeActivation.template = html`
 <sn-card process-inner-html="false" class="rtc-instance">
   <div class="rtc-metrics">
     <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtimeActivation.running')}</span><span slot="value" class="rtc-value" ${{ textContent: 'runningText' }}></span></sn-metric>
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtimeActivation.agentPool')}</span><span slot="value" class="rtc-value" ${{ textContent: 'agentPoolText' }}></span></sn-metric>
     <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtimeActivation.health')}</span><span slot="value" class="rtc-value" ${{ textContent: 'healthText' }}></span></sn-metric>
   </div>
 </sn-card>

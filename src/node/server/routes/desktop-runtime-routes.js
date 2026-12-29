@@ -2,7 +2,12 @@ import { portalStateDir } from '../../ops/portal-paths.js';
 import { readHandover } from '../../runtime-continuity/desktop-recovery.js';
 import { desktopUpdates } from '../../runtime-continuity/desktop-update-controller.js';
 import { createDesktopUpdateMonitor } from '../../runtime-continuity/desktop-update-monitor.js';
-import { runtimeContinuity, runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
+import {
+  formatHandoverSummary,
+  resolveAgentPoolIdentity,
+  runtimeContinuity,
+  runtimeIdentity,
+} from '../../runtime-continuity/runtime-continuity.js';
 import { localPageWriteRefusal } from '../network-auth.js';
 import { CAP, derivePrincipal, evaluateIntent } from '../principal.js';
 import { json, parseBody } from './http.js';
@@ -46,7 +51,11 @@ export function createDesktopRuntimeRoutes(updates = desktopUpdates) {
 
   async function desktopStatus(_req, res) {
     let service = runtimeContinuity();
-    let identity = runtimeIdentity();
+    let serviceIdentity = service?.identity?.() ?? service?.status?.()?.identity ?? null;
+    let identity = serviceIdentity ?? runtimeIdentity();
+    let agentPool = serviceIdentity
+      ? serviceIdentity.agentPool
+      : resolveAgentPoolIdentity(null);
     let updates = service?.desktopUpdates
       ? service.desktopUpdates.status()
       : createDesktopUpdateMonitor({ stateDir: portalStateDir() }).status();
@@ -55,19 +64,7 @@ export function createDesktopRuntimeRoutes(updates = desktopUpdates) {
       handover = service.desktopHandover();
     } else {
       try {
-        let record = readHandover(portalStateDir());
-        if (record) {
-          let terminal = ['committed', 'rolled_back', 'cancelled'].includes(record.phase);
-          let failure = record.detail || record.reason || record.phase === 'rolled_back';
-          handover = {
-            phase: record.phase,
-            intakePausedAt: Number.isFinite(record.intakePausedAt) ? record.intakePausedAt : null,
-            updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : null,
-            intakePauseMs: Number.isFinite(record.intakePauseMs) ? record.intakePauseMs : null,
-            outcome: terminal ? record.phase : null,
-            failure: failure ? 'handover_failed' : null,
-          };
-        }
+        handover = formatHandoverSummary(readHandover(portalStateDir()));
       } catch {
         handover = { phase: 'unavailable', outcome: null, failure: 'record_unavailable' };
       }
@@ -76,6 +73,7 @@ export function createDesktopRuntimeRoutes(updates = desktopUpdates) {
       identity: {
         commit: identity.commit,
         version: identity.version,
+        agentPool,
         stateSchema: identity.stateSchema,
         generation: identity.generation,
       },

@@ -5,7 +5,8 @@ import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/surface';
 import './runtime-activation-locales.js';
 import { tPortal } from '../../common/localization.js';
-import { applyCardControl, previewCardControl } from '../../services/workflow-card-controls.js';
+import { previewCardControl } from '../../services/workflow-card-controls.js';
+import { activateRuntimeCandidate } from '../../services/runtime-continuity.js';
 import { reasonText } from './runtime-activation-view.js';
 import css from './RuntimeControl.css.js';
 
@@ -19,8 +20,7 @@ export class RuntimeCandidate extends Symbiote {
     title: '',
     version: 0,
     commit: '',
-    commitShort: '',
-    releaseDir: '',
+    commitLabel: '',
     refusalText: '',
     previewText: '',
     statusText: '',
@@ -52,7 +52,7 @@ export class RuntimeCandidate extends Symbiote {
       this.$.previewText = tPortal('runtimeActivation.previewSummary', {
         ...preview.drain,
         snapshotId: preview.snapshotId,
-        commit: this.$.commitShort,
+        commit: this.$.commitLabel,
       });
       this.$.canActivate = true;
     } catch (error) {
@@ -67,15 +67,11 @@ export class RuntimeCandidate extends Symbiote {
     this.$.busy = true;
     this.$.canActivate = false;
     try {
-      let applied = await applyCardControl({
+      let applied = await activateRuntimeCandidate({
         cardId: this.$.cardId,
-        action: ACTION,
-        commandId: globalThis.crypto.randomUUID(),
-        expectedVersion: this.$.version,
-        params: {
-          candidateSha: this.$.commit,
-          snapshotId: this.$.snapshotId,
-        },
+        version: this.$.version,
+        commit: this.$.commit,
+        snapshotId: this.$.snapshotId,
       });
       this.$.statusText = applied.ok
         ? tPortal('runtimeActivation.started', {
@@ -98,8 +94,8 @@ export class RuntimeCandidate extends Symbiote {
 RuntimeCandidate.template = html`
 <sn-card process-inner-html="false" class="rtc-instance">
   <div class="rtc-instance-head">
-    <div class="rtc-instance-name" ${{ textContent: 'title', title: 'releaseDir' }}></div>
-    <div class="rtc-updated" ${{ textContent: 'commitShort', title: 'commit' }}></div>
+    <div class="rtc-instance-name" ${{ textContent: 'title' }}></div>
+    <div class="rtc-value" ${{ textContent: 'commitLabel', title: 'commitLabel' }}></div>
   </div>
   <div class="rtc-summary-note" ${{ textContent: 'refusalText', '@hidden': '!refusalText' }}></div>
   <div class="rtc-summary-note" ${{ textContent: 'previewText', '@hidden': '!previewText' }}></div>

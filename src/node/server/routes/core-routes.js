@@ -13,7 +13,7 @@ import {
 } from '../../adapters/index.js';
 import { REGISTRY, getRegistryByCategory } from '../marketplace-registry.js';
 import { json, parseBody } from './http.js';
-import { runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
+import { resolveAgentPoolIdentity, runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
 import { managedPlaywrightHealth } from '../../browser/managed-playwright.js';
 
 function normalizeAgentSlug(value) {
@@ -128,9 +128,13 @@ export function createCoreRoutes(ctx) {
     },
 
     'GET /api/health': (_req, res) => {
+      let identity = runtimeIdentity();
       json(res, {
         ...proxyManager.getHealthStatus(),
-        runtime: runtimeIdentity(),
+        runtime: {
+          ...identity,
+          agentPool: resolveAgentPoolIdentity(proxyManager),
+        },
       });
     },
 

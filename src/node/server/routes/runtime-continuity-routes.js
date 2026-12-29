@@ -1,4 +1,8 @@
-import { runtimeContinuity, runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
+import {
+  resolveAgentPoolIdentity,
+  runtimeContinuity,
+  runtimeIdentity,
+} from '../../runtime-continuity/runtime-continuity.js';
 import { json, parseBody } from './http.js';
 import { createDesktopRuntimeRoutes } from './desktop-runtime-routes.js';
 
@@ -16,8 +20,24 @@ export function createRuntimeContinuityRoutes() {
     'GET /api/runtime/continuity': async (_req, res) => {
       let service = runtimeContinuity();
       if (!service) {
+        let {
+          commit,
+          version,
+          stateSchema,
+          generation,
+          activationId,
+          process: processIdentity,
+        } = runtimeIdentity();
         json(res, {
-          identity: runtimeIdentity(),
+          identity: {
+            commit,
+            version,
+            agentPool: resolveAgentPoolIdentity(null),
+            stateSchema,
+            generation,
+            activationId,
+            process: processIdentity,
+          },
           health: {
             ok: false,
             checks: [],
