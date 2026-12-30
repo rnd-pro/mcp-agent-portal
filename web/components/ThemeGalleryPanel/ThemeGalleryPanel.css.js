@@ -93,10 +93,10 @@ pg-theme-gallery-panel {
   & :is(.tg-bar, .tg-tray) :is(.tg-button, .tg-segment-button):focus-visible { outline-color: var(--sn-sys-surface-panel); }
   & .tg-card-name { font-weight: var(--tg-weight-semibold); overflow-wrap: anywhere; }
   & .tg-card-text { color: var(--tg-dim); }
-  & .tg-card-meta { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sn-space-xs); }
+  & .tg-card-meta { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--sn-space-xs); }
   & .tg-card-task { font-weight: var(--tg-weight-bold); font-variant-numeric: tabular-nums; }
   & .tg-state { display: inline-flex; align-items: center; gap: var(--sn-space-xs); font-weight: var(--tg-weight-semibold); color: var(--tg-dim); }
-  & .tg-state::before { content: ""; inline-size: 9px; block-size: 9px; border-radius: 50%; border: 1px solid currentColor; box-sizing: border-box; }
+  & .tg-state::before { content: ""; flex: none; inline-size: 9px; block-size: 9px; border-radius: 50%; border: 1px solid currentColor; box-sizing: border-box; }
   & .tg-state[data-state="ready"]::before { background: radial-gradient(circle, currentColor 0 2px, transparent 2.5px); }
   & .tg-state[data-in-use="true"]::before { background: var(--sn-sys-accent); border-color: var(--sn-sys-accent); }
   & .tg-state[data-state="concept"]::before { border: 0; background: linear-gradient(currentColor, currentColor) top left / 4px 1px no-repeat, linear-gradient(currentColor, currentColor) top left / 1px 4px no-repeat, linear-gradient(currentColor, currentColor) bottom right / 4px 1px no-repeat, linear-gradient(currentColor, currentColor) bottom right / 1px 4px no-repeat; }
