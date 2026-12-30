@@ -179,12 +179,14 @@ export function activate({ root, themeId, device }) {
 ```
 
 - `device({ root, response })` creates one response. `root` is the theme's root element; the host also sets it, so a
-  value passed here is ignored. `response` holds the theme's own values (see below); an unknown name throws.
+  value passed here is ignored. `response` holds the theme's own values (see below); an unknown name at any level throws,
+  and so does a number that is not finite or lies outside its bound.
 - `response.part(element, { kind, state, lit, value })` gives a part its state. `kind` is `indicator`, `backlight`, `key`, `knob` or
   `meter`. `state` is one of `available`, `selected`, `running`, `waiting`, `failed`, `paused`, `done`, `disabled`,
   `disconnected`; any other value throws. `lit` is the accepted on/off of a key; for an indicator or a backlight, `lit: false` keeps the lamp dark whatever the state. A
-  disabled or disconnected key shows no lamp, also when it was accepted before. `value` is 0 to 1 for
-  a knob or a meter. The theme maps its own data to these states.
+  disabled or disconnected key shows no lamp, also when it was accepted before. `value` is a finite number for
+  a knob or a meter, held to 0 to 1; any other value (NaN, Infinity, a string) throws and the call changes nothing, so the
+  part keeps its last valid goal. The theme maps its own data to these states.
 - `response.display(element, apply, kind)` runs `apply`, which writes the new content, and adds the light of the change.
   `kind` is `lcd` (rows come in from the top while the old ones drain) or `emissive` (new glyphs strike at once and the
   old ones glow after). The new words are in the page as soon as `apply` has run.
@@ -213,7 +215,7 @@ export function activate({ root, themeId, device }) {
 
 ### Values the theme supplies
 
-Times are milliseconds until a change is 95 % done. Any value not given keeps its default.
+Times are milliseconds until a change is 95 % done; a time of 0 changes at once. Any value not given keeps its default.
 
 | Value | Default | Meaning |
 |---|---|---|
@@ -224,21 +226,28 @@ Times are milliseconds until a change is 95 % done. Any value not given keeps it
 | `press` | `{ down: 100, up: 150 }` | key travel |
 | `latch` | `170` | key latch |
 | `value` | `210` | knob easing to a new value |
-| `needle` | `{ time: 420, damping: 0.8 }` | meter needle on a spring |
+| `needle` | `{ time: 420, damping: 0.8 }` | meter needle on a spring; `time` is at least 40 ms and `damping` at least 0.3, and a smaller value throws. The spring diverges only when both are low together: 36 ms at damping 0.5 is stable. A high damping is accepted but the needle settles slowly; there is no upper limit |
 | `running`, `waiting` | `{ period: 2800, depth: 0.3 }`, `{ period: 2200, depth: 0.45 }` | calm patterns; `period` is at least 1000 ms and finite, otherwise the theme fails at start |
 | `rate` | `15` | pictures per second of a calm pattern |
 
 A lamp turns at most once in 360 ms and always ends in its true state; a sooner change waits, while the sign and the word change at once.
+Every number must be finite and not negative; `rate` and each curve must be above 0; a group must be an object with only the names in the table.
 
 The module also writes these times as custom properties on the theme root (`--device-display-rise`, `--device-lamp-rise`,
 `--device-lamp-fall`, `--device-indicator-rise`, `--device-indicator-fall`, `--device-backlight-rise`, `--device-backlight-fall`, `--device-press-down`, `--device-press-up`,
-`--device-latch`), zero under reduced motion. Each part element carries `data-device-part`, `data-device-state` and,
+`--device-latch`), zero under reduced motion. Two responses on one root share these times: the latest one still living writes them,
+disposing it hands them to the one before, and the last disposal removes them. Each part element carries `data-device-part`, `data-device-state` and,
 for a key, `data-device-key`, plus `--device-light`, `--device-press`, `--device-latch` and `--device-value` in 0 to 1.
 The sample puts the light on its own lamp area (a `::before` in the lamp colour of its theme), not behind the word or in it,
 so the word keeps its text colour on the canvas in light and dark. A key states accepted, unavailable and disconnected by sign
 and word, and by `aria-pressed` and `aria-disabled`.
 The theme's CSS uses them; the sample theme shows how. A remnant of a display is an element with `aria-hidden` and
-`data-device-remnant`, and takes no pointer. A remnant is a child of its display, placed over the display's own box, so it
+`data-device-remnant`, and takes no pointer. An element taken off the page loses its registration, its attributes and its
+listeners, and a display taken off the page loses its remnants, its animations and its position; the theme calls `part()`
+again after it puts the element back. A `part()` call on an element that is not on the page yet writes nothing and keeps no
+frame going: the part waits and is registered when the element is placed inside the root or on the page outside it. An element
+attached outside the root or inside a shadow root is not seen by the observer, so the next `part()` call registers it. A detached
+root draws nothing; its parts show their true state and move again once it is attached. A remnant is a child of its display, placed over the display's own box, so it
 moves with the display and does not change the page size. A display keeps one set of remnants of its own; a change of
 another display does not end them. A remnant copies the text appearance of the old glyphs (font, size, spacing,
 alignment, colour, padding) but no background or border, so it does not cover the new words.
