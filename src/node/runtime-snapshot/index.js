@@ -62,7 +62,7 @@ function validIdentity(identity) {
  */
 export function operationKind(lease) {
   if (BUILT_IN_PROFILES[lease?.profile]?.test) return 'test';
-  if (lease?.profile === 'build') return 'build';
+  if (['build', 'native-build'].includes(lease?.profile)) return 'build';
   if (lease?.profile === 'dev-server' || lease?.share) return 'server';
   return null;
 }
