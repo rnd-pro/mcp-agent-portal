@@ -1,6 +1,7 @@
 import { tPortal } from '../../common/localization.js';
 import { canApply } from '../../common/theme-gallery-apply.js';
 import { descriptionOf } from '../../common/theme-catalog.js';
+import { INTERFACE_APPLY_TYPE } from '../../common/interface-theme-gallery.js';
 
 export const OTHER_FAMILY = 'other';
 
@@ -32,12 +33,22 @@ export function textOf(record) {
 }
 
 /**
+ * An installed interface theme, told apart from a folder entry by its apply type: a folder concept of kind
+ * interface carries no apply type and is only shown.
+ * @param {Record<string, any>} entry
+ * @returns {boolean}
+ */
+export function isInstalledInterface(entry) {
+  return entry.apply?.type === INTERFACE_APPLY_TYPE;
+}
+
+/**
  * @param {Record<string, any>} entry
  * @param {boolean} inUse
  * @returns {string}
  */
 export function stateWord(entry, inUse) {
-  if (entry.kind === 'interface') return label(`interface.status.${entry.state}`);
+  if (isInstalledInterface(entry)) return label(`interface.status.${entry.state}`);
   if (!canApply(entry)) return label('stateConcept');
   return inUse ? label('stateInUse') : label('stateReady');
 }
@@ -48,7 +59,7 @@ export function stateWord(entry, inUse) {
  * @returns {boolean}
  */
 export function isPendingInterface(entry) {
-  return entry.kind === 'interface' && !canApply(entry);
+  return isInstalledInterface(entry) && !canApply(entry);
 }
 
 /**
@@ -57,7 +68,7 @@ export function isPendingInterface(entry) {
  * @returns {boolean}
  */
 export function isConcept(entry) {
-  return !canApply(entry) && entry.kind !== 'interface';
+  return !canApply(entry) && !isInstalledInterface(entry);
 }
 
 /**
@@ -66,7 +77,7 @@ export function isConcept(entry) {
  * @returns {string|null}
  */
 export function interfaceReasonText(entry) {
-  if (entry.kind !== 'interface' || entry.state === 'available' || entry.state === 'needs-approval') return null;
+  if (!isInstalledInterface(entry) || entry.state === 'available' || entry.state === 'needs-approval') return null;
   if (entry.state === 'changed') return label('interface.reason.changed');
   if (entry.state === 'missing') return label('interface.reason.missing');
   return label('interface.reason.invalid');

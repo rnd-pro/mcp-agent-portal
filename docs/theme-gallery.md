@@ -14,8 +14,10 @@ The Portal ships three usable looks: Default, Modern and Classic, each in dark a
 
 Interface themes (whole-page layouts, see `docs/interface-themes.md`) appear in the "Interface themes" family. Their
 entries come from the Portal's own status of the packs in the gallery folder (`GET /api/interface-themes`), not from
-the text of the folder records. An entry can be used only while its pack is "available": approved, valid and unchanged
-since approval. Any other state (not approved, changed, missing, damaged) shows that state and its reason, with no
+the text of the folder records. A folder record of kind interface without an installed pack is a concept: it is only
+shown, never damaged or not approved. Only an installed pack has an approval state. An entry can be used only while its
+pack is "available": approved, valid and unchanged since approval. Any other state (not approved, changed, missing,
+damaged) shows that state and its reason, with no
 use action. Such an installed entry that is not approved appears in its own section, "Installed interface themes",
 with a note that it needs review and approval. It is counted under the "Installed, not approved yet" option of "Can
 I use it?" and never among the concepts. Its card shows the state word; the detail view shows the Portal's reason
