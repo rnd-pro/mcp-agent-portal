@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
@@ -16,6 +16,7 @@ import { projectOrchestratorKey } from '../../src/node/project-orchestrators.js'
 import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { mergeIntoMainRule } from '../../src/node/team-memory/project-rule.js';
+import { pinReadOnlyCheckout, settleReadOnlyChecks } from '../../src/node/workflow-read-only-check.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 
 const HEAD = 'a'.repeat(40);
@@ -24,7 +25,7 @@ const LANDED = 'c'.repeat(40);
 const REPO = 'example/site';
 const GRANT = 'Agent Permissions · Owner · Merge into main. Mode: allowed within stated scope. Merge changes in example/site after independent audit.';
 
-function fixture(t, { mockCommands = false } = {}) {
+function fixture(t, { mockCommands = false, localGit = false } = {}) {
   let root = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-delivery-'));
   let opts = { snapshotPath: path.join(root, 'state.json'), walPath: path.join(root, 'state.wal'), chatsDir: path.join(root, 'chats') };
   let sg = new StateGraph(opts);
@@ -53,16 +54,17 @@ function fixture(t, { mockCommands = false } = {}) {
       state.merged = true;
       return { merged: true, sha: LANDED };
     },
-    async parents() { return [BASE, HEAD]; },
+    async parents() { return [state.pull.base.sha, state.pull.head.sha]; },
   };
   let gitMergeOptions = {
-    ...(!mockCommands ? { github, repository: async () => REPO, clean: async () => state.clean !== false } : {}),
+    ...(!mockCommands ? { github } : {}),
+    ...(!localGit && !mockCommands ? { repository: async () => REPO, clean: async () => state.clean !== false } : {}),
     history: () => state.history,
     ruleOf: (project, repo) => mergeIntoMainRule(project, repo, { memory }),
-    revisionOf: async () => ({ key: 'artifact', commit: HEAD, dirty: false, paths: ['src/main.js'] }),
+    ...(!localGit ? { revisionOf: async () => ({ key: 'artifact', commit: HEAD, dirty: false, paths: ['src/main.js'] }) } : {}),
   };
   let create = () => createWorkflowBoardService({
-    stateGraph: sg, now: () => 1000, projectRoot: root, ledgerDir: root, orchestratorLeaseDir: null, gitMergeOptions,
+    stateGraph: sg, now: () => state.clock ?? 1000, projectRoot: root, ledgerDir: root, orchestratorLeaseDir: null, gitMergeOptions,
   });
   let service = create();
   let board = service.ensureBoard();
@@ -108,7 +110,7 @@ function fixture(t, { mockCommands = false } = {}) {
     sg.load();
     service = create();
   }
-  return { state, sg, github, call, request, audit, boardId, restart, root };
+  return { state, get sg() { return sg; }, github, call, request, audit, boardId, restart, root };
 }
 
 it('a verified project turn merges an independently reviewed linked PR once, without closing any card', async t => {
@@ -374,4 +376,237 @@ it('follows the guarded MCP route down to fixed Git and GitHub arguments, includ
   assert.deepEqual(calls.filter(args => args.includes('PUT')), [
     ['gh', 'api', '--hostname', 'github.com', '--method', 'PUT', '-f', 'sha=' + HEAD, '-f', 'merge_method=merge', 'repos/example/site/pulls/7/merge'],
   ]);
+});
+
+function preparation(t) {
+  let f = fixture(t, { localGit: true });
+  let { request, state, root, sg } = f;
+  let dir = path.join(root, 'repo');
+  let checkout = path.join(root, 'linked');
+  fs.mkdirSync(dir);
+  let git = (...args) => childProcess.execFileSync('git', args, {
+    cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+  git('init', '-b', 'main');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'commit.gpgsign', 'false');
+  git('remote', 'add', 'origin', 'https://github.com/' + REPO + '.git');
+  git('commit', '--allow-empty', '-m', 'base');
+  let base = git('rev-parse', 'HEAD');
+  let branch = 'team/approved-change';
+  git('switch', '-c', branch);
+  fs.writeFileSync(path.join(dir, 'index.js'), 'export let value = 1;\n');
+  git('add', 'index.js');
+  git('commit', '-m', 'change');
+  let head = git('rev-parse', 'HEAD');
+  git('switch', 'main');
+  git('worktree', 'add', checkout, branch);
+  sg.set('projects/site/path', dir);
+  sg.set('workflowRuns/turn/workingDir', dir);
+  Object.assign(state.pull.head, { ref: branch, sha: head });
+  state.pull.base.sha = base;
+  state.history = [];
+  let { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  let key = publicKey.export({ format: 'jwk' }).x;
+  let prepare = '\nAgent Permissions · Owner · Prepare reviewed pull requests. Mode: allowed within stated scope. For example/site.';
+  let witness = '\nAgent Permissions · Owner · Independent test witness. Mode: allowed within stated scope. example/site maintenance Ed25519:' + key + '.';
+  state.grants += prepare + witness;
+  delete request.gitMerge;
+  request.gitPrepare = { number: 7, head, base };
+  let guard = claudeRunGuard({ stage: 'orchestrate', workItemId: request.cardId, operations: null,
+    access: { enforced: false, deniedIds: [] } }, builtInModelRouting());
+  async function call() {
+    let event = { tool_name: 'mcp__agent-portal__workflow_board', tool_input: request };
+    assert.equal(hookResponse(JSON.stringify(event), JSON.stringify(guard))?.hookSpecificOutput?.permissionDecision ?? null, null);
+    return f.call();
+  }
+  async function run(id, agent, stage, startedAt) {
+    let readOnlyCheck = await pinReadOnlyCheckout(checkout, null, false);
+    let after = await settleReadOnlyChecks([{ id, readOnlyCheck }], () => true);
+    return {
+      id, cardId: 'delivery', boardId: f.boardId, status: 'completed', readOnly: true,
+      workingDir: checkout, readOnlyCheck: { ...readOnlyCheck, ...after.get(id) },
+      taskIds: [id + '-task'], roleRouting: { stage, agent }, leaseOwner: agent, startedAt, completedAt: startedAt + 20,
+    };
+  }
+  async function execute() {
+    let scope = scopeRevision(sg.get('workflowCards/delivery'));
+    let execution = await run('inspect', 'inspector', 'execute', 1010);
+    sg.set('workflowRuns/inspect', { ...execution, verification: { artifactRevision: head, scopeRevision: scope } });
+    state.clock = 1100;
+    let result = await call();
+    assert.ok(result.receiptTarget, JSON.stringify(result));
+    let suites = [{ name: 'unit', passed: 12, failed: 0, skipped: 0 }, { name: 'integration', passed: 3, failed: 0, skipped: 0 }];
+    let reportSha256 = createHash('sha256').update(JSON.stringify(suites)).digest('hex');
+    return { ...result.receiptTarget, author: 'maintenance', sourceActor: 'external-qa', session: 'original-session', reportSha256, verifiedAt: 1050, suites };
+  }
+  function receipt(report, key = privateKey) {
+    let body = Buffer.from(JSON.stringify(report));
+    return body.toString('base64url') + '.' + sign(null, body, key).toString('base64url');
+  }
+  async function audit() {
+    let receiptId = sg.get('workflowCards/delivery/metadata/assignedCheckout/pull/receiptId');
+    let review = await run('independent', f.audit.signedBy, 'audit', 1200);
+    let revision = { scopeRevision: scopeRevision(sg.get('workflowCards/delivery')), artifactRevision: head, commit: head };
+    sg.set('workflowRuns/independent', { ...review, auditRevision: { ...revision, receiptId, reviewPassedAt: 1221 } });
+    sg.set('workflowChecks/delivery/checks/audit', { ...f.audit, ...revision, runId: review.id, at: 1221 });
+    state.clock = 1300;
+  }
+  function merge() {
+    delete request.gitPrepare;
+    request.gitMerge = { number: 7, head, base, auditCardId: 'delivery' };
+    return call();
+  }
+  return { f, call, checkout, head, base, git, execute, receipt, audit, merge, prepare, witness };
+}
+
+it('binds the actual linked PR branch, imports independent results, requires their review and reconciles after restart', async t => {
+  let { f, call, checkout, head, execute, receipt, audit, merge } = preparation(t);
+  let first = await call();
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(f.sg.get('workflowCards/delivery/cwd'), checkout);
+  assert.equal(f.sg.get('workflowCards/delivery/metadata/assignedCheckout/pull/actor'), 'orchestrator');
+  assert.equal((await call()).receiptTarget, null);
+  let report = await execute();
+  f.request.gitPrepare.receipt = receipt(report);
+  let imported = await call();
+  assert.ok(imported.receiptId, JSON.stringify(imported));
+  let host = f.sg.get('workflowChecks/delivery/hostVerification');
+  assert.equal(host.author, 'maintenance');
+  assert.equal(host.imported.actor, 'orchestrator');
+  assert.equal(host.runId, 'inspect');
+  assert.equal(host.artifactRevision, head);
+  assert.equal((await call()).error, 'prepare_conflict');
+  assert.equal((await merge()).error, 'merge_audit');
+  await audit();
+  f.sg.flush();
+  f.restart();
+  assert.equal(f.sg.get('workflowChecks/delivery/checks/audit/runId'), 'independent');
+  let delivered = await merge();
+  assert.equal(delivered.ok, true, JSON.stringify(delivered));
+  assert.equal((await merge()).gitMerge.sha, LANDED);
+  assert.deepEqual(f.state.writes, [[REPO, 7, head]]);
+});
+
+
+it('refuses an unregistered or dirty checkout, another PR, a pause and a revoked grant before assignment', async t => {
+  let { f, call, checkout, git, prepare } = preparation(t);
+  let { sg, state } = f;
+  let grants = state.grants;
+  let branch = state.pull.head.ref;
+  state.grants = grants.replace(prepare, '');
+  assert.equal((await call()).error, 'prepare_permission');
+  state.grants = grants;
+  state.caller.taskId = 'foreign';
+  assert.equal((await call()).error, 'merge_caller');
+  state.caller.taskId = 'agent-task';
+  state.pull.head.ref = 'other';
+  assert.equal((await call()).error, 'prepare_checkout');
+  state.pull.head.ref = branch;
+  let file = path.join(checkout, 'untracked');
+  fs.writeFileSync(file, 'keep');
+  assert.equal((await call()).error, 'prepare_checkout');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+  fs.unlinkSync(file);
+  sg.set('workflowCards/delivery/blockers', ['hold']);
+  sg.set('workflowCards/delivery/metadata/pauseReasons', ['hold']);
+  assert.equal((await call()).error, 'merge_hold');
+  sg.set('workflowCards/delivery/blockers', []);
+  sg.set('workflowCards/delivery/metadata/pauseReasons', []);
+  sg.set('workflowCards/reviewed/cwd', checkout);
+  assert.equal((await call()).error, 'prepare_busy');
+  sg.set('workflowCards/reviewed/cwd', null);
+  git('-C', checkout, 'switch', '--detach');
+  assert.equal((await call()).error, 'prepare_checkout');
+  git('-C', checkout, 'switch', branch);
+  let pull = f.github.pull;
+  f.github.pull = async () => {
+    state.grants = GRANT;
+    return pull();
+  };
+  assert.equal((await call()).error, 'prepare_changed');
+  assert.equal(sg.get('workflowCards/delivery/metadata/assignedCheckout'), undefined);
+  assert.deepEqual(state.writes, []);
+});
+
+it('refuses unauthenticated, stale, self-issued and failed test results without creating a check', async t => {
+  let { f, call, receipt, execute, witness } = preparation(t);
+  let { state, sg, request } = f;
+  assert.equal((await call()).ok, true);
+  let report = await execute();
+  sg.set('workflowRuns/inspect/sessionChange', { actualSessionId: 'inspector-session' });
+  sg.set('tasks/agent-task', { sessionId: 'deciding-session' });
+  let input = request.gitPrepare;
+  input.receipt = receipt(report, generateKeyPairSync('ed25519').privateKey);
+  assert.equal((await call()).error, 'prepare_receipt');
+  for (let patch of [
+    { repository: 'other/site' }, { head: HEAD }, { base: BASE }, { number: 8 }, { cardId: 'reviewed' },
+    { runId: 'old' }, { scope: 'old' }, { session: 'inspect-task' },
+    { sourceActor: 'maintenance' }, { sourceActor: 'inspector' }, { session: 'inspector-session' }, { session: 'deciding-session' }, { reportSha256: '' }, { verifiedAt: 900 },
+    { suites: [{ name: 'unit', passed: 3, failed: 1, skipped: 0 }] }, { suites: [] }, { waiver: true },
+  ]) {
+    input.receipt = receipt({ ...report, ...patch });
+    let result = await call();
+    assert.equal(result.error, 'prepare_receipt', JSON.stringify(patch));
+  }
+  let grants = state.grants;
+  for (let author of ['orchestrator', 'inspector']) {
+    state.grants = grants.replace('maintenance Ed25519:', author + ' Ed25519:');
+    input.receipt = receipt({ ...report, author });
+    assert.equal((await call()).error, 'prepare_receipt');
+  }
+  state.grants = grants.replace(witness, '');
+  input.receipt = receipt(report);
+  assert.equal((await call()).error, 'prepare_witness');
+  state.grants = grants;
+  sg.set('workflowRuns/inspect/readOnlyCheck/changed', true);
+  assert.equal((await call()).error, 'prepare_execution');
+  sg.set('workflowRuns/inspect/readOnlyCheck/changed', false);
+  assert.equal(sg.get('workflowChecks/delivery'), undefined);
+  sg.set('workflowChecks/delivery', { checks: { tests: { status: 'failed' } } });
+  assert.equal((await call()).error, 'prepare_conflict');
+  assert.equal(sg.get('workflowChecks/delivery/checks/tests/status'), 'failed');
+  assert.deepEqual(state.writes, []);
+});
+
+it('refuses a stale audit, a revoked witness, a changed checkout and a later failure even after a valid import', async t => {
+  let { f, call, receipt, execute, audit, merge, checkout, witness, head } = preparation(t);
+  let { sg, state, request } = f;
+  assert.equal((await call()).ok, true);
+  request.gitPrepare.receipt = receipt(await execute());
+  let responses = await Promise.all([call(), call()]);
+  assert.equal(responses.filter(result => result.ok).length, 1);
+  await audit();
+  let field = 'workflowRuns/independent/auditRevision/receiptId';
+  let id = sg.get(field);
+  sg.set(field, 'superseded');
+  assert.equal((await merge()).error, 'merge_audit');
+  sg.set(field, id);
+  let grants = state.grants;
+  state.grants = grants.replace(witness, '');
+  assert.equal((await merge()).error, 'prepare_witness');
+  state.grants = grants;
+  state.history.push({ commandHash: commandHash(['npm', 'test']), startCommit: head, exitReason: 'error', exitCode: 1 });
+  assert.equal((await merge()).error, 'merge_checks');
+  state.history = [];
+  fs.writeFileSync(path.join(checkout, 'new.txt'), 'drift');
+  assert.equal((await merge()).error, 'merge_revision');
+  assert.deepEqual(state.writes, []);
+});
+
+
+it('cannot borrow a linked review if the delivery card acquires its own PR assignment during provider reads', async t => {
+  let { github, sg, call, state, root } = fixture(t);
+  let pull = github.pull;
+  sg.set('workflowCards/reviewed/metadata/assignedCheckout', { projectId: 'site', root, path: root, pull: {} });
+  assert.equal((await call()).error, 'merge_binding');
+  sg.set('workflowCards/reviewed/metadata/assignedCheckout', null);
+  github.pull = async () => {
+    sg.set('workflowCards/delivery/metadata/assignedCheckout', { projectId: 'site', root, path: root, pull: {} });
+    sg.set('workflowRuns/turn/workingDir', root);
+    return pull();
+  };
+  assert.equal((await call()).error, 'merge_binding');
+  assert.deepEqual(state.writes, []);
 });

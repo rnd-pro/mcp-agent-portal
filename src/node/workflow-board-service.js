@@ -15662,7 +15662,18 @@ export function createWorkflowBoardService(opts = {}) {
     let research = routedStage === 'execute' && (card.kind === 'research' || isResultOnlyCard(card));
     if (approved?.approvalMode) approvalMode = strictestMode([approvalMode, approved.approvalMode]);
     if (diagnose) approvalMode = 'plan';
-    let requestedReadOnly = diagnose || approved?.readOnly || args.read_only === true || (approvalMode === 'plan' && (routedStage === 'audit' || research));
+    let preparedPull = card.metadata.assignedCheckout?.pull;
+    let sessionRoot = preparedPull ? resolveRepoForProject(card.projectId) : cardBaseRepo(card);
+    let pullReview = Boolean(preparedPull) && !orchestratorTurn;
+    if (preparedPull && (!sessionRoot || cardWorktree(card) || registeredCheckout(card) !== card.cwd
+      || preparedPull.scope !== scopeRevision(card)
+      || (orchestratorTurn && (projectOrchestrators.get(orchestratorKeyOf(card))?.cwd ?? sessionRoot) !== sessionRoot))) {
+      return runClaims.notStarted(card, run, routedStage, {
+        reason: 'Check the registered project session and the read-only PR checkout before delegating.',
+        routing: 'assignment_changed',
+      });
+    }
+    let requestedReadOnly = pullReview || diagnose || approved?.readOnly || args.read_only === true || (approvalMode === 'plan' && (routedStage === 'audit' || research));
     let readOnly = readOnlyStageRun({ stage: routedStage, readOnly: requestedReadOnly });
     let worktree = orchestratorTurn || (readOnly && !cardWorktree(card))
       ? null : await ensureCardWorktree(card, board, routedStage);
@@ -15679,7 +15690,7 @@ export function createWorkflowBoardService(opts = {}) {
         record: { key: MAIN_SCOPE, cwd: projectRoot },
       } : projectOrchestrators.ensure({
         projectId: card.projectId,
-        cwd: cardBaseRepo(card),
+        cwd: sessionRoot,
         provider: recovery ? null : route.provider ?? defaultProvider(),
       });
       if (approved?.chatId && approved.chatId !== projectSession.chatId) {
@@ -15750,7 +15761,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!chatId && !parentChatId && !isOrchestratorAgent(desiredAgent)) {
       parentChatId = projectOrchestrators.ensure({
         projectId: card.projectId,
-        cwd: cardBaseRepo(card),
+        cwd: sessionRoot,
         provider: route.provider ?? defaultProvider(),
       }).chatId;
     }
@@ -15912,6 +15923,7 @@ export function createWorkflowBoardService(opts = {}) {
       artifactRevision: audited?.key ?? null,
       commit: audited?.commit ?? null,
       scopeRevision: scopeRevision(card),
+      ...(assignment?.pull?.receiptId ? { receiptId: assignment.pull.receiptId } : {}),
       ...(reportScope(card) ? { resultOnly: true } : {}),
       ...(cardWorktree(card) && card.metadata.outputs?.paths
         ? { outputs: await pinOutputs(cardWorktree(card).path, card.metadata.outputs.paths) } : {}),
@@ -16104,10 +16116,11 @@ export function createWorkflowBoardService(opts = {}) {
     }
     // The owner can switch branches while a handoff is queued. Check the actual
     // checkout after preparation, before recording a prompt or starting work.
-    if (!contextRefused && assignment && !worktree && routedStage === 'execute' && !readOnly) {
+    if (!contextRefused && assignment && (pullReview || (!worktree && routedStage === 'execute' && !readOnly))) {
       let matches = await matchesCheckout(assignment, assignment.baseSha);
       let live = getCard(card.id);
-      if (!matches || !live || registeredCheckout(live) !== cwd || !isDeepStrictEqual(live.metadata.assignedCheckout, assignment)
+      if ((pullReview && (!readOnly || worktree || readOnlyCheck?.before !== assignment.baseSha))
+        || !matches || !live || registeredCheckout(live) !== cwd || !isDeepStrictEqual(live.metadata.assignedCheckout, assignment)
         || heldByPause(card.id) || !RUNNING_RUN_STATUSES.has(stateGraph.get(`workflowRuns/${run.id}`)?.status)) {
         return runClaims.notStarted(card, run, routedStage, {
           reason: 'Cannot confirm the assigned checkout and active handoff. Check the branch, base and card before delegating.',
@@ -19828,10 +19841,11 @@ export function createWorkflowBoardService(opts = {}) {
       || run.stopped || context.verifiedScope?.diagnostic || context.verifiedScope?.readOnly) {
       throw new RightRefusal('merge_caller', denied?.reason ?? 'Use the current authenticated deciding turn of the project orchestrator.');
     }
-    let audited = stateGraph.get(`workflowCards/${args.gitMerge.auditCardId}`);
+    let audited = args.gitPrepare ? card : stateGraph.get(`workflowCards/${args.gitMerge.auditCardId}`);
     let project = card.projectId && stateGraph.get(`projects/${card.projectId}`);
     let board = boardOf(card);
     if (!project?.path || !audited || !registeredCheckout(audited) || !registeredCheckout(card)
+      || ((args.gitPrepare || card.metadata.assignedCheckout?.pull) && run.workingDir !== project.path)
       || !gate('card.control', principal, { cardId: card.id, boardId: card.boardId }).ok
       || closedAs(card) || closedAs(audited) === 'rejected' || !['armed', 'autonomous'].includes(board?.mode)) {
       throw new RightRefusal('merge_project', 'Check the registered project, active board and delivery card.');
@@ -19857,6 +19871,8 @@ export function createWorkflowBoardService(opts = {}) {
         stateGraph, now, source: WORKFLOW_SOURCE, authorize: authorizeMerge,
         eligible: (card, run) => eligibleReview(boardOf(card), card, run),
         recordedPass: recordedReviewPass,
+        busy: (card, dir) => runsIn(dir).length > 0 || workCards().some(other => other.id !== card.id
+          && (other.metadata.assignedCheckout?.path === dir || cardWorktree(other)?.path === dir || other.cwd === dir)),
         runsOf: storedRunsOf, revisionOf: auditArtifactRevision, workingDir: cardWorkingDir, worktree: cardWorktree,
       }, gitMergeOptions),
       requestCardTick,

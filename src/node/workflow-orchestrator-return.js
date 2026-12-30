@@ -121,6 +121,10 @@ export const GIT_MERGE_GUIDANCE = 'For an authorized pull request merge, the pro
   + 'Use a positive PR number and distinct full lowercase 40-character SHAs for the PR head and current main base. '
   + 'The independent audit on this or a directly linked card must cover that head against current main with applicable checks. '
   + 'Reuse verified host tests for the reviewed execution or the recorded successful test operation on that commit. '
+  + 'If this card needs a PR checkout, use gitPrepare {number, head, base} instead of gitMerge. '
+  + 'It binds the existing clean linked PR branch read-only. Request a short execute stage to inspect that revision. '
+  + 'Repeat gitPrepare to get the binding for an independent test witness. For external results add only its signed receipt '
+  + 'to gitPrepare, then request independent audit. Do not sign for the witness or repeat completed suites. '
   + 'After a lost reply, submit the identical request to reconcile. A merge is separate from a close decision.';
 
 // The run guard admits the close commands, and the board accepts them, only after a passed audit opened the decision.

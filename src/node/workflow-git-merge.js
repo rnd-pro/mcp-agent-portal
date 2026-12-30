@@ -1,7 +1,7 @@
 // One explicit form of commit_card. No scheduled write: even recovery reads the pull before it decides anything.
 import { isDeepStrictEqual } from 'node:util';
 import { commandRunOn } from '../../packages/agent-pool-mcp/src/operations/checkout-commit.js';
-import { validGitMergeCall } from '../../packages/agent-pool-mcp/src/runner/read-only-calls.js';
+import { validGitMergeCall, validGitPrepareCall } from '../../packages/agent-pool-mcp/src/runner/read-only-calls.js';
 import { isRecordId } from '../iso/safe-keys.js';
 import { checkFailed, normalizeWorkflowDependsOn } from '../iso/workflow-board.js';
 import { githubRepository } from './branch-push/remote-branch.js';
@@ -13,8 +13,10 @@ import { auditEvidence } from './owner-controls/audit-evidence.js';
 import { independentAuditOf, scopeRevision } from './owner-controls/independent-audit.js';
 import { createPullRequestGithub } from './runtime-continuity/development-github.js';
 import { mergeIntoMainRule } from './team-memory/project-rule.js';
+import { pullCheckout } from './workflow-assigned-checkout.js';
 import { cleanReviewedCommit } from './workflow-board-probes.js';
 import { independentReviewer } from './workflow-commit-gate.js';
+import { checkPreparedReview, importTests, receiptTarget } from './workflow-git-evidence.js';
 
 function linked(card, other) {
   if (card.boardId !== other.boardId || card.projectId !== other.projectId) return false;
@@ -131,14 +133,25 @@ export function createCardMerge(deps, options = {}) {
 
   function participants(args, context) {
     let { card, project, audited, actor } = authorize(args, context);
+    if (audited.id !== card.id && (card.metadata.assignedCheckout?.pull || audited.metadata.assignedCheckout?.pull)) {
+      throw new RightRefusal('merge_binding', 'Use the independent review of this prepared delivery card.');
+    }
     if (!linked(card, audited)) throw new RightRefusal('merge_link', 'Name this card or a directly related card in the same project.');
     return { project, audited, actor };
   }
 
-  function evidence(args, { project, audited, actor }) {
+  function evidence(args, { project, audited, actor }, grant, repo) {
+    let link = audited.metadata.assignedCheckout;
+    let pull = link?.pull;
+    if (pull && (!grant.prepare || pull.repository !== repo || pull.number !== args.gitMerge.number
+      || pull.base !== args.gitMerge.base || link.baseSha !== args.gitMerge.head || pull.scope !== scopeRevision(audited)
+      || deps.busy(audited, link.path))) {
+      throw new RightRefusal('merge_binding', 'The checkout, scope or permission has changed since preparation.');
+    }
     let record = stateGraph.get(`workflowChecks/${audited.id}`);
     let runs = deps.runsOf(audited.id);
     let proof = approval(audited, actor, args.gitMerge.head, record, runs, deps);
+    checkPreparedReview({ graph: stateGraph, card: audited, runs, record, proof, grant, actor });
     proof.verification = verification(runs, record, proof, audited.id, history);
     return { project, audited, proof, actor };
   }
@@ -169,6 +182,74 @@ export function createCardMerge(deps, options = {}) {
     return { ok: true, gitMerge: result };
   }
 
+  // Read the active project and GitHub PR, never a URL, directory or branch chosen by the caller.
+  async function prepare(args, context) {
+    let { cardId, runId, gitPrepare: request } = args;
+    let { number, head, base, receipt } = request;
+    let initial = structuredClone(participants(args, context));
+    let { project, audited: card, actor } = initial;
+    let repo = await repository(project.path);
+    let grant = repo && await ruleOf(project, repo);
+    if (!grant?.prepare || !grant.revision) {
+      throw new RightRefusal('prepare_permission', 'Check the project origin, merge and PR preparation permissions.');
+    }
+    let pull = await github.pull(repo, number);
+    checkPull(pull, repo, request);
+    if (pull.merged || previous(repo, number)) {
+      throw new RightRefusal('prepare_delivered', 'Reconcile the existing PR delivery before preparing anything.');
+    }
+    let link = await pullCheckout(card.projectId, project.path, pull.head.ref, head);
+    if (!link || !await clean(link.path, head, base) || await repository(link.path) !== repo) {
+      throw new RightRefusal('prepare_checkout', 'Use the unique clean linked checkout of the actual PR branch at the requested head.');
+    }
+    let prior = card.metadata.assignedCheckout;
+    let target = { repository: repo, number, base, scope: scopeRevision(card) };
+    if (prior && (!prior.pull || !isDeepStrictEqual(prior, { ...link, pull: { ...prior.pull, ...target } }))) {
+      throw new RightRefusal('prepare_assigned', 'Do not replace an existing assignment or change its PR or scope.');
+    }
+    if (await repository(project.path) !== repo || !isDeepStrictEqual(await ruleOf(project, repo), grant)
+      || !isDeepStrictEqual(await pullCheckout(card.projectId, project.path, pull.head.ref, head), link)
+      || await repository(link.path) !== repo || !await clean(link.path, head, base)) {
+      throw new RightRefusal('prepare_changed', 'Project permission or checkout changed during preparation.');
+    }
+    let current = participants(args, context);
+    let runs = deps.runsOf(cardId);
+    if (!isDeepStrictEqual(current, initial) || previous(repo, number) || deps.busy(card, link.path)
+      || worktree(card) || card.metadata.commitApproval || card.metadata.commitDecision || card.metadata.commitDecisionPending
+      || (card.cwd && card.cwd !== project.path && card.cwd !== link.path)
+      || runs.some(run => ['execute', 'audit'].includes(run.roleRouting?.stage ?? run.routing?.stage)
+        && (!run.completedAt || run.workingDir !== link.path))) {
+      throw new RightRefusal('prepare_busy', 'Preserve the current checkout, running work or pending delivery.');
+    }
+
+    let at = now();
+    link.pull = prior?.pull ?? { ...target, actor, runId, at, document: grant.document, revision: grant.revision };
+    let result = { ok: true, cardId, branch: link.branch, head };
+    if (prior && !receipt) {
+      return { ...result, receiptTarget: receiptTarget(card, runs), witness: grant.witness?.author ?? null,
+        receiptId: prior.pull.receiptId ?? null };
+    }
+    let ops = [];
+    if (receipt) {
+      if (!prior) throw new RightRefusal('prepare_execution', 'Assign and inspect the checkout before importing tests.');
+      let path = `workflowChecks/${cardId}`;
+      let test = commandRunOn(history(), { commit: head, argv: ['npm', 'test'] });
+      if (test && (test.commit !== head || test.exitReason !== 'success' || test.exitCode !== 0)) {
+        throw new RightRefusal('merge_checks', 'Resolve the latest failed test operation first.');
+      }
+      let record = importTests({ graph: stateGraph, card, runs, receipt, grant, actor, runId, at, previous: stateGraph.get(path) });
+      link.pull = { ...link.pull, receiptId: record.checks.tests.receiptId };
+      ops.push({ op: 'set', path, value: record });
+    }
+    let updated = {
+      ...card, cwd: link.path, version: (card.version ?? 0) + 1, updatedAt: at, updatedBy: actor,
+      metadata: { ...card.metadata, assignedCheckout: link },
+    };
+    ops.push({ op: 'set', path: `workflowCards/${cardId}`, value: updated });
+    stateGraph.commit(ops, source, { durable: true });
+    return { ...result, receiptId: link.pull.receiptId ?? null, witness: grant.witness?.author ?? null };
+  }
+
   async function deliver(args, context) {
     let { cardId, runId, gitMerge: request } = args;
     let { number, head, base } = request;
@@ -189,7 +270,8 @@ export function createCardMerge(deps, options = {}) {
     if (prior?.status === 'merged') return { ok: true, gitMerge: prior };
     // Once submitted, this is only a reconciliation. Tests and tasks can age out after the durable decision.
     if (prior?.status === 'submitted') return confirm(prior, await github.pull(repo, number));
-    let { proof } = evidence(args, initial);
+    let binding = initial.audited.metadata.assignedCheckout?.pull;
+    let { proof } = evidence(args, initial, grant, repo);
     let revision = await revisionOf(audited);
     let dir = workingDir(audited);
     let paths = worktree(audited)?.shared ? revision?.paths ?? [] : null;
@@ -202,8 +284,13 @@ export function createCardMerge(deps, options = {}) {
     if (await repository(project.path) !== repo || !isDeepStrictEqual(await ruleOf(project, repo), grant)) {
       throw new RightRefusal('merge_permission', 'The project origin or permission changed while checking the PR.');
     }
-    let current = evidence(args, participants(args, context));
+    if (binding && (pull.head.ref !== audited.metadata.assignedCheckout.branch || await repository(dir) !== repo
+      || (await revisionOf(audited))?.commit !== head || !await clean(dir, head, base))) {
+      throw new RightRefusal('merge_binding', 'The prepared checkout no longer matches the PR.');
+    }
+    let current = evidence(args, participants(args, context), grant, repo);
     if (current.actor !== actor || !isDeepStrictEqual(current.project, project)
+      || !isDeepStrictEqual(current.audited.metadata.assignedCheckout?.pull, binding)
       || !isDeepStrictEqual(current.proof, proof) || workingDir(current.audited) !== dir
       || previous(repo, number) !== prior) {
       throw new RightRefusal('merge_changed', 'Delivery or its authorization changed during the request. Inspect the recorded outcome.');
@@ -230,11 +317,14 @@ export function createCardMerge(deps, options = {}) {
   }
 
   return async function merge(args, context) {
-    if (Object.hasOwn(args, 'action') || !validGitMergeCall({ ...args, action: 'commit_card' })
-      || ![args.cardId, args.runId, args.gitMerge.auditCardId].every(isRecordId)) {
+    let call = { ...args, action: 'commit_card' };
+    let preparing = validGitPrepareCall(call);
+    if (Object.hasOwn(args, 'action') || (!preparing && !validGitMergeCall(call))
+      || ![args.cardId, args.runId, preparing ? args.cardId : args.gitMerge.auditCardId].every(isRecordId)) {
       return { ok: false, error: 'invalid_git_merge', cardId: args.cardId };
     }
     try {
+      if (preparing) return await prepare({ ...args, gitPrepare: { ...args.gitPrepare } }, context);
       return await deliver({ ...args, gitMerge: { ...args.gitMerge } }, context);
     } catch (error) {
       return error instanceof RightRefusal ? { ok: false, error: error.code, reason: error.message, cardId: args.cardId }

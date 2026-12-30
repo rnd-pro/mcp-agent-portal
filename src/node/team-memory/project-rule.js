@@ -106,16 +106,28 @@ export async function quotedProjectRule(project, quote, repository, { memory = c
  * @param {import('./project-workspace.js').WorkspaceProject} project
  * @param {string} repository
  * @param {{ memory?: ReturnType<typeof cloudTeamMemory>, root?: string|null }} [options]
- * @returns {Promise<{document: string, revision: string}|null>}
+ * @returns {Promise<{document: string, revision: string, prepare?: boolean, witness?: object}|null>}
  */
 export async function mergeIntoMainRule(project, repository, { memory = cloudTeamMemory() } = {}) {
   if (!project || !memory) return null;
   let context = await projectContext(project, memory, null);
   if (!context?.revision || !context.text) return null;
   let title = 'Merge into main';
-  let rules = permissionEntries(context.text).filter(entry => entry.startsWith(`${title}.`));
+  let entries = permissionEntries(context.text);
+  let rules = entries.filter(entry => entry.startsWith(`${title}.`));
   if (rules.length !== 1 || !allows(rules[0], repository, title)) return null;
-  return { document: context.path, revision: context.revision };
+  let grant = { document: context.path, revision: context.revision };
+  let prepare = 'Prepare reviewed pull requests';
+  let permissions = entries.filter(entry => entry.startsWith(prepare + '.'));
+  if (permissions.length !== 1 || !allows(permissions[0], repository, prepare)) return grant;
+
+  // Only this project's explicit witness can attest external results. A receipt never selects its own key.
+  let witness = 'Independent test witness';
+  let signers = entries.filter(entry => entry.startsWith(witness + '.'));
+  let prefix = witness + ALLOWED + repository + ' ';
+  let match = signers.length === 1 && signers[0].startsWith(prefix)
+    && /^([a-z][a-z0-9-]{0,62}) Ed25519:([A-Za-z0-9_-]{43})\.$/.exec(signers[0].slice(prefix.length));
+  return { ...grant, prepare: true, ...(match ? { witness: { author: match[1], key: match[2] } } : {}) };
 }
 
 // The folders an entry keeps out of every push, or null when it speaks of some in another form.

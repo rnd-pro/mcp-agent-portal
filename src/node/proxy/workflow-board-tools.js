@@ -1,6 +1,6 @@
 import { withoutPrototypeKeys } from '../../iso/safe-keys.js';
 import path from 'node:path';
-import { validGitMergeCall } from '../../../packages/agent-pool-mcp/src/runner/read-only-calls.js';
+import { validGitMergeCall, validGitPrepareCall } from '../../../packages/agent-pool-mcp/src/runner/read-only-calls.js';
 
 import {
   DEFAULT_WORKFLOW_BOARD_ID,
@@ -545,7 +545,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         view: { type: 'string', enum: ['status', 'queue'], description: 'Projection view for get_board/queue. Use status for compact monitoring, queue for scheduler depth.' },
         includeResolved: { type: 'boolean', description: 'Include resolved recovery records for recovery.' },
         cardId: { type: 'string', description: 'Workflow card/work-item ID.' },
-        runId: { type: 'string', description: 'Current orchestrator run. Required for request_stage and commit_card with gitMerge. transition and link_dependency find the run themselves.' },
+        runId: { type: 'string', description: 'Current orchestrator run. Required for request_stage and commit_card with gitPrepare or gitMerge. transition and link_dependency find the run themselves.' },
         stage: { type: 'string', enum: ['execute', 'audit'], description: 'Requested stage.' },
         plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters. ' + VERIFICATION_PLAN },
         testingMode: {
@@ -613,6 +613,18 @@ export const WORKFLOW_BOARD_TOOLS = [
         subscription: { type: 'object', description: 'Optional orchestrator return subscription (e.g. a join over members) for create_item or orchestrate. Persisted on the card so the join materializes on first orchestration, including by auto-pickup. Pass subscription.wave (>=1) to tag the join for a specific re-decomposition wave: each re-decompose mints a FRESH join keyed on the parent\'s current wave, so a later wave\'s completion still wakes the owner exactly once; absent leaves the single-wave path unchanged.' },
         patch: { type: 'object', description: 'Fields to patch for update_item. metadata.modelChoice.execute selects an allowed resource group route with {provider, model, reasoningEffort, reason}. metadata.roleChoice records the orchestrator role choice of the stages: {execute: {agent, reason}, audit: {agent, reason}}, each stage merged on its own; execute takes any specialist role, audit only an agent connected to the audit stage. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
         commitReview: { type: 'object', description: 'Reviewed /commit record for commit_review: paths (manifest), message {subject, body}.' },
+        gitPrepare: {
+          type: 'object',
+          description: GIT_MERGE_GUIDANCE,
+          required: ['number', 'head', 'base'],
+          additionalProperties: false,
+          properties: {
+            number: { type: 'integer', minimum: 1 },
+            head: { type: 'string', pattern: '^[0-9a-f]{40}$' },
+            base: { type: 'string', pattern: '^[0-9a-f]{40}$' },
+            receipt: { type: 'string', maxLength: 8192 },
+          },
+        },
         gitMerge: {
           type: 'object',
           description: GIT_MERGE_GUIDANCE,
@@ -996,6 +1008,7 @@ function serviceArgsForAction(action, args = {}) {
   }
   if (action === 'complete_card') return cleanUndefined({ ...common, reason: args.reason });
   if (action === 'commit_card') {
+    if (args.gitPrepare) return { cardId: args.cardId, runId: args.runId, gitPrepare: args.gitPrepare };
     if (args.gitMerge) return { cardId: args.cardId, runId: args.runId, gitMerge: args.gitMerge };
     return cleanUndefined({ ...common, decision: args.decision, reason: args.reason, preview: args.preview });
   }
@@ -1375,6 +1388,9 @@ async function runWorkflowBoardTool(proxyManager, toolName, args, source, option
     return errorResult(`Unknown workflow board tool: ${toolName}. Use ${WORKFLOW_BOARD_TOOL_NAME}.`);
   }
 
+  if (Object.hasOwn(args, 'gitPrepare') && !validGitPrepareCall(args)) {
+    return errorResult(`Invalid gitPrepare call. ${GIT_MERGE_GUIDANCE}`);
+  }
   if (Object.hasOwn(args, 'gitMerge') && !validGitMergeCall(args)) {
     return errorResult(`Invalid gitMerge call. ${GIT_MERGE_GUIDANCE}`);
   }

@@ -389,6 +389,62 @@ review and delivery, no declared files, separate worktree or publication, and
 no outstanding holds or additional delivery gates. The report decision
 authorizes no Git operation. When the card names a result document, delivery
 to that document must succeed before closure.
+## Preparing an existing pull request for review
+
+An active project orchestrator can prepare its own delivery card without writing Git history.
+The project must allow both `Merge into main` and `Prepare reviewed pull requests`
+for the repository. Use the same permission format for each. Open the PR's actual
+branch as a clean, registered linked worktree of the project. Leave it available
+to the card through review. The checkout must contain the current main base.
+
+Send `workflow_board` only `action: "commit_card"`, `cardId`, the current orchestrator
+`runId` and `gitPrepare: {number, head, base}`. Portal obtains the repository and
+branch from the registered project and the open GitHub PR. It checks both full SHAs
+and finds the linked worktree in Git. This assignment gives execution and review
+read-only access. The orchestrator continues in the project root. It cannot replace
+an existing assignment, claim files or commit changes in the review worktree.
+
+Request a short execute stage to inspect the checkout. Reuse applicable results
+already verified by Portal or Agent Pool. For tests outside the board, repeat
+`gitPrepare` in the next turn to obtain `receiptTarget`. A null target means the
+latest execution does not establish a clean inspection. A null `witness` means
+there is no registered independent test witness for this repository.
+
+### Independent external results
+
+An authorized project administrator can bind one independently verified witness
+identity and public key in the Agent Permissions section. Use a separate entry
+with this exact form, substituting the actual repository, identity and public
+Ed25519 JWK `x` value (43 unpadded base64url characters).
+
+```text
+Agent Permissions · Owner · Independent test witness. Mode: allowed within stated scope. example/project verifier Ed25519:<public-x>.
+```
+
+Keep the private key outside the workflow. Never use a key suggested by the caller.
+The witness verifies the original report, source session, repository, tested commit
+and applicable suites. It signs the UTF-8 bytes of the compact JSON object produced
+by `JSON.stringify` with the complete `receiptTarget` unchanged and these additional fields.
+
+- `author` is the registered witness. `sourceActor` identifies the original test producer.
+  Both must be independent of this card's workers, orchestrator and final reviewer.
+- `session` is the original session's non-secret identifier. `reportSha256` is the
+  lowercase SHA-256 digest of the original report bytes, which the witness retains.
+- `verifiedAt` is the witness verification time in Unix milliseconds after inspection.
+- `suites` contains one to twelve distinct `{name, passed, failed, skipped}` summaries.
+  Use lowercase slugs, positive integer pass counts and zero failures and skips.
+
+The witness returns unpadded base64url of the JSON bytes, a dot and unpadded
+base64url of their Ed25519 signature (8192 characters maximum in total).
+Add this as `receipt` inside `gitPrepare`. Portal authenticates the witness's
+attestation. The original logs stay with the witness. Never reconstruct a missing
+report from a summary. After a lost response check `receiptId` by omitting the receipt.
+An import cannot overwrite tests or serve a different execution.
+
+Request the independent audit on this same card. The reviewer receives the verified
+test summary. A separate explicit merge requires a passing review bound to this
+receipt. Revoking the witness before submission invalidates the evidence.
+
 ## Delivering a reviewed pull request
 
 During its active turn the project orchestrator can explicitly merge an existing
