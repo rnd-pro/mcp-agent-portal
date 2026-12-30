@@ -350,13 +350,14 @@ async function fetchTree(url, file) {
 /**
  * Entry and styles come from the digest path of the approved package. Only names listed by the approval are requested.
  * @param {Record<string, any>} status
- * @returns {Promise<{ module: Record<string, any>, trees: Record<string, object> }>}
+ * @returns {Promise<{ module: Record<string, any>, trees: Record<string, object>, device: Record<string, any>|null }>}
  */
 async function loadTheme(status) {
   setWayBackVisible(true, returnToStandardInterface);
   let base = `/interface-themes/${encodeURIComponent(status.id)}/${status.packageDigest}/`;
   let styles = Promise.allSettled(status.files.styles.map((name) => loadStylesheet(base + name)));
   let module = await import(/* @vite-ignore */ base + status.files.entry);
+  let device = typeof module.activate === 'function' ? await import('./device-response/index.js') : null;
   let trees = {};
   for (let [section, file] of Object.entries(status.files.defaultTrees)) {
     trees[section] = await fetchTree(base + file, file);
@@ -364,11 +365,13 @@ async function loadTheme(status) {
   let settled = await styles;
   let failed = settled.find((result) => result.status === 'rejected');
   if (failed) throw failed.reason;
-  return { module, trees };
+  return { module, trees, device };
 }
 
 /**
- * @param {{ module: Record<string, any>, trees: Record<string, object> }} loaded
+ * The device module is loaded in loadTheme, so nothing awaits between mounting and activation: a return during the
+ * start removes the theme before activate runs or never mounts it.
+ * @param {{ module: Record<string, any>, trees: Record<string, object>, device: Record<string, any>|null }} loaded
  * @param {Record<string, any>} status
  * @returns {Promise<void>}
  */
@@ -377,9 +380,46 @@ async function mountTheme(loaded, status) {
   root.id = THEME_ROOT_ID;
   document.getElementById('main-layout').parentElement.append(root);
   mountInterfaceTheme(root, { themeId: status.id, trees: loaded.trees });
-  mounted = { module: loaded.module, root, themeId: status.id };
-  if (typeof loaded.module.activate === 'function') await loaded.module.activate({ root, themeId: status.id });
-  announceState();
+  let entry = { module: loaded.module, root, themeId: status.id, devices: [], closed: false };
+  mounted = entry;
+  if (typeof loaded.module.activate === 'function') {
+    let device = deviceFactory(entry, loaded.device);
+    await loaded.module.activate({ root, themeId: status.id, device });
+  }
+  if (!entry.closed) announceState();
+}
+
+/**
+ * The shared device responses are loaded only for a theme that starts. Every instance a theme creates is kept on its
+ * mount and disposed by cleanupTheme; an instance asked for after the cleanup is refused.
+ * @param {{ root: HTMLElement, devices: Array<{ dispose: () => void }>, closed: boolean }} entry
+ * @param {Record<string, any>|null} deviceModule
+ * @returns {(options: Record<string, unknown>) => object}
+ */
+function deviceFactory(entry, deviceModule) {
+  let createDeviceResponse = deviceModule?.createDeviceResponse;
+  return (options) => {
+    if (!createDeviceResponse) throw new Error('The device response module was not loaded for this theme.');
+    if (entry.closed) throw new Error('The interface theme was removed; its device response cannot be created.');
+    let device = createDeviceResponse({ ...options, root: entry.root });
+    entry.devices.push(device);
+    return device;
+  };
+}
+
+/**
+ * Disposes what a mount created. A failed disposal is reported; the rest still goes.
+ * @param {{ devices: Array<{ dispose: () => void }>, closed: boolean }} entry
+ */
+function disposeDevices(entry) {
+  entry.closed = true;
+  for (let device of entry.devices.splice(0)) {
+    try {
+      device.dispose();
+    } catch (error) {
+      console.warn(`Interface theme device response failed to dispose. ${error.message}`);
+    }
+  }
 }
 
 /** Tells connected galleries that the page now shows a different interface, so they re-read activeInterfaceThemeId(). */
@@ -403,6 +443,7 @@ function cleanupTheme() {
       console.warn(`Interface theme "${current.themeId}" deactivate failed; the standard interface is restored. ${error.message}`);
     }
   }
+  if (current) disposeDevices(current);
   unmountInterfaceTheme();
   document.getElementById(THEME_ROOT_ID)?.remove();
   for (let link of document.querySelectorAll(`link[${STYLE_ATTRIBUTE}]`)) link.remove();

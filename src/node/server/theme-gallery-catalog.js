@@ -195,7 +195,6 @@ export function readThemeGallery(options = {}) {
     seenEntries.add(result.record.id);
     let record = result.record;
     if (raw.thumbnail != null && (!record.thumbnail || !pictureExists(dir, record.thumbnail.src))) {
-      skipped.push({ kind: 'picture', index, reason: 'thumbnail file missing or not a picture' });
       record = { ...record, thumbnail: null };
     }
     entries.push(record);

@@ -1,6 +1,6 @@
 import { canApply } from '../../common/theme-gallery-apply.js';
 import { buildPicture } from './ThemeGalleryPicture.js';
-import { stateWord, textOf } from './ThemeGalleryFacts.js';
+import { isPendingInterface, stateWord, textOf } from './ThemeGalleryFacts.js';
 
 /**
  * The state sign and word. The sign is drawn by CSS from data-state and data-in-use.
@@ -11,7 +11,10 @@ import { stateWord, textOf } from './ThemeGalleryFacts.js';
 export function buildState(entry, inUse) {
   let state = document.createElement('span');
   state.className = 'tg-state';
-  state.dataset.state = canApply(entry) ? 'ready' : 'concept';
+  let sign = 'concept';
+  if (isPendingInterface(entry)) sign = 'pending';
+  else if (canApply(entry)) sign = 'ready';
+  state.dataset.state = sign;
   state.dataset.inUse = String(inUse);
   state.textContent = stateWord(entry, inUse);
   return state;
