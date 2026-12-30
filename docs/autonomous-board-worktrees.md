@@ -389,6 +389,28 @@ review and delivery, no declared files, separate worktree or publication, and
 no outstanding holds or additional delivery gates. The report decision
 authorizes no Git operation. When the card names a result document, delivery
 to that document must succeed before closure.
+## Delivering a reviewed pull request
+
+During its active turn the project orchestrator can explicitly merge an existing
+GitHub pull request into `main` with `workflow_board`. Send only `action: "commit_card"`,
+`cardId`, `runId` and `gitMerge: {number, head, base, auditCardId}`. Both revisions are
+full lowercase commit hashes. This operation can run without a pending local commit
+decision. It leaves the card open.
+
+The registered project needs current permission to merge into main in that repository.
+The independent code audit must cover the complete head in a clean checkout on this
+card or a directly related card in the same project. A shared checkout can prove one
+commit when the audit covers all its changed files. Reuse the verified host `tests` field
+on the reviewed execution or a successful Agent Pool `npm test` operation on that exact commit.
+GitHub checks and branch protections still apply. The signed-in GitHub CLI on the host
+submits the expected head. Portal checks the target before submission and verifies
+both parents afterwards.
+
+After an uncertain response, repeat the same request to reconcile the recorded
+attempt. Portal checks the result without sending another merge. Inspect any mismatch
+before proceeding. A confirmed refusal requires resolving the cause before a new turn
+can try again. The operation neither pushes a branch nor publishes a release.
+
 ## Push to a development branch
 
 After a commit is recorded on its card, the host pushes that commit to a branch of its

@@ -101,6 +101,23 @@ export async function quotedProjectRule(project, quote, repository, { memory = c
   } : null;
 }
 
+/**
+ * As for milestone saves, resolve the registered project afresh, never a document or quote chosen by a tool caller.
+ * @param {import('./project-workspace.js').WorkspaceProject} project
+ * @param {string} repository
+ * @param {{ memory?: ReturnType<typeof cloudTeamMemory>, root?: string|null }} [options]
+ * @returns {Promise<{document: string, revision: string}|null>}
+ */
+export async function mergeIntoMainRule(project, repository, { memory = cloudTeamMemory() } = {}) {
+  if (!project || !memory) return null;
+  let context = await projectContext(project, memory, null);
+  if (!context?.revision || !context.text) return null;
+  let title = 'Merge into main';
+  let rules = permissionEntries(context.text).filter(entry => entry.startsWith(`${title}.`));
+  if (rules.length !== 1 || !allows(rules[0], repository, title)) return null;
+  return { document: context.path, revision: context.revision };
+}
+
 // The folders an entry keeps out of every push, or null when it speaks of some in another form.
 function excludedPaths(entry) {
   let phrases = [...entry.matchAll(EXCLUDED_PATHS)];

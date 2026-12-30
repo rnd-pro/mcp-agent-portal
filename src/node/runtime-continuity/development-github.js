@@ -1,4 +1,4 @@
-// The GitHub calls of the Development publication, made with the signed-in GitHub CLI of the owner. The list is closed:
+// GitHub calls through the signed-in GitHub CLI of the owner. The list for Development publication is closed:
 // the repository, the branch, the two variables and the two workflows are fixed here, and only the publication workflow
 // makes a release, always a prerelease. There is no call that creates a tag, a release or a run of another workflow.
 import { execFile, spawn } from 'node:child_process';
@@ -13,6 +13,7 @@ import { containedInMain } from './development-releases.js';
 
 const REPOSITORY = 'rnd-pro/mcp-agent-portal';
 const API = `repos/${REPOSITORY}`;
+const GH_API = ['api', '--hostname', 'github.com'];
 const TAG_PREFIX = 'development-';
 const BUILD_WORKFLOW = 'development-build.yml';
 const PUBLISH_WORKFLOW = 'development-publish.yml';
@@ -75,22 +76,18 @@ function errorOf({ status, message }) {
   return new RightRefusal('github_refused', `GitHub refused a step (${status}: ${message})`);
 }
 
-/**
- * @param {{command?: string}} [options] the GitHub CLI
- */
-export function createDevelopmentGithub({ command = 'gh' } = {}) {
-  let base = ['api', '--hostname', 'github.com'];
-
+/** @param {string} command @param {string} api */
+function repositoryApi(command, api) {
   /**
    * @param {string} route
    * @param {{args?: string[], missing?: null, raw?: boolean, refused?: (failure: {status: number|null, message: string}) => Error|null}} [options]
    *   `missing`: the answer for a thing that does not exist
    * @returns {Promise<any>}
    */
-  function call(route, { args = [], raw = false, refused, ...rest } = {}) {
+  return function call(route, { args = [], raw = false, refused, ...rest } = {}) {
     return new Promise((resolve, reject) => {
       let options = { env: childEnv(), timeout: CALL_LIMIT_MS, maxBuffer: OUTPUT_LIMIT, encoding: /** @type {'utf8'} */ ('utf8') };
-      execFile(command, [...base, ...args, `${API}/${route}`], options, (error, stdout, stderr) => {
+      execFile(command, [...GH_API, ...args, `${api}/${route}`], options, (error, stdout, stderr) => {
         if (!error) {
           try {
             return resolve(raw || !stdout ? stdout : JSON.parse(stdout));
@@ -104,7 +101,63 @@ export function createDevelopmentGithub({ command = 'gh' } = {}) {
         reject(refused?.(failure) ?? errorOf(failure));
       });
     });
+  };
+}
+
+/** @param {string} repository @param {string} route @param {string[]} [args] @returns {Promise<any>} */
+async function pullRequestCall(repository, route, args = []) {
+  if (typeof repository !== 'string' || !/^[a-z\d][a-z\d_-]{0,38}\/(?!\.+$)[\w.-]{1,100}$/i.test(repository)
+    || /\.git$/i.test(repository)) {
+    throw new RightRefusal('invalid_repository', 'Expected a GitHub repository in owner/name form.');
   }
+  let call = repositoryApi('gh', `repos/${repository}`);
+  let result = await call(route, { args });
+  if (!result || typeof result !== 'object' || Array.isArray(result)) throw new GithubUnavailable('GitHub gave no object');
+  return result;
+}
+
+/** @param {number} number @returns {string} */
+function pullRoute(number) {
+  if (!Number.isSafeInteger(number) || number < 1) throw new RightRefusal('invalid_pull', 'Expected a positive pull request number.');
+  return `pulls/${number}`;
+}
+
+/** @param {unknown} sha @returns {boolean} */
+function isCommit(sha) {
+  return typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha);
+}
+
+/** The caller checks project permission and the pull request's target before requesting a merge. */
+export function createPullRequestGithub() {
+  return {
+    /** @param {string} repository @param {number} number @returns {Promise<any>} */
+    async pull(repository, number) {
+      return pullRequestCall(repository, pullRoute(number));
+    },
+
+    /** @param {string} repository @param {number} number @param {string} head @returns {Promise<any>} */
+    async merge(repository, number, head) {
+      if (!isCommit(head)) throw new RightRefusal('invalid_head', 'Expected a full pull request head SHA.');
+      return pullRequestCall(repository, `${pullRoute(number)}/merge`, [
+        '--method', 'PUT', '-f', `sha=${head}`, '-f', 'merge_method=merge',
+      ]);
+    },
+
+    /** @param {string} repository @param {string} sha @returns {Promise<string[]>} */
+    async parents(repository, sha) {
+      if (!isCommit(sha)) throw new RightRefusal('invalid_commit', 'Expected a full commit SHA.');
+      let commit = await pullRequestCall(repository, `git/commits/${sha}`);
+      if (commit.sha !== sha || !Array.isArray(commit.parents) || commit.parents.some(parent => !isCommit(parent?.sha))) {
+        throw new GithubUnavailable('GitHub did not identify the commit and its parents');
+      }
+      return commit.parents.map(parent => parent.sha);
+    },
+  };
+}
+
+/** @param {{command?: string}} [options] the GitHub CLI */
+export function createDevelopmentGithub({ command = 'gh' } = {}) {
+  let call = repositoryApi(command, API);
 
   function variableRoute({ environment, name }) {
     return `environments/${environment}/variables/${name}`;
@@ -207,7 +260,7 @@ export function createDevelopmentGithub({ command = 'gh' } = {}) {
      * @returns {Promise<void>}
      */
     async downloadArtifact(id, file, bytes) {
-      let child = spawn(command, [...base, `${API}/actions/artifacts/${id}/zip`], {
+      let child = spawn(command, [...GH_API, `${API}/actions/artifacts/${id}/zip`], {
         env: childEnv(), stdio: ['ignore', 'pipe', 'ignore'], timeout: DOWNLOAD_LIMIT_MS,
       });
       let size = 0;
