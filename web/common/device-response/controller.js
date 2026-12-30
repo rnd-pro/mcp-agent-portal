@@ -3,11 +3,54 @@
 // else is written in its true state at once and draws nothing.
 
 import { advance, newPart } from './motion.js';
-import { changeDisplay, restoreDisplays, settleDisplays } from './displays.js';
-import { CSS_TIMES, checkKind, checkState, responseOf } from './values.js';
+import { changeDisplay, releaseDisplays, restoreDisplays, settleDisplays } from './displays.js';
+import { CSS_TIMES, checkKind, checkState, checkValue, responseOf } from './values.js';
 
 const REDUCED_QUERY = '(prefers-reduced-motion: reduce)';
 const KEYS_THAT_PRESS = new Set(['Enter', ' ']);
+/** The time writers of the living responses of each root, in creation order; the last one holds the times on the root. */
+const timeWriters = new WeakMap();
+
+/**
+ * @param {HTMLElement} root
+ */
+function publishTimes(root) {
+  timeWriters.get(root)?.at(-1)?.();
+}
+
+/**
+ * Takes one response's time writer off its root. The latest writer left writes its times again; without any, the
+ * times are removed from the root.
+ * @param {HTMLElement} root
+ * @param {() => void} writer
+ */
+function withdrawTimes(root, writer) {
+  let writers = timeWriters.get(root) ?? [];
+  writers.splice(writers.indexOf(writer), 1);
+  if (writers.length) {
+    publishTimes(root);
+    return;
+  }
+  timeWriters.delete(root);
+  for (let name of Object.keys(CSS_TIMES)) root.style.removeProperty(`--device-${name}`);
+}
+
+/**
+ * True when a mutation removes something other than the module's own remnants.
+ * @param {MutationRecord[]} records
+ */
+function removesPage(records) {
+  return records.some((record) => [...record.removedNodes].some((node) => !(node instanceof Element && node.hasAttribute('data-device-remnant'))));
+}
+
+/**
+ * True when an element is inside the root, or is connected to the page outside it, such as a portal.
+ * @param {HTMLElement} root
+ * @param {Element} el
+ */
+function placed(root, el) {
+  return root.contains(el) || el.isConnected;
+}
 
 /**
  * @typedef {object} PartOptions
@@ -32,13 +75,17 @@ export function createDeviceResponse({ root, response = {} }) {
   let controller = new AbortController();
   let { signal } = controller;
   let parts = new Map();
+  /** Parts of elements that are not placed yet: they write nothing and keep no frame going until they are. */
+  let pending = new WeakMap();
+  let hasPending = false;
   let live = {
     response: values,
     quiet: () => isQuiet(),
     animations: new Set(),
     remnants: new Map(),
-    restore: [],
-    lastStrike: new Map(),
+    restore: new Map(),
+    rows: new Map(),
+    lastStrike: new WeakMap(),
   };
   let frame = 0;
   let last = 0;
@@ -54,11 +101,14 @@ export function createDeviceResponse({ root, response = {} }) {
   let writeTimes = () => {
     for (let [name, time] of Object.entries(CSS_TIMES)) timesOn.setProperty(`--device-${name}`, `${reduced?.matches ? 0 : time(values)}ms`);
   };
+  let writers = timeWriters.get(root) ?? [];
+  timeWriters.set(root, writers);
+  writers.push(writeTimes);
   writeTimes();
 
-  /** The page is quiet when reduced motion is on, the page is hidden or the root is out of view. */
+  /** The page is quiet when reduced motion is on, the page is hidden, or the root is detached or out of view. */
   function isQuiet() {
-    return disposed || Boolean(reduced?.matches) || document.hidden || !inView;
+    return disposed || Boolean(reduced?.matches) || document.hidden || !root.isConnected || !inView;
   }
 
   /** Writes the values of one part only where they changed. */
@@ -94,8 +144,11 @@ export function createDeviceResponse({ root, response = {} }) {
     last = now;
     let moved = false;
     let going = false;
-    forget();
-    for (let part of parts.values()) {
+    for (let part of [...parts.values()]) {
+      if (!placed(root, part.el)) {
+        drop(part.el, part);
+        continue;
+      }
       let result = advance(part, values, { dt, now, still: false });
       moved ||= result.moving;
       going ||= result.going;
@@ -107,13 +160,6 @@ export function createDeviceResponse({ root, response = {} }) {
       for (let part of parts.values()) paint(part);
     }
     return keeps;
-  }
-
-  /** Drops parts the theme has removed from the page, so the loop and the record do not keep them. */
-  function forget() {
-    for (let [el, part] of parts) {
-      if (!el.isConnected) drop(el, part);
-    }
   }
 
   /** Takes off what the module wrote on one part: its attributes, its properties and its pointer listener. */
@@ -128,6 +174,41 @@ export function createDeviceResponse({ root, response = {} }) {
     el.removeAttribute('data-device-key');
     parts.delete(el);
     written.delete(el);
+  }
+
+  /** Writes the attributes and the pointer listener of a part and enters it into the loop. */
+  function register(el, part) {
+    parts.set(el, part);
+    el.setAttribute('data-device-part', part.kind);
+    if (part.kind === 'key') {
+      el.setAttribute('data-device-key', '');
+      let leave = () => hold(el, false);
+      leaves.set(el, leave);
+      el.addEventListener('pointerleave', leave);
+    }
+    el.setAttribute('data-device-state', part.state);
+  }
+
+  /**
+   * Registers pending parts that are now placed, in the added nodes of one batch. Scans nothing until a part was pending.
+   * @returns {boolean} whether a part was registered
+   */
+  function registerArrivals(records) {
+    if (!hasPending) return false;
+    let arrived = false;
+    for (let record of records) {
+      for (let node of record.addedNodes) {
+        if (!(node instanceof Element) || node.hasAttribute('data-device-remnant')) continue;
+        for (let el of [node, ...node.querySelectorAll('*')]) {
+          let part = pending.get(el);
+          if (!part || !placed(root, el)) continue;
+          pending.delete(el);
+          register(el, part);
+          arrived = true;
+        }
+      }
+    }
+    return arrived;
   }
 
   function tick(now) {
@@ -160,9 +241,21 @@ export function createDeviceResponse({ root, response = {} }) {
   };
   document.addEventListener('visibilitychange', onVisibility, { signal });
   reduced?.addEventListener('change', () => {
-    writeTimes();
+    publishTimes(root);
     wake();
   }, { signal });
+  let detacher = new MutationObserver((records) => {
+    if (disposed) return;
+    let arrived = registerArrivals(records);
+    if (removesPage(records)) {
+      for (let [el, part] of [...parts]) {
+        if (!placed(root, el)) drop(el, part);
+      }
+      releaseDisplays(live);
+    }
+    if (arrived) wake();
+  });
+  detacher.observe(root, { childList: true, subtree: true });
   if (typeof IntersectionObserver === 'function') {
     observer = new IntersectionObserver((entries) => {
       inView = entries[entries.length - 1].isIntersecting;
@@ -209,27 +302,25 @@ export function createDeviceResponse({ root, response = {} }) {
       if (disposed) throw new Error('This device response is disposed. Create a new one for a new theme start.');
       let kind = checkKind(options.kind);
       let state = checkState(options.state);
-      let part = parts.get(el);
-      if (!part) {
-        part = newPart(el, kind);
-        parts.set(el, part);
-        el.setAttribute('data-device-part', kind);
-        if (kind === 'key') {
-          el.setAttribute('data-device-key', '');
-          let leave = () => hold(el, false);
-          leaves.set(el, leave);
-          el.addEventListener('pointerleave', leave);
-        }
-      } else if (part.kind !== kind) {
+      let goal = options.value === undefined ? undefined : checkValue(options.value);
+      let part = parts.get(el) ?? pending.get(el) ?? newPart(el, kind);
+      if (part.kind !== kind) {
         throw new Error(`A device part keeps its kind. The element is "${part.kind}", not "${kind}".`);
       }
       part.state = state;
       if (state === 'disabled' || state === 'disconnected') part.held = false;
-      part.el.setAttribute('data-device-state', state);
       if (options.lit !== undefined) part.lit = Boolean(options.lit);
-      if (options.value !== undefined) part.goal = Math.min(1, Math.max(0, Number(options.value)));
-      if (isQuiet()) snap();
-      else wake();
+      if (goal !== undefined) part.goal = goal;
+      if (!placed(root, el)) {
+        if (parts.has(el)) drop(el, part);
+        pending.set(el, part);
+        hasPending = true;
+        return;
+      }
+      pending.delete(el);
+      if (parts.get(el) === part) el.setAttribute('data-device-state', state);
+      else register(el, part);
+      wake();
     },
 
     display(el, apply, kind = 'lcd') {
@@ -243,11 +334,12 @@ export function createDeviceResponse({ root, response = {} }) {
       disposed = true;
       controller.abort();
       observer?.disconnect();
+      detacher.disconnect();
       cancelAnimationFrame(frame);
       settleDisplays(live);
       restoreDisplays(live);
       for (let [el, part] of [...parts]) drop(el, part);
-      for (let name of Object.keys(CSS_TIMES)) root.style.removeProperty(`--device-${name}`);
+      withdrawTimes(root, writeTimes);
     },
   };
 }
