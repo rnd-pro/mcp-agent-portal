@@ -10,13 +10,17 @@ import {
   planDesktopHandover,
   readDesktopCommand,
   displayCommit,
+  errorKey,
+  outcomeKey,
   stageDevelopment,
   startDesktopHandover,
+  startedOutcome,
 } from '../services/runtime-continuity.js';
 import { notifyDesktopUpdateChanged, onDesktopUpdateChanged } from '../services/desktop-update-events.js';
 import { stateSync } from '../state-sync.js';
 
 const POLL_INTERVAL_MS = 5 * 60_000;
+const STARTED_POLL_MS = 3000;
 
 /**
  * Bind the topbar version menu, manual update check, and confirmation popover.
@@ -58,16 +62,34 @@ export function bindDesktopUpdateControl(panel) {
   let deferredDigest = '';
   let busy = false;
   let pending = false;
-  let started = false;
+  /** Handover id of the command this menu started; empty when none is open. */
+  let startedId = '';
   let statusText = '';
   let errorText = '';
+  /** Error text of the last failed status read, empty after a successful one. */
+  let statusErrorText = '';
+  /** @type {(() => Promise<void>)|null} */
+  let statusRetry = null;
   /** @type {(() => Promise<void>)|null} */
   let retryAction = null;
+  let statusSeq = 0;
+  /** @type {ReturnType<typeof setInterval>|null} */
+  let watch = null;
   let disposed = false;
 
   function clearPreview() {
     preview = null;
     commandId = '';
+  }
+
+  function startWatch() {
+    stopWatch();
+    watch = setInterval(refresh, STARTED_POLL_MS);
+  }
+
+  function stopWatch() {
+    if (watch) clearInterval(watch);
+    watch = null;
   }
 
   function render() {
@@ -76,8 +98,8 @@ export function bindDesktopUpdateControl(panel) {
     let version = displayVersion(state?.identity?.version, '');
     let displayVer = displayVersion(version, unknown);
     let offer = state?.offer ?? null;
-    let highlightOffer = Boolean((offer && offer.digest !== deferredDigest) || preview || pending || started);
-    let visible = Boolean(state?.identity || highlightOffer);
+    let highlightOffer = Boolean((offer && offer.digest !== deferredDigest) || preview || pending || startedId);
+    let visible = Boolean(state?.identity || highlightOffer || statusErrorText);
     panel.hidden = !visible;
     if (!visible) {
       panel.open = false;
@@ -161,15 +183,16 @@ export function bindDesktopUpdateControl(panel) {
     errorEl.textContent = errorText;
     errorEl.hidden = !errorText;
 
-    let idle = !busy && !pending && !started;
+    let idle = !busy && !pending && !startedId;
     let hasPreview = Boolean(preview);
-    checkBtn.hidden = hasPreview || pending || started;
+    let statusUnknown = Boolean(statusErrorText);
+    checkBtn.hidden = hasPreview || pending || Boolean(startedId);
     checkBtn.disabled = !idle;
-    prepareBtn.hidden = !offer || hasPreview || pending || started;
-    prepareBtn.disabled = !idle || !state?.managed || !offer;
-    installBtn.hidden = !hasPreview || started;
-    installBtn.disabled = !idle || !hasPreview;
-    deferBtn.hidden = !hasPreview || started;
+    prepareBtn.hidden = !offer || hasPreview || pending || Boolean(startedId);
+    prepareBtn.disabled = !idle || statusUnknown || !state?.managed || !offer;
+    installBtn.hidden = !hasPreview || Boolean(startedId);
+    installBtn.disabled = !idle || statusUnknown || !hasPreview;
+    deferBtn.hidden = !hasPreview || Boolean(startedId);
     deferBtn.disabled = !idle || !hasPreview;
     retryBtn.hidden = !retryAction || busy;
     retryBtn.disabled = busy;
@@ -190,10 +213,18 @@ export function bindDesktopUpdateControl(panel) {
       await operation();
     } catch (error) {
       statusText = '';
-      errorText = error instanceof DevelopmentRequestError
-        ? tPortal(error.message === 'discover' ? 'desktopRelease.checkFailed' : 'desktopRelease.downloadFailed')
-        : (error instanceof Error ? error.message : String(error));
-      retryAction = onRetry;
+      let coded = errorKey(/** @type {any} */ (error)?.code);
+      errorText = coded
+        ? tPortal(coded)
+        : error instanceof DevelopmentRequestError
+          ? tPortal(error.message === 'discover' ? 'desktopRelease.checkFailed' : 'desktopRelease.downloadFailed')
+          : (error instanceof Error ? error.message : String(error));
+      if (coded) {
+        pending = false;
+        clearPreview();
+      } else {
+        retryAction = onRetry;
+      }
     } finally {
       busy = false;
       render();
@@ -203,9 +234,10 @@ export function bindDesktopUpdateControl(panel) {
   function confirmStarted(result) {
     if (!result.ok || !result.id) throw new Error(tPortal('desktopRelease.unconfirmed'));
     pending = false;
-    started = true;
+    startedId = result.id;
     clearPreview();
     statusText = tPortal('desktopRelease.started', { id: result.id });
+    startWatch();
     notifyDesktopUpdateChanged();
   }
 
@@ -224,7 +256,9 @@ export function bindDesktopUpdateControl(panel) {
         unknown: 'desktopRelease.unknown',
       };
       statusText = tPortal(messages[result.state] || 'desktopRelease.unknown');
-      if (result.reason) errorText = result.reason;
+      let coded = errorKey(result.code);
+      if (coded) errorText = tPortal(coded);
+      else if (result.reason) errorText = result.reason;
       return;
     }
     confirmStarted(result);
@@ -238,9 +272,16 @@ export function bindDesktopUpdateControl(panel) {
       statusText = tPortal('desktopRelease.checking');
       render();
       let { candidate: found } = await discoverDevelopment();
-      let next = await fetchDesktopUpdateStatus().catch(() => null);
-      if (next) state = next;
-      else if (state) state = { ...state, offer: found, checkedAt: Date.now(), error: null };
+      let next = await fetchDesktopUpdateStatus().catch(error => {
+        readFailed(error);
+        return null;
+      });
+      if (next) {
+        clearStatusError();
+        state = next;
+      } else if (state) {
+        state = { ...state, offer: found, checkedAt: Date.now(), error: null };
+      }
       statusText = found
         ? tPortal('desktopRelease.available', {
           version: displayVersion(found.version, tPortal('desktopRelease.unknownValue')),
@@ -325,36 +366,76 @@ export function bindDesktopUpdateControl(panel) {
   };
   document.addEventListener('pointerdown', close);
 
+  function clearStatusError() {
+    if (!statusErrorText) return;
+    if (errorText === statusErrorText) errorText = '';
+    statusErrorText = '';
+    if (retryAction && retryAction === statusRetry) retryAction = null;
+    statusRetry = null;
+  }
+
+  /** @param {unknown} error */
+  function readFailed(error) {
+    if (startedId) return;
+    statusErrorText = tPortal('desktopRelease.statusFailed', {
+      message: error instanceof Error ? error.message : String(error),
+    });
+    errorText = statusErrorText;
+    statusRetry = refresh;
+    if (!retryAction) retryAction = statusRetry;
+  }
+
+  /** @param {import('../services/runtime-continuity.js').DesktopUpdateStatus} next */
+  function applyStatus(next) {
+    let outcome = startedOutcome(next.handover, startedId);
+    let prevDigest = state?.offer?.digest ?? '';
+    let nextDigest = next?.offer?.digest ?? '';
+    clearStatusError();
+    if (nextDigest && nextDigest !== prevDigest && !busy && !pending && !startedId) {
+      clearPreview();
+      candidate = null;
+      statusText = '';
+      errorText = '';
+      retryAction = null;
+    }
+    state = next;
+    if (outcome) {
+      stopWatch();
+      startedId = '';
+      candidate = null;
+      clearPreview();
+      statusText = tPortal(outcomeKey(outcome), {
+        version: displayVersion(next.identity?.version, tPortal('desktopRelease.unknownValue')),
+      });
+    }
+  }
+
   async function refresh() {
     if (disposed) return;
+    let seq = ++statusSeq;
     try {
       let next = await fetchDesktopUpdateStatus();
-      if (disposed) return;
-      let prevDigest = state?.offer?.digest ?? '';
-      let nextDigest = next?.offer?.digest ?? '';
-      if (nextDigest && nextDigest !== prevDigest && !busy && !pending && !started) {
-        clearPreview();
-        candidate = null;
-        statusText = '';
-        errorText = '';
-        retryAction = null;
-      }
-      state = next;
-      render();
-    } catch {
-      // Quietly keep current state if the backend is restarting or offline.
+      if (disposed || seq !== statusSeq) return;
+      applyStatus(next);
+    } catch (error) {
+      if (disposed || seq !== statusSeq) return;
+      readFailed(error);
     }
+    render();
   }
 
   let timer = setInterval(refresh, POLL_INTERVAL_MS);
   let offChanged = onDesktopUpdateChanged(() => refresh());
+  let initial = true;
   let offStatus = stateSync.onStatus(status => {
-    if (status === 'open') refresh();
+    if (status === 'open' && !initial) refresh();
   });
+  initial = false;
   refresh();
 
   return () => {
     disposed = true;
+    stopWatch();
     clearInterval(timer);
     offChanged();
     offStatus();
