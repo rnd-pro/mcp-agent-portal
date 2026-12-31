@@ -3230,7 +3230,7 @@ export function createWorkflowBoardService(opts = {}) {
     return Number.isFinite(tokens) && tokens > 0;
   }
 
-  // A pause of the owner ended the run, and another one takes the same work up: only that one counts.
+  // A pause a person asked for ended the run, and another one takes the same work up: only that one counts.
   function endedByOwnerPause(run) {
     let { byPerson, lostInPause, reachedAt } = run.suspension ?? {};
     return Boolean(byPerson && (lostInPause || run.status === 'stopped' && reachedAt));
@@ -3804,7 +3804,8 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
     // Each return is counted, so a due one without a turn stops the card in the end.
-    let entry = liveQueueEntryForCard(board.id, card.id);
+    // Admission passes over a queued card with a blocker.
+    let entry = card.blockers?.length ? null : liveQueueEntryForCard(board.id, card.id);
     let files = fileWaitOf(card, entry);
     if (files) {
       return {
@@ -5859,6 +5860,37 @@ export function createWorkflowBoardService(opts = {}) {
       && automation.enabled !== false && automation.trigger !== 'manual' && automation.mode !== 'manual';
   }
 
+  // Whether a card rests until a person starts it: the board starts no first run there, or a person moves cards on.
+  function restsForPerson(board, card) {
+    return !liveQueueEntryForCard(board.id, card.id)
+      && (!columnAutoAdvances(board, card.columnId) || !workRunsOf(card.id).length && !startsOnItsOwn(board, card));
+  }
+
+  // The prerequisite that keeps a card from its release because it stopped or cannot be met, itself or through its own.
+  function stoppedUpstreamOf(board, card, seen = new Set([card.id])) {
+    let open = openUpstreamOf(board, card);
+    let isStopped = item => {
+      if (!item.id || closedAs(item) || seen.has(item.id)) return true;
+      if (mainResults.progress(item).proof) return false;
+      if (progressOf(item).stopped) return true;
+      let itemBoard = boardOf(item);
+      if (!itemBoard) return true;
+      return openUpstreamOf(itemBoard, item).length ? Boolean(stoppedUpstreamOf(itemBoard, item, new Set(seen).add(item.id)))
+        : !restsForPerson(itemBoard, item);
+    };
+    let stopped = open.filter(isStopped);
+    return card.metadata?.joinPolicy && stopped.length < open.length ? null : stopped[0] ?? null;
+  }
+
+  // The reason of a wait for prerequisites that names the one that stopped, also beside one that a person has to start.
+  function upstreamStopReason(board, card, stopped, reason) {
+    let nameOf = item => item.id ?? item.cardId;
+    let named = openUpstreamOf(board, card).find(item => !item.id || !mainResults.progress(item).proof);
+    if (nameOf(named) === nameOf(stopped)) return reason;
+    let cause = stopped.reason ?? (closedAs(stopped) ? 'It was rejected.' : mainResults.progress(stopped).reason);
+    return `It waits for "${stopped.title}", which cannot go on: ${cause}`;
+  }
+
   // Why and since when an open card without a run stopped, or null while it goes on, waits for a person or rests between
   // two steps. A named wait has its own driver, except a wait for a card that stopped and a recovery past its time.
   function stopOfCard(board, card, record) {
@@ -5874,11 +5906,18 @@ export function createWorkflowBoardService(opts = {}) {
     let overdue = record?.reason === 'run_error' && record.dueAt <= now();
     if (record && !upstream && !overdue || !columnAutoAdvances(board, card.columnId)) return null;
     let runs = workRunsOf(card.id);
-    if (!record && !runs.length && !startsOnItsOwn(board, card)) return null;
+    if (!upstream && !runs.length && !startsOnItsOwn(board, card)) return null;
     let progress = mainResults.progress(card);
     // Without a wait for its child cards MAIN has not read its newest input, and their work does not bring that turn.
     if (progress.proof && (record || !isMainCard(card) || progressOf(card).proof)) return null;
-    let start = runs.length || upstream || cardStageAction(board, card) === 'execute' ? null : autoOrchestrationCandidate(board, card);
+    if (upstream) {
+      let stopped = stoppedUpstreamOf(board, card);
+      return stopped && {
+        reason: compactRedacted(upstreamStopReason(board, card, stopped, progress.reason), 320),
+        since: lastWorkAt(card, runs),
+      };
+    }
+    let start = runs.length || cardStageAction(board, card) === 'execute' ? null : autoOrchestrationCandidate(board, card);
     // Another card holds its files or its place in the column, which frees them when it goes on.
     if (start?.fileConflicts?.length || start?.occupancy?.ok === false) return null;
     return {
@@ -5925,41 +5964,52 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  // Each stop is recorded once on its card, so it is announced once, also after a restart, and the views and the
-  // orchestrators read the same reason and time. The record ends with the stop.
+  // Each stop is recorded once on its card, and the views and the orchestrators read the same reason and time. The record
+  // ends with the stop. The announced time stays, so a stop is announced once, also after a restart or a turn that
+  // changed nothing.
   function recordStops(board, frozen) {
     let stops = new Map(frozen.map(item => [item.cardId, item]));
     return boardWorkCards(board.id).flatMap(card => {
       let stop = stops.get(card.id);
       let known = card.metadata?.stoppedSince;
       if (known?.at === stop?.since && known?.reason === stop?.reason) return [];
+      let isNew = Boolean(stop) && card.metadata?.stopAnnouncedAt !== stop.since;
       persistCardMetadata(clone(card), metadata => {
-        if (stop) metadata.stoppedSince = { at: stop.since, reason: stop.reason };
-        else delete metadata.stoppedSince;
+        if (stop) {
+          metadata.stoppedSince = { at: stop.since, reason: stop.reason };
+          metadata.stopAnnouncedAt = stop.since;
+        } else delete metadata.stoppedSince;
       });
-      return stop && known?.at !== stop.since ? [stop] : [];
+      return isNew ? [stop] : [];
     });
   }
 
-  // A card waits for files of a card that nothing continues: the orchestrator of the holder gets one turn for each such
-  // wait. The mark on the queue entry lasts as long as the wait.
+  // Cards wait for files of a card that nothing continues: the orchestrator of the holder gets one turn for all of them,
+  // once it can start. The mark on a queue entry lasts as long as its wait.
   function tellFileHolders(board, frozen) {
-    for (let { cardId } of frozen) {
+    let waits = frozen.flatMap(({ cardId }) => {
       let entry = liveQueueEntryForCard(board.id, cardId);
       let stop = entry && stoppedFileHolder(board, stateGraph.get(`workflowCards/${cardId}`), entry);
-      if (!stop || entry.toldHolder === stop.holder.id || nextActor(stop.holder).actor !== 'orchestrator') continue;
-      addBoardReturn(stop.holder.id, 'discovered', `Card ${cardId} cannot start: it needs ${stop.paths.join(', ')}, which card `
-        + `${stop.holder.id} holds until its commit. Card ${stop.holder.id} does not go on: ${stop.reason} Decide how both go on, for `
-        + `example commit card ${stop.holder.id} first or change the files of a card. The board commits, moves and hands over nothing.`,
-      `file-claims-stop:${entry.admissionId}`);
-      stateGraph.commit([{
+      return stop ? [{ ...stop, entry }] : [];
+    });
+    for (let [holderId, group] of Map.groupBy(waits, wait => wait.holder.id)) {
+      let { holder, reason } = group[0];
+      let fresh = group.filter(({ entry }) => entry.toldHolder !== holderId);
+      let { actor, mayStart } = nextActor(holder);
+      if (!fresh.length || actor !== 'orchestrator' || !mayStart || holder.blockers?.length || heldByPause(holderId)) continue;
+      let needs = group.map(({ entry, paths }) => `card ${entry.cardId} needs ${paths.join(', ')}`).join('; ');
+      addBoardReturn(holderId, 'discovered', `Card ${holderId} holds files until its commit, and other cards cannot start: ${needs}. `
+        + `Card ${holderId} does not go on: ${reason} Decide how all of them go on, for example commit card ${holderId} first or `
+        + 'change the files of a card. The board commits, moves and hands over nothing.',
+      `file-claims-stop:${fresh.map(({ entry }) => entry.admissionId).join(',')}`);
+      stateGraph.commit(fresh.map(({ entry }) => ({
         op: 'set',
         path: `workflowQueueEntries/${entry.admissionId}`,
         value: {
           ...entry,
-          toldHolder: stop.holder.id,
+          toldHolder: holderId,
         },
-      }], sourceForPrincipal(daemonPrincipal()));
+      })), sourceForPrincipal(daemonPrincipal()));
     }
   }
 
@@ -5967,7 +6017,7 @@ export function createWorkflowBoardService(opts = {}) {
   function withRecordedStop(card, waiting, goesOn) {
     let stop = card.metadata?.stoppedSince;
     let isShown = !waiting || ['dependency', 'run_error'].includes(waiting.reason) || waiting.cause === 'file_claims';
-    if (!stop || goesOn || !isShown) return waiting;
+    if (!stop || goesOn || !isShown || closedAs(card)) return waiting;
     return {
       ...(waiting ?? {
         schema: WORKFLOW_WAITING_SCHEMA,
@@ -8820,7 +8870,7 @@ export function createWorkflowBoardService(opts = {}) {
       queueEntry: entry,
       hasActiveRun,
     });
-    waiting = withRecordedStop(card, waiting, hasActiveRun || Boolean(entry) && waiting?.cause !== 'file_claims');
+    waiting = withRecordedStop(card, waiting, hasActiveRun || Boolean(entry) && !card.blockers?.length && waiting?.cause !== 'file_claims');
     let runs = Array.isArray(card.runs) ? card.runs : [];
     return {
       ...card,
@@ -19891,7 +19941,7 @@ export function createWorkflowBoardService(opts = {}) {
             if (stopped.length) {
               try { onLivenessAlert(stopped, board.id); } catch { /* alerting must never abort a tick */ }
             }
-          }
+          } else recordStops(board, []);
           // Scheduler loop: a bounded admission pass drains the queue under the board-admission
           // lease. Separate from reconcile (which never takes that lease) per AD-9/16.
           let drain = await drainWorkflowQueue(board.id, {});

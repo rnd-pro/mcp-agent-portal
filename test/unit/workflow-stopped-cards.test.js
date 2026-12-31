@@ -267,4 +267,133 @@ describe('stopped cards', () => {
       assert.equal(returnsOf(harness), 1, missing ? 'missing' : 'stopped');
     }
   });
+
+  it('returns and shows a wait for a queued card that a blocker keeps from its start', async () => {
+    let harness = openBoard();
+    workedCard(harness, 'gone');
+    dependentOf(harness, 'gone');
+    harness.service.enqueueWorkItem(harness.board, harness.card('gone'), {});
+    harness.service.updateWorkItem({
+      cardId: 'gone',
+      patch: {
+        blockers: ['The contract is missing.'],
+      },
+    }, HUMAN);
+    harness.clock.value += 25 * HOUR_MS;
+    let frozen = harness.service.auditBoardLiveness(harness.board.id).frozen.find(entry => entry.cardId === 'dependent');
+    assert.match(frozen.reason, /The contract is missing\./);
+    assert.equal(returnsOf(harness), 1);
+  });
+
+  describe('beside work that a person starts', () => {
+    function boardIn(mode) {
+      let harness = openBoard({
+        onLivenessAlert: () => {},
+      });
+      harness.service.updateWorkflowBoard({
+        patch: {
+          mode,
+        },
+        actor: 'test',
+        reason: 'test',
+      });
+      return harness;
+    }
+
+    for (let mode of ['armed', 'manual', 'passive']) {
+      it(`reports no wait for a card that nobody started, on a board that is ${mode}`, async () => {
+        let harness = boardIn(mode);
+        harness.readyCard('intake', {
+          columnId: 'in-progress',
+        });
+        harness.readyCard('middle', {
+          columnId: 'backlog',
+        });
+        harness.service.linkDependency({
+          cardId: 'middle',
+          dependsOn: ['intake'],
+        });
+        dependentOf(harness, 'middle');
+        await harness.service.reconcileTick.tickOnce();
+        harness.clock.value += 2 * HOUR_MS;
+        await harness.service.reconcileTick.tickOnce();
+        assert.deepEqual(frozenIds(harness), []);
+      });
+
+      it(`still reports a missing, rejected or stopped prerequisite beside it, on a board that is ${mode}`, () => {
+        for (let [name, change] of Object.entries({
+          missing: harness => harness.sg.commit([{
+            op: 'delete',
+            path: 'workflowCards/other',
+          }], 'test'),
+          rejected: harness => harness.patchCard('other', {
+            columnId: 'rejected',
+          }),
+          stopped: () => {},
+        })) {
+          let harness = boardIn(mode);
+          harness.readyCard('intake', {
+            columnId: 'in-progress',
+          });
+          workedCard(harness, 'other');
+          harness.readyCard('dependent');
+          harness.service.linkDependency({
+            cardId: 'dependent',
+            dependsOn: ['intake', {
+              cardId: 'other',
+              releaseWhen: 'audit_passed',
+            }],
+          });
+          change(harness);
+          harness.clock.value += 2 * HOUR_MS;
+          let frozen = harness.service.auditBoardLiveness(harness.board.id).frozen.find(entry => entry.cardId === 'dependent');
+          assert.match(frozen?.reason ?? '', /other/, name);
+        }
+      });
+    }
+
+    it('reports no wait for a card in a column that a person moves on', () => {
+      let harness = boardIn('autonomous');
+      workedCard(harness, 'held');
+      harness.service.updateWorkflowColumn({
+        columnId: 'in-progress',
+        patch: {
+          automation: {
+            autoAdvance: false,
+          },
+        },
+      });
+      dependentOf(harness, 'held');
+      harness.clock.value += 2 * HOUR_MS;
+      assert.deepEqual(frozenIds(harness), []);
+    });
+  });
+
+  for (let mode of ['stopped', 'maintenance']) {
+    it(`ends the record of a stop on a board that is ${mode}, and shows none on a closed card`, async () => {
+      let harness = openBoard({
+        onLivenessAlert: () => {},
+      });
+      harness.readyCard('no-contract', {
+        acceptanceCriteria: [],
+      });
+      harness.clock.value += 2 * HOUR_MS;
+      await harness.service.reconcileTick.tickOnce();
+      assert.ok(harness.card('no-contract').metadata.stoppedSince);
+      harness.patchCard('no-contract', {
+        columnId: 'rejected',
+      });
+      let shown = harness.service.getBoardProjection({ boardId: harness.board.id }).cards.find(card => card.id === 'no-contract');
+      assert.notEqual(shown?.waiting?.reason, 'stopped');
+      harness.service.updateWorkflowBoard({
+        patch: {
+          mode,
+        },
+        actor: 'test',
+        reason: 'test',
+      });
+      await harness.service.reconcileTick.tickOnce();
+      assert.equal(harness.card('no-contract').metadata.stoppedSince, undefined);
+    });
+  }
 });

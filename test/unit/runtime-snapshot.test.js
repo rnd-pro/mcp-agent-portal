@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import { attributeBrowsers } from '../../src/node/runtime-snapshot/attribution.js';
+import { createDefaultWorkflowBoard } from '../../src/iso/workflow-board.js';
 import { stoppedCardsOf } from '../../src/node/runtime-snapshot/stopped-card-binding.js';
 import { pausedRunsOf } from '../../src/node/runtime-snapshot/paused-run-binding.js';
 import { pausedRunItems } from '../../src/node/runtime-snapshot/paused-runs.js';
@@ -211,6 +212,66 @@ describe('runtime snapshot', () => {
     assert.match(other, /Stopped cards, which nothing continues: 1 .*1 not in this project/);
     assert.doesNotMatch(other, /stopped card stopped/);
     assert.doesNotMatch(serviceWith(fakeSampler()).promptText({ kind: 'main' }), /Stopped cards/, 'no line without a stop');
+  });
+
+  it('leaves out a stopped card that has closed, runs or has its place in the queue', () => {
+    let card = (id, columnId, blockers = []) => ({
+      op: 'set',
+      path: `workflowCards/${id}`,
+      value: {
+        id,
+        boardId: 'board',
+        columnId,
+        blockers,
+        metadata: {
+          stoppedSince: {
+            at: T,
+            reason: 'Nothing is queued.',
+          },
+        },
+      },
+    });
+    let entry = (cardId, reason) => ({
+      op: 'set',
+      path: `workflowQueueEntries/entry-${cardId}`,
+      value: {
+        cardId,
+        capacityWait: {
+          reason,
+        },
+      },
+    });
+    let graph = getStateGraph();
+    graph.commit([
+      {
+        op: 'set',
+        path: 'workflowBoards/board',
+        value: createDefaultWorkflowBoard({
+          id: 'board',
+          now: T,
+        }),
+      },
+      card('rests', 'ready'),
+      card('closed', 'done'),
+      card('running', 'ready'),
+      card('queued', 'ready'),
+      card('queued-blocked', 'ready', ['No access.']),
+      card('waits-for-files', 'ready'),
+      entry('queued', 'host_cpu'),
+      entry('queued-blocked', 'host_cpu'),
+      entry('waits-for-files', 'file_claims'),
+      {
+        op: 'set',
+        path: 'workflowRuns/live',
+        value: {
+          id: 'live',
+          cardId: 'running',
+          status: 'running',
+        },
+      },
+    ], 'test');
+    let named = stoppedCardsOf().map(item => item.cardId).filter(id => id !== 'stopped');
+    assert.deepEqual(named.sort(), ['queued-blocked', 'rests', 'waits-for-files']);
   });
 
   it('shows a run with a damaged task list in an unknown state beside the healthy runs', () => {
