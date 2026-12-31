@@ -89,7 +89,7 @@ import { pluginServices } from './plugins/plugin-services.js';
 import { googleIdsIn } from './google-workspace/agent-scope.js';
 import { TRACKER_ROW, trustedLinks, withLinkedFiles } from './google-workspace/linked-files.js';
 import { resolveTaskScope } from './google-workspace/task-scope.js';
-import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
+import { normalizeResourceGroup, prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
 import {
   baseHead,
@@ -161,6 +161,7 @@ import {
   summarizeCardUsage,
 } from '../iso/workflow-board-overview.js';
 import {
+  ORCHESTRATOR_AGENT,
   boundedPlanText,
   createProjectOrchestrators,
   executionPlanBlock,
@@ -174,6 +175,8 @@ import { journalEventId, journalEvents } from './orchestration/orchestration-jou
 import { createChildOutcomes, lostResultsBlock } from './orchestration/child-outcomes.js';
 import { createMainResults } from './orchestration/main-results.js';
 import { createStopLadder } from './orchestration/stop-ladder.js';
+import { contextStopOf, fitsNow, withoutContextStop } from './orchestration/context-hold.js';
+import { CONTEXT_WINDOW_EXCEEDED } from './orchestration/turn-context.js';
 import {
   openOperation, openOperationBlock, operationHolds, withInterruptedOperation, withoutCardWait,
 } from './orchestration/operation-wait.js';
@@ -196,6 +199,7 @@ import {
   checkedFolders, currentHandedFolders, folderCheckText, mayHandOver, pinHandedFolders, projectArtifactsFolder, settleHandedFolders,
 } from './workflow-read-folders.js';
 import { resolveRoute } from './resource-policy/resolve-route.js';
+import { turnWindow } from './resource-policy/context-budget.js';
 import { stageProtocolForRoutes } from './resource-policy/executor-capabilities.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
 import { pinReadOnlyCheckout, readOnlyStageRun, settleReadOnlyChecks } from './workflow-read-only-check.js';
@@ -4026,6 +4030,42 @@ export function createWorkflowBoardService(opts = {}) {
     return next;
   }
 
+  // What the window of the next orchestrator turn of a card holds beside the answer, or null when it is unknown. The
+  // turn takes its route from the card, its column, the chat of its orchestrator and the policy.
+  function turnLimitOf(board, card) {
+    let main = isMainTurn(card);
+    let chatId = main ? orchestration.main()?.chatId : projectOrchestrators.get(turnSessionKeyOf(card))?.chatId;
+    let chat = chatId ? stateGraph.readWorkingChat(chatId) : null;
+    let columnId = columnIdByAction(board, 'orchestrate');
+    let explicit = card.provider || card.model;
+    let group = normalizeResourceGroup(card.resourceGroup ?? cardAutomation(board, { ...card, columnId }).resourceGroup
+      ?? (explicit ? null : activeGroup()) ?? chat?.resource_group);
+    let choices = group ? executionOptions(group, 'orchestrate', main ? 'main' : columnId, ORCHESTRATOR_AGENT) : [{
+      provider: card.provider ?? chat?.provider,
+      model: card.model ?? chat?.model,
+    }];
+    return turnWindow(stateGraph, choices.map(({ provider, model }) => resolveRoute({
+      stage: 'orchestrate',
+      role: ORCHESTRATOR_AGENT,
+      projectId: card.projectId,
+      complexity: card.complexity,
+      provider,
+      model,
+      authorization: card.modelAuthorization,
+    })))?.largest.limit ?? null;
+  }
+
+  // A turn that did not fit its window is due again once the window can hold it. A pause or a blocker comes first.
+  function continuedInWindow(board, card, principal) {
+    let stop = contextStopOf(card);
+    if (!stop || heldByPause(card.id) || card.blockers?.length || activeRunForCard(card.id)) return card;
+    let ts = now();
+    let next = cardWithMetadata(card, { metadata: withoutContextStop(card, stop, ts) }, ts, principal);
+    if (!fitsNow(stop, turnLimitOf(board, next))) return card;
+    stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: next }], sourceForPrincipal(principal));
+    return next;
+  }
+
   // The turn that reads the result is due where the card rests. Unrelated holds stay as they are.
   function withOwnResultDue(board, card, principal) {
     card = withoutStopOfOwnChange(board, card, principal);
@@ -5350,6 +5390,7 @@ export function createWorkflowBoardService(opts = {}) {
     for (let card of boardWorkCards(board.id).sort((a, b) => Number(isMainCard(a)) - Number(isMainCard(b)))) {
       if (classifier.isTerminal(card.columnId) || stopLadder.isTaskOver(card)) continue;
       card = withoutStopOfOwnChange(board, card, principal);
+      card = continuedInWindow(board, card, principal);
       // A queued turn of MAIN reads the state itself.
       let ownerDecides = !stopLadder.levelAbove(card);
       if (ownerDecides) {
@@ -5506,6 +5547,7 @@ export function createWorkflowBoardService(opts = {}) {
       at: ts,
       due: true,
       reason: sentence(stop.detail),
+      ...(stop.block?.context ? { context: stop.block.context } : {}),
       atLimit: orchestratorReturnCount({ metadata }, returnCapFor(board)) > returnCapFor(board),
     };
     metadata.returns = metadata.returns?.filter(item => item.consumedAt || !item.eventId.startsWith('guard-'));
@@ -16635,6 +16677,10 @@ export function createWorkflowBoardService(opts = {}) {
         : 'Check the required document, its access and the Drive quota before retrying this card.';
       return `The ${stage} run of ${card.id} did not start (${cause}). ${refusal.message ?? ''} ${action}`;
     }
+    if (refusal.reason === CONTEXT_WINDOW_EXCEEDED) {
+      return `The ${stage} run of ${card.id} did not start (${cause}). ${refusal.message} `
+        + 'The card goes on by itself when its model has a window that holds the turn. Otherwise split or shorten the task.';
+    }
     if (refusal.reason === 'tier_guard') {
       return `The ${stage} run of ${card.id} did not start (${cause}): No standing owner approval covers role ${role}, `
         + `stage ${stage}, model ${refusal.model}. Agents cannot add one. If the owner has already decided this, `
@@ -17409,6 +17455,12 @@ export function createWorkflowBoardService(opts = {}) {
       let settled = asksOwner ? startQuestionOps(board, nextCard, reason, refusalRecord, principal)
         : stageAction === 'orchestrate' ? blockOrchestratorOps(nextCard, reason, principal, now(), {
           cause: routeRefusal.kind === 'start' ? 'reengagement_cap' : 'orchestrator_route_refused',
+          ...(routeRefusal.reason === CONTEXT_WINDOW_EXCEEDED ? {
+            context: {
+              mandatoryTokens: delegated.routing.mandatoryTokens,
+              limitTokens: turnLimitOf(board, requestedCard),
+            },
+          } : {}),
         }, refusalRecord)
           : returnToOrchestratorOps(board, nextCard, {
             cause: 'route_refused',

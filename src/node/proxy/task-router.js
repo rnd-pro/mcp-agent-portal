@@ -6,6 +6,7 @@ import { validSessionId } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import { noteMissingConversation } from './missing-conversation.js';
 import { endedRunAnswer, extractFinalAgentResponse } from './task-router-text.js';
+import { recordContextWindow } from '../resource-policy/context-budget.js';
 import { runUsage, runCost, reportedEstimate } from './task-usage.js';
 import { scheduleTaskRecordPurge, scheduleUnrefTimer } from './task-record-purge.js';
 import { findChatForTask, replayTaskNotifications, streamMetaDelta, taskEventSummary } from './task-router-stream.js';
@@ -441,6 +442,7 @@ export class TaskRouter {
           ...(usage ? { usage } : {}),
           ...(cost !== null ? { cost } : {}),
         });
+        recordContextWindow(sg, parsedResult?.stats?.contextWindow);
       } catch { /* best effort */ }
     }
     // The models the run used compared with its route (Agent Pool's observed-model check; a run stopped

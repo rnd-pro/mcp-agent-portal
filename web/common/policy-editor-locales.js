@@ -18,9 +18,10 @@ export const POLICY_EDITOR_LOCALE_MESSAGES = Object.freeze({
     'portal.policyView.softSecondsHint': 'After this long without output a run returns its partial answer and goes on; queue waits are not counted',
     'portal.policyView.hardSeconds': 'Hard limit, seconds',
     'portal.policyView.hardSecondsHint': 'A run is stopped after this long from its process start; queue waits are not counted',
-    'portal.policyView.contextBudget': 'Coordinator and project orchestrator context budget, tokens',
+    'portal.policyView.contextBudget': 'Coordinator and project orchestrator compaction threshold, tokens',
     'portal.policyView.contextBudgetHint': 'How many tokens a Workspace Coordinator or '
-      + 'Project Orchestrator turn may use before context is compacted',
+      + 'Project Orchestrator turn may use before context is compacted. It stops no turn. '
+      + 'Empty: 50% of the context window of the model',
     'portal.policyView.maxSteps': 'Escalation steps per run',
     'portal.policyView.onMismatch': 'Observed model mismatch',
     'portal.policyView.allowPremium': 'Premium tier with an owner authorization',
@@ -104,9 +105,10 @@ export const POLICY_EDITOR_LOCALE_MESSAGES = Object.freeze({
     'portal.policyView.hardSeconds': 'Жёсткий лимит, секунды',
     'portal.policyView.hardSecondsHint': 'Запуск останавливается через столько времени после старта процесса; ожидание в очереди не учитывается',
     'portal.policyView.contextBudget':
-      'Бюджет контекста координатора и оркестратора, токены',
+      'Порог сжатия контекста координатора и оркестратора, токены',
     'portal.policyView.contextBudgetHint':
-      'Сколько токенов может занять контекст хода координатора или оркестратора до сжатия',
+      'Сколько токенов может занять контекст хода координатора или оркестратора до сжатия. '
+      + 'Порог не останавливает ход. Пусто: 50% контекстного окна модели',
     'portal.policyView.maxSteps': 'Шагов эскалации на запуск',
     'portal.policyView.onMismatch': 'Несовпадение наблюдаемой модели',
     'portal.policyView.allowPremium': 'Премиальный уровень с разрешением владельца',
@@ -190,9 +192,10 @@ export const POLICY_EDITOR_LOCALE_MESSAGES = Object.freeze({
     'portal.policyView.hardSeconds': 'Límite estricto, segundos',
     'portal.policyView.hardSecondsHint': 'Una ejecución se detiene tras este tiempo desde el inicio de su proceso; las esperas en cola no cuentan',
     'portal.policyView.contextBudget':
-      'Presupuesto de contexto del coordinador y del orquestador del proyecto, tokens',
+      'Umbral de compactación del coordinador y del orquestador del proyecto, tokens',
     'portal.policyView.contextBudgetHint': 'Cuántos tokens puede ocupar el contexto de un turno del '
-      + 'coordinador del espacio de trabajo o del orquestador del proyecto antes de compactarse',
+      + 'coordinador del espacio de trabajo o del orquestador del proyecto antes de compactarse. '
+      + 'No detiene ningún turno. Vacío: el 50% de la ventana de contexto del modelo',
     'portal.policyView.maxSteps': 'Pasos de escalado por ejecución',
     'portal.policyView.onMismatch': 'Modelo observado distinto',
     'portal.policyView.allowPremium': 'Nivel premium con autorización del propietario',

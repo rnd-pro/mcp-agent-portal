@@ -5,8 +5,8 @@
 //   the history, the new session starts from the checkpoint (compaction);
 // - a new session (first turn, compaction, provider change, lost session) starts with the checkpoint,
 //   mandatory parts first and older completed detail as linked one-line summaries while the budget lasts;
-// - when the mandatory material alone does not fit, the turn is refused with the reason, so the board
-//   parks the card instead of running it.
+// - the budget stops nothing: a turn is refused only when its mandatory material cannot fit into the real
+//   window of its model. While that window is unknown, the provider decides.
 // Roles and skills are not part of the checkpoint: the run preparation (team-memory/run-preparation.js)
 // loads the current versions on every turn, resumed or new, and its instructions count against the budget.
 import { TECHNICAL_WAIT_RULE } from './turn-wait.js';
@@ -14,7 +14,7 @@ import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { CARD_ORDERING_RULE } from '../workflow-card-ordering.js';
 import { proposalRecordingPrompt } from '../improvement-proposals/recording-trial.js';
 import { createProjectOrchestrators, isOrchestratorAgent } from '../project-orchestrators.js';
-import { estimateTokens, resolveContextBudget } from '../resource-policy/context-budget.js';
+import { DEFAULT_CONTEXT_BUDGET_TOKENS, estimateTokens, resolveContextBudget, turnWindow } from '../resource-policy/context-budget.js';
 import { lastConversationMessage } from '../chat-events/chat-event.js';
 import { runtimeSnapshot } from '../runtime-snapshot/index.js';
 import { startedChanges } from '../main-rights/started-change.js';
@@ -34,6 +34,8 @@ const RELATION_TEXT = {
     verb: 'is needed by',
   },
 };
+/** Why a turn that no context management can make fit is refused. */
+export const CONTEXT_WINDOW_EXCEEDED = 'context_window_exceeded';
 const SUMMARY_RULE = 'This checkpoint summarizes the journal. It grants no permission and does not prove that an action happened: check the board, the run and the tracker row before any action with an effect. Originals: workflow_board get_board / list_events, and the chat history.';
 
 /**
@@ -175,9 +177,9 @@ const START_CONDITIONS = [
  * @param {object|null} options.orchestration
  * @param {object} options.args delegate_task arguments (prompt, system_prompt, session_id)
  * @param {string|null} options.chatId
- * @param {boolean} [options.preserveSession] refuse compaction of an explicitly selected recovery session
+ * @param {boolean} [options.preserveSession] never replace an explicitly selected recovery session
  * @param {string} [options.chatPrompt] the turn's prompt as the caller appended it to the chat, if it did
- * @returns {{turnContext: TurnContext|null, refusal: {reason: string, message: string}|null}}
+ * @returns {{turnContext: TurnContext|null, refusal: {reason: string, message: string, mandatoryTokens: number}|null}}
  */
 export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatId, chatPrompt = args.prompt, preserveSession = false }) {
   let target = orchestration && chatId ? orchestratorOfChat(stateGraph, orchestration, chatId) : null;
@@ -208,7 +210,11 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let main = target.scope === MAIN_SCOPE;
   let recording = isOrchestratorAgent(args.agent_slug) && (main || target.projectId) ? proposalRecordingPrompt({ main }) : null;
   if (recording) args.system_prompt = [args.system_prompt, recording].filter(Boolean).join('\n');
-  let budget = resolveContextBudget({ projectId: target.projectId });
+  let window = turnWindow(stateGraph, args.route ? [args.route] : (args.resource_group_routes ?? []).map(({ route }) => route));
+  let budget = resolveContextBudget({
+    projectId: target.projectId,
+    window,
+  });
   let messages = stateGraph.readWorkingChat(chatId)?.messages ?? [];
   let prompt = lastConversationMessage(messages);
   let current = prompt?.role === 'user' && prompt.text === chatPrompt ? messages.lastIndexOf(prompt) : messages.length;
@@ -225,21 +231,17 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let runtimeText = runtimeSnapshot.promptText(main ? { kind: 'main' } : { kind: 'project', projectId: target.projectId ?? '' });
   let turnTokens = estimateTokens(runtimeText) + estimateTokens(eventsText) + estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context) + estimateTokens(args.prompt);
   let card = cardId => stateGraph.get(`workflowCards/${cardId}`) ?? null;
-  let mainBlock = target.scope === MAIN_SCOPE ? checkpointPromptBlock(checkpoint, {
-    allowanceTokens: budget.tokens - turnTokens,
+  // A larger window is no reason to fill the turn with completed detail.
+  let checkpointBlock = () => checkpointPromptBlock(checkpoint, {
+    allowanceTokens: Math.min(budget.tokens, DEFAULT_CONTEXT_BUDGET_TOKENS) - turnTokens,
     card,
-  }) : null;
+  });
+  let fits = tokens => !window || tokens <= window.largest.limit;
+  let mainBlock = main ? checkpointBlock() : null;
   let compacted = null;
-  if (args.session_id && historyTokens + turnTokens + (mainBlock?.tokens ?? 0) > budget.tokens) {
-    if (preserveSession) {
-      return {
-        turnContext: null,
-        refusal: {
-          reason: 'context_budget_exceeded',
-          message: 'Retrying the original session exceeds the context budget. No conversation was replaced.',
-        },
-      };
-    }
+  // The provider compacts a conversation that has to stay, or that a new session could not replace.
+  if (args.session_id && !preserveSession && historyTokens + turnTokens + (mainBlock?.tokens ?? 0) > budget.tokens
+    && fits(turnTokens + (mainBlock ?? checkpointBlock()).mandatoryTokens)) {
     compacted = {
       reason: 'context_budget',
       replacedSessionId: args.session_id,
@@ -254,7 +256,7 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
     delete args.session_id;
   }
   let restored = !args.session_id && checkpoint.applied.seq > 0;
-  let block = mainBlock ?? (restored ? checkpointPromptBlock(checkpoint, { allowanceTokens: budget.tokens - turnTokens, card }) : null);
+  let block = mainBlock ?? (restored ? checkpointBlock() : null);
   let turnContext = {
     scope: target.scope,
     ...(main ? { runtimeResultIds: [
@@ -274,12 +276,14 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
     },
   };
   let mandatoryTokens = turnTokens + (block?.mandatoryTokens ?? 0);
-  if (mandatoryTokens > budget.tokens) {
+  if (!fits(mandatoryTokens)) {
+    let { model, tokens, reserve } = window.largest;
     return {
       turnContext,
       refusal: {
-        reason: 'context_budget_exceeded',
-        message: `The mandatory context of this ${target.scope === MAIN_SCOPE ? 'MAIN' : 'project orchestrator'} turn (about ${mandatoryTokens} tokens: instructions, task and current checkpoint) exceeds the context budget of ${budget.tokens} tokens (${budget.source}). Raise the budget in the resource editor or narrow the task. Nothing was started.`,
+        reason: CONTEXT_WINDOW_EXCEEDED,
+        mandatoryTokens,
+        message: `The mandatory context of this ${main ? 'MAIN' : 'project orchestrator'} turn (about ${mandatoryTokens} tokens: instructions, task and current checkpoint) cannot fit into the context window of ${model} (${tokens} tokens, ${reserve} of them kept for the answer). Compaction cannot shorten it. Nothing was started.`,
       },
     };
   }

@@ -1,11 +1,20 @@
 // The context budget of orchestrator turns: how many tokens the assembled context of a MAIN or project
-// orchestrator turn may take before it is compacted, from the resource policy (`modelRouting.contextBudget`
-// and `modelRouting.projects[id].contextBudget`, edited in the resource editor). Portal-only: Agent Pool
+// orchestrator turn may take before it is compacted. It is a threshold and stops nothing. The resource policy
+// can set it (`modelRouting.contextBudget` and `modelRouting.projects[id].contextBudget`, edited in the resource
+// editor); otherwise it is half of the real window of the model that runs the turn. Portal-only: Agent Pool
 // does not read it.
+// The window is what the provider reported for the model after a run (`modelContextWindows`), or the limit the
+// model pool publishes. A turn is impossible only when it does not fit into the window beside its answer.
 import { readConfig } from '../config-store.js';
+import { MODEL_POOL_PROVIDER_ID, isModelPoolModel, readModelPoolDescriptor } from '../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
 
+/** The threshold while the window of the model is unknown, and the most a turn is filled with optional detail. */
 export const DEFAULT_CONTEXT_BUDGET_TOKENS = 100_000;
 const MIN_CONTEXT_BUDGET_TOKENS = 1_000;
+const WINDOW_SHARE = 0.5;
+const OUTPUT_RESERVE_TOKENS = 20_000;
+const OUTPUT_RESERVE_SHARE = 0.2;
+const WINDOWS = 'modelContextWindows';
 
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -24,25 +33,96 @@ function savedModelRouting() {
   return isObject(modelRouting) ? modelRouting : {};
 }
 
+function windowPath(provider, model) {
+  return `${WINDOWS}/${encodeURIComponent(`${provider}:${model}`)}`;
+}
+
 /**
- * The budget of a turn and the layer that set it: the project's own, else the global, else built in.
+ * Keep the window a finished run reported (Agent Pool's `stats.contextWindow`) for the next turns on the model.
+ * @param {object} stateGraph
+ * @param {{provider: string, models: string[], tokens: number, maxOutputTokens: number|null}|null|undefined} reported
+ */
+export function recordContextWindow(stateGraph, reported) {
+  if (!reported?.provider || !Number.isInteger(reported.tokens) || reported.tokens <= 0) return;
+  let { provider, tokens, maxOutputTokens = null } = reported;
+  for (let model of reported.models ?? []) {
+    let known = stateGraph.get(windowPath(provider, model));
+    if (known?.tokens === tokens && known.maxOutputTokens === maxOutputTokens) continue;
+    stateGraph.set(windowPath(provider, model), {
+      provider,
+      model,
+      tokens,
+      maxOutputTokens,
+    }, 'context-window');
+  }
+}
+
+function modelWindow(stateGraph, { provider, model } = {}) {
+  if (!provider || !model) return null;
+  if (isModelPoolModel(model)) {
+    let limit = readModelPoolDescriptor()?.models[model.slice(MODEL_POOL_PROVIDER_ID.length + 1)]?.limit;
+    return limit?.context ? { model, tokens: limit.context, maxOutputTokens: limit.output ?? null } : null;
+  }
+  return stateGraph.get(windowPath(provider, model)) ?? null;
+}
+
+/**
+ * The window of a turn that runs on one of the given routes, or null when one of them is unknown. The threshold
+ * follows the smallest window; the turn is impossible only when the largest cannot hold it either.
+ * @param {object} stateGraph
+ * @param {Array<{provider?: string|null, model?: string|null}>} routes
+ * @returns {{tokens: number, capacity: number, largest: {model: string, tokens: number, reserve: number, limit: number}}|null}
+ */
+export function turnWindow(stateGraph, routes) {
+  let windows = routes.map(route => modelWindow(stateGraph, route));
+  if (!windows.length || windows.includes(null)) return null;
+  let sized = windows.map(({ model, tokens, maxOutputTokens }) => {
+    let reserve = Math.min(maxOutputTokens ?? Infinity, OUTPUT_RESERVE_TOKENS, Math.floor(tokens * OUTPUT_RESERVE_SHARE));
+    return {
+      model,
+      tokens,
+      reserve,
+      limit: tokens - reserve,
+    };
+  }).sort((a, b) => a.limit - b.limit);
+  return {
+    tokens: sized[0].tokens,
+    capacity: sized[0].limit,
+    largest: sized.at(-1),
+  };
+}
+
+/**
+ * The compaction threshold of a turn and what set it: the project's own number, else the global one, else half
+ * of the model's window, else the built-in one. A saved number stays inside the window.
  * @param {object} [context]
  * @param {string|null} [context.projectId]
+ * @param {{tokens: number, capacity: number}|null} [context.window] the window of the turn, null when unknown
  * @param {object} [modelRouting] raw policy (a draft for the preview); default: the saved policy
- * @returns {{tokens: number, source: 'project'|'global'|'built-in'}}
+ * @returns {{tokens: number, source: 'project'|'global'|'model'|'built-in'}}
  */
-export function resolveContextBudget({ projectId = null } = {}, modelRouting = savedModelRouting()) {
+export function resolveContextBudget({ projectId = null, window = null } = {}, modelRouting = savedModelRouting()) {
+  let capacity = window?.capacity ?? Infinity;
   let project = projectId ? budgetTokens(modelRouting.projects?.[projectId]) : null;
   if (project) {
     return {
-      tokens: project,
+      tokens: Math.min(project, capacity),
       source: 'project',
     };
   }
   let global = budgetTokens(modelRouting);
-  return {
-    tokens: global ?? DEFAULT_CONTEXT_BUDGET_TOKENS,
-    source: global ? 'global' : 'built-in',
+  if (global) {
+    return {
+      tokens: Math.min(global, capacity),
+      source: 'global',
+    };
+  }
+  return window ? {
+    tokens: Math.floor(window.tokens * WINDOW_SHARE),
+    source: 'model',
+  } : {
+    tokens: DEFAULT_CONTEXT_BUDGET_TOKENS,
+    source: 'built-in',
   };
 }
 

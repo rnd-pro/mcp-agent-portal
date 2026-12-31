@@ -6,14 +6,15 @@ import path from 'node:path';
 
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { validatePolicyDocument } from '../../src/node/resource-policy/policy-editor.js';
-import { resolveContextBudget } from '../../src/node/resource-policy/context-budget.js';
+import { recordContextWindow, resolveContextBudget } from '../../src/node/resource-policy/context-budget.js';
+import { resolveRoute } from '../../src/node/resource-policy/resolve-route.js';
 import { prepareOrchestratorTurn } from '../../src/node/orchestration/turn-context.js';
 import { runtimeSnapshot } from '../../src/node/runtime-snapshot/index.js';
 import { taskBinding } from '../../src/node/runtime-snapshot/task-binding.js';
 
 // The context of a project orchestrator turn: the budget from the resource policy, the checkpoint restore
 // of a new session, the replacement of a resumed session that outgrew the budget, and the park when the
-// mandatory material does not fit.
+// mandatory material cannot fit the model's window.
 describe('orchestrator turn context and budget', () => {
   let configDir;
   let configPath;
@@ -120,9 +121,14 @@ describe('orchestrator turn context and budget', () => {
     assert.match(args.prompt, /What is open\?$/);
   });
 
-  it('holds a turn whose mandatory context exceeds the budget, without starting it', async () => {
-    writePolicy({ projects: { site: { contextBudget: { tokens: 1_000 } } } });
+  it('holds a turn whose mandatory context cannot fit the window, without starting it', async () => {
+    writePolicy({});
     harness = createBoardHarness();
+    recordContextWindow(harness.sg, {
+      provider: 'claude',
+      models: [resolveRoute({ stage: 'orchestrate', role: 'orchestrator' }).model],
+      tokens: 1_000,
+    });
     harness.readyCard('too-big');
     await harness.service.orchestrateWorkItem({ cardId: 'too-big', force: true });
     let card = harness.service.getCard('too-big');
@@ -132,8 +138,8 @@ describe('orchestrator turn context and budget', () => {
     assert.equal(card.metadata.orchestratorBlock.cause, 'orchestrator_route_refused');
     assert.equal(run.status, 'failed');
     assert.equal(run.routing.kind, 'context');
-    assert.equal(run.routing.reason, 'context_budget_exceeded');
-    assert.match(run.routing.message, /exceeds the context budget of 1000 tokens \(project\)/);
+    assert.equal(run.routing.reason, 'context_window_exceeded');
+    assert.match(run.routing.message, /cannot fit into the context window/);
   });
 
   it('keeps a resumed session that fits, replaces one that outgrew the budget and starts the new one from the checkpoint', async () => {
@@ -162,7 +168,7 @@ describe('orchestrator turn context and budget', () => {
     let held = prepareOrchestratorTurn({
       stateGraph: sg, orchestration: service.orchestration, args: pinned, chatId: record.chatId, preserveSession: true,
     });
-    assert.equal(held.refusal.reason, 'context_budget_exceeded');
+    assert.equal(held.refusal, null, 'the provider compacts a pinned conversation');
     assert.equal(pinned.session_id, 'session-1');
     assert.equal(sg.readWorkingChat(record.chatId).sessionId, 'session-1');
     harness.readyCard('third');

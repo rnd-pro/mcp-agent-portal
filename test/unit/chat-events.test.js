@@ -539,7 +539,7 @@ describe('chat event storage', () => {
   it('keeps ordinary words that name credentials and hides the values fused to them', () => {
     let readable = [
       'Resuming the chat session',
-      'New session: the history exceeded the context budget of 4000 tokens',
+      'New session: the context reached its compaction threshold of 4000 tokens',
       'Checkpoint restored into the turn (120 tokens)',
       'Worked: 48210 tokens, 3 sessions, token budget, secret-plan review',
     ];

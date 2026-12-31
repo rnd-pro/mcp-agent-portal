@@ -320,7 +320,8 @@ export function layerFields(modelRouting, effective, layer) {
     onMismatch: modelRouting.observedModel?.onMismatch ?? '',
     onMismatchPlaceholder: effective.observedModel?.onMismatch ?? '',
     contextBudget: own.contextBudget?.tokens === undefined ? '' : String(own.contextBudget.tokens),
-    contextBudgetPlaceholder: String(effective.contextBudget?.tokens ?? ''),
+    // Without a saved number the threshold is half of the window of the model that runs the turn.
+    contextBudgetPlaceholder: effective.contextBudget?.source === 'built-in' ? '50%' : String(effective.contextBudget?.tokens ?? ''),
     delegation: {
       ...(own.delegation ?? {}),
     },
