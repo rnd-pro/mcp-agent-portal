@@ -105,24 +105,29 @@ describe('compaction of an orchestrator session', () => {
     };
   }
 
-  function withFinishedCards(count) {
+  function withCheckpoint(changes) {
     let { checkpoints } = harness.service.orchestration;
     let { consolidate } = checkpoints;
     checkpoints.consolidate = scope => {
       let result = consolidate.call(checkpoints, scope);
-      let chains = Object.fromEntries(Array.from({ length: count }, (_, index) => [`card-${index}`, {
-        cardId: `card-${index}`,
-        status: 'done',
-        lastEventId: `event-${index}`,
-      }]));
       return {
         ...result,
         checkpoint: {
           ...result.checkpoint,
-          chains,
+          ...changes,
         },
       };
     };
+  }
+
+  function withFinishedCards(count) {
+    withCheckpoint({
+      chains: Object.fromEntries(Array.from({ length: count }, (_, index) => [`card-${index}`, {
+        cardId: `card-${index}`,
+        status: 'done',
+        lastEventId: `event-${index}`,
+      }])),
+    });
   }
 
   it('keeps the session when the mandatory part alone is above the threshold', () => {
@@ -201,6 +206,16 @@ describe('compaction of an orchestrator session', () => {
       assert.equal(turn({ system: 60_000, session: next }).turnContext.compacted, null);
     });
 
+    it('replaces a session of MAIN that the window cannot hold after less growth', () => {
+      learnWindow(200_000);
+      writePolicy(500_000);
+      withCheckpoint({ currentGoal: 'g'.repeat(4 * 25_000) });
+      finishedRun(SESSION, 110_000, 110_000);
+      assert.equal(turn({ system: 10_000 }).turnContext.compacted, null);
+      finishedRun(SESSION, 160_000);
+      assert.equal(turn({ system: 10_000 }).turnContext.compacted?.replacedSessionId, SESSION);
+    });
+
     // Invariant: a session is not replaced again without real growth, and a large conversation above the
     // threshold is replaced once.
     for (let kind of ['MAIN', 'project']) {
@@ -220,8 +235,34 @@ describe('compaction of an orchestrator session', () => {
       }
     }
 
-    function checkTurns({ kind, system, provider: { overhead, factor }, window, saved, purged, large }) {
-      let label = JSON.stringify({ window, saved, purged, large });
+    for (let kind of ['MAIN', 'project']) {
+      for (let checkpoint of [25_000, 35_000, 60_000, 100_000]) {
+        it(`does not count a repeated checkpoint as growth: ${kind}, checkpoint ${checkpoint}`, t => {
+          t.mock.method(runtimeSnapshot, 'promptText', () => 'Runtime snapshot');
+          withCheckpoint({
+            currentGoal: 'g'.repeat(4 * checkpoint),
+            applied: {
+              seq: 1,
+              eventId: 'event-1',
+            },
+          });
+          for (let system of [10_000, 15_000]) {
+            for (let provider of [{ overhead: 0, factor: 1 }, { overhead: 20_000, factor: 1 }, { overhead: 45_000, factor: 1.3 }]) {
+              for (let window of [200_000, 1_000_000, null]) {
+                for (let saved of [500_000, 100_000, null]) {
+                  for (let large of [false, true]) {
+                    checkTurns({ kind, system, checkpoint, work: 3_000, provider, window, saved, purged: true, large });
+                  }
+                }
+              }
+            }
+          }
+        });
+      }
+    }
+
+    function checkTurns({ kind, system, checkpoint = 0, work = 1_000, provider: { overhead, factor }, window, saved, purged, large }) {
+      let label = JSON.stringify({ system, overhead, window, saved, purged, large });
       if (kind === 'project') {
         ({ chatId } = createProjectOrchestrators({ stateGraph: harness.sg }).ensure({
           projectId: `site-${crypto.randomUUID()}`,
@@ -238,7 +279,7 @@ describe('compaction of an orchestrator session', () => {
       let session = null;
       let replaced = [];
       let expected = 0;
-      for (let count = 0; count < 6; count++) {
+      for (let count = 0; count < 8; count++) {
         let { args, turnContext, refusal } = turn({ system, session });
         assert.equal(refusal, null, label);
         if (turnContext.compacted) replaced.push(count);
@@ -248,12 +289,18 @@ describe('compaction of an orchestrator session', () => {
           start = factor * (args.system_prompt.length + args.prompt.length) / 4 + overhead;
           size = start;
         } else size += factor * args.prompt.length / 4;
+        // The provider compacts a conversation that its window cannot hold.
+        if (size > window && window) size = start;
         if (count === 0 && large) {
           size = Math.min(start + 800_000, 0.97 * (window ?? Infinity));
-          if (size > threshold && size > 2 * start) expected = 1;
-        } else size += 1_000;
+          if (size > threshold && size > 2 * (start + checkpoint)) expected = 1;
+        } else size += work;
         finishedRun(session, Math.round(size), fresh ? Math.round(start) : null, purged);
       }
+      assert.ok(!replaced.some(count => replaced.includes(count + 1)), `${label} replaced on ${replaced}`);
+      if (expected) assert.equal(replaced[0], 1, `${label} replaced on ${replaced}`);
+      // A repeated checkpoint does fill the conversation of MAIN in the end.
+      if (checkpoint) return;
       if (!large || expected) assert.equal(replaced.length, expected, `${label} replaced on ${replaced}`);
       assert.ok(replaced.length <= 1, `${label} replaced on ${replaced}`);
     }

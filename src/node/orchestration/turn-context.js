@@ -253,7 +253,9 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let resumedTokens = historyTokens + turnTokens + (main ? checkpointTokens : 0);
   let newTokens = turnTokens + (main || restorable ? checkpointTokens : 0);
   let startTokens = Math.max(newTokens, reported?.start ?? 0);
-  let outgrown = share => resumedTokens - startTokens >= startTokens * share;
+  // Every turn of MAIN gets the checkpoint again. That repeat is no growth of the conversation.
+  let comparedTokens = startTokens + (main ? checkpointTokens : 0);
+  let outgrown = share => resumedTokens - comparedTokens >= comparedTokens * share;
   let due = (resumedTokens > budget.tokens && outgrown(BUDGET_GROWTH))
     || (!fits(resumedTokens) && outgrown(WINDOW_GROWTH));
   let compacted = null;
