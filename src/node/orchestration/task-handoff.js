@@ -1,5 +1,7 @@
 // Whether a task that was assigned to another worker can leave this one: nothing of its card tree runs any more, and its
 // work is on a remote. The board state and the checkouts are only read.
+import path from 'node:path';
+
 import { checkPassed } from '../../iso/workflow-board.js';
 import { quotedName } from '../branch-push/capped-lines.js';
 import { compactRedacted } from '../chat-events/redaction.js';
@@ -58,6 +60,12 @@ function shownText(text, limit = NAME_LENGTH) {
 
 function shownTitle(card) {
   return quotedName(shownText(card.title));
+}
+
+// A file named in the checkout a copy was made from is meant in the copy.
+function inCopy(file, { repoRoot }) {
+  let relative = repoRoot && path.isAbsolute(file) ? path.relative(repoRoot, file) : file;
+  return relative.startsWith('..') ? file : relative;
 }
 
 function branchText({ repository, branch }) {
@@ -170,8 +178,9 @@ export function createTaskHandoff(service, closedKind) {
           branch: worktree.branch ?? null,
           baseSha: worktree.baseSha ?? null,
           isOwn: !worktree.shared,
-          files: copy ? heldBy(copy, card.id) : [],
-          foreign: (copy?.claims ?? []).map(claim => claim.path),
+          // A clean file can lose its claim, so the declared ones count too.
+          files: worktree.shared ? [...(copy ? heldBy(copy, card.id) : []), ...declaredBy(card).map(file => inCopy(file, worktree))] : [],
+          foreign: (copy?.claims ?? []).filter(claim => claim.cardId !== card.id).map(claim => claim.path),
           commits: [...common.commits, ...parked],
         },
       ];

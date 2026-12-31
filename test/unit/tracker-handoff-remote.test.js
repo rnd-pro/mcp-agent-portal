@@ -176,6 +176,101 @@ describe('files whose owner is not the task', () => {
     assertHeld(harness, /1 uncommitted file \("pkg\/a\.js"\)/);
   });
 
+  for (let isCopy of [false, true]) {
+    it(`follows a file committed by hand in a ${isCopy ? 'shared copy' : 'project folder'} until it is pushed`, async () => {
+      let harness = open();
+      let repo = checkoutIn(harness.dir);
+      let dir = isCopy ? repo.own : repo.main;
+      let branch = isCopy ? BRANCH : 'main';
+      if (isCopy) {
+        await harness.poll();
+        recordCheckout(harness, repo);
+        let { worktree } = harness.service.getCard(ROOT).metadata;
+        record(harness, ROOT, {
+          worktree: {
+            ...worktree,
+            shared: 'copy-1',
+          },
+          files: ['mine.html'],
+        });
+        set(harness, 'workflowSharedCopies/copy-1', {
+          id: 'copy-1',
+          path: dir,
+          repoRoot: repo.main,
+          branch,
+          claims: [
+            {
+              path: 'mine.html',
+              cardId: ROOT,
+              at: 1,
+            },
+          ],
+          waits: [],
+          runs: [],
+          unassigned: [],
+          parked: [],
+        });
+        await harness.suspend(ROOT);
+      } else await inPlace(harness, dir, { files: ['mine.html'] });
+      fs.writeFileSync(path.join(dir, 'mine.html'), 'mine\n');
+      await handOver(harness);
+      assertHeld(harness, /1 uncommitted file \("mine\.html"\)/);
+      commitIn(dir, 'mine.html');
+      let sha = git(dir, 'rev-parse', 'HEAD');
+      commitIn(dir, 'foreign.html');
+      // A clean file loses its claim when another card asks for it.
+      if (isCopy) {
+        set(harness, 'workflowSharedCopies/copy-1', {
+          ...harness.sg.get('workflowSharedCopies/copy-1'),
+          claims: [],
+        });
+      }
+      await lookAgain(harness);
+      assertHeld(harness, /: 1 file \("mine\.html"\) in commits on no remote/);
+      git(dir, 'push', 'origin', `HEAD:${branch}`);
+      await lookAgain(harness);
+      assertReleased(harness, new RegExp(`branch "${branch}", commit ${sha.slice(0, 12)}, pushed`));
+    });
+  }
+
+  it('does not block on an unpushed commit of others, and asks the remote about the own one', async () => {
+    let harness = open();
+    let repo = checkoutIn(harness.dir);
+    commitIn(repo.main, 'mine.html');
+    git(repo.main, 'push', 'origin', 'main');
+    commitIn(repo.main, 'foreign.html');
+    await inPlace(harness, repo.main, { files: ['mine.html'] });
+    git(repo.remote, 'update-ref', 'refs/heads/main', repo.base);
+    await handOver(harness);
+    assertHeld(harness, /no branch of the remote holds commit/);
+    git(repo.main, 'push', 'origin', 'HEAD~1:main');
+    await lookAgain(harness);
+    assertReleased(harness);
+  });
+
+  it('notes changes in repositories directly below a run folder without one', async () => {
+    let harness = open();
+    let repo = checkoutIn(harness.dir);
+    fs.writeFileSync(path.join(repo.main, 'other.js'), 'other\n');
+    await inPlace(harness, harness.dir);
+    await handOver(harness);
+    assertReleased(harness, /not known whether they belong to this task: repositories in a run folder, no branch: 1 uncommitted file\./);
+    assert.equal(alertsOf(harness, 'handoff_unattributed').length, 1);
+  });
+
+  it('checks a relative declared path that leads out of the copy of the card', async () => {
+    let harness = open();
+    let repo = checkoutIn(harness.dir);
+    let other = otherClone(harness, repo);
+    fs.writeFileSync(path.join(other, 'mine.html'), 'mine\n');
+    await harness.poll();
+    recordCheckout(harness, repo);
+    record(harness, ROOT, { files: ['../../other/mine.html'] });
+    await harness.suspend(ROOT);
+    await handOver(harness);
+    assertHeld(harness, /1 uncommitted file \("mine\.html"\)/);
+  });
+
   it('counts undeclared files and stashes of a shared folder in the note', async () => {
     let harness = open();
     let repo = checkoutIn(harness.dir);

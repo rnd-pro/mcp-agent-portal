@@ -28,7 +28,7 @@ const SHOWN_FILES = 3;
  * @property {string|null} baseSha the commit the card started from
  * @property {boolean} isOwn whether everything in the folder and on the branch belongs to the card
  * @property {string[]} files the files of the card in a folder that is not its own
- * @property {string[]} foreign the files there that other cards hold
+ * @property {string[]} foreign the files there that other cards hold now
  * @property {RecordedCommit[]} commits the commits the board recorded for the card
  * @property {string[]|null} delivered the commits that brought the finished work to its target branch
  * @property {string[]} pushedPins submodule commits the board has pushed
@@ -50,6 +50,21 @@ class Unreadable extends Error {}
 
 /** Nothing is left that could be saved. */
 class Missing extends Unreadable {}
+
+/** @returns {CheckoutState} */
+function emptyState(repository, branch = null) {
+  return {
+    repository,
+    branch,
+    commit: null,
+    tips: [],
+    problems: [],
+    loose: 0,
+    looseStashes: 0,
+    isMissing: false,
+    hasUnpushedRecord: false,
+  };
+}
 
 function counted(count, noun) {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
@@ -134,9 +149,13 @@ function matcherOf(top, places) {
 }
 
 // A relative name is meant from the folder of the run or from the repository.
-async function scopeOf(files, dir, top) {
-  let places = files.flatMap(file => [dir, top].map(from => realPlace(path.resolve(from, withoutPattern(file)))));
-  return matcherOf(top, await Promise.all(places));
+function placesOf(files, dir, top) {
+  return Promise.all(files.flatMap(file => [dir, top].map(from => realPlace(path.resolve(from, withoutPattern(file))))));
+}
+
+async function newestCommit(top, places) {
+  let names = places.filter(place => isInside(top, place)).map(place => `:(top,literal)${path.relative(top, place)}`);
+  return names.length ? (await read(['log', '-1', '--format=%H', '--', ...names], top)).trim() || null : null;
 }
 
 async function stashCount(dir, branches) {
@@ -220,11 +239,18 @@ async function folderState(checkout, changes, dir, branches) {
       looseStashes: 0,
     };
   }
-  let isOfCard = await scopeOf(checkout.files, dir, top);
+  let places = await placesOf(checkout.files, dir, top);
+  let isOfCard = matcherOf(top, places);
+  let free = files.filter(file => !checkout.foreign.includes(file));
+  // Among the commits of others only the ones with files of the card count.
+  let committed = places.length ? (await read(['log', '--format=', '--name-only', '--no-renames', '-z', 'HEAD', '--not', '--remotes'], top)).split('\0') : [];
+  let unpushed = [...new Set(committed.filter(file => file && isOfCard(file)))];
   return {
-    files: files.filter(isOfCard),
+    files: free.filter(isOfCard),
+    unpushed,
+    touched: unpushed.length ? null : await newestCommit(top, places),
     stashes: 0,
-    loose: files.filter(file => !isOfCard(file) && !checkout.foreign.includes(file)).length,
+    loose: free.filter(file => !isOfCard(file)).length,
     looseStashes: stashes,
   };
 }
@@ -245,7 +271,7 @@ async function inspect(checkout, changes, dir, repository) {
   let recorded = delivered ?? commits.map(commit => commit.sha);
   for (let sha of recorded) if (!await holdsCommit(dir, sha)) throw new Unreadable('a recorded commit cannot be found');
   let own = delivered ? [] : [...new Set([head, tip])].filter(sha => sha && sha !== baseSha);
-  let tips = [...new Set([...own, ...recorded])];
+  let tips = [...new Set([...own, ...recorded, ...(folder.touched ? [folder.touched] : [])])];
   let unpublished = await unpublishedCount(dir, tips, isOwn && !delivered ? baseSha : null);
   let pins = delivered ? [] : [
     ...commits.flatMap(commit => commit.submodules ?? []).filter(pin => !checkout.pushedPins.includes(pin.sha)),
@@ -255,7 +281,7 @@ async function inspect(checkout, changes, dir, repository) {
   let states = [];
   for (let pin of pinned) states.push(await pinState(pin, [dir, ...checkout.repositories]));
   let branch = (isOwn ? checkout.branch : current) || checkout.branch || current || null;
-  let commit = own.at(-1) ?? recorded.at(-1) ?? null;
+  let commit = own.at(-1) ?? folder.touched ?? recorded.at(-1) ?? null;
   return {
     repository,
     branch,
@@ -270,6 +296,7 @@ async function inspect(checkout, changes, dir, repository) {
     ],
     problems: [
       ...(folder.files.length ? [`${counted(folder.files.length, 'uncommitted file')} (${shownNames(folder.files)})`] : []),
+      ...(folder.unpushed?.length ? [`${counted(folder.unpushed.length, 'file')} (${shownNames(folder.unpushed)}) in commits on no remote`] : []),
       ...(folder.stashes ? [`${folder.stashes} stashed ${folder.stashes === 1 ? 'change' : 'changes'}`] : []),
       ...(unpublished ? [`${counted(unpublished, 'commit')} on no remote`] : []),
       ...states.flatMap(state => state.problem ?? []),
@@ -279,6 +306,18 @@ async function inspect(checkout, changes, dir, repository) {
     isMissing: false,
     hasUnpushedRecord: !delivered && Boolean(await unpublishedCount(dir, recorded)),
   };
+}
+
+// Repositories directly in a run folder that has none itself: whose changes they hold is not known.
+async function looseInside(dir, changes) {
+  let state = emptyState('repositories in a run folder');
+  for (let name of await fs.readdir(dir)) {
+    if (!await isThere(path.join(dir, name, '.git'))) continue;
+    let changed = await changesOf(changes, path.join(dir, name));
+    if (!changed.ok) throw new Error('the changes cannot be read');
+    state.loose += changed.entries.length;
+  }
+  return state.loose ? state : null;
 }
 
 /**
@@ -292,22 +331,16 @@ export async function inspectCheckout(checkout, changes) {
     let dir = await repositoryDir(checkout);
     if (!dir) return null;
     if (await isOutsideGit(dir)) {
-      if (!checkout.isOwn && !checkout.commits.length) return null;
+      if (!checkout.isOwn && !checkout.commits.length) return checkout.files.length ? null : await looseInside(dir, changes);
       throw new Error('no repository');
     }
     repository = await repositoryName(dir);
     return await inspect(checkout, changes, dir, repository);
   } catch (error) {
     return {
-      repository,
-      branch: checkout.branch,
-      commit: null,
-      tips: [],
+      ...emptyState(repository, checkout.branch),
       problems: [error instanceof Unreadable ? error.message : 'the recorded checkout cannot be read'],
-      loose: 0,
-      looseStashes: 0,
       isMissing: error instanceof Missing,
-      hasUnpushedRecord: false,
     };
   }
 }
@@ -321,17 +354,7 @@ async function repositoryAround(place) {
 }
 
 async function declaredState(root, place, changes) {
-  let state = {
-    repository: 'a repository',
-    branch: null,
-    commit: null,
-    tips: [],
-    problems: [],
-    loose: 0,
-    looseStashes: 0,
-    isMissing: false,
-    hasUnpushedRecord: false,
-  };
+  let state = emptyState('a repository');
   try {
     state.repository = await repositoryName(root);
     state.branch = (await plainGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], root)).stdout.trim() || null;
@@ -342,7 +365,7 @@ async function declaredState(root, place, changes) {
       state.problems.push(`${counted(files.length, 'uncommitted file')} (${shownNames(files)})`);
       return state;
     }
-    let sha = (await read(['log', '-1', '--format=%H', '--', `:(top,literal)${path.relative(root, place)}`], root)).trim();
+    let sha = await newestCommit(root, [place]);
     // Git ignores the file, so it cannot be committed either.
     if (!sha) return null;
     let unpublished = await unpublishedCount(root, [sha]);
@@ -378,7 +401,7 @@ export async function inspectDeclared({ files, folders, copies }, changes) {
   let states = [];
   let results = [];
   for (let file of files) {
-    let bases = path.isAbsolute(file) ? ['/'] : present;
+    let bases = path.isAbsolute(file) ? ['/'] : present.length ? present : copies.slice(0, 1);
     for (let base of bases) {
       let place = await realPlace(path.resolve(base, withoutPattern(file))).catch(() => path.resolve(base, withoutPattern(file)));
       if (covered.some(folder => isInside(folder, place))) continue;
