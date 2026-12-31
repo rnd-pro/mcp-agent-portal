@@ -7,7 +7,7 @@ import { SHARED_BRANCH } from '../shared-copy/copy-limit.js';
 import { heldBy } from '../shared-copy/file-claims.js';
 import { stopNeedsPerson } from '../workflow-run-end.js';
 import { RUNNING_RUN_STATUSES, runWorkerState, taskWorkerState, WORKER_ALIVE, WORKER_EXITED } from '../workflow-run-liveness.js';
-import { inspectCheckout } from './handoff-checkout.js';
+import { inspectCheckout, inspectDeclared } from './handoff-checkout.js';
 import { createRemoteChecks } from './handoff-remote.js';
 
 const SHOWN_ITEMS = 5;
@@ -114,13 +114,35 @@ export function createTaskHandoff(service, closedKind) {
     return kind && kind !== 'rejected' && reconciled === true && targetBranch && commits?.length ? commits : null;
   }
 
+  function declaredBy(card) {
+    return [...new Set([...(card.files ?? []), ...(card.entityRefs?.files ?? []), ...(card.metadata?.files ?? [])])];
+  }
+
+  // Where a card without a copy of its own worked.
+  function foldersOf(card) {
+    let { assignedCheckout, commitApproval } = card.metadata ?? {};
+    let folders = service.getRunsForCard(card.id)
+      .filter(run => (run.roleRouting?.stage ?? run.routing?.stage) === 'execute')
+      .map(run => run.workingDir);
+    return [...new Set([assignedCheckout?.path, commitApproval?.assigned?.path, ...folders].filter(Boolean))];
+  }
+
+  function inspectFiles(card, changes) {
+    let { worktree } = card.metadata ?? {};
+    return inspectDeclared({
+      files: declaredBy(card),
+      folders: worktree?.path ? [] : foldersOf(card),
+      copies: worktree?.path ? [worktree.path, worktree.repoRoot].filter(Boolean) : [],
+    }, changes);
+  }
+
   /**
    * @param {any} card
    * @param {boolean} isRoot the card of the task itself
    * @returns {import('./handoff-checkout.js').HandoffCheckout[]}
    */
   function checkoutsOf(card, isRoot) {
-    let { worktree, assignedCheckout, commitApproval, publication, files = [] } = card.metadata ?? {};
+    let { worktree, publication } = card.metadata ?? {};
     let push = read(`workflowBranchPushes/${card.id}`);
     let delivered = deliveredBy(card);
     let kind = closedKind(card);
@@ -130,7 +152,6 @@ export function createTaskHandoff(service, closedKind) {
       delivered,
       pushedPins: push?.state === 'pushed' ? push.submodules.map(pin => pin.sha) : [],
       foreign: [],
-      folders: [],
       baseSha: null,
       hasRecord: false,
       mayBeCleaned: false,
@@ -156,21 +177,17 @@ export function createTaskHandoff(service, closedKind) {
       ];
     }
     // Without a copy of its own a card worked among the files of others, so only the files it declares are its work.
-    let folders = service.getRunsForCard(card.id)
-      .filter(run => (run.roleRouting?.stage ?? run.routing?.stage) === 'execute')
-      .map(run => run.workingDir);
-    folders = [...new Set([assignedCheckout?.path, commitApproval?.assigned?.path, ...folders].filter(Boolean))];
+    let folders = foldersOf(card);
     let repositories = [push?.repoRoot, projectFolder, ...folders].filter(Boolean);
-    let isOwnBranch = !assignedCheckout && Boolean(publication?.branch) && publication.branch !== SHARED_BRANCH;
+    let isOwnBranch = !card.metadata.assignedCheckout && Boolean(publication?.branch) && publication.branch !== SHARED_BRANCH;
     return [
       ...folders.map(folder => ({
         ...common,
         path: folder,
         repositories,
-        folders,
         branch: publication?.branch ?? null,
         isOwn: false,
-        files: [...new Set([...(card.files ?? []), ...(card.entityRefs?.files ?? []), ...files])],
+        files: declaredBy(card),
         commits: [],
         delivered: null,
         hasRecord: Boolean(common.commits.length || delivered),
@@ -199,6 +216,12 @@ export function createTaskHandoff(service, closedKind) {
       return shown.length ? [`${shownTitle(card)}: ${shownText(shown.join(', '), REASON_LENGTH)}`] : [];
     });
     return texts.length ? `Recorded checks: ${shortList(texts)}.` : 'No test results recorded.';
+  }
+
+  function resultsText(results) {
+    let places = new Map(results.map(({ place, isReadable }) => [place, isReadable]));
+    let unread = [...places.values()].filter(isReadable => !isReadable).length;
+    return places.size ? [`Result files that stay on the source: ${places.size}${unread ? ` (missing or not readable: ${unread})` : ''}.`] : [];
   }
 
   function refusalText(cardId) {
@@ -238,6 +261,11 @@ export function createTaskHandoff(service, closedKind) {
       card,
       state: await inspectCheckout(checkout, changes),
     }))).filter(item => item.state);
+    let declared = await mapLimited(cards, card => inspectFiles(card, changes));
+    states.push(...declared.flatMap((item, index) => item.states.map(state => ({
+      card: cards[index],
+      state,
+    }))));
     let problems = states.filter(({ state }) => state.problems.length)
       .map(({ card, state }) => `${branchText(state)}: ${state.problems.join('; ')}${state.hasUnpushedRecord ? refusalText(card.id) : ''}`);
     let answers = problems.length ? [] : await confirmed(states);
@@ -273,6 +301,7 @@ export function createTaskHandoff(service, closedKind) {
       detail: shownText([
         `Unfinished work (WIP): ${facts.length ? shortList([...new Set(facts)]) : 'no code changes recorded'}.`,
         ...(notice ? [notice] : []),
+        ...resultsText(declared.flatMap(item => item.results)),
         ...(openCards.length ? [`Open work: ${shortList(openCards.map(shownTitle))}.`] : []),
         checksText(cards),
       ].join(' '), NOTE_LENGTH),

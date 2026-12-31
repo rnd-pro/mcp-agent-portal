@@ -111,12 +111,58 @@ describe('a handoff against a remote that went on', () => {
 });
 
 describe('files whose owner is not the task', () => {
-  it('blocks a declared file outside the folders of the task and names it', async () => {
+  it('hands a report in an artifact folder over with a count, also when one is missing', async () => {
     let harness = open();
     let repo = checkoutIn(harness.dir);
-    await inPlace(harness, repo.main, { files: [path.join(harness.dir, 'elsewhere', 'notes.md')] });
+    let reports = path.join(harness.dir, 'artifacts');
+    fs.mkdirSync(reports);
+    fs.writeFileSync(path.join(reports, 'report.md'), 'report\n');
+    await inPlace(harness, repo.main, { files: ['report.md', 'gone.md'].map(name => path.join(reports, name)) });
     await handOver(harness);
-    assertHeld(harness, /the declared file "notes\.md" is outside the folders of this task/);
+    assertReleased(harness, /Result files that stay on the source: 2 \(missing or not readable: 1\)\./);
+    assert.equal(fs.readFileSync(path.join(reports, 'report.md'), 'utf8'), 'report\n');
+    assert.deepEqual(harness.alerts.filter(alert => alert.reason.startsWith('handoff_')), []);
+  });
+
+  it('counts a report of a card with a copy of its own', async () => {
+    let harness = open();
+    let repo = checkoutIn(harness.dir);
+    let report = path.join(harness.dir, 'report.md');
+    fs.writeFileSync(report, 'report\n');
+    fs.writeFileSync(path.join(repo.main, 'index.html'), 'of a person\n');
+    await harness.poll();
+    recordCheckout(harness, repo);
+    record(harness, ROOT, { files: [report, 'index.html', path.join(repo.main, 'index.html')] });
+    await harness.suspend(ROOT);
+    await handOver(harness);
+    assertReleased(harness, /Result files that stay on the source: 1\./);
+  });
+
+  it('checks a declared file in another checkout, and nothing else there', async () => {
+    let harness = open();
+    let repo = checkoutIn(harness.dir);
+    let other = otherClone(harness, repo);
+    fs.writeFileSync(path.join(other, 'mine.html'), 'mine\n');
+    fs.writeFileSync(path.join(other, 'foreign.html'), 'foreign\n');
+    await inPlace(harness, repo.main, { files: [path.join(other, 'mine.html')] });
+    await handOver(harness);
+    assertHeld(harness, /site, branch "main": 1 uncommitted file \("mine\.html"\)/);
+    commitIn(other, 'mine.html');
+    await lookAgain(harness);
+    assertHeld(harness, /1 commit on no remote/);
+    git(other, 'push', 'origin', 'main');
+    await lookAgain(harness);
+    assertReleased(harness);
+  });
+
+  it('blocks when the other checkout of a declared file cannot be read', async () => {
+    let harness = open();
+    let repo = checkoutIn(harness.dir);
+    let other = otherClone(harness, repo);
+    fs.writeFileSync(path.join(other, '.git', 'HEAD'), 'broken\n');
+    await inPlace(harness, repo.main, { files: [path.join(other, 'index.html')] });
+    await handOver(harness);
+    assertHeld(harness, /the checkout with the declared file "index\.html" cannot be read/);
   });
 
   it('matches a file named from the repository when the run worked in a folder of it', async () => {

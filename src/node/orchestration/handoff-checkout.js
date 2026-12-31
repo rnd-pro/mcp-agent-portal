@@ -21,7 +21,6 @@ const SHOWN_FILES = 3;
  * @typedef {object} HandoffCheckout
  * @property {string|null} path the folder the card worked in; null: only its recorded commits are known
  * @property {string[]} repositories folders to look for the commits in when that folder is gone
- * @property {string[]} folders every folder the card worked in
  * @property {boolean} hasRecord whether the commits of the card are checked on their own
  * @property {boolean} mayBeCleaned the board may have removed the folder, which it does only after a check
  * @property {boolean} isDropped a rejected or cancelled part: its uncommitted files are only counted
@@ -122,21 +121,22 @@ function isInside(folder, file) {
   return relative !== '..' && !relative.startsWith(`..${path.sep}`);
 }
 
-// The declared files of a card, as Git names them: a folder stands for everything in it, a pattern for the folder above it.
-async function scopeOf(checkout, dir, top) {
-  let keys = [];
-  for (let file of checkout.files) {
-    let fixed = file.split(/[*?{]/)[0];
-    let plain = fixed === file ? file : fixed.slice(0, fixed.lastIndexOf('/') + 1);
-    // A relative name is meant from the folder of the run or from the repository.
-    let places = await Promise.all([...new Set([dir, top])].map(from => realPlace(path.resolve(from, plain))));
-    let inside = places.filter(place => isInside(top, place));
-    if (!inside.length && !checkout.folders.some(folder => isInside(folder, path.resolve(dir, plain)))) {
-      throw new Unreadable(`the declared file ${quotedName(path.basename(file))} is outside the folders of this task`);
-    }
-    keys.push(...inside.map(place => fileKey(path.relative(top, place).split(path.sep).join('/'))));
-  }
+// A pattern stands for the folder above it.
+function withoutPattern(file) {
+  let fixed = file.split(/[*?{]/)[0];
+  return fixed === file ? file : fixed.slice(0, fixed.lastIndexOf('/') + 1);
+}
+
+// A declared folder stands for everything in it.
+function matcherOf(top, places) {
+  let keys = places.filter(place => isInside(top, place)).map(place => fileKey(path.relative(top, place).split(path.sep).join('/')));
   return file => keys.some(key => !key || fileKey(file) === key || fileKey(file).startsWith(`${key}/`));
+}
+
+// A relative name is meant from the folder of the run or from the repository.
+async function scopeOf(files, dir, top) {
+  let places = files.flatMap(file => [dir, top].map(from => realPlace(path.resolve(from, withoutPattern(file)))));
+  return matcherOf(top, await Promise.all(places));
 }
 
 async function stashCount(dir, branches) {
@@ -195,17 +195,20 @@ async function repositoryDir({ path: folder, repositories, commits, delivered, b
   throw new Missing('the folder of a run is missing and no commit of it is recorded');
 }
 
-async function folderState(checkout, changes, dir, branches) {
-  let top = (await read(['rev-parse', '--show-toplevel'], dir)).replace(/\n$/, '');
-  // Without its own Git link a copy would answer with the repository around it.
-  let place = checkout.isOwn ? checkout.path : top;
+function changesOf(changes, place) {
   if (!changes.has(place)) {
     changes.set(place, changedPaths(place, {
       timeout: TIMEOUT_MS,
       isReadOnly: true,
     }));
   }
-  let changed = await changes.get(place);
+  return changes.get(place);
+}
+
+async function folderState(checkout, changes, dir, branches) {
+  let top = (await read(['rev-parse', '--show-toplevel'], dir)).replace(/\n$/, '');
+  // Without its own Git link a copy would answer with the repository around it.
+  let changed = await changesOf(changes, checkout.isOwn ? checkout.path : top);
   if (!changed.ok) throw new Error('the changes cannot be read');
   let files = changed.entries.map(entry => entry.path);
   let stashes = await stashCount(dir, branches);
@@ -217,7 +220,7 @@ async function folderState(checkout, changes, dir, branches) {
       looseStashes: 0,
     };
   }
-  let isOfCard = await scopeOf(checkout, dir, top);
+  let isOfCard = await scopeOf(checkout.files, dir, top);
   return {
     files: files.filter(isOfCard),
     stashes: 0,
@@ -307,4 +310,92 @@ export async function inspectCheckout(checkout, changes) {
       hasUnpushedRecord: false,
     };
   }
+}
+
+// The checkout around a place, or null. A folder that cannot be read shows none.
+async function repositoryAround(place) {
+  for (let at = place; ; at = path.dirname(at)) {
+    if (await isThere(path.join(at, '.git')).catch(() => false)) return at;
+    if (at === path.dirname(at)) return null;
+  }
+}
+
+async function declaredState(root, place, changes) {
+  let state = {
+    repository: 'a repository',
+    branch: null,
+    commit: null,
+    tips: [],
+    problems: [],
+    loose: 0,
+    looseStashes: 0,
+    isMissing: false,
+    hasUnpushedRecord: false,
+  };
+  try {
+    state.repository = await repositoryName(root);
+    state.branch = (await plainGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], root)).stdout.trim() || null;
+    let changed = await changesOf(changes, root);
+    if (!changed.ok) throw new Error('the changes cannot be read');
+    let files = changed.entries.map(entry => entry.path).filter(matcherOf(root, [place]));
+    if (files.length) {
+      state.problems.push(`${counted(files.length, 'uncommitted file')} (${shownNames(files)})`);
+      return state;
+    }
+    let sha = (await read(['log', '-1', '--format=%H', '--', `:(top,literal)${path.relative(root, place)}`], root)).trim();
+    // Git ignores the file, so it cannot be committed either.
+    if (!sha) return null;
+    let unpublished = await unpublishedCount(root, [sha]);
+    if (unpublished) state.problems.push(`${counted(unpublished, 'commit')} on no remote`);
+    state.tips.push({
+      dir: root,
+      sha,
+      branch: state.branch,
+    });
+  } catch {
+    state.problems.push(`the checkout with the declared file ${quotedName(path.basename(place))} cannot be read`);
+  }
+  return state;
+}
+
+/**
+ * The declared files of a card outside the folders it worked in. One in another checkout has to be saved there; one in no
+ * repository is a result that stays where it is.
+ * @param {{ files: string[], folders: string[], copies: string[] }} declared `folders`: where the card worked among the files of
+ *   others; `copies`: its own copy and the checkout that was made from
+ * @param {Map<string, ReturnType<typeof changedPaths>>} changes
+ * @returns {Promise<{ states: CheckoutState[], results: { place: string, isReadable: boolean }[] }>}
+ */
+export async function inspectDeclared({ files, folders, copies }, changes) {
+  let present = [];
+  let covered = [];
+  for (let folder of new Set([...folders, ...copies])) {
+    let real = await realPlace(folder);
+    if (folders.includes(folder) && await isThere(real).catch(() => true)) present.push(real);
+    else covered.push(real);
+  }
+  let looked = await Promise.all(present.map(repositoryAround));
+  let states = [];
+  let results = [];
+  for (let file of files) {
+    let bases = path.isAbsolute(file) ? ['/'] : present;
+    for (let base of bases) {
+      let place = await realPlace(path.resolve(base, withoutPattern(file))).catch(() => path.resolve(base, withoutPattern(file)));
+      if (covered.some(folder => isInside(folder, place))) continue;
+      let root = await repositoryAround(place);
+      if (root && looked.includes(root)) continue;
+      let state = root ? await declaredState(root, place, changes) : null;
+      if (state) states.push(state);
+      else {
+        results.push({
+          place,
+          isReadable: await fs.access(place, fs.constants.R_OK).then(() => true, () => false),
+        });
+      }
+    }
+  }
+  return {
+    states,
+    results,
+  };
 }
