@@ -208,7 +208,7 @@ export function turnContextEvents(turnContext, { chatId, at = Date.now() }) {
       kind: 'compaction',
       type: 'session_compacted',
       source: 'portal',
-      summary: `New session: the history exceeded the context budget of ${turnContext.budget?.tokens ?? '?'} tokens`,
+      summary: `New session: the context reached its compaction threshold of ${turnContext.budget?.tokens ?? '?'} tokens`,
       details: {
         reason: turnContext.compacted.reason ?? null,
         historyTokens: turnContext.compacted.historyTokens ?? null,

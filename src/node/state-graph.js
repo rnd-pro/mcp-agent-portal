@@ -40,6 +40,7 @@ import { prepareChatCommand } from './chat-events/session-command.js';
 import { assertNotManagedPath } from './workspace-lifecycle/exclusion.js';
 import { readScanSettings } from './workspace-lifecycle/settings.js';
 import { workspaceKey } from './team-memory/project-workspace.js';
+import { jsonBlocks } from './json-blocks.js';
 
 // ── Paths ────────────────────────────────────────────────
 const STATE_DIR = portalStateDir();
@@ -849,7 +850,7 @@ export class StateGraph extends EventEmitter {
     try {
       let v = this._version;
       let published = this._snapshotsPublished;
-      let snap = JSON.stringify(this._state, null, 2);
+      let blocks = [...jsonBlocks(this._state)];
       await fsp.mkdir(dir, { recursive: true }).catch(() => {});
 
       // 1. Flush pending WAL entries so nothing committed since the last flush is lost before the log is replaced.
@@ -858,7 +859,7 @@ export class StateGraph extends EventEmitter {
       // 2. Write the snapshot to a private tmp file and fsync it before anything can publish it.
       let sfh = await fsp.open(tmpPath, 'w');
       try {
-        await writeAllAsync(sfh, Buffer.from(snap));
+        while (blocks.length) await writeAllAsync(sfh, blocks.shift());
         await sfh.sync();
       } finally { await sfh.close(); }
 
@@ -912,7 +913,7 @@ export class StateGraph extends EventEmitter {
       let tmpPath = this._snapshotPath + '.tmp';
       let sfd = fs.openSync(tmpPath, 'w');
       try {
-        writeAllSync(sfd, Buffer.from(JSON.stringify(this._state, null, 2)));
+        for (let block of jsonBlocks(this._state)) writeAllSync(sfd, block);
         fs.fsyncSync(sfd);
       } finally { fs.closeSync(sfd); }
       fs.renameSync(tmpPath, this._snapshotPath);
@@ -1210,9 +1211,11 @@ export class StateGraph extends EventEmitter {
       });
   }
 
-  // Never rejects: a failure is logged and leaves the chat due. Serialization happens before the first await, so the
-  // text written is the state at that moment. A newer message only supersedes it, so the finished write still lands
-  // and the chat stays due until the newest state is stored; a flush, delete or reset makes it stale and it is dropped.
+  // Never rejects: a failure is logged and leaves the chat due. The blocks are read lazily after the first await, so
+  // the chat object must not change once queued: writers replace its top level, its messages array and each message
+  // (see _chatUpdate and storeChatEvent) and never edit them in place. A newer message only supersedes this write, so
+  // the finished write still lands and the chat stays due until the newest state is stored; a flush, delete or reset
+  // makes it stale and it is dropped.
   async _writeChatFile(chatId) {
     this._chatWriteWaiting.delete(chatId);
     if (!this._dirtyChats.has(chatId) || this._deletedChats.has(chatId)) return;
@@ -1222,9 +1225,14 @@ export class StateGraph extends EventEmitter {
     let filePath = path.join(this._chatsDir, `${chatId}.json`);
     let tmpPath = path.join(this._chatsDir, `.${chatId}.${process.pid}.${seq}.tmp`);
     try {
-      let text = this._chatFileText(chatId);
+      let blocks = this._chatFileText(chatId);
       await fsp.mkdir(this._chatsDir, { recursive: true });
-      await fsp.writeFile(tmpPath, text);
+      let handle = await fsp.open(tmpPath, 'w');
+      try {
+        for (let block of blocks) await writeAllAsync(handle, block);
+      } finally {
+        await handle.close();
+      }
       if (flight.stale || this._deletedChats.has(chatId)) {
         fs.rmSync(tmpPath, { force: true });
         return;
@@ -1244,7 +1252,7 @@ export class StateGraph extends EventEmitter {
   _chatFileText(chatId) {
     let chat = this._chatCache.get(chatId);
     if (!chat) throw new Error('newest state is not in memory');
-    return JSON.stringify(chat, null, 2);
+    return jsonBlocks(chat);
   }
 
   _invalidateChatWrite(chatId) {
@@ -1312,7 +1320,7 @@ export class StateGraph extends EventEmitter {
       try {
         let chat = this._chatCache.get(chatId);
         if (!chat) throw new Error('newest state is not in memory');
-        this._replaceChatFileSync(chatId, JSON.stringify(chat, null, 2));
+        this._replaceChatFileSync(chatId, chat);
         this._dirtyChats.delete(chatId);
         this._chatWriteSeq.delete(chatId);
         this._invalidateChatWrite(chatId);
@@ -1332,11 +1340,16 @@ export class StateGraph extends EventEmitter {
     this._trimChatCache();
   }
 
-  _replaceChatFileSync(chatId, text) {
+  _replaceChatFileSync(chatId, chat) {
     let filePath = path.join(this._chatsDir, `${chatId}.json`);
     let tmpPath = path.join(this._chatsDir, `.${chatId}.${process.pid}.exit.tmp`);
     try {
-      fs.writeFileSync(tmpPath, text);
+      let fd = fs.openSync(tmpPath, 'w');
+      try {
+        for (let block of jsonBlocks(chat)) writeAllSync(fd, block);
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.renameSync(tmpPath, filePath);
     } catch (err) {
       fs.rmSync(tmpPath, { force: true });
