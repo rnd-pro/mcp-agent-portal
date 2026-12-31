@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
+import { reviewedDelivery } from '../../src/node/tracker-queue/board-delivery.js';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { useMainCoordinator } from './fixtures/tracker-main-board.js';
 
@@ -205,5 +206,54 @@ describe('Tracker follows the recorded decomposition of the current MAIN result'
     let root = await pendingTree();
     board.sg.set('workflowCards/leaf/metadata/publication/commits', []);
     assert.equal(board.service.trackerDelivery(root), null);
+  });
+});
+
+describe('Tracker accepts a landed approval whose revision differs from the decided artifact', () => {
+  function landedCard(approvalRevision) {
+    let card = {
+      id: 'landed',
+      title: 'Landed card',
+      body: 'Work item.',
+      acceptanceCriteria: ['Done'],
+      metadata: {},
+    };
+    let proof = { runId: 'review-landed', artifactRevision: 'empty-revision', scopeRevision: scopeRevision(card) };
+    return {
+      ...card,
+      metadata: {
+        commitDecision: {
+          ...proof,
+          decision: 'committed',
+          commits: [SHA],
+          landedApprovalRevision: 'approval-revision',
+          at: 1,
+        },
+        commitApproval: { artifactRevision: approvalRevision, committedSha: SHA },
+        publication: { commits: [{ sha: SHA }] },
+      },
+    };
+  }
+
+  function auditFor(card) {
+    return {
+      runId: 'review-landed',
+      status: 'passed',
+      signedBy: 'code-reviewer',
+      artifactRevision: 'empty-revision',
+      scopeRevision: scopeRevision(card),
+    };
+  }
+
+  it('reports the landed commit from the recorded decision, not from Git', () => {
+    let card = landedCard('approval-revision');
+    let verdict = { status: 'approved', artifactRevision: 'empty-revision' };
+    assert.deepEqual(reviewedDelivery(card, auditFor(card), verdict), { commits: [SHA], noCommit: false });
+  });
+
+  it('refuses a landed decision whose approval names another revision than the recorded one', () => {
+    let card = landedCard('some-other-revision');
+    let verdict = { status: 'approved', artifactRevision: 'empty-revision' };
+    assert.equal(reviewedDelivery(card, auditFor(card), verdict), null);
   });
 });
