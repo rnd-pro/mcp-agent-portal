@@ -16,6 +16,8 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 import { workingContentRevision, workingRevision } from '../../src/node/project-graph/technical-context.js';
+import { NO_CONTENT_REVISION } from '../../src/node/project-graph/content-revision.js';
+import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import { auditEvidence } from '../../src/node/owner-controls/audit-evidence.js';
 import { createAuditRunner } from '../../src/node/owner-controls/audit-runner.js';
 import { agentPrincipal, daemonPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
@@ -865,6 +867,222 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(service.getCard(card.id).columnId, 'done');
     assert.equal(headOf(dir), sha);
     assert.equal(service.getCard(card.id).metadata.publication.commits.length, 1);
+  });
+
+  // Reproduces the card whose own reviewed commit landed and was merged into the target: the commit was recorded
+  // under its approval, a later audit PASS on the empty revision opened a new decision after it, and the base
+  // of the card worktree advanced to the merge.
+  const LANDED_REFUSAL_ERRORS = {
+    'changed scope': 'approval_stale',
+    'changed manifest': 'approval_stale',
+    'unmatched commit': 'approval_stale',
+    'approval without a passed revision': 'approval_stale',
+    'dirty file': 'audit_required',
+    'further unmerged commit': 'approval_stale',
+    'revert on the card branch': 'audit_required',
+    'no audit on the current revision': 'audit_required',
+    'an audit hold': 'audit_required',
+  };
+
+  async function landedAndMerged(id) {
+    let dir = await plantAuditedCard(id);
+    fs.writeFileSync(path.join(dir, 'change.js'), 'export default 1;\n');
+    let revision = await contentRevisionOf(id);
+    plantBoardPass(id, revision);
+    await drive();
+    let pending = service.getCard(id).metadata.commitDecisionPending;
+    gitIn(dir, ['add', '--', 'change.js']);
+    let approval = {
+      baseSha: service.getCard(id).metadata.worktree.baseSha,
+      stagedTree: gitIn(dir, ['write-tree']),
+      paths: ['change.js'],
+      reviewedAt: now++,
+      targetBranch: 'main',
+      artifactRevision: revision,
+      message: { subject: 'feat: add reviewed change' },
+      checks: { stagedStat: { ok: true }, artifacts: { ok: true } },
+    };
+    gitIn(dir, ['commit', '-q', '-m', reviewedCommitMessage(approval, id)]);
+    let sha = headOf(dir);
+    let approvalId = createHash('sha256')
+      .update(JSON.stringify([approval.baseSha, approval.stagedTree, approval.paths, approval.reviewedAt]))
+      .digest('hex').slice(0, 16);
+    let card = service.getCard(id);
+    let run = sg.get(`workflowRuns/run-${id}`);
+    let scope = scopeRevision({ ...card, metadata: { ...card.metadata, commitManifest: approval.paths } });
+    let commitAt = now++;
+    sg.commit([
+      {
+        op: 'set',
+        path: `workflowCards/${id}`,
+        value: {
+          ...card,
+          metadata: {
+            ...card.metadata,
+            commitApproval: { ...approval, committedSha: sha },
+            commitManifest: approval.paths,
+            publication: {
+              branch: `agent-portal/${id}`,
+              baseRef: 'main',
+              commits: [{ sha, approvalId, at: commitAt, paths: approval.paths, base: 'main' }],
+            },
+          },
+        },
+      },
+      {
+        op: 'set',
+        path: `workflowRuns/run-${id}`,
+        value: {
+          ...run,
+          roleRouting: { stage: 'audit' },
+          auditRevision: { artifactRevision: revision, scopeRevision: scope, passedAt: approval.reviewedAt - 1 },
+        },
+      },
+    ], 'test:landed-approval');
+    let merged = gitIn(dir, ['commit-tree', `${sha}^{tree}`, '-p', approval.baseSha, '-p', sha, '-m', 'merge']);
+    gitIn(dir, ['update-ref', 'refs/heads/main', merged]);
+    let advanced = service.getCard(id);
+    sg.commit([{ op: 'set', path: `workflowCards/${id}`, value: {
+      ...advanced, metadata: { ...advanced.metadata, worktree: { ...advanced.metadata.worktree, baseSha: merged } },
+    } }], 'test:merged-base');
+    plantBoardPass(id, NO_CONTENT_REVISION);
+    sg.commit([{ op: 'set', path: `workflowCards/${id}`, value: {
+      ...service.getCard(id), metadata: { ...service.getCard(id).metadata, commitDecisionPending: { ...pending, at: now++ } },
+    } }], 'test:second-decision');
+    return { dir, id, sha, merged, approval };
+  }
+
+  it('closes a card whose own audited commit landed and was merged into the target, once and without another audit', async () => {
+    createService();
+    let { dir, id, sha } = await landedAndMerged('merged-own');
+    assert.equal(await contentRevisionOf(id), NO_CONTENT_REVISION);
+    let args = { cardId: id, reason: 'The reviewed commit is merged' };
+    let done = await service.completeCard(args);
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.deepEqual(done.commitDecision.commits, [sha]);
+    assert.equal((await service.completeCard(args)).idempotent, true);
+    await drive();
+    assert.equal(service.getCard(id).columnId, 'done');
+    assert.equal(headOf(dir), sha);
+    assert.equal(service.getCard(id).metadata.publication.commits.length, 1);
+  });
+
+  it('refuses no_commit for a landed approved commit and leaves the decision open for complete_card', async () => {
+    createService();
+    let { sha, id } = await landedAndMerged('merged-no-commit');
+    let pending = service.getCard(id).metadata.commitDecisionPending;
+    let refused = await service.commitCardForCard({ cardId: id, decision: 'no_commit', reason: 'Nothing changed.' }, {});
+    assert.equal(refused.ok, false, JSON.stringify(refused));
+    assert.equal(refused.error, 'commits_recorded');
+    assert.equal(service.getCard(id).metadata.commitDecision, undefined);
+    assert.deepEqual(service.getCard(id).metadata.commitDecisionPending, pending);
+    let done = await service.completeCard({ cardId: id, reason: 'The reviewed commit is merged' });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(done.commitDecision.decision, 'committed');
+    assert.deepEqual(done.commitDecision.commits, [sha]);
+    await drive();
+    assert.equal(service.getCard(id).columnId, 'done');
+    assert.equal(service.getCard(id).metadata.publication.commits.length, 1);
+  });
+
+  it('releases a dependent card exactly once after a merged own commit closes its upstream, and repeats add nothing', async () => {
+    createService();
+    service.createOrUpdateCard({
+      id: 'dependent-merged', title: 'Dependent', body: 'Work item.', columnId: 'in-progress', projectId: 'agent-portal',
+      domain: 'backend', owner: 'orchestrator', acceptanceCriteria: ['Done'], actor: 'test',
+    });
+    let { sha, id } = await landedAndMerged('merged-dependency');
+    assert.equal(service.linkDependency({ cardId: 'dependent-merged', dependsOn: ['merged-dependency'] }).ok, true);
+    assert.equal(service.getCard('dependent-merged').lifecycle, 'blocked');
+    let done = await service.completeCard({ cardId: id, reason: 'The reviewed commit is merged' });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(service.getCard('dependent-merged').lifecycle, 'blocked', 'still blocked before the close');
+    await drive();
+    assert.equal(service.getCard(id).columnId, 'done');
+    assert.equal(service.getCard('dependent-merged').lifecycle, 'blocked', 'the release waits for the release tick');
+    let released = service.releaseDependencies(DEFAULT_WORKFLOW_BOARD_ID).released;
+    assert.deepEqual(released.map(entry => entry.cardId), ['dependent-merged'], 'the release tick releases the dependent card once');
+    assert.equal(service.getCard('dependent-merged').lifecycle, 'queued');
+    assert.equal(service.releaseDependencies(DEFAULT_WORKFLOW_BOARD_ID).released.length, 0, 'a further tick releases nothing');
+    let again = await service.completeCard({ cardId: id, reason: 'The reviewed commit is merged' });
+    assert.equal(again.idempotent, true, JSON.stringify(again));
+    await drive();
+    assert.equal(service.getCard(id).metadata.publication.commits.length, 1);
+    assert.deepEqual(service.getCard(id).metadata.commitDecision.commits, [sha]);
+    assert.equal(service.releaseDependencies(DEFAULT_WORKFLOW_BOARD_ID).released.length, 0);
+  });
+
+  it('refuses an idempotent close of a committed card in a rejection column, and of a closed no-commit card with another reason', async () => {
+    createService();
+    let { id } = await landedAndMerged('shortcut-rejected');
+    let done = await service.completeCard({ cardId: id, reason: 'The reviewed commit is merged' });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    sg.merge(`workflowCards/${id}`, { columnId: 'rejected' }, 'test:rejected-column');
+    let rejected = await service.completeCard({ cardId: id, reason: 'The reviewed commit is merged' });
+    assert.notEqual(rejected.idempotent, true, JSON.stringify(rejected));
+    assert.equal(rejected.ok, false, JSON.stringify(rejected));
+    let other = 'closed-no-commit';
+    service.createOrUpdateCard({
+      id: other, title: 'No commit', body: 'Work item.', columnId: 'done', projectId: 'agent-portal',
+      domain: 'backend', owner: 'orchestrator', acceptanceCriteria: ['Done'], actor: 'test',
+    });
+    sg.merge(`workflowCards/${other}`, {
+      metadata: { ...service.getCard(other).metadata, commitDecision: { decision: 'no_commit', reason: 'Nothing changed.' } },
+    }, 'test:closed-no-commit');
+    let reasoned = await service.completeCard({ cardId: other, reason: 'Another reason' });
+    assert.equal(reasoned.ok, false, JSON.stringify(reasoned));
+    assert.notEqual(reasoned.idempotent, true, JSON.stringify(reasoned));
+  });
+
+  it('refuses the landed approval when the card changed, the commit is unmatched or its work is not delivered', async () => {
+    let cases = {
+      'changed scope': (id, card) => ({ ...card, title: 'Changed scope' }),
+      'changed manifest': (id, card) => ({ ...card, metadata: { ...card.metadata, commitManifest: ['other.js'] } }),
+      'unmatched commit': (id, card) => ({ ...card, metadata: {
+        ...card.metadata, publication: { ...card.metadata.publication, commits: card.metadata.publication.commits.map(entry => ({ ...entry, approvalId: 'foreign' })) },
+      } }),
+      'approval without a passed revision': (id, card) => ({ ...card, metadata: {
+        ...card.metadata, commitApproval: { ...card.metadata.commitApproval, artifactRevision: 'never-audited' },
+      } }),
+    };
+    for (let [name, change] of Object.entries(cases)) {
+      createService();
+      let id = `refuse-${name.replace(/\W+/g, '-')}`;
+      await landedAndMerged(id);
+      let card = service.getCard(id);
+      sg.commit([{ op: 'set', path: `workflowCards/${id}`, value: change(id, card) }], 'test:refuse');
+      let result = await service.completeCard({ cardId: id, reason: 'Refuse' });
+      assert.equal(result.ok, false, name);
+      assert.equal(result.error, LANDED_REFUSAL_ERRORS[name], `${name}: ${JSON.stringify(result)}`);
+      await drive();
+      assert.notEqual(service.getCard(id).columnId, 'done', name);
+    }
+  });
+
+  it('refuses the landed approval after dirty work, further commits, a revert or a missing audit of the current revision', async () => {
+    let cases = {
+      'dirty file': dir => fs.writeFileSync(path.join(dir, 'stray.js'), 'x\n'),
+      'further unmerged commit': dir => gitIn(dir, ['commit', '-q', '--allow-empty', '-m', 'work after merge']),
+      'revert on the card branch': dir => gitIn(dir, ['revert', '--no-edit', 'HEAD']),
+      'no audit on the current revision': (dir, id) => plantBoardPass(id, 'another-revision'),
+      'an audit hold': (dir, id) => {
+        let card = service.getCard(id);
+        sg.commit([{ op: 'set', path: `workflowCards/${id}`, value: {
+          ...card, metadata: { ...card.metadata, independentAudit: { status: 'held', reason: 'Held by the owner.' } },
+        } }], 'test:audit-hold');
+      },
+    };
+    for (let [name, change] of Object.entries(cases)) {
+      createService();
+      let id = `refuse-work-${name.replace(/\W+/g, '-')}`;
+      let { dir } = await landedAndMerged(id);
+      change(dir, id);
+      let result = await service.completeCard({ cardId: id, reason: 'Refuse' });
+      assert.equal(result.ok, false, name);
+      assert.equal(result.error, LANDED_REFUSAL_ERRORS[name], `${name}: ${JSON.stringify(result)}`);
+      await drive();
+      assert.notEqual(service.getCard(id).columnId, 'done', name);
+    }
   });
 
   it('refuses completion after manifest or artifact drift', async () => {
