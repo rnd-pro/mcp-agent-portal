@@ -270,20 +270,25 @@ or an exhausted automatic retry limit records a visible `guard` wait. The card s
 
 The board pass audits liveness without a model (`auditBoardLiveness`). A card has stopped when it rests in an automatic
 column longer than the column's stale age, and no run, queue entry, retry, person, prerequisite or child card proves that
-it goes on. That covers cards that never ran, waits for a stopped card, a recovery past its due time and idle MAIN chains.
-The pass moves and starts nothing for it: it records reason and time once in `metadata.stoppedSince`, logs a new stop
-once, and removes the record when the card goes on. The card view shows it as `stopped`, and the runtime snapshot names it
-to MAIN and to the project's own orchestrator. A card whose files are held by a card that nothing continues has stopped
-too: the orchestrator of the holder gets one return for that wait, with both cards, the files and the reasons, and
-decides. The record of a recovery is no run. A dependency wait past 24 hours returns to the orchestrator only when no
+it goes on. A queue entry proves nothing while the card has a blocker. That covers cards that never ran, waits for a
+stopped card, a recovery past its due time and idle MAIN chains. A card that a person has to start or move on has not
+stopped, nor has one that only waits for it. The pass moves and starts nothing for a stop: it records reason and time once
+in `metadata.stoppedSince`, logs a new stop once, and removes the record when the card goes on or the board is stopped or
+in maintenance. The card view shows it as `stopped`, and the runtime snapshot names it to MAIN and to the project's own
+orchestrator. The record of a recovery is no run. A dependency wait past 24 hours returns to the orchestrator only when no
 prerequisite is proven to go on.
 
-A worker that ends while the owner's pause holds its card, or that a pause stops at its checkpoint, uses up no automatic
-resume, recovery attempt or run of the run limit.
+Cards whose files are held by a card that nothing continues have stopped too: the orchestrator of the holder gets one
+return for all of them, with the cards, the files and the reasons, as soon as it can start, and decides.
+
+A worker that ends while a pause a person asked for holds its card (`suspension.byPerson`), or that such a pause stops at
+its checkpoint, uses up no automatic resume, recovery attempt or run of the run limit. A pause by an agent counts.
 
 MAIN hears of its restart or update once by its result. One that gives none within the limit of its recorded phase plus
 10 minutes, with no update helper running, is reported once as `stalled` with phase, times and evidence
-(`change-results.js`), and its card gets one turn to decide. Nothing is repeated, and a later result is still delivered.
+(`change-results.js`), and its card gets one turn to decide. It has to stay past that time for 24 periodic checks of one
+process in a row, about two minutes, so that after a sleep of the computer the change can go on or end first. Nothing is
+repeated, and a later result is still delivered.
 
 A parent card hears of a child once per outcome (`src/node/orchestration/child-outcomes.js`): the child closed with no
 work open below it, stopped, or asks a person. A finished stage run of an open child is not reported. A failed run is
