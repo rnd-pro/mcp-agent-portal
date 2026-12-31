@@ -758,17 +758,17 @@ describe('a card that waits for the files of another card', () => {
   let fileNotices = () => cardOf('holder').metadata.returns.filter(event => event.eventId?.startsWith('file-claims-stop:'));
 
   // The audit of the holder passed, and its files are not committed.
-  async function auditedHolder() {
-    createCard('holder', ['src/a.js']);
-    await start('holder');
-    writeFiles(copyOf('holder').path, { 'src/a.js': 'a2\n' });
-    await finish('holder');
-    stateGraph.merge('workflowCards/holder', { columnId: 'quality-audit' }, 'test');
-    await start('holder', { force: true });
-    await finish('holder', 'Checked.\nWORKFLOW_RESULT: completed\nCOMPLETION_PROOF: PASS');
-    let { id: runId } = runOf('holder');
-    let { metadata } = cardOf('holder');
-    stateGraph.merge('workflowCards/holder', {
+  async function auditedHolder(id = 'holder', file = 'src/a.js') {
+    createCard(id, [file]);
+    await start(id);
+    writeFiles(copyOf(id).path, { [file]: 'a2\n' });
+    await finish(id);
+    stateGraph.merge(`workflowCards/${id}`, { columnId: 'quality-audit' }, 'test');
+    await start(id, { force: true });
+    await finish(id, 'Checked.\nWORKFLOW_RESULT: completed\nCOMPLETION_PROOF: PASS');
+    let { id: runId } = runOf(id);
+    let { metadata } = cardOf(id);
+    stateGraph.merge(`workflowCards/${id}`, {
       metadata: {
         ...metadata,
         commitDecisionPending: {
@@ -781,7 +781,7 @@ describe('a card that waits for the files of another card', () => {
           detail: 'Audit PASSED. Decide on the commit.',
         }, {
           now: clock,
-          correlationId: 'holder',
+          correlationId: id,
           raisedBy: 'daemon',
           runId,
           eventId: `commit-decision-${runId}`,
@@ -789,7 +789,7 @@ describe('a card that waits for the files of another card', () => {
       },
     }, 'test');
     await ticks(2);
-    assert.equal(runOf('holder').status, 'running', 'the orchestrator decides on the commit');
+    assert.equal(runOf(id).status, 'running', 'the orchestrator decides on the commit');
   }
 
   function queueWaiter(id = 'waiter') {
@@ -865,6 +865,28 @@ describe('a card that waits for the files of another card', () => {
     await ticks(3);
     assert.equal(fileNotices().length, 1);
     assert.equal(turnsOf('holder').length, turns + 1);
+  });
+
+  it('tells each of two stopped holders once for each waiting card', async () => {
+    await auditedHolder();
+    await finish('holder', 'The other card goes first.\nWORKFLOW_RESULT: needs_follow_up');
+    await auditedHolder('second', 'src/b.js');
+    queueWaiter();
+    let noticesOf = id => (cardOf(id).metadata.returns ?? []).filter(event => event.eventId?.startsWith('file-claims-stop:')).length;
+    let settle = async () => {
+      for (let round = 0; round < 6; round += 1) {
+        for (let id of ['holder', 'second']) {
+          if (runOf(id).status === 'running') await finish(id, 'Nothing new.\nWORKFLOW_RESULT: needs_follow_up');
+        }
+        clock += 2 * 3_600_000;
+        await ticks(3);
+      }
+    };
+    await settle();
+    assert.deepEqual([noticesOf('holder'), noticesOf('second')], [1, 1]);
+    queueWaiter('waiter-late');
+    await settle();
+    assert.deepEqual([noticesOf('holder'), noticesOf('second')], [2, 2], 'only the new waiting card is news');
   });
 
   it('adds no run and no transition for a repeated refusal', async () => {

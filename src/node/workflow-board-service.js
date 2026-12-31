@@ -176,6 +176,7 @@ import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORK
 import { journalEventId, journalEvents } from './orchestration/orchestration-journal.js';
 import { createChildOutcomes, lostResultsBlock } from './orchestration/child-outcomes.js';
 import { createMainResults } from './orchestration/main-results.js';
+import { createStopVerdicts } from './orchestration/stop-verdicts.js';
 import { createStopLadder } from './orchestration/stop-ladder.js';
 import { contextStopOf, fitsNow, withoutContextStop } from './orchestration/context-hold.js';
 import { CONTEXT_WINDOW_EXCEEDED } from './orchestration/turn-context.js';
@@ -3855,10 +3856,10 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // The holder of files a queued card needs that nothing continues, and why, or null while each holder goes on.
-  function stoppedFileHolder(board, card, entry) {
+  function stoppedFileHolder(board, card, entry, verdicts) {
     let files = fileWaitOf(card, entry);
     for (let holder of files?.holders ?? []) {
-      let { proof, reason } = mainResults.progress(holder);
+      let { proof, reason } = verdicts.progress(holder);
       let undecided = proof === 'gap' && leftCommitOpen(board, holder, card);
       if (!proof || undecided) {
         return {
@@ -5866,37 +5867,37 @@ export function createWorkflowBoardService(opts = {}) {
       && (!columnAutoAdvances(board, card.columnId) || !workRunsOf(card.id).length && !startsOnItsOwn(board, card));
   }
 
-  // The prerequisite that keeps a card from its release because it stopped or cannot be met, itself or through its own.
-  function stoppedUpstreamOf(board, card, seen = new Set([card.id])) {
-    let open = openUpstreamOf(board, card);
-    let isStopped = item => {
-      if (!item.id || closedAs(item) || seen.has(item.id)) return true;
-      if (mainResults.progress(item).proof) return false;
-      if (progressOf(item).stopped) return true;
-      let itemBoard = boardOf(item);
-      if (!itemBoard) return true;
-      return openUpstreamOf(itemBoard, item).length ? Boolean(stoppedUpstreamOf(itemBoard, item, new Set(seen).add(item.id)))
-        : !restsForPerson(itemBoard, item);
-    };
-    let stopped = open.filter(isStopped);
-    return card.metadata?.joinPolicy && stopped.length < open.length ? null : stopped[0] ?? null;
+  // Why a closed card still keeps a card that waits for it.
+  function closedReason(card, waiter) {
+    if (closedAs(card) === 'rejected') return 'It was rejected.';
+    let { releaseWhen } = cardDependsOn(waiter).find(dep => dep.cardId === card.id);
+    let missing = {
+      audit_passed: 'without a passed audit',
+      run_success: 'without a successful run',
+    }[releaseWhen] ?? 'in a column that the waiting board does not count as done';
+    return `It is done, but ${missing}.`;
   }
 
-  // The reason of a wait for prerequisites that names the one that stopped, also beside one that a person has to start.
-  function upstreamStopReason(board, card, stopped, reason) {
-    let nameOf = item => item.id ?? item.cardId;
-    let named = openUpstreamOf(board, card).find(item => !item.id || !mainResults.progress(item).proof);
-    if (nameOf(named) === nameOf(stopped)) return reason;
-    let cause = stopped.reason ?? (closedAs(stopped) ? 'It was rejected.' : mainResults.progress(stopped).reason);
-    return `It waits for "${stopped.title}", which cannot go on: ${cause}`;
+  function stopVerdicts() {
+    return createStopVerdicts({
+      progressOf,
+      progressWith: mainResults.progress,
+      upstreamOf: card => {
+        let board = boardOf(card);
+        return board && openUpstreamOf(board, card);
+      },
+      closedAs,
+      closedReason,
+      restsForPerson: card => restsForPerson(boardOf(card), card),
+    });
   }
 
   // Why and since when an open card without a run stopped, or null while it goes on, waits for a person or rests between
   // two steps. A named wait has its own driver, except a wait for a card that stopped and a recovery past its time.
-  function stopOfCard(board, card, record) {
+  function stopOfCard(board, card, record, verdicts) {
     if (record?.cause === 'file_claims') {
       let entry = liveQueueEntryForCard(board.id, card.id);
-      let stop = stoppedFileHolder(board, card, entry);
+      let stop = stoppedFileHolder(board, card, entry, verdicts);
       return stop && {
         reason: compactRedacted(`It waits for ${stop.paths.join(', ')}, held by card ${stop.holder.id}: ${stop.reason}`, 320),
         since: entry.capacityWait.since,
@@ -5907,14 +5908,16 @@ export function createWorkflowBoardService(opts = {}) {
     if (record && !upstream && !overdue || !columnAutoAdvances(board, card.columnId)) return null;
     let runs = workRunsOf(card.id);
     if (!upstream && !runs.length && !startsOnItsOwn(board, card)) return null;
-    let progress = mainResults.progress(card);
+    let progress = verdicts.progress(card);
     // Without a wait for its child cards MAIN has not read its newest input, and their work does not bring that turn.
-    if (progress.proof && (record || !isMainCard(card) || progressOf(card).proof)) return null;
+    if (progress.proof && (record || !isMainCard(card) || verdicts.own(card).proof)) return null;
     if (upstream) {
-      let stopped = stoppedUpstreamOf(board, card);
+      let stopped = verdicts.stoppedUpstream(card);
       return stopped && {
-        reason: compactRedacted(upstreamStopReason(board, card, stopped, progress.reason), 320),
+        reason: compactRedacted(stopped.reason, 320),
         since: lastWorkAt(card, runs),
+        // The card cannot work between two stops of its prerequisites. A count, a time or an ID is a detail of one stop.
+        key: compactRedacted(`${stopped.id}: ${stopped.cause.replace(/\S*\d\S*/g, '#')}`, 320),
       };
     }
     let start = runs.length || cardStageAction(board, card) === 'execute' ? null : autoOrchestrationCandidate(board, card);
@@ -5935,6 +5938,7 @@ export function createWorkflowBoardService(opts = {}) {
     let currentNow = now();
     let frozen = [];
     let waiting = [];
+    let verdicts = stopVerdicts();
     for (let card of boardWorkCards(board.id)) {
       if (classifier.isTerminal(card.columnId) || activeRunForCard(card.id)) continue;
       let record = deriveCardWaiting(board, withoutIdleError(card), {
@@ -5945,7 +5949,7 @@ export function createWorkflowBoardService(opts = {}) {
         hasActiveRun: false,
       });
       if (record) waiting.push({ cardId: card.id, columnId: card.columnId, reason: record.reason });
-      let stop = stopOfCard(board, card, record);
+      let stop = stopOfCard(board, card, record, verdicts);
       if (!stop) continue;
       frozen.push({
         cardId: card.id,
@@ -5965,19 +5969,22 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // Each stop is recorded once on its card, and the views and the orchestrators read the same reason and time. The record
-  // ends with the stop. The announced time stays, so a stop is announced once, also after a restart or a turn that
-  // changed nothing.
+  // ends with the stop. The keys of the announced stops stay until another stop begins, so a stop is announced once, also
+  // after a restart, a turn that changed nothing or while two stopped prerequisites take turns. The key is the time of the
+  // stop, or the prerequisite that stopped and why.
   function recordStops(board, frozen) {
     let stops = new Map(frozen.map(item => [item.cardId, item]));
     return boardWorkCards(board.id).flatMap(card => {
       let stop = stops.get(card.id);
       let known = card.metadata?.stoppedSince;
       if (known?.at === stop?.since && known?.reason === stop?.reason) return [];
-      let isNew = Boolean(stop) && card.metadata?.stopAnnouncedAt !== stop.since;
+      let key = stop?.key ?? stop?.since;
+      let announced = card.metadata?.stopsAnnounced ?? [];
+      let isNew = Boolean(stop) && !announced.includes(key);
       persistCardMetadata(clone(card), metadata => {
         if (stop) {
           metadata.stoppedSince = { at: stop.since, reason: stop.reason };
-          metadata.stopAnnouncedAt = stop.since;
+          if (isNew) metadata.stopsAnnounced = known ? [...announced, key] : [key];
         } else delete metadata.stoppedSince;
       });
       return isNew ? [stop] : [];
@@ -5987,14 +5994,15 @@ export function createWorkflowBoardService(opts = {}) {
   // Cards wait for files of a card that nothing continues: the orchestrator of the holder gets one turn for all of them,
   // once it can start. The mark on a queue entry lasts as long as its wait.
   function tellFileHolders(board, frozen) {
+    let verdicts = stopVerdicts();
     let waits = frozen.flatMap(({ cardId }) => {
       let entry = liveQueueEntryForCard(board.id, cardId);
-      let stop = entry && stoppedFileHolder(board, stateGraph.get(`workflowCards/${cardId}`), entry);
+      let stop = entry && stoppedFileHolder(board, stateGraph.get(`workflowCards/${cardId}`), entry, verdicts);
       return stop ? [{ ...stop, entry }] : [];
     });
     for (let [holderId, group] of Map.groupBy(waits, wait => wait.holder.id)) {
       let { holder, reason } = group[0];
-      let fresh = group.filter(({ entry }) => entry.toldHolder !== holderId);
+      let fresh = group.filter(({ entry }) => !entry.toldHolders?.includes(holderId));
       let { actor, mayStart } = nextActor(holder);
       if (!fresh.length || actor !== 'orchestrator' || !mayStart || holder.blockers?.length || heldByPause(holderId)) continue;
       let needs = group.map(({ entry, paths }) => `card ${entry.cardId} needs ${paths.join(', ')}`).join('; ');
@@ -6007,7 +6015,7 @@ export function createWorkflowBoardService(opts = {}) {
         path: `workflowQueueEntries/${entry.admissionId}`,
         value: {
           ...entry,
-          toldHolder: holderId,
+          toldHolders: [...entry.toldHolders ?? [], holderId],
         },
       })), sourceForPrincipal(daemonPrincipal()));
     }

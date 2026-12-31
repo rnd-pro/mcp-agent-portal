@@ -352,6 +352,101 @@ describe('stopped cards', () => {
       });
     }
 
+    it('names the condition that a closed prerequisite does not meet', () => {
+      for (let [releaseWhen, text] of [['audit_passed', /done, but without a passed audit/], ['run_success', /done, but without a successful run/]]) {
+        let harness = boardIn('armed');
+        harness.readyCard('other', {
+          columnId: 'done',
+        });
+        harness.readyCard('dependent');
+        harness.service.linkDependency({
+          cardId: 'dependent',
+          dependsOn: [{
+            cardId: 'other',
+            releaseWhen,
+          }],
+        });
+        harness.clock.value += 2 * HOUR_MS;
+        let [{ reason }] = harness.service.auditBoardLiveness(harness.board.id).frozen;
+        assert.match(reason, text);
+        assert.doesNotMatch(reason, /rejected|circle/);
+      }
+    });
+
+    it('announces a second stop by another prerequisite or cause, but no detail and no turn between two of them', async () => {
+      let alerts = [];
+      let harness = openBoard({
+        onLivenessAlert: stopped => alerts.push(...stopped.filter(entry => entry.cardId === 'dependent').map(entry => entry.reason)),
+      });
+      harness.service.updateWorkflowBoard({
+        patch: {
+          mode: 'armed',
+        },
+        actor: 'test',
+        reason: 'test',
+      });
+      for (let id of ['one', 'two']) {
+        harness.readyCard(id, {
+          columnId: 'in-progress',
+        });
+      }
+      harness.readyCard('dependent');
+      harness.service.linkDependency({
+        cardId: 'dependent',
+        dependsOn: ['one', 'two'],
+      });
+      let passWith = async blockers => {
+        for (let [id, list] of Object.entries(blockers)) {
+          harness.patchCard(id, {
+            blockers: list,
+          });
+        }
+        harness.clock.value += 2 * HOUR_MS;
+        await harness.service.reconcileTick.tickOnce();
+        await harness.service.reconcileTick.tickOnce();
+        return alerts.length;
+      };
+      assert.equal(await passWith({ one: ['No access.'] }), 1);
+      assert.equal(await passWith({ one: [] }), 1);
+      assert.equal(harness.card('dependent').metadata.stoppedSince, undefined);
+      assert.equal(await passWith({ one: ['Try 1 of 3 failed.'] }), 2, 'another cause');
+      assert.equal(await passWith({ one: ['Try 2 of 3 failed.'] }), 2, 'a detail');
+      assert.match(harness.card('dependent').metadata.stoppedSince.reason, /Try 2 of 3/);
+      assert.equal(await passWith({ one: [], two: ['No access.'] }), 3, 'another prerequisite');
+      assert.equal(await passWith({ one: ['Try 3 of 3 failed.'] }), 3, 'both were announced');
+      assert.equal(await passWith({ one: [] }), 3);
+    });
+
+    it('judges a dense plan without walking each path', () => {
+      for (let waitsForPerson of [false, true]) {
+        let harness = boardIn(waitsForPerson ? 'armed' : 'autonomous');
+        harness.readyCard('c0', waitsForPerson ? {
+          columnId: 'in-progress',
+        } : {
+          acceptanceCriteria: [],
+        });
+        for (let index = 1; index < 20; index += 1) {
+          harness.readyCard(`c${index}`);
+          harness.service.linkDependency({
+            cardId: `c${index}`,
+            dependsOn: [1, 2, 3].filter(back => back <= index).map(back => `c${index - back}`),
+          });
+        }
+        harness.clock.value += 2 * HOUR_MS;
+        let get = harness.sg.get;
+        let reads = 0;
+        harness.sg.get = (...args) => {
+          if (args[0] === 'workflowCards/c0' && (reads += 1) > 2000) throw new Error('The audit walks each path.');
+          return get.apply(harness.sg, args);
+        };
+        try {
+          assert.equal(frozenIds(harness).length, waitsForPerson ? 0 : 20);
+        } finally {
+          harness.sg.get = get;
+        }
+      }
+    });
+
     it('reports no wait for a card in a column that a person moves on', () => {
       let harness = boardIn('autonomous');
       workedCard(harness, 'held');

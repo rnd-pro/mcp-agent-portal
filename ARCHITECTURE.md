@@ -269,14 +269,16 @@ edge. A running turn changes the lifecycle. An undecided turn, a repeated plan, 
 or an exhausted automatic retry limit records a visible `guard` wait. The card stays in its stage.
 
 The board pass audits liveness without a model (`auditBoardLiveness`). A card has stopped when it rests in an automatic
-column longer than the column's stale age, and no run, queue entry, retry, person, prerequisite or child card proves that
-it goes on. A queue entry proves nothing while the card has a blocker. That covers cards that never ran, waits for a
-stopped card, a recovery past its due time and idle MAIN chains. A card that a person has to start or move on has not
-stopped, nor has one that only waits for it. The pass moves and starts nothing for a stop: it records reason and time once
-in `metadata.stoppedSince`, logs a new stop once, and removes the record when the card goes on or the board is stopped or
-in maintenance. The card view shows it as `stopped`, and the runtime snapshot names it to MAIN and to the project's own
-orchestrator. The record of a recovery is no run. A dependency wait past 24 hours returns to the orchestrator only when no
-prerequisite is proven to go on.
+column longer than the column's stale age, and no run, queue entry, retry, person, prerequisite or child card proves
+that it goes on. A queue entry proves nothing while the card has a blocker. That covers cards that never ran, waits for
+a stopped card, a recovery past its due time and idle MAIN chains. A card that a person has to start or move on has not
+stopped, nor has one that only waits for it. The audit judges each card once (`orchestration/stop-verdicts.js`): the set
+of cards that can go on grows through the prerequisites until nothing changes, and the rest, circles included, has
+stopped. The pass moves and starts nothing for a stop: it records reason and time once in `metadata.stoppedSince`, logs
+a new stop once (for a waiting card also another stopped prerequisite or cause), and removes the record when the card
+goes on or the board is stopped or in maintenance. The card view shows it as `stopped`, and the runtime snapshot names
+it to MAIN and to the project's own orchestrator. The record of a recovery is no run. A dependency wait past 24 hours
+returns to the orchestrator only when no prerequisite is proven to go on.
 
 Cards whose files are held by a card that nothing continues have stopped too: the orchestrator of the holder gets one
 return for all of them, with the cards, the files and the reasons, as soon as it can start, and decides.
