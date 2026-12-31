@@ -148,6 +148,17 @@ export function createBoardHarness(options = {}) {
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, runtimeTasks);
   }
 
+  // The paused run of a card reaches its safe checkpoint.
+  async function suspend(cardId) {
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(runOf(cardId).taskIds.map(id => [id, {
+      id,
+      status: 'completed',
+      suspended: {
+        reachedAt: clock.value,
+      },
+    }])));
+  }
+
   async function close() {
     await sg.flushChatWrites();
     while (sg._walFlushing) await new Promise(resolve => setImmediate(resolve));
@@ -169,6 +180,7 @@ export function createBoardHarness(options = {}) {
     trackedCard,
     runOf,
     finish,
+    suspend,
     requestFixtureStage,
     close,
     remove,

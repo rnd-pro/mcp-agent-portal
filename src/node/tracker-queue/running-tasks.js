@@ -13,7 +13,7 @@ export function createRunningTasks(context) {
   let {
     dispatcher, fields, guardFields, inputFields, owner, journal, history, archivedTasks, alert, now, startsHeld,
     assignedHere, takenHere, asksToRun, applyTaskEvents, revisionVerified, yieldToClaimHolder,
-    writeRow, claimStartPatch, release, finish, recoverDelivery, renewClaim, reportPause, reportProgress,
+    writeRow, claimStartPatch, release, finish, recoverDelivery, renewClaim, reportPause, reportProgress, advanceHandoff,
   } = context;
 
   async function dispatch(entry, task, result) {
@@ -134,6 +134,17 @@ export function createRunningTasks(context) {
       }
       let entry = await applyTaskEvents(active, task, result);
       if (entry.state !== 'running') return;
+      if (entry.handoff && task) {
+        // It came back with a new project that is still being edited.
+        if (assignedHere(task)) {
+          await renewClaim(entry, task);
+          return;
+        }
+        let handoff = await advanceHandoff(entry, task);
+        if (handoff.conflict) await yieldToClaimHolder(handoff.entry, task);
+        else if (!handoff.occupies) notOccupying.add(entry.taskId);
+        return;
+      }
       // A task the owner paused keeps its claim and the pause acknowledgement until it resumes.
       if (entry.paused) {
         let shown = await reportPause(entry, task);

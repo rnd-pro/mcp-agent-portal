@@ -18,6 +18,8 @@ const RETRY_MS = [
   5 * 60_000,
   30 * 60_000,
 ];
+// A later moment can answer these otherwise.
+const RETRIED = ['no_answer', 'push_failed'];
 const CLOSED_KEPT_MS = 7 * 24 * 60 * 60_000;
 const CARD_BRANCH = /^agent-portal\/[\w.-]+$/;
 // The owner decided these, or there is nowhere to push to: the orchestrator is not woken.
@@ -188,6 +190,19 @@ export function createBranchPush({ stateGraph, now, source, ruleOf, placeOf, isB
         at: now(),
       });
       queueMicrotask(() => start(stateGraph.get(`${PUSHES}/${card.id}`)));
+    },
+
+    /**
+     * One more try for a push that was given up without a final answer.
+     * @param {string} cardId
+     * @returns {boolean} whether it started
+     */
+    retry(cardId) {
+      let record = stateGraph.get(`${PUSHES}/${cardId}`);
+      if (record?.state !== 'stopped' || !RETRIED.includes(record.code)) return false;
+      settle(record, { state: 'due', nextAt: now(), attempts: RETRY_MS.length, isUntold: false });
+      start(record);
+      return true;
     },
 
     /** Starts what is due, hands over what stopped and forgets what is over. Returns at once and never throws. */

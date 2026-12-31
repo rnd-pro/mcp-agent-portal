@@ -44,6 +44,64 @@ export function githubRepository(url) {
   return url.match(GITHUB)?.[1] ?? null;
 }
 
+async function network(args, dir, { ssh, pins }, timeoutMs) {
+  return runProcessWithWatchdog('git', ['-c', 'core.askPass=', ...(ssh ? ['-c', `core.sshCommand=${ssh}`] : []), ...pins, ...args], {
+    cwd: dir, env: { ...process.env, ...QUIET_ENV, LC_ALL: 'C' }, silent: true, collect: true, timeoutMs, inactivityMs: timeoutMs, label: `git ${args[0]}`,
+  });
+}
+
+function unanswered(error) {
+  throw new PushRefusal('no_answer', `the remote gave no answer: ${error.stderr || error.message}`, { isFinal: false });
+}
+
+/**
+ * @typedef {object} RemoteWay
+ * @property {string} url
+ * @property {string|null} ssh null: what Git is set to
+ * @property {string[]} pins
+ * @property {number} [readMs] the time limit of one read
+ */
+
+/**
+ * @param {string} dir
+ * @param {RemoteWay} way
+ * @returns {Promise<{ heads: Map<string, string>, main: string|null }>} the branches and the name of the default one
+ */
+export async function branchesOf(dir, way) {
+  let { stdout } = await network(['ls-remote', '--symref', '--', way.url, 'HEAD', 'refs/heads/*'], dir, way, way.readMs ?? READ_MS).catch(unanswered);
+  let heads = new Map([...stdout.matchAll(/^([0-9a-f]{40,64})\trefs\/heads\/(.+)$/gm)].map(([, sha, name]) => [name, sha]));
+  return { heads, main: stdout.match(/^ref: refs\/heads\/(.+)\tHEAD$/m)?.[1] ?? null };
+}
+
+let isKnown = async (dir, sha) => (await plainGit(['cat-file', '-e', `${sha}^{commit}`], dir)).ok;
+
+/**
+ * @param {string} dir
+ * @param {string} sha
+ * @param {string} part
+ * @returns {Promise<boolean>} whether the commit has the part in its history
+ */
+export let contains = async (dir, sha, part) => (await plainGit(['merge-base', '--is-ancestor', part, sha], dir, { keepShallow: true })).ok;
+
+/**
+ * Reads the commits behind the names that matter here. No branch moves.
+ * @param {string} dir
+ * @param {RemoteWay} way
+ * @param {Map<string, string>} heads
+ * @param {string[]} names
+ * @returns {Promise<void>}
+ */
+export async function fetchUnknown(dir, way, heads, names) {
+  let missing = [];
+  for (let name of new Set(names)) {
+    if (heads.has(name) && !await isKnown(dir, heads.get(name))) missing.push(`refs/heads/${name}`);
+  }
+  if (!missing.length) return;
+  await network([
+    '-c', 'core.hooksPath=/dev/null', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--no-auto-maintenance', '--', way.url, ...missing,
+  ], dir, way, way.readMs ?? READ_MS).catch(unanswered);
+}
+
 /**
  * @typedef {object} PushTarget
  * @property {string} dir the checkout to push from
@@ -90,16 +148,6 @@ export function createRemoteBranch({ ruleOf, isRecorded, repositoryOf = githubRe
     throw new PushRefusal('unknown_address', 'the push address of origin cannot be fixed for the push');
   }
 
-  async function network(args, dir, { ssh, pins }, timeoutMs) {
-    return runProcessWithWatchdog('git', ['-c', 'core.askPass=', '-c', `core.sshCommand=${ssh}`, ...pins, ...args], {
-      cwd: dir, env: { ...process.env, ...QUIET_ENV, LC_ALL: 'C' }, silent: true, collect: true, timeoutMs, inactivityMs: timeoutMs, label: `git ${args[0]}`,
-    });
-  }
-
-  function unanswered(error) {
-    throw new PushRefusal('no_answer', `the remote gave no answer: ${error.stderr || error.message}`, { isFinal: false });
-  }
-
   // The address Git will contact, after every rewriting of the configuration, and what the owner allows for it.
   async function permitted(dir) {
     let listed = await plainGit(['remote', 'get-url', '--push', '--all', 'origin'], dir);
@@ -117,27 +165,6 @@ export function createRemoteBranch({ ruleOf, isRecorded, repositoryOf = githubRe
     }
     if (!rule.excludedPaths) throw new PushRefusal('permission_malformed', `"Excluded paths" in the permission for ${repository} cannot be read; it needs the form "Excluded paths: folder/, other/folder/."`);
     return { url, repository, excludedPaths: rule.excludedPaths, ssh: await sshCommand(dir), pins: await pinned(dir, url) };
-  }
-
-  async function branchesOf(dir, way) {
-    let { stdout } = await network(['ls-remote', '--symref', way.url, 'HEAD', 'refs/heads/*'], dir, way, READ_MS).catch(unanswered);
-    let heads = new Map([...stdout.matchAll(/^([0-9a-f]{40,64})\trefs\/heads\/(.+)$/gm)].map(([, sha, name]) => [name, sha]));
-    return { heads, main: stdout.match(/^ref: refs\/heads\/(.+)\tHEAD$/m)?.[1] ?? null };
-  }
-
-  let isKnown = async (dir, sha) => (await plainGit(['cat-file', '-e', `${sha}^{commit}`], dir)).ok;
-  let contains = async (dir, sha, part) => (await plainGit(['merge-base', '--is-ancestor', part, sha], dir, { keepShallow: true })).ok;
-
-  // The commits behind the names that matter here. No branch moves: they are only read.
-  async function fetchUnknown(dir, way, heads, names) {
-    let missing = [];
-    for (let name of new Set(names)) {
-      if (heads.has(name) && !await isKnown(dir, heads.get(name))) missing.push(`refs/heads/${name}`);
-    }
-    if (!missing.length) return;
-    await network([
-      '-c', 'core.hooksPath=/dev/null', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--no-auto-maintenance', way.url, ...missing,
-    ], dir, way, READ_MS).catch(unanswered);
   }
 
   function pushFailure(error) {

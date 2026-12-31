@@ -8,7 +8,9 @@ import {
   markHandled,
   rebaselineInput,
   queueInputFields,
+  withHandoff,
 } from './input-revision.js';
+import { outcomeOf } from './acceptance-patch.js';
 import { PAUSED_STATUS } from './tracker-continuity.js';
 
 /** @typedef {import('./queue-journal.js').JournalEntry} JournalEntry */
@@ -35,6 +37,7 @@ import { PAUSED_STATUS } from './tracker-continuity.js';
  *   applyOwnerStatus: (entry: JournalEntry, task: TrackerTask, kind: 'cancellation'|'completion'|'pause',
  *     result: PollEvents) => Promise<JournalEntry>,
  *   applyAcceptance: (entry: JournalEntry|undefined, task: TrackerTask, result: PollEvents) => Promise<void>,
+ *   closeHandedOver: (entry: JournalEntry|undefined, task: TrackerTask, result: PollEvents) => Promise<void>,
  *   applyTaskEvents: (entry: JournalEntry, task: TrackerTask|null, result: PollEvents) => Promise<JournalEntry>,
  *   revisionVerified: (entry: JournalEntry, task: TrackerTask|null, report: {revision?: number|null}) => boolean
  * }}
@@ -70,7 +73,8 @@ export function createTaskEvents(context) {
 
   /**
    * Deliver the logical events of a running task (input revisions, status events, reassignment) to the
-   * dispatcher once each, acknowledge them on the row, and release a task that left this worker.
+   * dispatcher once each, acknowledge them on the row, and release a task that left this worker. A dispatcher with
+   * `handoff` says later when a reassigned task can be released (handoff.js).
    * @param {JournalEntry} entry
    * @param {TrackerTask|null} task
    * @param {{events: Array<{taskId: string, kind: string, revision: number}>}} result
@@ -108,6 +112,11 @@ export function createTaskEvents(context) {
         kind: event.kind,
         revision: event.revision,
       });
+      if (entry.handoff) alert.forget('handoff_blocked', entry.taskId);
+      if (event.kind === 'reassignment' && dispatcher.handoff && entry.sessionId) {
+        next = withHandoff(next, now());
+        continue;
+      }
       if (event.kind === 'reassignment' || event.kind === 'cancellation' || event.kind === 'completion') {
         let nextState = event.kind === 'cancellation' ? 'cancelled'
           : event.kind === 'completion' ? 'done'
@@ -203,9 +212,42 @@ export function createTaskEvents(context) {
     });
   }
 
+  /**
+   * The row of a task released to another worker ended there: the card that stayed here closes with it. The row is
+   * the recipient's and is not written.
+   * @param {JournalEntry|undefined} entry
+   * @param {TrackerTask} task
+   * @param {PollEvents} result
+   */
+  async function closeHandedOver(entry, task, result) {
+    if (entry?.state !== 'released' || !entry.sessionId || !dispatcher.applyEvent || assignedHere(task)) return;
+    let outcome = outcomeOf(task.status, statusEvents);
+    let card = outcome && dispatcher.locate?.(task, entry.sessionId).card;
+    if (!card || card.closed) return;
+    let revision = entry.revision ?? 1;
+    /** @type {import('./input-revision.js').TaskEvent} */
+    let event = {
+      kind: 'handed_over',
+      key: `${entry.taskId}:handed_over:${revision}:${entry.statusEvents ?? 0}:${outcome}`,
+      revision,
+      status: task.status,
+      assignee: String(task.fields[fields.assignee] ?? '').trim(),
+      isCancelled: outcome === 'cancel',
+    };
+    if (entry.handled?.includes(event.key)) return;
+    await deliver(entry.sessionId, task, event);
+    journal.put(markHandled(entry, event.key));
+    result.events.push({
+      taskId: entry.taskId,
+      kind: event.kind,
+      revision,
+    });
+  }
+
   return {
     inputFields,
     statusEvents,
+    closeHandedOver,
     applyOwnerStatus,
     applyAcceptance,
     applyTaskEvents,

@@ -198,7 +198,8 @@ function foldIntake(checkpoint, event, record, context) {
     chain.taskId = record.taskId;
     chain.revision = record.revision;
     chain.title = record.title ?? chain.title;
-    if (record.kind === 'resume') resumeChain(chain);
+    if (record.kind === 'handoff_cancelled' && chain.status === 'released') chain.status = 'open';
+    if (record.kind === 'resume' || record.kind === 'handoff_cancelled') resumeChain(chain);
     else if (record.kind === 'pause') {
       if (chain.status !== 'done' && chain.status !== 'rejected') chain.status = 'paused';
     } else if (CHAIN_STATUS_BY_INTAKE[record.kind]) chain.status = CHAIN_STATUS_BY_INTAKE[record.kind];
@@ -213,6 +214,11 @@ function foldIntake(checkpoint, event, record, context) {
       cardId: event.cardId,
       status: 'open',
       source: `journal:${event.id}`,
+    });
+  }
+  if (record.kind === 'handoff_cancelled') {
+    setCommitment(checkpoint, `deliver:${record.taskId}`, {
+      status: 'open',
     });
   }
   if (record.kind === 'cancellation' || record.kind === 'reassignment' || record.kind === 'completion') {
