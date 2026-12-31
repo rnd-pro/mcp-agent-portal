@@ -3787,7 +3787,8 @@ export function createWorkflowBoardService(opts = {}) {
     let unproven = runs.find(run => stopNeedsPerson(run, now()));
     if (unproven && (hasPausedRun(card.id, runs) || pauseOver(card))) return { proof: 'person' };
     if (unproven) return { proof: null, reason: unconfirmedRunReason(unproven) };
-    if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status)) || review === 'alive') return { proof: 'works' };
+    if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status)) || review === 'alive'
+      || ownChangeState(card, runs) === 'pending') return { proof: 'works' };
     let waiting = deriveWorkflowWaiting(card, {
       now: now(),
       inHumanLane: card.columnId === decisionColumnId(board),
@@ -5547,8 +5548,9 @@ export function createWorkflowBoardService(opts = {}) {
         hasActiveRun: false,
       });
       if (waiting) continue;
-      // The result of its own change starts this card once the blocker is gone.
-      if (card.blockers?.length && ownChangeState(card) === 'ended') continue;
+      // A restart or an update has its own deadline, and its result starts this card once the blocker is gone.
+      let ownChange = ownChangeState(card);
+      if (ownChange === 'pending' || card.blockers?.length && ownChange === 'ended') continue;
       let budget = resolveColumnStaleAgeMs(cardAutomation(board, card));
       if (!(budget > 0)) continue;
       let enteredAt = Number(card.metadata?.enteredColumnAt);

@@ -166,6 +166,72 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     });
   }
 
+  describe('without a result in its time', () => {
+    function stall() {
+      apply('restart');
+      writeDurable(managedRestartFile(harness.dir), {
+        id: CHANGE,
+        phase: 'stop_backend',
+        authorization: { cardId: TARGET, taskId: harness.runOf('task').taskIds[0], commit: COMMIT },
+        fromGeneration: 1,
+        requestedAt: 1000,
+        updatedAt: 3000,
+      });
+    }
+
+    function check() {
+      createChangeResults({
+        stateDir: harness.dir,
+        stateGraph: harness.sg,
+        claimed: () => /** @type {any} */ ({ commit: COMMIT, generation: 2, activationId: null }),
+        wake: () => {},
+      }).report();
+      harness.clock.value = Date.now() + 1000;
+    }
+
+    it('gives the card one turn with the evidence, and one more with a late result', async () => {
+      stall();
+      await harness.finish('task', UNDECIDED);
+      await harness.tick();
+      assert.equal(turns(), 1, 'it waits for the result');
+      check();
+      await harness.tick();
+      assert.equal(turns(), 2);
+      assert.match(prompt(), /Portal restart change-1 gave no result in its time: phase stop_backend/);
+      check();
+      await harness.finish('task', UNDECIDED);
+      check();
+      await harness.tick();
+      assert.equal(turns(), 2, 'one turn for one stall');
+      report('restart', 'done');
+      await harness.tick();
+      assert.equal(turns(), 3);
+      assert.match(prompt(), /Managed restart change-1: done/);
+    });
+
+    it('starts no turn on a card the owner paused before it is resumed', async () => {
+      stall();
+      await harness.finish('task', UNDECIDED);
+      await harness.service.controlWorkItem({ cardId: 'task', action: 'pause', reason: 'Owner hold.' }, HUMAN);
+      check();
+      await harness.tick();
+      assert.equal(turns(), 1);
+      harness.service.resumeWorkItem({ cardId: 'task', reason: 'Owner hold.' }, HUMAN);
+      await harness.tick();
+      assert.equal(turns(), 2);
+      assert.match(prompt(), /gave no result in its time/);
+    });
+
+    it('takes a change within its time as work and not as a stop', async () => {
+      apply('update');
+      await harness.finish('task', UNDECIDED);
+      harness.clock.value += 5 * 3_600_000;
+      harness.service.escalateStaleCards(harness.board.id);
+      assert.equal(harness.card('task').metadata.escalation, undefined);
+      assert.deepEqual(harness.service.auditBoardLiveness(harness.board.id).frozen, []);
+    });
+  });
+
   it('keeps the undecided mark where the board starts no turn by itself', async () => {
     await restIn('in-progress');
     apply();
