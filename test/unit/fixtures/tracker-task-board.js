@@ -1,19 +1,15 @@
 // A tracker task that MAIN or a project orchestrator works on, driven by passes of the board loop.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
 import { handleWorkflowBoardTool } from '../../../src/node/proxy/workflow-board-tools.js';
 import { agentPrincipal, humanPrincipal } from '../../../src/node/server/principal.js';
 import { createTrackerHarness, useMainCoordinator } from './tracker-main-board.js';
 
-// A silent run is resumed only once its recorded process is proven ended: its task reports the pid of a child that has exited.
-export const ENDED_PID = await (async () => {
-  let child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
-  await once(child, 'exit');
-  return child.pid;
-})();
+// A pid no live process can hold: Linux pid_max is at most 4194304 and macOS pids stay below 100000, so a recorded
+// process with this pid is proven ended and never matches a process started by a later test.
+export const ENDED_PID = 2147483647;
 
 export const AGENT = {
   principal: agentPrincipal({

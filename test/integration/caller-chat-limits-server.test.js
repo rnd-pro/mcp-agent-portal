@@ -89,49 +89,88 @@ function snapshotOf(statePath) {
   return JSON.stringify(graph().get(statePath) ?? null);
 }
 
+const REPLY_DEADLINE_MS = 15000;
+const QUIET_WINDOW_MS = 500;
+
+function describeReceived(messages) {
+  return messages.map(item => item.method ?? `id ${item.id}`).join(', ') || 'nothing';
+}
+
 /**
- * Open the chat WebSocket, send one command and collect what the server answers in a short window.
+ * Open a socket, send one frame and resolve with the messages received once the awaited answer has arrived and a quiet
+ * window has passed, so a late extra message is still seen. A missing answer rejects at the deadline with what was
+ * awaited, what arrived and the calls made; a socket error or a close before the answer rejects too.
  * @returns {Promise<object[]>}
  */
-function chatCommand(headers, method, params, waitMs = 500) {
+function exchange(target, headers, frame, { label, awaited, isReady = () => true, quietMs = QUIET_WINDOW_MS }) {
   return new Promise((resolve, reject) => {
-    let socket = new WebSocket(`ws://127.0.0.1:${port}/ws/chat`, { headers });
+    let socket = new WebSocket(`ws://127.0.0.1:${port}${target}`, { headers });
     let messages = [];
-    let timer;
-    socket.on('message', raw => messages.push(JSON.parse(raw.toString())));
-    socket.on('error', reject);
-    socket.on('open', () => {
-      socket.send(JSON.stringify({ method, params }));
-      timer = setTimeout(() => {
-        socket.close();
-        resolve(messages);
-      }, waitMs);
-    });
-    socket.on('close', () => clearTimeout(timer));
-  });
-}
-
-function stateCommit(headers, ops) {
-  return new Promise((resolve, reject) => {
-    let socket = new WebSocket(`ws://127.0.0.1:${port}/ws/state`, { headers });
-    let messages = [];
-    let timer;
+    let settled = false;
+    let deadline;
+    let poll;
+    let quiet = null;
+    let finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      clearInterval(poll);
+      clearTimeout(quiet);
+      socket.close();
+      if (error) reject(error);
+      else resolve(messages);
+    };
+    let check = () => {
+      if (settled || quiet || !isReady(messages)) return;
+      clearTimeout(deadline);
+      clearInterval(poll);
+      quiet = setTimeout(() => finish(null), quietMs);
+    };
+    let failure = detail => new Error(`${label}: ${detail}; received ${describeReceived(messages)}; calls ${JSON.stringify(calls)}`);
+    deadline = setTimeout(() => finish(failure(`did not get ${awaited} within ${REPLY_DEADLINE_MS} ms`)), REPLY_DEADLINE_MS);
     socket.on('message', (raw) => {
-      let msg = JSON.parse(raw.toString());
-      if (msg.id !== undefined) messages.push(msg);
+      messages.push(JSON.parse(raw.toString()));
+      check();
     });
-    socket.on('error', reject);
+    socket.on('error', error => finish(error));
+    socket.on('close', () => {
+      check();
+      if (!quiet) finish(failure(`connection closed before ${awaited}`));
+    });
     socket.on('open', () => {
-      socket.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'commit', params: { ops, source: 'agent' } }));
-      timer = setTimeout(() => {
-        socket.close();
-        resolve(messages);
-      }, 400);
+      socket.send(frame);
+      poll = setInterval(check, 10);
+      check();
     });
-    socket.on('close', () => clearTimeout(timer));
   });
 }
 
+/**
+ * Send one chat command. With expectError the reply waits for a chat.error; with expectCalls it waits until the stub
+ * has recorded those calls. Either way a quiet window follows, so a late error or extra call is still seen.
+ * @returns {Promise<object[]>}
+ */
+function chatCommand(headers, method, params, { expectError = false, expectCalls = [] } = {}) {
+  return exchange('/ws/chat', headers, JSON.stringify({ method, params }), {
+    label: `chat ${method}`,
+    awaited: expectError ? 'a chat.error' : `calls ${JSON.stringify(expectCalls)}`,
+    isReady: messages => (!expectError || messages.some(item => item.method === 'chat.error'))
+      && calls.length >= expectCalls.length,
+  });
+}
+
+/**
+ * Commit ops over the state WebSocket and resolve with the id-carrying replies once the reply with id 1 arrives.
+ * @returns {Promise<object[]>}
+ */
+function stateCommit(headers, ops) {
+  return exchange('/ws/state', headers, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'commit', params: { ops, source: 'agent' } }), {
+    label: 'state commit',
+    awaited: 'the reply with id 1',
+    isReady: messages => messages.some(item => item.id === 1),
+    quietMs: 0,
+  }).then(messages => messages.filter(item => item.id !== undefined));
+}
 
 function stubAgentPool() {
   calls = [];
@@ -226,7 +265,7 @@ describe('a plan-limited agent run cannot restart a chat with a wider mode or gr
       prompt: PROMPT_MARKER,
       approval_mode: 'yolo',
       resource_group: 'maximum',
-    });
+    }, { expectError: true });
     assert.equal(messages[0]?.method, 'chat.error', JSON.stringify(messages));
     assert.deepEqual(calls, []);
     assert.equal(snapshotOf(`chats/${chatId}`), before);
@@ -245,7 +284,7 @@ describe('a plan-limited agent run cannot restart a chat with a wider mode or gr
       prompt: PROMPT_MARKER,
       cwd: path.join(stateDir, 'unregistered-project'),
       approval_mode: 'yolo',
-    });
+    }, { expectError: true });
     assert.equal(messages[0]?.method, 'chat.error', JSON.stringify(messages));
     assert.deepEqual(calls, []);
     assert.equal(Object.keys(graph().get('projects') ?? {}).length, projects);
@@ -262,7 +301,7 @@ describe('a plan-limited agent run cannot restart a chat with a wider mode or gr
       taskId: 'task-agent',
       prompt: 'in-limit prompt',
       approval_mode: 'plan',
-    });
+    }, { expectCalls: ['cancel_task', 'delegate_task'] });
     assert.equal(messages.some(item => item.method === 'chat.error'), false, JSON.stringify(messages));
     assert.deepEqual(calls, ['cancel_task', 'delegate_task']);
     assert.equal(limitRows().length, rows);
@@ -275,7 +314,7 @@ describe('a plan-limited agent run cannot restart a chat with a wider mode or gr
       taskId: 'task-owner',
       prompt: 'owner prompt',
       approval_mode: 'yolo',
-    });
+    }, { expectCalls: ['cancel_task', 'delegate_task'] });
     assert.equal(messages.some(item => item.method === 'chat.error'), false, JSON.stringify(messages));
     assert.deepEqual(calls, ['cancel_task', 'delegate_task']);
   });
@@ -309,16 +348,16 @@ describe('the chat run route gate refuses an agent run without same-origin prove
 describe('a run cannot raise its limit through the chat it is pointed at', () => {
   it('refuses a yolo send and a yolo restart on a plan chat that the run did not create', async () => {
     let chatId = makeChat({ approval_mode: 'plan', pendingTaskId: null });
-    let messages = await chatCommand(agentHeaders(agentSecret), 'chat.send', { chatId, prompt: 'x', approval_mode: 'yolo' });
+    let messages = await chatCommand(agentHeaders(agentSecret), 'chat.send', { chatId, prompt: 'x', approval_mode: 'yolo' }, { expectError: true });
     assert.equal(messages[0]?.method, 'chat.error', JSON.stringify(messages));
-    let restart = await chatCommand(agentHeaders(agentSecret), 'chat.restart', { chatId, taskId: 'task-agent', prompt: 'x', approval_mode: 'yolo' });
+    let restart = await chatCommand(agentHeaders(agentSecret), 'chat.restart', { chatId, taskId: 'task-agent', prompt: 'x', approval_mode: 'yolo' }, { expectError: true });
     assert.equal(restart[0]?.method, 'chat.error', JSON.stringify(restart));
     assert.deepEqual(calls, []);
   });
 
   it('residual by decision: a send without a mode into a yolo chat runs with that chat\'s own mode', async () => {
     let chatId = makeChat({ approval_mode: 'yolo', pendingTaskId: null });
-    let messages = await chatCommand(agentHeaders(agentSecret), 'chat.send', { chatId, prompt: 'x' });
+    let messages = await chatCommand(agentHeaders(agentSecret), 'chat.send', { chatId, prompt: 'x' }, { expectCalls: ['delegate_task'] });
     assert.equal(messages.some(item => item.method === 'chat.error'), false, JSON.stringify(messages));
     assert.deepEqual(calls, ['delegate_task']);
   });
@@ -384,28 +423,28 @@ describe('an agent run cannot write chat limit fields or task records through ra
 describe('the baseline comes only from the verified task record', () => {
   it('refuses a raise above plan for a run whose task has no record', async () => {
     let chatId = makeChat({ approval_mode: 'plan' });
-    let messages = await chatCommand(agentHeaders(minted.noRecord), 'chat.send', { chatId, prompt: 'x', approval_mode: 'yolo' });
+    let messages = await chatCommand(agentHeaders(minted.noRecord), 'chat.send', { chatId, prompt: 'x', approval_mode: 'yolo' }, { expectError: true });
     assert.equal(messages[0]?.method, 'chat.error', JSON.stringify(messages));
     assert.deepEqual(calls, []);
   });
 
   it('refuses a raise above plan for a run whose task records an unknown mode', async () => {
     let chatId = makeChat({ approval_mode: 'plan' });
-    let messages = await chatCommand(agentHeaders(minted.unknownMode), 'chat.send', { chatId, prompt: 'x', approval_mode: 'auto_edit' });
+    let messages = await chatCommand(agentHeaders(minted.unknownMode), 'chat.send', { chatId, prompt: 'x', approval_mode: 'auto_edit' }, { expectError: true });
     assert.equal(messages[0]?.method, 'chat.error', JSON.stringify(messages));
     assert.deepEqual(calls, []);
   });
 
   it('passes an omitted value and a plan value for a run with no record', async () => {
     let chatId = makeChat({ approval_mode: 'plan' });
-    let messages = await chatCommand(agentHeaders(minted.noRecord), 'chat.send', { chatId, prompt: 'x', approval_mode: 'plan' });
+    let messages = await chatCommand(agentHeaders(minted.noRecord), 'chat.send', { chatId, prompt: 'x', approval_mode: 'plan' }, { expectCalls: ['delegate_task'] });
     assert.equal(messages.some(item => item.method === 'chat.error'), false, JSON.stringify(messages));
     assert.deepEqual(calls, ['delegate_task']);
   });
 
   it('passes a value within the policy ceiling for a run whose record is yolo', async () => {
     let chatId = makeChat({ approval_mode: 'plan' });
-    let messages = await chatCommand(agentHeaders(minted.yoloRecord), 'chat.send', { chatId, prompt: 'x', approval_mode: 'auto_edit' });
+    let messages = await chatCommand(agentHeaders(minted.yoloRecord), 'chat.send', { chatId, prompt: 'x', approval_mode: 'auto_edit' }, { expectCalls: ['delegate_task'] });
     assert.equal(messages.some(item => item.method === 'chat.error'), false, JSON.stringify(messages));
   });
 });
@@ -413,7 +452,7 @@ describe('the baseline comes only from the verified task record', () => {
 describe('a missing or unidentified caller keeps today\'s rights', () => {
   it('lets an unidentified program restart a chat with yolo, as before', async () => {
     let chatId = makeChat({ approval_mode: 'plan', pendingTaskId: 'task-unidentified' });
-    let messages = await chatCommand({}, 'chat.restart', { chatId, taskId: 'task-unidentified', prompt: 'x', approval_mode: 'yolo' });
+    let messages = await chatCommand({}, 'chat.restart', { chatId, taskId: 'task-unidentified', prompt: 'x', approval_mode: 'yolo' }, { expectCalls: ['cancel_task', 'delegate_task'] });
     assert.equal(messages.some(item => item.method === 'chat.error'), false, JSON.stringify(messages));
     assert.deepEqual(calls, ['cancel_task', 'delegate_task']);
   });
