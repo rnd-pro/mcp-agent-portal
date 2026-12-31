@@ -19,8 +19,9 @@ import { isDecision } from './input-revision.js';
  * @param {() => number} context.now
  */
 export function createHandoff({ dispatcher, fields, owner, journal, reportProgress, renewClaim, release, alert, now }) {
-  function reasonOf(state, detail, recipient) {
+  function reasonOf(state, detail, recipient, isMissing) {
     if (state === 'stopping') return `reassigned to ${recipient}; ${owner} releases the task once its running work has stopped: ${detail}`;
+    if (isMissing) return `the handoff to ${recipient} is blocked: ${detail}. A person must end the task or assign it back to ${owner}`;
     return `the handoff to ${recipient} is blocked: ${detail}. A person or agent at ${owner} must settle this`
       + ' and save only the changes of this task as WIP on a pushed development branch, or assign the task back';
   }
@@ -47,7 +48,7 @@ export function createHandoff({ dispatcher, fields, owner, journal, reportProgre
    */
   return async function advanceHandoff(entry, task) {
     let recipient = String(task.fields[fields.assignee] ?? '').trim() || 'someone else';
-    let { state, detail, notice, unpushedCards } = await dispatcher.handoff(entry.sessionId);
+    let { state, detail, notice, unpushedCards, isMissing } = await dispatcher.handoff(entry.sessionId);
     let isStopping = state === 'stopping';
     if (state === 'ready') {
       let left = {
@@ -67,7 +68,7 @@ export function createHandoff({ dispatcher, fields, owner, journal, reportProgre
       detail = `the running work has not stopped: ${detail}`;
     }
     let current = retryPushes(entry, unpushedCards);
-    let reason = reasonOf(state, detail, recipient);
+    let reason = reasonOf(state, detail, recipient, isMissing);
     if (state === 'blocked') alert('handoff_blocked', `Task ${entry.taskId}: ${reason}.`, entry.taskId);
     // The status is the owner's now: it may already be the start status for the recipient.
     let shown = await reportProgress({

@@ -1,30 +1,9 @@
 // Whether commits that Git here believes to be on a remote are still there. The remote-tracking branches may be old, so the
-// remote is asked once per look. No branch moves and nobody is asked for a password.
+// remote is asked before every release. Only objects are fetched: no branch moves and nobody is asked for a password.
+import { branchesOf, contains, fetchUnknown } from '../branch-push/remote-branch.js';
 import { plainGit } from '../git-command.js';
-import { QUIET_ENV } from '../newest-base.js';
-import { runProcessWithWatchdog } from '../ops/process.js';
 
-const ANSWER_MS = 20_000;
-
-async function askHeads(dir, remote) {
-  // GIT_SSH_COMMAND of the user wins over the setting by itself.
-  let hasOwnSsh = process.env.GIT_SSH || (await plainGit(['config', '--get', 'core.sshCommand'], dir)).ok;
-  let { stdout } = await runProcessWithWatchdog('git', [
-    '-c', 'core.askPass=', ...(hasOwnSsh ? [] : ['-c', 'core.sshCommand=ssh -o BatchMode=yes']), 'ls-remote', '--heads', '--', remote,
-  ], {
-    cwd: dir,
-    env: {
-      ...process.env,
-      ...QUIET_ENV,
-    },
-    silent: true,
-    collect: true,
-    timeoutMs: ANSWER_MS,
-    inactivityMs: ANSWER_MS,
-    label: 'git ls-remote',
-  });
-  return new Map([...stdout.matchAll(/^([0-9a-f]{40,64})\trefs\/heads\/(.+)$/gm)].map(([, sha, name]) => [name, sha]));
-}
+const READ_MS = 20_000;
 
 async function lines(args, dir) {
   let result = await plainGit(args, dir, {
@@ -35,62 +14,60 @@ async function lines(args, dir) {
   return result.stdout.split('\n').filter(Boolean);
 }
 
-async function contains(dir, sha, part) {
-  let isKnown = (await plainGit(['cat-file', '-e', `${sha}^{commit}`], dir)).ok;
-  // The branch went on since the last fetch. Its name is what can be confirmed without a download.
-  if (!isKnown) return true;
-  return (await plainGit(['merge-base', '--is-ancestor', part, sha], dir, {
-    keepShallow: true,
-  })).ok;
+async function wayTo(dir, remote) {
+  let [url] = await lines(['remote', 'get-url', remote], dir);
+  let hasOwnSsh = process.env.GIT_SSH || (await plainGit(['config', '--get', 'core.sshCommand'], dir)).ok;
+  return {
+    url,
+    ssh: hasOwnSsh ? null : 'ssh -o BatchMode=yes',
+    pins: [],
+    readMs: READ_MS,
+  };
 }
 
 /**
- * @returns {(tip: { dir: string, sha: string, branch: string|null }) => Promise<{ branch: string|null, problem: string|null }>}
- *   the branch of the remote that holds the commit, or why that is not proven; every remote is asked once
+ * @param {object} deps
+ * @param {() => number} deps.now
+ * @param {number} deps.keptMs how long a remote that gave no answer is not asked again, for any task
+ * @returns {() => (tip: { dir: string, sha: string, branch: string|null }) => Promise<{ branch?: string, problem?: string }>}
+ *   starts the check of one release; it gives the branch of the remote that holds a commit, or why that is not proven
  */
-export function createRemoteCheck() {
-  /** @type {Map<string, Promise<Map<string, string>>>} */
-  let answers = new Map();
+export function createRemoteChecks({ now, keptMs }) {
+  /** @type {Map<string, number>} */
+  let silentSince = new Map();
 
-  async function headsOf(dir, remote) {
-    let [url] = await lines(['remote', 'get-url', remote], dir);
-    if (!answers.has(url)) answers.set(url, askHeads(dir, remote));
-    return answers.get(url);
-  }
+  return () => {
+    /** @type {Map<string, ReturnType<typeof branchesOf>>} */
+    let answers = new Map();
 
-  return async ({ dir, sha, branch }) => {
-    let remotes = (await lines(['remote'], dir)).sort((left, right) => Number(right === 'origin') - Number(left === 'origin') || right.length - left.length);
-    let refs = await lines(['for-each-ref', '--contains', sha, '--format=%(if)%(symref)%(then)%(else)%(refname:lstrip=2)%(end)', 'refs/remotes'], dir);
-    let remote = remotes.find(name => refs.some(ref => ref.startsWith(`${name}/`)));
-    if (!remote) {
-      return {
-        branch: null,
-        problem: `commit ${sha.slice(0, 12)} is on no remote`,
-      };
-    }
-    let heads;
-    try {
-      heads = await headsOf(dir, remote);
-    } catch {
-      return {
-        branch: null,
-        problem: 'the remote cannot be reached to confirm the push; the next look tries again',
-      };
-    }
-    let rank = name => (name === branch ? 0 : branch && name.startsWith(`${branch}-`) ? 1 : 2);
-    let names = refs.filter(ref => ref.startsWith(`${remote}/`)).map(ref => ref.slice(remote.length + 1))
-      .sort((left, right) => rank(left) - rank(right));
-    for (let name of names) {
-      if (heads.has(name) && await contains(dir, heads.get(name), sha)) {
-        return {
-          branch: name,
-          problem: null,
-        };
+    async function ask(url, request) {
+      if (now() - (silentSince.get(url) ?? -Infinity) < keptMs) throw new Error('no answer a moment ago');
+      try {
+        return await request();
+      } catch (error) {
+        silentSince.set(url, now());
+        throw error;
       }
     }
-    return {
-      branch: null,
-      problem: `no branch of the remote holds commit ${sha.slice(0, 12)} any more`,
+
+    return async ({ dir, sha, branch }) => {
+      let remotes = await lines(['remote'], dir);
+      let refs = await lines(['for-each-ref', '--contains', sha, '--format=%(refname:lstrip=2)', 'refs/remotes'], dir);
+      let remote = ['origin', ...remotes].find(name => remotes.includes(name) && refs.some(ref => ref.startsWith(`${name}/`)));
+      if (!remote) return { problem: `commit ${sha.slice(0, 12)} is on no remote` };
+      let way = await wayTo(dir, remote);
+      try {
+        if (!answers.has(way.url)) answers.set(way.url, ask(way.url, () => branchesOf(dir, way)));
+        let { heads, main } = await answers.get(way.url);
+        let tracked = refs.filter(ref => ref.startsWith(`${remote}/`)).map(ref => ref.slice(remote.length + 1));
+        let same = [...heads.keys()].filter(name => heads.get(name) === sha);
+        let names = [...new Set([branch, main, ...tracked, ...same])].filter(name => heads.has(name));
+        await ask(way.url, () => fetchUnknown(dir, way, heads, names));
+        for (let name of names) if (await contains(dir, heads.get(name), sha)) return { branch: name };
+      } catch {
+        return { problem: 'the remote gave no answer, so the push cannot be confirmed; a later look asks again' };
+      }
+      return { problem: `no branch of the remote holds commit ${sha.slice(0, 12)}` };
     };
   };
 }

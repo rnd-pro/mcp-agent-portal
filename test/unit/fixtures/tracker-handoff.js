@@ -98,3 +98,48 @@ export function pauses(harness, cardId = ROOT) {
 export function assertNoPaths(harness) {
   assert.ok(!harness.row('T-1').notification.includes(harness.dir), harness.row('T-1').notification);
 }
+
+export function set(harness, place, value) {
+  harness.sg.commit([
+    {
+      op: 'set',
+      path: place,
+      value,
+    },
+  ], 'test');
+}
+
+// The card worked in a project folder among the files of others.
+export async function inPlace(harness, folder, metadata = {}) {
+  await harness.poll();
+  await harness.suspend(ROOT);
+  let run = harness.runOf(ROOT);
+  set(harness, `workflowRuns/${run.id}`, {
+    ...run,
+    routing: {
+      stage: 'execute',
+    },
+    roleRouting: {
+      stage: 'execute',
+    },
+    workingDir: folder,
+  });
+  record(harness, ROOT, metadata);
+}
+
+export async function handOver(harness) {
+  harness.editRow('T-1', { assignee: 'w2' });
+  return harness.poll();
+}
+
+export function assertHeld(harness, pattern) {
+  assert.ok(tokenOf(harness), harness.row('T-1').notification);
+  assert.match(harness.row('T-1').notification, pattern);
+  assertNoPaths(harness);
+}
+
+export function assertReleased(harness, pattern = /^Released by/) {
+  assert.equal(harness.row('T-1').claim, '', harness.row('T-1').notification);
+  assert.match(harness.row('T-1').notification, pattern);
+  assertNoPaths(harness);
+}

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
-  assertNoPaths, BRANCH, checkoutIn, commitPage, git, lookAgain, reassigned, record, recordCheckout, ROOT, tokenOf,
+  assertHeld, assertReleased, BRANCH, checkoutIn, commitPage, git, handOver, inPlace, lookAgain, reassigned, record, recordCheckout, ROOT, set,
 } from './fixtures/tracker-handoff.js';
 import { trackerBudget } from './fixtures/tracker-host.js';
 import { createTrackerHarness } from './fixtures/tracker-main-board.js';
@@ -38,53 +38,8 @@ function open(options = {}) {
   return harness;
 }
 
-function set(harness, place, value) {
-  harness.sg.commit([
-    {
-      op: 'set',
-      path: place,
-      value,
-    },
-  ], 'test');
-}
-
 let noteOf = harness => harness.row('T-1').notification;
 let alertsOf = (harness, reason) => harness.alerts.filter(alert => alert.reason === reason);
-
-// The card worked in a project folder among the files of others.
-async function inPlace(harness, folder, metadata = {}) {
-  await harness.poll();
-  await harness.suspend(ROOT);
-  let run = harness.runOf(ROOT);
-  set(harness, `workflowRuns/${run.id}`, {
-    ...run,
-    routing: {
-      stage: 'execute',
-    },
-    roleRouting: {
-      stage: 'execute',
-    },
-    workingDir: folder,
-  });
-  record(harness, ROOT, metadata);
-}
-
-async function handOver(harness) {
-  harness.editRow('T-1', { assignee: 'w2' });
-  return harness.poll();
-}
-
-function assertHeld(harness, pattern) {
-  assert.ok(tokenOf(harness), noteOf(harness));
-  assert.match(noteOf(harness), pattern);
-  assertNoPaths(harness);
-}
-
-function assertReleased(harness, pattern = /^Released by/) {
-  assert.equal(harness.row('T-1').claim, '', noteOf(harness));
-  assert.match(noteOf(harness), pattern);
-  assertNoPaths(harness);
-}
 
 describe('work a handoff must not overlook', () => {
   it('keeps the claim when a shared folder cannot be read', async () => {
@@ -213,7 +168,7 @@ describe('work a handoff must not overlook', () => {
     let away = `${repo.remote}-away`;
     fs.renameSync(repo.remote, away);
     await lookAgain(harness);
-    assertHeld(harness, /remote cannot be reached/);
+    assertHeld(harness, /the remote gave no answer/);
     fs.renameSync(away, repo.remote);
     git(repo.remote, 'fetch', repo.main, `${BRANCH}:refs/heads/saved`);
     git(repo.main, 'fetch', 'origin');
@@ -427,7 +382,7 @@ describe('a handoff that does not go on', () => {
       await new Promise(resolve => setTimeout(resolve, 20));
     }
     await lookAgain(harness);
-    assertHeld(harness, /could not push it: \S.*is not/);
+    assertHeld(harness, /could not push it: the board did not make this branch/);
     await harness.close();
     let again = open({ dir: harness.dir });
     again.service.retryPush = cardId => retried.push(cardId);

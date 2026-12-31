@@ -7,8 +7,8 @@ import { SHARED_BRANCH } from '../shared-copy/copy-limit.js';
 import { heldBy } from '../shared-copy/file-claims.js';
 import { stopNeedsPerson } from '../workflow-run-end.js';
 import { RUNNING_RUN_STATUSES, runWorkerState, taskWorkerState, WORKER_ALIVE, WORKER_EXITED } from '../workflow-run-liveness.js';
-import { createLook, inspectCheckout } from './handoff-checkout.js';
-import { createRemoteCheck } from './handoff-remote.js';
+import { inspectCheckout } from './handoff-checkout.js';
+import { createRemoteChecks } from './handoff-remote.js';
 
 const SHOWN_ITEMS = 5;
 const NAME_LENGTH = 100;
@@ -17,6 +17,24 @@ const NOTE_LENGTH = 2000;
 const PARALLEL_LOOKS = 4;
 // A blocked task is looked at again after this time, however often the tracker is polled.
 const FRESH_MS = 60_000;
+// The recorded reason can hold the output of a hook or a remote, so the shared row gets a text of its own.
+const PUSH_STOPS = {
+  no_answer: 'the remote gave no answer',
+  push_failed: 'the push failed',
+  no_remote: 'the repository has no remote named origin',
+  unknown_address: 'the remote is not one GitHub repository',
+  not_permitted: 'the project context does not permit it',
+  permission_malformed: 'the permission in the project context cannot be read',
+  excluded_path: 'the permission excludes a changed file',
+  content_refused: 'the changes hold content that may not be published',
+  too_large: 'the changes are too large to be checked',
+  foreign_commits: 'the branch holds commits the board did not record',
+  remote_moved: 'the branch on the remote has other commits',
+  submodule_missing: 'a submodule commit is on no remote',
+  push_refused: 'the remote refused it',
+  hook_refused: 'a hook refused it',
+  branch_refused: 'the board did not make this branch',
+};
 const FAILED_CHECKS = [false, 'failed', 'fail', 'error', 'rejected'];
 
 /**
@@ -24,6 +42,7 @@ const FAILED_CHECKS = [false, 'failed', 'fail', 'error', 'rejected'];
  * @property {'stopping'|'blocked'|'ready'} state
  * @property {string} detail the blocker, or the facts for the recipient
  * @property {string} [notice] what the source has to know about a release
+ * @property {boolean} [isMissing] nothing is left that could be saved
  * @property {string[]} [unpushedCards] cards whose recorded commits are on no remote
  */
 
@@ -66,6 +85,10 @@ export function createTaskHandoff(service, closedKind) {
   let read = path => service.orchestration.stateGraph.get(path);
   /** @type {Map<string, { at: number, state: HandoffState }>} */
   let blocked = new Map();
+  let startRemoteCheck = createRemoteChecks({
+    now: service.now,
+    keptMs: FRESH_MS,
+  });
 
   // A paused run whose worker ended without an answer, for example over a restart, never reports its checkpoint.
   function isProvenLost(run) {
@@ -91,18 +114,27 @@ export function createTaskHandoff(service, closedKind) {
     return kind && kind !== 'rejected' && reconciled === true && targetBranch && commits?.length ? commits : null;
   }
 
-  /** @returns {import('./handoff-checkout.js').HandoffCheckout[]} */
-  function checkoutsOf(card) {
+  /**
+   * @param {any} card
+   * @param {boolean} isRoot the card of the task itself
+   * @returns {import('./handoff-checkout.js').HandoffCheckout[]}
+   */
+  function checkoutsOf(card, isRoot) {
     let { worktree, assignedCheckout, commitApproval, publication, files = [] } = card.metadata ?? {};
     let push = read(`workflowBranchPushes/${card.id}`);
     let delivered = deliveredBy(card);
+    let kind = closedKind(card);
     let projectFolder = card.cwd ?? read(`projects/${card.projectId}`)?.path;
     let common = {
       commits: delivered ? [] : publication?.commits ?? [],
       delivered,
       pushedPins: push?.state === 'pushed' ? push.submodules.map(pin => pin.sha) : [],
       foreign: [],
+      folders: [],
       baseSha: null,
+      hasRecord: false,
+      mayBeCleaned: false,
+      isDropped: !isRoot && Boolean(kind) && (kind === 'rejected' || card.metadata.resolution?.status === 'cancelled'),
     };
     if (worktree?.path) {
       let copy = worktree.shared ? read(`workflowSharedCopies/${worktree.shared}`) : null;
@@ -127,19 +159,22 @@ export function createTaskHandoff(service, closedKind) {
     let folders = service.getRunsForCard(card.id)
       .filter(run => (run.roleRouting?.stage ?? run.routing?.stage) === 'execute')
       .map(run => run.workingDir);
-    let known = [assignedCheckout?.path, commitApproval?.assigned?.path].filter(Boolean);
-    let repositories = [...new Set([...known, push?.repoRoot, projectFolder, ...folders].filter(Boolean))];
+    folders = [...new Set([assignedCheckout?.path, commitApproval?.assigned?.path, ...folders].filter(Boolean))];
+    let repositories = [push?.repoRoot, projectFolder, ...folders].filter(Boolean);
     let isOwnBranch = !assignedCheckout && Boolean(publication?.branch) && publication.branch !== SHARED_BRANCH;
     return [
-      ...[...new Set([...known, ...folders].filter(Boolean))].map(folder => ({
+      ...folders.map(folder => ({
         ...common,
         path: folder,
         repositories,
-        branch: null,
+        folders,
+        branch: publication?.branch ?? null,
         isOwn: false,
         files: [...new Set([...(card.files ?? []), ...(card.entityRefs?.files ?? []), ...files])],
         commits: [],
         delivered: null,
+        hasRecord: Boolean(common.commits.length || delivered),
+        mayBeCleaned: Boolean(kind),
       })),
       // The copy of the card was cleaned up, or it never had one.
       ...(common.commits.length || delivered ? [
@@ -168,11 +203,11 @@ export function createTaskHandoff(service, closedKind) {
 
   function refusalText(cardId) {
     let push = read(`workflowBranchPushes/${cardId}`);
-    return push?.state === 'stopped' && push.reason ? ` (the board could not push it: ${shownText(push.reason, REASON_LENGTH)})` : '';
+    return push?.state === 'stopped' ? ` (the board could not push it: ${PUSH_STOPS[push.code] ?? 'see the card on the source'})` : '';
   }
 
   async function confirmed(states) {
-    let isOnRemote = createRemoteCheck();
+    let isOnRemote = startRemoteCheck();
     return mapLimited(states, async ({ state }) => {
       let branches = [];
       try {
@@ -194,14 +229,14 @@ export function createTaskHandoff(service, closedKind) {
 
   /** @returns {Promise<HandoffState>} */
   async function savedState(cards) {
-    let look = createLook();
-    let checkouts = cards.flatMap(card => checkoutsOf(card).map(checkout => ({
+    let changes = new Map();
+    let checkouts = cards.flatMap((card, index) => checkoutsOf(card, index === 0).map(checkout => ({
       card,
       checkout,
     })));
     let states = (await mapLimited(checkouts, async ({ card, checkout }) => ({
       card,
-      state: await inspectCheckout(checkout, look),
+      state: await inspectCheckout(checkout, changes),
     }))).filter(item => item.state);
     let problems = states.filter(({ state }) => state.problems.length)
       .map(({ card, state }) => `${branchText(state)}: ${state.problems.join('; ')}${state.hasUnpushedRecord ? refusalText(card.id) : ''}`);
@@ -213,6 +248,7 @@ export function createTaskHandoff(service, closedKind) {
       return {
         state: 'blocked',
         detail: shownText(shortList([...new Set(problems)]), NOTE_LENGTH),
+        isMissing: states.every(({ state }) => state.isMissing || !state.problems.length) && !answers.some(answer => answer.problem),
         unpushedCards: [...new Set(states.filter(({ state }) => state.hasUnpushedRecord).map(({ card }) => card.id))],
       };
     }
@@ -223,8 +259,13 @@ export function createTaskHandoff(service, closedKind) {
         branch,
       })}, ${state.commit ? `commit ${state.commit.slice(0, 12)}, pushed` : 'no commit of this task'}`;
     });
-    let loose = [...new Set(states.filter(({ state }) => state.loose)
-      .map(({ state }) => `${branchText(state)}: ${state.loose} uncommitted ${state.loose === 1 ? 'file' : 'files'}`))];
+    let loose = [...new Set(states.filter(({ state }) => state.loose || state.looseStashes).map(({ state }) => {
+      let counts = [
+        ...(state.loose ? [`${state.loose} uncommitted ${state.loose === 1 ? 'file' : 'files'}`] : []),
+        ...(state.looseStashes ? [`${state.looseStashes} ${state.looseStashes === 1 ? 'stash' : 'stashes'}`] : []),
+      ];
+      return `${branchText(state)}: ${counts.join(', ')}`;
+    }))];
     let notice = loose.length ? `Uncommitted files stay on the source and it is not known whether they belong to this task: ${shortList(loose)}.` : null;
     let openCards = cards.filter(card => !closedKind(card));
     return {
