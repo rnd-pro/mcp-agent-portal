@@ -3232,8 +3232,8 @@ export function createWorkflowBoardService(opts = {}) {
 
   // A pause of the owner ended the run, and another one takes the same work up: only that one counts.
   function endedByOwnerPause(run) {
-    let { drainId, lostInPause, reachedAt } = run.suspension ?? {};
-    return !drainId && Boolean(lostInPause || run.status === 'stopped' && reachedAt);
+    let { byPerson, lostInPause, reachedAt } = run.suspension ?? {};
+    return Boolean(byPerson && (lostInPause || run.status === 'stopped' && reachedAt));
   }
 
   // Board budget status: cumulative spend evaluated against the board's configured budget. ok=true and
@@ -9588,15 +9588,17 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
-  // Whether the worker of a run ended while the owner held it: after the pause, and before the owner lifted it. A worker
-  // that only fell silent gave its last sign of life before that.
-  function lostInOwnerPause(run, runtimeTasks) {
-    let { requestedAt, resumedAt, drainId } = run.suspension ?? {};
-    return Boolean(resumedAt) && !drainId && run.taskIds.every(id => {
-      let task = runtimeTasks.get(id);
-      if (Number.isFinite(task?.completedAt)) return task.completedAt >= requestedAt && task.completedAt <= resumedAt;
-      let seenAt = task?.lastEventAt ?? task?.updatedAt;
-      return Number.isFinite(seenAt) && seenAt <= resumedAt;
+  // Whether the worker of a run ended while a person held it: after the pause, and before it was lifted. A worker without
+  // a recorded end counts when it was heard shortly before the pause and is missed shortly after it.
+  function lostInOwnerPause(run, runtimeTasks, at) {
+    let { requestedAt, resumedAt, byPerson } = run.suspension ?? {};
+    let limitMs = runTolerances(run).runStaleMs ?? DEFAULT_RUNTIME_STALE_RUN_MS;
+    return Boolean(resumedAt && byPerson) && run.taskIds.every(id => {
+      let { completedAt, lastEventAt, updatedAt } = runtimeTasks.get(id) ?? {};
+      let seenAt = lastEventAt ?? (completedAt ? null : updatedAt);
+      if (Number.isFinite(seenAt) && seenAt < requestedAt - limitMs) return false;
+      if (Number.isFinite(completedAt)) return completedAt >= requestedAt && completedAt <= resumedAt;
+      return Number.isFinite(seenAt) && seenAt <= resumedAt && at <= resumedAt + limitMs;
     });
   }
 
@@ -12378,7 +12380,7 @@ export function createWorkflowBoardService(opts = {}) {
         let resumeCount = Number(latestCard.metadata?.resumeCount ?? 0);
         let resumeExhausted = resumeCount >= (runTolerances(run).lostTaskResumeLimit ?? LOST_TASK_RESUME_LIMIT);
         // A worker that ended while the owner held its card did not fail: its new start uses up no automatic one.
-        let lostInPause = lostInOwnerPause(run, runtimeTasks);
+        let lostInPause = lostInOwnerPause(run, runtimeTasks, currentNow);
         // Agent Pool stopped the run on an unauthorized model: no resume, rework or retry runs it again;
         // the card waits for a person's decision.
         let routeStop = terminal && !settledByDecomposition
@@ -17575,6 +17577,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (latePauseTaskIds.length) {
       nextRun.suspension = {
         reason: cardPauses(card)[0] ?? null,
+        ...(nextRun.suspension?.byPerson ? { byPerson: true } : {}),
         pendingRequest: true,
         requestedAt: nextRun.suspension?.requestedAt ?? now(),
         taskIds,
@@ -18536,6 +18539,7 @@ export function createWorkflowBoardService(opts = {}) {
           suspension: action === 'pause' && liveRuns.some(item => item.id === run.id)
             && (run.taskIds.length || pendingDispatches.has(run.id)) ? {
               reason: textOrNull(args.reason),
+              ...(principal.kind === 'human' ? { byPerson: true } : {}),
               requestedAt: ts,
               pendingRequest: run.taskIds.some(id => !sideEffects.some(effect => effect.taskId === id && effect.status === 'requested')),
               taskIds: run.taskIds,

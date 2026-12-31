@@ -2303,6 +2303,7 @@ function normalizeRunSuspension(value) {
     ...(Number.isInteger(value.supersededByRevision)
       ? { supersededByRevision: value.supersededByRevision } : {}),
     ...(value.settledAt ? { settledAt: value.settledAt } : {}),
+    ...(value.byPerson === true ? { byPerson: true } : {}),
     ...(value.resumedAt ? { resumedAt: value.resumedAt } : {}),
     ...(value.lostInPause === true ? { lostInPause: true } : {}),
     sessionId: textOrNull(value.sessionId),

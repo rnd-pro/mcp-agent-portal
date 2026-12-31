@@ -3,6 +3,7 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 
+import { agentPrincipal } from '../../src/node/server/principal.js';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -152,5 +153,74 @@ describe('owner pauses and automatic restarts', () => {
     harness.clock.value += 1000;
     await pass(lostTasks(run));
     assert.equal(metadata().resumeCount, 2);
+  });
+
+  it('counts a run that a pause of an agent ended', async () => {
+    let agent = { principal: agentPrincipal({ slug: 'orchestrator' }) };
+    await open({ runCount: 3 });
+    for (let pause = 0; pause < 5; pause += 1) {
+      await harness.service.controlWorkItem({ cardId: 'work', action: 'pause', reason: 'Agent hold.' }, agent);
+      await harness.suspend('work');
+      harness.service.resumeWorkItem({ cardId: 'work', reason: 'Agent hold.' }, agent);
+      await harness.suspend('work');
+      await pass();
+    }
+    assert.ok(metadata().rootDecision, 'the orchestrator decides at the run limit');
+  });
+
+  it('counts a worker lost in a pause of an agent, or in one whose record names nobody', async () => {
+    for (let principal of [agentPrincipal({ slug: 'orchestrator' }), null]) {
+      await open();
+      let run = latest();
+      await harness.service.controlWorkItem({ cardId: 'work', action: 'pause', reason: REASON }, principal ? { principal } : {});
+      if (!principal) {
+        let stored = harness.sg.get(`workflowRuns/${run.id}`);
+        let { byPerson, ...suspension } = stored.suspension;
+        assert.equal(byPerson, true);
+        harness.sg.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: { ...stored, suspension } }], 'test');
+      }
+      harness.clock.value += HOUR_MS;
+      let tasks = lostTasks(run);
+      harness.service.resumeWorkItem({ cardId: 'work', reason: REASON });
+      await pass(tasks);
+      assert.equal(metadata().resumeCount, 1);
+      if (principal) {
+        await harness.close();
+        harness.remove();
+      }
+    }
+  });
+
+  describe('a worker without a recorded end', () => {
+    // It was last heard `before` ms before the pause and is missed `after` ms after its end.
+    async function resumesOf({ before, after }) {
+      await open();
+      let run = latest();
+      let seenAt = harness.clock.value;
+      harness.clock.value += before;
+      await harness.service.controlWorkItem({ cardId: 'work', action: 'pause', reason: REASON });
+      harness.clock.value += HOUR_MS;
+      harness.service.resumeWorkItem({ cardId: 'work', reason: REASON });
+      harness.clock.value += after;
+      let tasks = lostTasks(run);
+      for (let task of tasks.values()) {
+        delete task.completedAt;
+        task.lastEventAt = seenAt;
+        task.updatedAt = seenAt;
+      }
+      await pass(tasks);
+      assert.notEqual(latest().id, run.id);
+      return metadata().resumeCount ?? 0;
+    }
+
+    for (let [name, times, resumes] of [
+      ['ended in the pause', { before: 60_000, after: 60_000 }, 0],
+      ['was silent long before the pause', { before: HOUR_MS, after: 60_000 }, 1],
+      ['is missed long after the pause', { before: 60_000, after: HOUR_MS }, 1],
+    ]) {
+      it(`${resumes ? 'counts' : 'does not count'} when it ${name}`, async () => {
+        assert.equal(await resumesOf(times), resumes);
+      });
+    }
   });
 });
