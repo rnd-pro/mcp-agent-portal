@@ -110,6 +110,10 @@ describe('the result of a restart or an update', () => {
       });
     });
 
+    function recheck(times = 24) {
+      for (let pass = 0; pass < times; pass += 1) results.recheck();
+    }
+
     let open = right => saveRecord(graph, {
       id: 'change-1',
       right,
@@ -124,17 +128,35 @@ describe('the result of a restart or an update', () => {
       open('restart');
       restart({ phase: 'stop_backend', requestedAt: now, updatedAt: now, fromGeneration: 3, backend: { pid: 41 } });
       now += 5 * MINUTE;
-      results.report();
+      recheck();
       assert.deepEqual(signals(), [], 'a slow restart is no stall');
       now += 10 * MINUTE;
+      recheck(23);
       results.report();
-      results.report();
+      assert.deepEqual(signals(), [], 'the code that ends the change acts first');
+      recheck();
       assert.deepEqual([signals().length, wakes, entry().pending], [1, 1, true]);
       let text = runtimeSignalText(signals()[0]);
       for (let part of [/restart change-1 gave no result/, /phase stop_backend/, /Backend process 41/, /Nothing was repeated/]) assert.match(text, part);
       restart({ requestedAt: now, updatedAt: now });
       results.report();
       assert.deepEqual([signals().map(signal => signal.outcome), entry().pending], [['stalled', 'done'], false]);
+    });
+
+    it('is no stall after a sleep of the computer when the change then goes on or ends', () => {
+      open('update');
+      let publish = change => writeDurable(publicationFile(stateDir), { id: 'change-1', phaseAt: now, updatedAt: now, ...change });
+      publish({ phase: 'building' });
+      now += 480 * MINUTE;
+      recheck(20);
+      publish({ phase: 'verifying' });
+      recheck(20);
+      assert.deepEqual(signals(), []);
+      now += 480 * MINUTE;
+      recheck(20);
+      publish({ phase: 'failed', reason: 'The build failed.' });
+      recheck();
+      assert.deepEqual(signals().map(signal => signal.outcome), ['cancelled']);
     });
 
     it('is no stall while the update helper runs, and one when it is gone', () => {
@@ -145,10 +167,10 @@ describe('the result of a restart or an update', () => {
       fs.writeFileSync(lock, JSON.stringify(readProcessIdentity(process.pid)));
       handover({ phase: 'snapshotting', workDir, updatedAt: now });
       now += 600 * MINUTE;
-      results.report();
+      recheck();
       assert.deepEqual(signals(), []);
       fs.unlinkSync(lock);
-      results.report();
+      recheck();
       assert.deepEqual([signals().length, signals()[0].phase], [1, 'snapshotting']);
     });
 
@@ -156,22 +178,22 @@ describe('the result of a restart or an update', () => {
       open('update');
       writeDurable(publicationFile(stateDir), { id: 'change-1', phase: 'building', phaseAt: now, updatedAt: now });
       now += 95 * MINUTE;
-      results.report();
+      recheck();
       assert.deepEqual(signals(), [], 'a long build works');
       now += 10 * MINUTE;
-      results.report();
+      recheck();
       assert.equal(signals()[0]?.phase, 'building');
     });
 
     it('names a missing or an unreadable record', () => {
       open('update');
       now += 60 * MINUTE;
-      results.report();
+      recheck();
       assert.match(signals()[0].detail, /No record of the operation exists/);
       saveRecord(graph, { ...entry(), id: 'change-2' });
       handover({});
       fs.writeFileSync(handoverFile(stateDir), '{');
-      assert.throws(() => results.report());
+      for (let pass = 0; pass < 24; pass += 1) assert.throws(() => results.recheck());
       assert.match(signals().at(-1).detail, /cannot be read/);
     });
   });

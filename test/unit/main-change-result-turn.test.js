@@ -180,12 +180,13 @@ describe('the turn that follows a restart or an update MAIN started', () => {
     }
 
     function check() {
-      createChangeResults({
+      let results = createChangeResults({
         stateDir: harness.dir,
         stateGraph: harness.sg,
         claimed: () => /** @type {any} */ ({ commit: COMMIT, generation: 2, activationId: null }),
         wake: () => {},
-      }).report();
+      });
+      for (let pass = 0; pass < 24; pass += 1) results.recheck();
       harness.clock.value = Date.now() + 1000;
     }
 

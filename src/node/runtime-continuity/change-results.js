@@ -16,6 +16,9 @@ import { DRAIN_DEADLINE_MS, readManagedRestart, RESTART_LIMITS_MS } from './mana
 // A record is silent this long past the limit of its phase before the change counts as stalled, as long as a running
 // task may be silent.
 const SILENCE_MS = 10 * 60_000;
+// Rechecks in a row, about two minutes. After a sleep of the computer or a start of the app every time limit is over, and
+// the code that continues or ends the change acts first.
+const OVERDUE_RECHECKS = 24;
 
 const SUCCESS = Object.freeze({
   done: true,
@@ -136,8 +139,13 @@ export function createChangeResults({ stateDir, stateGraph, claimed, wake, now =
     }
   }
 
+  /** The changes past their time at the last recheck, with the number of rechecks in a row. */
+  let overdue = new Map();
+
   /** Nothing is repeated or ended here: MAIN hears once that a change it started gave no result in its time. */
   function reportStalled() {
+    let before = overdue;
+    overdue = new Map();
     for (let right of appliedChanges(stateGraph).filter(record => record.pending)) {
       let change;
       try {
@@ -154,14 +162,22 @@ export function createChangeResults({ stateDir, stateGraph, claimed, wake, now =
       let since = Number.isFinite(change.since) ? change.since : Date.parse(right.at);
       let dueAt = since + change.limitMs;
       if (now() <= dueAt + SILENCE_MS) continue;
+      let key = `${right.id}:${change.phase}:${since}`;
+      let count = (before.get(key) ?? 0) + 1;
+      overdue.set(key, count);
+      if (count < OVERDUE_RECHECKS) continue;
       if (signalStalledChange(stateGraph, { ...change, id: right.id, right: right.right, since, dueAt })) wake();
     }
   }
 
   return {
+    /** One periodic check: also of the changes that give no result. */
+    recheck() {
+      reportStalled();
+      this.report();
+    },
     /** Repeated calls send nothing twice: a signal keeps its id. */
     report() {
-      reportStalled();
       let handover = readHandover(stateDir);
       if (handover?.stateDir === stateDir && Object.hasOwn(SUCCESS, handover.phase) && handoverApplies(handover, claimed())) {
         settleRight(stateGraph, handover.id, SUCCESS[handover.phase]);

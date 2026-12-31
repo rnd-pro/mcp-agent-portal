@@ -387,6 +387,7 @@ export async function startDesktopHandover(input, runtime) {
     if (admissionHold()) throw new Error('Another runtime drain already holds admission.');
     reportLast?.();
     confirm?.();
+    record.updatedAt = Date.now();
     writeDurable(handoverFile(stateDir), record);
     draining = true;
     let drained = drain.drain({
@@ -434,6 +435,7 @@ export async function startDesktopHandover(input, runtime) {
       await log.close();
     }
     record.phase = 'stop_desktop';
+    record.updatedAt = Date.now();
     // A failed directory sync can still leave the stop phase visible to the helper.
     transferring = true;
     writeDurable(handoverFile(stateDir), record);
