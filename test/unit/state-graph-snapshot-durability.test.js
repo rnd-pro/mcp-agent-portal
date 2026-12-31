@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -9,6 +10,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 // Must match SNAPSHOT_INTERVAL in src/node/state-graph.js — the number of
 // commits that triggers the async _writeSnapshot() compaction path.
 const SNAPSHOT_INTERVAL = 5000;
+const originalOpen = fsp.open;
 
 function makeSG(dir) {
   return new StateGraph({
@@ -130,5 +132,96 @@ describe('StateGraph async snapshot durability (WS-SNAP-DUR)', () => {
 
     assert.equal(sg._snapshotVersion, SNAPSHOT_INTERVAL);
     assert.equal(sg._commitsSinceSnapshot, 0);
+  });
+});
+
+describe('StateGraph block writes of the state file', () => {
+  let tmpDir;
+  let snapshotPath;
+  let sg;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-snap-blocks-'));
+    snapshotPath = path.join(tmpDir, 'state.json');
+    sg = makeSG(tmpDir);
+    sg.load();
+  });
+
+  afterEach(() => {
+    fsp.open = originalOpen;
+    sg.flush();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('the state file bytes equal JSON.stringify of the state for nested, non-ASCII and empty values over several blocks', () => {
+    sg.commit([
+      { op: 'set', path: 'kv/big', value: 'é'.repeat(900000) },
+      { op: 'set', path: 'kv/nested', value: { a: { b: [1, { c: 'Привет' }] }, e: {}, f: [] } },
+    ], 'block-test');
+    sg.flush();
+    assert.equal(fs.readFileSync(snapshotPath, 'utf8'), JSON.stringify(sg._state, null, 2));
+  });
+
+  it('the state file bytes equal JSON.stringify at the record boundary for toJSON, undefined, newlines and empty containers', () => {
+    let dated = { toJSON: () => ({ at: 'x\ny', list: [undefined, null, {}] }) };
+    sg.commit([
+      { op: 'set', path: 'kv/record', value: { title: 'line\nbreak', dated, gone: undefined, arr: [undefined, [], {}, [[]]] } },
+      { op: 'set', path: 'kv/deep', value: { l1: { l2: { l3: { l4: [1, { l5: 'ö\u2028' }] } } }, none: [] } },
+    ], 'boundary-test');
+    sg.flush();
+    assert.equal(fs.readFileSync(snapshotPath, 'utf8'), JSON.stringify(sg._state, null, 2));
+  });
+
+  it('a commit during an async snapshot write stays out of the snapshot at its version and is neither lost nor doubled', async () => {
+    sg.commit([{ op: 'set', path: 'kv/big', value: 'é'.repeat(600000) }, { op: 'set', path: 'kv/obj', value: { n: 1, list: [1] } }], 'before');
+    let expected = JSON.stringify(sg._state, null, 2);
+    let version = sg._version;
+    let pending = sg._writeSnapshot();
+    sg.commit([{ op: 'set', path: 'kv/obj/n', value: 2 }, { op: 'set', path: 'kv/obj/list', value: [1, 2, 3] }], 'during');
+    await pending;
+    assert.equal(fs.readFileSync(snapshotPath, 'utf8'), expected);
+    assert.equal(sg._snapshotVersion, version);
+    sg.flush();
+    let reloaded = recover(tmpDir);
+    assert.deepEqual(reloaded._state, sg._state);
+    assert.equal(reloaded._version, sg._version);
+  });
+
+  it('a compaction that fails after some blocks keeps the old snapshot and the log, and a later compaction succeeds', async () => {
+    sg.commit([{ op: 'set', path: 'kv/big', value: 'é'.repeat(1200000) }], 'first');
+    sg.flush();
+    let oldSnapshot = fs.readFileSync(snapshotPath, 'utf8');
+    sg.commit([{ op: 'set', path: 'kv/extra', value: 'x' }], 'second');
+    let originalError = console.error;
+    console.error = () => {};
+    fsp.open = async (file, ...rest) => {
+      let handle = await originalOpen(file, ...rest);
+      if (!String(file).endsWith('compact.tmp')) return handle;
+      let writes = 0;
+      return new Proxy(handle, {
+        get(target, prop) {
+          if (prop === 'write') {
+            return (...args) => {
+              writes += 1;
+              if (writes > 1) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+              return target.write(...args);
+            };
+          }
+          let value = target[prop];
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    };
+    try {
+      await sg._writeSnapshot();
+    } finally {
+      console.error = originalError;
+      fsp.open = originalOpen;
+    }
+    assert.equal(fs.readFileSync(snapshotPath, 'utf8'), oldSnapshot);
+    assert.equal(fs.existsSync(snapshotPath + '.compact.tmp'), false);
+    assert.equal(recover(tmpDir)._state.kv.extra, 'x');
+    await sg._writeSnapshot();
+    assert.equal(fs.readFileSync(snapshotPath, 'utf8'), JSON.stringify(sg._state, null, 2));
   });
 });
