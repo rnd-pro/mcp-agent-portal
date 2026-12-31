@@ -46,7 +46,7 @@ describe('state-graph chat file writes', () => {
   let dir;
   let chatsDir;
   let sg;
-  let originalWriteFile;
+  let originalOpen;
   let originalRename;
   let originalRenameSync;
   let originalWarn;
@@ -55,7 +55,7 @@ describe('state-graph chat file writes', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-chat-writes-'));
     chatsDir = path.join(dir, 'chats');
     seedChat(chatsDir, CHAT_ID, 'before');
-    originalWriteFile = fsp.writeFile;
+    originalOpen = fsp.open;
     originalRename = fsp.rename;
     originalRenameSync = fs.renameSync;
     originalWarn = console.warn;
@@ -70,7 +70,7 @@ describe('state-graph chat file writes', () => {
   });
 
   afterEach(async () => {
-    fsp.writeFile = originalWriteFile;
+    fsp.open = originalOpen;
     fsp.rename = originalRename;
     fs.renameSync = originalRenameSync;
     console.warn = originalWarn;
@@ -90,9 +90,9 @@ describe('state-graph chat file writes', () => {
   function holdChatWrites() {
     let gate = {};
     gate.promise = new Promise(resolve => { gate.release = resolve; });
-    fsp.writeFile = async (file, ...rest) => {
+    fsp.open = async (file, ...rest) => {
       if (isChatTmp(file, CHAT_ID)) await gate.promise;
-      return originalWriteFile(file, ...rest);
+      return originalOpen(file, ...rest);
     };
     return gate;
   }
@@ -100,9 +100,9 @@ describe('state-graph chat file writes', () => {
   // Each temporary write of the chat waits for its own release, in the order the writes start.
   function holdEachChatWrite() {
     let held = [];
-    fsp.writeFile = async (file, ...rest) => {
+    fsp.open = async (file, ...rest) => {
       if (isChatTmp(file, CHAT_ID)) await new Promise(resolve => held.push(resolve));
-      return originalWriteFile(file, ...rest);
+      return originalOpen(file, ...rest);
     };
     return held;
   }
@@ -137,12 +137,12 @@ describe('state-graph chat file writes', () => {
 
   it('a failed write keeps the last message pending and a retry stores it without another message', async () => {
     let failures = 1;
-    fsp.writeFile = async (file, ...rest) => {
+    fsp.open = async (file, ...rest) => {
       if (isChatTmp(file, CHAT_ID) && failures > 0) {
         failures -= 1;
         throw Object.assign(new Error('simulated write failure'), { code: 'ENOSPC' });
       }
-      return originalWriteFile(file, ...rest);
+      return originalOpen(file, ...rest);
     };
     sg.appendChatMessage(CHAT_ID, { role: 'user', content: 'last after failure' });
     await sg.flushChatWrites();
@@ -156,12 +156,12 @@ describe('state-graph chat file writes', () => {
 
   it('a failed write is stored by flush() at exit when no retry has run yet', async () => {
     let failures = 1;
-    fsp.writeFile = async (file, ...rest) => {
+    fsp.open = async (file, ...rest) => {
       if (isChatTmp(file, CHAT_ID) && failures > 0) {
         failures -= 1;
         throw Object.assign(new Error('simulated write failure'), { code: 'EIO' });
       }
-      return originalWriteFile(file, ...rest);
+      return originalOpen(file, ...rest);
     };
     sg.appendChatMessage(CHAT_ID, { role: 'user', content: 'last before exit' });
     await sg.flushChatWrites();
@@ -314,7 +314,9 @@ describe('state-graph exit flush', () => {
     let script = `
       import fsp from 'node:fs/promises';
       import { getStateGraph } from ${JSON.stringify(STATE_GRAPH_URL)};
-      fsp.writeFile = () => new Promise(() => {});
+      let chatTmp = ${JSON.stringify('/.' + CHAT_ID + '.')};
+      let hangOpen = fsp.open;
+      fsp.open = (file, ...rest) => String(file).includes(chatTmp) ? new Promise(() => {}) : hangOpen(file, ...rest);
       process.on('exit', () => {});
       process.on('SIGTERM', () => { process.exit(); });
       let sg = getStateGraph();
@@ -471,5 +473,114 @@ describe('state-graph read and input values never change the stored chat', () =>
     transaction.payload.items.push('changed input');
     let stored = await storedChat();
     assert.deepEqual(stored.projectTransactions, [{ id: 'tx-1', targetProject: 'p', payload: { items: ['a'] } }]);
+  });
+});
+
+describe('state-graph block writes of chat files', () => {
+  let dir;
+  let chatsDir;
+  let sg;
+  let originalOpen;
+  let originalWarn;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-chat-blocks-'));
+    chatsDir = path.join(dir, 'chats');
+    seedChat(chatsDir, CHAT_ID, 'before');
+    originalOpen = fsp.open;
+    originalWarn = console.warn;
+    console.warn = () => {};
+    sg = new StateGraph({
+      snapshotPath: path.join(dir, 'state.json'),
+      walPath: path.join(dir, 'state.wal'),
+      chatsDir,
+      oldConfigPath: path.join(dir, 'no-such-old-config.json'),
+    });
+    sg.load();
+  });
+
+  afterEach(async () => {
+    fsp.open = originalOpen;
+    console.warn = originalWarn;
+    try { await sg.flushChatWrites(); } catch { /* none */ }
+    sg.flush();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function chatFileBytes() {
+    return fs.readFileSync(path.join(chatsDir, `${CHAT_ID}.json`), 'utf8');
+  }
+
+  function gateChatOpen() {
+    let gate = {};
+    gate.promise = new Promise(resolve => { gate.release = resolve; });
+    fsp.open = async (file, ...rest) => {
+      if (isChatTmp(file, CHAT_ID)) await gate.promise;
+      return originalOpen(file, ...rest);
+    };
+    return gate;
+  }
+
+  it('chat file bytes equal JSON.stringify of the chat for non-ASCII, lone surrogates, nested and empty values over several blocks', async () => {
+    let content = 'Привет 🙂 é'.repeat(120000) + '\uD800';
+    sg.appendChatMessage(CHAT_ID, {
+      role: 'user',
+      content,
+      ts: 2,
+      meta: { empty: {}, list: [], nested: { deep: [{ x: null, y: true, z: 1.5 }] }, gone: undefined },
+    });
+    await sg.flushChatWrites();
+    let expected = JSON.stringify(sg.getChat(CHAT_ID), null, 2);
+    assert.ok(Buffer.byteLength(expected) > 2 * 1024 * 1024, 'the chat spans several blocks');
+    assert.equal(chatFileBytes(), expected);
+  });
+
+  it('the exit flush writes the same bytes for a chat of several blocks', () => {
+    sg.appendChatMessage(CHAT_ID, { role: 'user', content: 'é'.repeat(900000), ts: 3, list: [] });
+    sg.flush();
+    assert.equal(chatFileBytes(), JSON.stringify(sg.getChat(CHAT_ID), null, 2));
+  });
+
+  it('a message added during a multi-block write is kept: the stored file ends with the newest state', async () => {
+    sg.appendChatMessage(CHAT_ID, { role: 'user', content: 'big '.repeat(400000), ts: 4 });
+    let gate = gateChatOpen();
+    await tick();
+    sg.appendChatMessage(CHAT_ID, { role: 'user', content: 'second', ts: 5 });
+    gate.release();
+    await sg.flushChatWrites();
+    let stored = JSON.parse(chatFileBytes()).messages.map(message => message.content);
+    assert.equal(stored.length, 3);
+    assert.equal(stored[2], 'second');
+    assert.equal(chatFileBytes(), JSON.stringify(sg.getChat(CHAT_ID), null, 2));
+  });
+
+  it('a write that fails after some blocks keeps the old file, leaves no temporary file, and the retry stores the last message', async () => {
+    let failing = true;
+    fsp.open = async (file, ...rest) => {
+      let handle = await originalOpen(file, ...rest);
+      if (!isChatTmp(file, CHAT_ID)) return handle;
+      let writes = 0;
+      return new Proxy(handle, {
+        get(target, prop) {
+          if (prop === 'write') {
+            return (...args) => {
+              writes += 1;
+              if (failing && writes > 1) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+              return target.write(...args);
+            };
+          }
+          let value = target[prop];
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    };
+    let large = 'x'.repeat(3 * 1024 * 1024);
+    sg.appendChatMessage(CHAT_ID, { role: 'user', content: large, ts: 6 });
+    await sg.flushChatWrites();
+    assert.equal(JSON.parse(chatFileBytes()).messages.length, 1, 'the old file is intact');
+    assert.equal(fs.readdirSync(chatsDir).filter(name => name.startsWith(`.${CHAT_ID}.`)).length, 0);
+    failing = false;
+    await waitFor(() => JSON.parse(chatFileBytes()).messages.length === 2);
+    assert.equal(JSON.parse(chatFileBytes()).messages.at(-1).content, large);
   });
 });

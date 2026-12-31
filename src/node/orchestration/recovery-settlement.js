@@ -168,9 +168,10 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
    * @param {object} [end]
    * @param {boolean} [end.unavailable] the run could not start
    * @param {boolean} [end.interrupted] the worker was lost, which says nothing about its work
+   * @param {object} [end.context] the recovery turn did not fit the context window: its stop keeps the recovery
    * @returns {RecoverySettlement|null} null when the run is no matter of a recovery
    */
-  function settle(card, run, tasks, ts, { unavailable = false, interrupted = false } = {}) {
+  function settle(card, run, tasks, ts, { unavailable = false, interrupted = false, context = null } = {}) {
     let recovery = card.metadata?.runRecovery;
     let task = taskOf(run, tasks);
     let failed = ['error', 'failed'].includes(run.status) || unavailable;
@@ -194,6 +195,10 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
           ...(run.projectOrchestrator === MAIN_SCOPE ? { actor: 'Portal operator' } : {}),
           ...(missingSession ? { missingSession } : {}),
           ...(code ? { code } : {}),
+          ...(context && recovery ? {
+            context,
+            recovery,
+          } : {}),
         }),
       };
     };
