@@ -428,7 +428,7 @@ describe('the owner routes after the extraction', () => {
     assert.deepEqual(await ownerPost('stage-development', { version: 'x' }), { status: 409, body: { error: 'A Development selection is required.' } });
     let { body } = await ownerPost('plan', { digest: OFFER.digest });
     assert.deepEqual(body.plan, { generation: 7, previousCommit: 'c', snapshotId: null });
-    assert.deepEqual(await ownerPost('defer', {}), { status: 409, body: { error: 'The preview is stale or already used.' } });
+    assert.deepEqual(await ownerPost('defer', {}), { status: 409, body: { error: 'The preview is stale or already used.', code: 'preview_stale' } });
     assert.deepEqual(await ownerPost('status', { previewId: body.previewId }), { status: 200, body: { ok: true, state: 'not_started' } });
     assert.deepEqual(await ownerPost('status', { previewId: body.previewId }), { status: 200, body: { ok: true, state: 'unknown' } });
     assert.deepEqual(await ownerPost('start', {}), { status: 409, body: { error: 'A command ID is required.' } });

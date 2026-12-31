@@ -12,12 +12,14 @@ export class RequestError extends Error {
    * @param {object} [details]
    * @param {number} [details.status] HTTP status, or the status of the answer that carried a tool error
    * @param {'http' | 'tool'} [details.kind]
+   * @param {string|null} [details.code] stable error code from the server body, when it sent one
    */
-  constructor(message, { status = 0, kind = 'http' } = {}) {
+  constructor(message, { status = 0, kind = 'http', code = null } = {}) {
     super(message);
     this.name = 'RequestError';
     this.status = status;
     this.kind = kind;
+    this.code = code;
   }
 }
 
@@ -65,13 +67,15 @@ export async function responseError(res) {
     text = '';
   }
   let message = text.trim();
+  let code = null;
   try {
     let body = JSON.parse(text);
     message = errorText(body) || message;
+    code = typeof body?.code === 'string' ? body.code : null;
   } catch {
     // A plain text body is the message.
   }
-  return new RequestError(message || `HTTP ${res.status}`, { status: res.status });
+  return new RequestError(message || `HTTP ${res.status}`, { status: res.status, code });
 }
 
 /**

@@ -19,6 +19,7 @@ import {
   validateCandidateManifest,
 } from './desktop-candidate-manifest.js';
 import { extractDesktopArchive, verifyDesktopTree } from './desktop-candidate-archive.js';
+import { desktopError } from './desktop-error-codes.js';
 
 const APP = 'Agent Portal.app';
 const MANIFEST_LIMIT = 32 * 1024 * 1024;
@@ -93,7 +94,7 @@ function authenticate(bytes, signature, key) {
   let encoded = signature.toString('ascii').trim();
   let decoded = Buffer.from(encoded, 'base64');
   if (decoded.length !== 64 || decoded.toString('base64') !== encoded ||
-    !crypto.verify(null, bytes, key, decoded)) throw new Error('Invalid desktop signature.');
+    !crypto.verify(null, bytes, key, decoded)) throw desktopError('signature_invalid', 'Invalid desktop signature.');
   return validateCandidateManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
 }
 
