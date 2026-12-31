@@ -167,13 +167,15 @@ export function isDecision(entry) {
 
 /**
  * @param {import('./queue-journal.js').JournalEntry} entry
+ * @param {number} since
  * @returns {import('./queue-journal.js').JournalEntry} the entry from the reassignment to its release or its return
  */
-export function withHandoff(entry) {
+export function withHandoff(entry, since) {
   return {
     ...entry,
     handoff: {
       reported: entry.reported ?? 'running',
+      since,
     },
   };
 }
@@ -189,6 +191,13 @@ export function withoutHandoff({ handoff, ...entry }) {
     reported: handoff.reported,
     ...(handoff.reported === 'running' ? {} : { reshow: true }),
   };
+}
+
+function endingOf(task, entry, statusEvents) {
+  let status = task.status.toLowerCase();
+  if (status === String(entry.writtenStatus ?? '').toLowerCase()) return null;
+  if (statusEvents.cancel.includes(status)) return 'cancellation';
+  return (statusEvents.done ?? []).includes(status) ? 'completion' : null;
 }
 
 /**
@@ -222,6 +231,19 @@ export function detectTaskEvents(options) {
   let waitingForDecision = isDecision(entry);
   if (!assignedHere) {
     if (entry.handoff) {
+      // The owner ends the task before it is handed over: the claim goes with it.
+      let end = endingOf(task, entry, statusEvents);
+      if (end) {
+        next.statusEvents = (entry.statusEvents ?? 0) + 1;
+        next.lastStatus = task.status;
+        delete next.handoff;
+        events.push({
+          kind: end,
+          key: `${entry.taskId}:${end}:${revision}:${task.status.toLowerCase()}:${next.statusEvents}`,
+          revision,
+          status: task.status,
+        });
+      }
       return {
         events,
         entry: next,

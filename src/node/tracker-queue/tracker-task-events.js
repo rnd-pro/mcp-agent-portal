@@ -112,8 +112,9 @@ export function createTaskEvents(context) {
         kind: event.kind,
         revision: event.revision,
       });
+      if (entry.handoff) alert.forget('handoff_blocked', entry.taskId);
       if (event.kind === 'reassignment' && dispatcher.handoff && entry.sessionId) {
-        next = withHandoff(next);
+        next = withHandoff(next, now());
         continue;
       }
       if (event.kind === 'reassignment' || event.kind === 'cancellation' || event.kind === 'completion') {
@@ -233,6 +234,7 @@ export function createTaskEvents(context) {
       assignee: String(task.fields[fields.assignee] ?? '').trim(),
       isCancelled: outcome === 'cancel',
     };
+    if (entry.handled?.includes(event.key)) return;
     await deliver(entry.sessionId, task, event);
     journal.put(markHandled(entry, event.key));
     result.events.push({

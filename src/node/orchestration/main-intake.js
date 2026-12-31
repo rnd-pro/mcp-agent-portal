@@ -694,6 +694,7 @@ export function createMainIntake({
     followQuestions,
     delivered,
     continueTask,
+    closedKind,
     isClosed,
   };
 }

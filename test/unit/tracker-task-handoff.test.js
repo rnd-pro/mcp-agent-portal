@@ -1,10 +1,12 @@
 // A task assigned to another worker: the claim stays until the work here has stopped and is saved on a remote.
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import {
+  assertNoPaths, BRANCH, checkoutIn, commitPage, git, lookAgain, pauses, reassigned, record, recordCheckout, ROOT, tokenOf,
+} from './fixtures/tracker-handoff.js';
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
 import { REASSIGNED_PAUSE_REASON, TRACKER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import { agentPrincipal } from '../../src/node/server/principal.js';
@@ -14,8 +16,6 @@ const AGENT = {
     slug: 'orchestrator',
   }),
 };
-const ROOT = 'tracker-t-1';
-const BRANCH = 'feat/page';
 
 let harnesses = [];
 
@@ -40,92 +40,6 @@ function open(options = {}) {
   });
   harnesses.push(harness);
   return harness;
-}
-
-function git(cwd, ...args) {
-  return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], {
-    cwd,
-    encoding: 'utf8',
-    stdio: 'pipe',
-  }).trim();
-}
-
-// A checkout of a temporary bare repository on a development branch.
-function checkoutIn(dir) {
-  let remote = path.join(dir, 'remotes', 'site.git');
-  let main = path.join(dir, 'site');
-  let own = path.join(dir, 'copies', 'page');
-  fs.mkdirSync(remote, { recursive: true });
-  git(remote, 'init', '--bare', '--initial-branch=main');
-  git(dir, 'clone', remote, main);
-  git(main, 'switch', '-c', 'main');
-  fs.writeFileSync(path.join(main, 'index.html'), 'first\n');
-  git(main, 'add', 'index.html');
-  git(main, 'commit', '-m', 'first');
-  git(main, 'push', 'origin', 'main');
-  git(main, 'worktree', 'add', '-b', BRANCH, own);
-  return {
-    remote,
-    main,
-    own,
-    base: git(own, 'rev-parse', 'HEAD'),
-  };
-}
-
-function record(harness, cardId, metadata) {
-  let card = harness.service.getCard(cardId);
-  harness.sg.commit([
-    {
-      op: 'set',
-      path: `workflowCards/${cardId}`,
-      value: {
-        ...card,
-        metadata: {
-          ...card.metadata,
-          ...metadata,
-        },
-      },
-    },
-  ], 'test');
-}
-
-function recordCheckout(harness, repo, cardId = ROOT) {
-  record(harness, cardId, {
-    worktree: {
-      path: repo.own,
-      branch: BRANCH,
-      baseRef: 'main',
-      baseSha: repo.base,
-      repoRoot: repo.main,
-    },
-  });
-}
-
-function commitPage(repo) {
-  fs.writeFileSync(path.join(repo.own, 'page.html'), 'page\n');
-  git(repo.own, 'add', 'page.html');
-  git(repo.own, 'commit', '-m', 'page');
-  return git(repo.own, 'rev-parse', 'HEAD');
-}
-
-async function reassigned(harness, repo) {
-  await harness.poll();
-  if (repo) recordCheckout(harness, repo);
-  await harness.suspend(ROOT);
-  harness.editRow('T-1', { assignee: 'w2' });
-  return harness.poll();
-}
-
-function tokenOf(harness) {
-  return harness.row('T-1').claim.match(/#(\S+)/)?.[1] ?? null;
-}
-
-function pauses(harness, cardId = ROOT) {
-  return harness.service.getCard(cardId).blockers;
-}
-
-function assertNoPaths(harness) {
-  assert.ok(!harness.row('T-1').notification.includes(harness.dir), harness.row('T-1').notification);
 }
 
 describe('handoff of a task on a changed assignee', () => {
@@ -257,11 +171,11 @@ describe('handoff of a task on a changed assignee', () => {
     fs.writeFileSync(path.join(repo.main, 'mine.html'), 'mine\n');
     harness.editRow('T-1', { assignee: 'w2' });
     await harness.poll();
-    assert.match(harness.row('T-1').notification, /site, branch main: 1 uncommitted file \("mine\.html"\)/);
+    assert.match(harness.row('T-1').notification, /site, branch "main": 1 uncommitted file \("mine\.html"\)/);
     write({ files: [] });
-    await harness.poll();
+    await lookAgain(harness);
     assert.equal(harness.row('T-1').claim, '');
-    assert.match(harness.row('T-1').notification, /files of this task there are not recorded/);
+    assert.match(harness.row('T-1').notification, /not known whether they belong to this task: site, branch "main": 2 uncommitted files/);
   });
 
   it('settles an edited project before a returned task goes on', async () => {
@@ -288,8 +202,8 @@ describe('handoff of a task on a changed assignee', () => {
     let row = harness.row('T-1');
     assert.equal(row.claim, '');
     assert.match(row.notification, /^Released by w1@inst-1: reassigned to w2\. Unfinished work \(WIP\)/);
-    assert.match(row.notification, new RegExp(`site, branch ${BRANCH}, commit ${sha.slice(0, 12)}, pushed`));
-    assert.match(row.notification, /Open work: Write the page/);
+    assert.match(row.notification, new RegExp(`site, branch "${BRANCH}", commit ${sha.slice(0, 12)}, pushed`));
+    assert.match(row.notification, /Open work: "Write the page"/);
     assert.match(row.notification, /No test results recorded/);
     assertNoPaths(harness);
     assert.equal(harness.pool.calls.length, calls, 'no model turn');
@@ -314,7 +228,7 @@ describe('handoff of a task on a changed assignee', () => {
     await harness.suspend(ROOT);
     harness.editRow('T-1', { assignee: 'w2' });
     await harness.poll();
-    assert.match(harness.row('T-1').notification, /Recorded checks: Write the page: tests passed, lint failed/);
+    assert.match(harness.row('T-1').notification, /Recorded checks: "Write the page": tests passed, lint failed/);
   });
 
   it('keeps the claim for uncommitted work, says who must act, and releases once it is saved', async () => {
@@ -326,7 +240,7 @@ describe('handoff of a task on a changed assignee', () => {
     let row = harness.row('T-1');
     assert.ok(tokenOf(harness));
     assert.equal(row.status, 'In progress');
-    assert.match(row.notification, /site, branch feat\/page: 1 uncommitted file \("page\.html"\)/);
+    assert.match(row.notification, /site, branch "feat\/page": 1 uncommitted file \("page\.html"\)/);
     assert.match(row.notification, /w1@inst-1 must/);
     assertNoPaths(harness);
     await harness.poll();
@@ -335,11 +249,11 @@ describe('handoff of a task on a changed assignee', () => {
     assert.equal(git(repo.own, 'status', '--porcelain'), '?? page.html', 'the inspection only reads');
 
     let sha = commitPage(repo);
-    await harness.poll();
+    await lookAgain(harness);
     assert.ok(tokenOf(harness), 'a commit on no remote is not handed over');
     assert.match(harness.row('T-1').notification, /1 commit on no remote/);
     git(repo.own, 'push', 'origin', BRANCH);
-    await harness.poll();
+    await lookAgain(harness);
     assert.equal(harness.row('T-1').claim, '');
     assert.ok(harness.row('T-1').notification.includes(sha.slice(0, 12)));
     assert.equal(harness.pool.calls.length, calls, 'no repeated turns');
@@ -382,7 +296,7 @@ describe('handoff of a task on a changed assignee', () => {
     assert.ok(tokenOf(harness));
     assert.match(harness.row('T-1').notification, /submodule "part" has 1 commit on no remote/);
     git(part, 'push', 'origin', 'HEAD:refs/heads/feat/part');
-    await harness.poll();
+    await lookAgain(harness);
     assert.equal(harness.row('T-1').claim, '');
   });
 
@@ -409,7 +323,7 @@ describe('handoff of a task on a changed assignee', () => {
     await reassigned(harness, repo);
     assert.match(harness.row('T-1').notification, /1 commit on no remote/);
     git(repo.main, 'push', 'origin', BRANCH);
-    await harness.poll();
+    await lookAgain(harness);
     assert.equal(harness.row('T-1').claim, '');
   });
 
@@ -456,7 +370,7 @@ describe('handoff of a task on a changed assignee', () => {
     await harness.poll();
     assert.match(harness.row('T-1').notification, /1 uncommitted file \("mine\.html"\)/);
     fs.rmSync(path.join(repo.own, 'mine.html'));
-    await harness.poll();
+    await lookAgain(harness);
     assert.equal(harness.row('T-1').claim, '');
   });
 

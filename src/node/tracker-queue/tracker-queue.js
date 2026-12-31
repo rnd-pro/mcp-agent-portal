@@ -63,6 +63,7 @@ import {
  * @property {(task: TrackerTask, sessionId?: string) => {card: import('./continuation.js').HeldCard|null, problem: string|null}} [locate]
  * @property {(sessionId: string) => boolean} [rests]
  * @property {(sessionId: string) => Promise<import('../orchestration/task-handoff.js').HandoffState>} [handoff]
+ * @property {(cardId: string) => boolean} [retryPush] one more try for a push of recorded commits that was given up
  * @property {(sessionId: string, task?: TrackerTask, state?: {settling: boolean, asked: boolean}) => Promise<TrackerRunState | TrackerRunReport>} status
  * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string, stillOpen?: boolean }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
@@ -342,7 +343,7 @@ export function createTrackerQueue(options) {
     writeRow, claimStartPatch, release, finish, recoverDelivery, renewClaim, reportPause, reportProgress,
     asksToRun: ownerAsksToRun,
     advanceHandoff: createHandoff({
-      dispatcher, fields, owner, reportProgress, renewClaim, release, alert,
+      dispatcher, fields, owner, journal, reportProgress, renewClaim, release, alert, now,
     }),
   });
   let claimNew = createNewClaims({

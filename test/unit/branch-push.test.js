@@ -457,6 +457,32 @@ describe('push of finished work to development branches', () => {
     assert.deepEqual(left.filter(isProcessAlive), []);
   });
 
+  it('tries a push that got no answer once more on request, and no other one', async () => {
+    let away = `${remote}-away`;
+    let dir = copy('agent-portal/one');
+    let sha = commit(dir, { 'src/a.js': 'a2\n' });
+    fs.renameSync(remote, away);
+    await deliver('one', dir, sha);
+    let record = { ...stateOf('one'), state: 'stopped', attempts: 4 };
+    let restore = patch => stateGraph.commit([{ op: 'set', path: 'workflowBranchPushes/one', value: { ...record, ...patch } }], 'test');
+    assert.equal(record.code, 'no_answer');
+    restore({});
+    assert.equal(push.retry('one'), true);
+    await settled();
+    assert.deepEqual([stateOf('one').state, stateOf('one').code], ['stopped', 'no_answer'], 'one try, no new series');
+    fs.renameSync(away, remote);
+    assert.equal(push.retry('one'), true);
+    await settled();
+    assert.equal(stateOf('one').state, 'pushed');
+    assert.equal(heads()['agent-portal/one'], sha);
+    assert.equal(push.retry('one'), false);
+    for (let code of ['not_permitted', 'push_refused', 'content_refused']) {
+      restore({ code });
+      assert.equal(push.retry('one'), false, code);
+    }
+    assert.equal(push.retry('none'), false);
+  });
+
   it('respects a hook that refuses, and runs none of the repository among the files of a shared copy', async () => {
     let dir = copy('agent-portal/one');
     hook(dir, 'echo "not today" >&2; exit 1');

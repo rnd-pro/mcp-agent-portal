@@ -394,7 +394,7 @@ export function createBoardDispatcher(options) {
     asksIntakeQuestion: projects.asksForProject,
   });
 
-  let handoffState = createTaskHandoff(service, main.isClosed);
+  let handoffState = createTaskHandoff(service, main.closedKind);
 
   function takeIntake(task, card) {
     main.ready({
@@ -454,6 +454,7 @@ export function createBoardDispatcher(options) {
         detail: 'Its card no longer exists here.',
       };
     },
+    retryPush: cardId => service.retryPush(cardId),
     rests: sessionId => cardRests(service, service.getCard(sessionId)),
     async start(task) {
       let { card: existing, problem } = heldCard(task, task.cardId);
