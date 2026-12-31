@@ -109,7 +109,7 @@ describe('work a handoff must not overlook', () => {
     fs.writeFileSync(path.join(repo.main, 'a.js'), 'a\n');
     fs.writeFileSync(path.join(repo.main, 'b.js'), 'b\n');
     await handOver(harness);
-    assertReleased(harness, /not known whether they belong to this task: site, branch "main": 2 uncommitted files/);
+    assertReleased(harness, /not known whether it belongs to this task: site, branch "main": 2 uncommitted files/);
     await harness.poll();
     assert.equal(alertsOf(harness, 'handoff_unattributed').length, 1);
   });

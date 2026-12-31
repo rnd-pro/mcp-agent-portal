@@ -229,7 +229,7 @@ describe('files whose owner is not the task', () => {
       assertHeld(harness, /: 1 file \("mine\.html"\) in commits on no remote/);
       git(dir, 'push', 'origin', `HEAD:${branch}`);
       await lookAgain(harness);
-      assertReleased(harness, new RegExp(`branch "${branch}", commit ${sha.slice(0, 12)}, pushed`));
+      assertReleased(harness, new RegExp(`branch "${branch}", newest pushed commit that changes its files: ${sha.slice(0, 12)}\\.`));
     });
   }
 
@@ -254,7 +254,18 @@ describe('files whose owner is not the task', () => {
     fs.writeFileSync(path.join(repo.main, 'other.js'), 'other\n');
     await inPlace(harness, harness.dir);
     await handOver(harness);
-    assertReleased(harness, /not known whether they belong to this task: repositories in a run folder, no branch: 1 uncommitted file\./);
+    assertReleased(harness, /not known whether it belongs to this task: repositories in a run folder, no branch: 1 uncommitted file\./);
+    assert.equal(alertsOf(harness, 'handoff_unattributed').length, 1);
+  });
+
+  it('notes a dead worktree link below a run folder and releases the task', async () => {
+    let harness = open();
+    let folder = path.join(harness.dir, 'runs');
+    fs.mkdirSync(path.join(folder, 'dead'), { recursive: true });
+    fs.writeFileSync(path.join(folder, 'dead', '.git'), `gitdir: ${path.join(harness.dir, 'gone')}\n`);
+    await inPlace(harness, folder);
+    await handOver(harness);
+    assertReleased(harness, /not known whether it belongs to this task: repositories in a run folder, no branch: 1 not readable\./);
     assert.equal(alertsOf(harness, 'handoff_unattributed').length, 1);
   });
 
@@ -279,7 +290,7 @@ describe('files whose owner is not the task', () => {
     fs.writeFileSync(path.join(repo.main, 'other.js'), 'other\n');
     await inPlace(harness, repo.main, { files: ['index.html'] });
     await handOver(harness);
-    assertReleased(harness, /not known whether they belong to this task: site, branch "main": 1 uncommitted file, 1 stash\./);
+    assertReleased(harness, /not known whether it belongs to this task: site, branch "main": 1 uncommitted file, 1 stash\./);
     assert.equal(alertsOf(harness, 'handoff_unattributed').length, 1);
   });
 

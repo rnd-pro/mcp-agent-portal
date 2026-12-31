@@ -291,19 +291,21 @@ export function createTaskHandoff(service, closedKind) {
     }
     let facts = states.filter(({ state }) => state.commit || !states.some(item => item.state.commit)).map(({ state }) => {
       let branch = answers[states.findIndex(item => item.state === state)].branch;
+      let sha = state.commit?.slice(0, 12);
       return `${branchText({
         ...state,
         branch,
-      })}, ${state.commit ? `commit ${state.commit.slice(0, 12)}, pushed` : 'no commit of this task'}`;
+      })}, ${!sha ? 'no commit of this task' : state.isByFiles ? `newest pushed commit that changes its files: ${sha}` : `commit ${sha}, pushed`}`;
     });
-    let loose = [...new Set(states.filter(({ state }) => state.loose || state.looseStashes).map(({ state }) => {
+    let loose = [...new Set(states.filter(({ state }) => state.loose || state.looseStashes || state.unread).map(({ state }) => {
       let counts = [
         ...(state.loose ? [`${state.loose} uncommitted ${state.loose === 1 ? 'file' : 'files'}`] : []),
         ...(state.looseStashes ? [`${state.looseStashes} ${state.looseStashes === 1 ? 'stash' : 'stashes'}`] : []),
+        ...(state.unread ? [`${state.unread} not readable`] : []),
       ];
       return `${branchText(state)}: ${counts.join(', ')}`;
     }))];
-    let notice = loose.length ? `Uncommitted files stay on the source and it is not known whether they belong to this task: ${shortList(loose)}.` : null;
+    let notice = loose.length ? `This stays on the source and it is not known whether it belongs to this task: ${shortList(loose)}.` : null;
     let openCards = cards.filter(card => !closedKind(card));
     return {
       state: 'ready',

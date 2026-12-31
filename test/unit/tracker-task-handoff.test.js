@@ -175,7 +175,7 @@ describe('handoff of a task on a changed assignee', () => {
     write({ files: [] });
     await lookAgain(harness);
     assert.equal(harness.row('T-1').claim, '');
-    assert.match(harness.row('T-1').notification, /not known whether they belong to this task: site, branch "main": 2 uncommitted files/);
+    assert.match(harness.row('T-1').notification, /not known whether it belongs to this task: site, branch "main": 2 uncommitted files/);
   });
 
   it('settles an edited project before a returned task goes on', async () => {

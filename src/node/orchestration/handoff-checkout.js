@@ -37,10 +37,12 @@ const SHOWN_FILES = 3;
  * @property {string} repository
  * @property {string|null} branch
  * @property {string|null} commit the newest commit of the card
+ * @property {boolean} isByFiles the commit was found by the files of the card, so it can be older or by somebody else
  * @property {{ dir: string, sha: string, branch: string|null }[]} tips commits a remote has to confirm
  * @property {string[]} problems what is not saved on a remote
  * @property {number} loose uncommitted files that may or may not belong to the task
  * @property {number} looseStashes stashes of the same kind
+ * @property {number} unread repositories that cannot be read and may have nothing to do with the task
  * @property {boolean} isMissing the folder is gone, so nothing can be saved
  * @property {boolean} hasUnpushedRecord a recorded commit is on no remote
  */
@@ -57,10 +59,12 @@ function emptyState(repository, branch = null) {
     repository,
     branch,
     commit: null,
+    isByFiles: false,
     tips: [],
     problems: [],
     loose: 0,
     looseStashes: 0,
+    unread: 0,
     isMissing: false,
     hasUnpushedRecord: false,
   };
@@ -283,9 +287,9 @@ async function inspect(checkout, changes, dir, repository) {
   let branch = (isOwn ? checkout.branch : current) || checkout.branch || current || null;
   let commit = own.at(-1) ?? folder.touched ?? recorded.at(-1) ?? null;
   return {
-    repository,
-    branch,
+    ...emptyState(repository, branch),
     commit,
+    isByFiles: !own.length && Boolean(folder.touched),
     tips: [
       ...tips.map(sha => ({
         dir,
@@ -303,7 +307,6 @@ async function inspect(checkout, changes, dir, repository) {
     ],
     loose: folder.loose,
     looseStashes: folder.looseStashes,
-    isMissing: false,
     hasUnpushedRecord: !delivered && Boolean(await unpublishedCount(dir, recorded)),
   };
 }
@@ -312,12 +315,16 @@ async function inspect(checkout, changes, dir, repository) {
 async function looseInside(dir, changes) {
   let state = emptyState('repositories in a run folder');
   for (let name of await fs.readdir(dir)) {
-    if (!await isThere(path.join(dir, name, '.git'))) continue;
-    let changed = await changesOf(changes, path.join(dir, name));
-    if (!changed.ok) throw new Error('the changes cannot be read');
-    state.loose += changed.entries.length;
+    try {
+      if (!await isThere(path.join(dir, name, '.git'))) continue;
+      let changed = await changesOf(changes, path.join(dir, name));
+      if (changed.ok) state.loose += changed.entries.length;
+      else state.unread += 1;
+    } catch {
+      state.unread += 1;
+    }
   }
-  return state.loose ? state : null;
+  return state.loose || state.unread ? state : null;
 }
 
 /**
