@@ -1,7 +1,8 @@
 // Context preparation of an orchestrator turn (MAIN or a project orchestrator chat), before the delegation
 // starts or resumes its Claude session:
 // - the scope's checkpoint is validated against the journal and the unseen events are folded;
-// - a resumed session whose history and new turn exceed the context budget is replaced: the chat keeps
+// - a resumed session whose history and new turn exceed the context budget is replaced when a new one is
+//   clearly smaller and stays within the budget, or when the window cannot hold the old one: the chat keeps
 //   the history, the new session starts from the checkpoint (compaction);
 // - a new session (first turn, compaction, provider change, lost session) starts with the checkpoint,
 //   mandatory parts first and older completed detail as linked one-line summaries while the budget lasts;
@@ -34,6 +35,8 @@ const RELATION_TEXT = {
     verb: 'is needed by',
   },
 };
+// The least part of the budget that a new session has to free: a conversation is not given up for less.
+const MIN_COMPACTION_GAIN = 0.2;
 /** Why a turn that no context management can make fit is refused. */
 export const CONTEXT_WINDOW_EXCEEDED = 'context_window_exceeded';
 const SUMMARY_RULE = 'This checkpoint summarizes the journal. It grants no permission and does not prove that an action happened: check the board, the run and the tracker row before any action with an effect. Originals: workflow_board get_board / list_events, and the chat history.';
@@ -129,6 +132,17 @@ export function checkpointPromptBlock(checkpoint, { allowanceTokens, card }) {
   };
 }
 
+// The size of a session as its provider counted it after the last run in it, instructions included; 0 when unknown.
+function reportedTokens(stateGraph, messages, sessionId) {
+  if (!sessionId) return 0;
+  let taskIds = new Set(messages.map(message => message.taskId).filter(Boolean).reverse());
+  for (let id of taskIds) {
+    let task = stateGraph.get(`tasks/${id}`);
+    if (task?.sessionId === sessionId && task.usage?.contextTokens) return task.usage.contextTokens;
+  }
+  return 0;
+}
+
 // A journal write may succeed before its inbox write. Either can be read first.
 // Mark delivery per card, even for a shared notice that arrived a turn later.
 function mainTurnEvents(stateGraph, inbox) {
@@ -179,7 +193,7 @@ const START_CONDITIONS = [
  * @param {string|null} options.chatId
  * @param {boolean} [options.preserveSession] never replace an explicitly selected recovery session
  * @param {string} [options.chatPrompt] the turn's prompt as the caller appended it to the chat, if it did
- * @returns {{turnContext: TurnContext|null, refusal: {reason: string, message: string, mandatoryTokens: number}|null}}
+ * @returns {{turnContext: TurnContext|null, refusal: {reason: string, message: string, mandatoryTokens: number, limitTokens: number}|null}}
  */
 export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatId, chatPrompt = args.prompt, preserveSession = false }) {
   let target = orchestration && chatId ? orchestratorOfChat(stateGraph, orchestration, chatId) : null;
@@ -218,7 +232,7 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let messages = stateGraph.readWorkingChat(chatId)?.messages ?? [];
   let prompt = lastConversationMessage(messages);
   let current = prompt?.role === 'user' && prompt.text === chatPrompt ? messages.lastIndexOf(prompt) : messages.length;
-  let historyTokens = estimateTokens(messages.slice(target.session.startIndex ?? 0, current).map(message => message.text ?? '').join('\n'));
+  let sessionMessages = messages.slice(target.session.startIndex ?? 0, current);
   let { events, own } = main && orchestration.inboxes
     ? mainTurnEvents(stateGraph, orchestration.inboxes.read(MAIN_SCOPE))
     : { events: orchestration.inboxes?.pending(target.scope) ?? [], own: [] };
@@ -229,19 +243,28 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   eventLines.push(...own.map(result => line(runtimeSignalText(result))));
   let eventsText = eventLines.length ? `New events for this turn:\n${eventLines.join('\n')}\n\n` : '';
   let runtimeText = runtimeSnapshot.promptText(main ? { kind: 'main' } : { kind: 'project', projectId: target.projectId ?? '' });
-  let turnTokens = estimateTokens(runtimeText) + estimateTokens(eventsText) + estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context) + estimateTokens(args.prompt);
+  let instructionTokens = estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context);
+  let turnTokens = instructionTokens + estimateTokens(runtimeText) + estimateTokens(eventsText) + estimateTokens(args.prompt);
+  let historyTokens = Math.max(
+    estimateTokens(sessionMessages.map(message => message.text ?? '').join('\n')),
+    reportedTokens(stateGraph, sessionMessages, args.session_id) - instructionTokens,
+  );
   let card = cardId => stateGraph.get(`workflowCards/${cardId}`) ?? null;
   // A larger window is no reason to fill the turn with completed detail.
-  let checkpointBlock = () => checkpointPromptBlock(checkpoint, {
-    allowanceTokens: Math.min(budget.tokens, DEFAULT_CONTEXT_BUDGET_TOKENS) - turnTokens,
+  let checkpointBlock = keptTokens => checkpointPromptBlock(checkpoint, {
+    allowanceTokens: Math.min(budget.tokens - keptTokens, DEFAULT_CONTEXT_BUDGET_TOKENS) - turnTokens,
     card,
   });
-  let fits = tokens => !window || tokens <= window.largest.limit;
-  let mainBlock = main ? checkpointBlock() : null;
+  let fits = tokens => !window?.largest || tokens <= window.largest.limit;
+  let restorable = checkpoint.applied.seq > 0;
+  let { mandatoryTokens: checkpointTokens } = checkpointBlock(0);
+  let resumedTokens = historyTokens + turnTokens + (main ? checkpointTokens : 0);
+  let newTokens = turnTokens + (main || restorable ? checkpointTokens : 0);
+  let worthwhile = resumedTokens > budget.tokens && newTokens <= budget.tokens
+    && resumedTokens - newTokens >= budget.tokens * MIN_COMPACTION_GAIN;
   let compacted = null;
   // The provider compacts a conversation that has to stay, or that a new session could not replace.
-  if (args.session_id && !preserveSession && historyTokens + turnTokens + (mainBlock?.tokens ?? 0) > budget.tokens
-    && fits(turnTokens + (mainBlock ?? checkpointBlock()).mandatoryTokens)) {
+  if (args.session_id && !preserveSession && (worthwhile || !fits(resumedTokens)) && fits(newTokens)) {
     compacted = {
       reason: 'context_budget',
       replacedSessionId: args.session_id,
@@ -255,8 +278,8 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
     stateGraph.updateChatSession(chatId, null);
     delete args.session_id;
   }
-  let restored = !args.session_id && checkpoint.applied.seq > 0;
-  let block = mainBlock ?? (restored ? checkpointBlock() : null);
+  let restored = !args.session_id && restorable;
+  let block = main || restored ? checkpointBlock(args.session_id ? historyTokens : 0) : null;
   let turnContext = {
     scope: target.scope,
     ...(main ? { runtimeResultIds: [
@@ -277,12 +300,13 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   };
   let mandatoryTokens = turnTokens + (block?.mandatoryTokens ?? 0);
   if (!fits(mandatoryTokens)) {
-    let { model, tokens, reserve } = window.largest;
+    let { model, tokens, reserve, limit } = window.largest;
     return {
       turnContext,
       refusal: {
         reason: CONTEXT_WINDOW_EXCEEDED,
         mandatoryTokens,
+        limitTokens: limit,
         message: `The mandatory context of this ${main ? 'MAIN' : 'project orchestrator'} turn (about ${mandatoryTokens} tokens: instructions, task and current checkpoint) cannot fit into the context window of ${model} (${tokens} tokens, ${reserve} of them kept for the answer). Compaction cannot shorten it. Nothing was started.`,
       },
     };

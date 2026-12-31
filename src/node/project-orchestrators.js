@@ -42,6 +42,17 @@ export function projectOrchestratorKey({ projectId = null, cwd }) {
 }
 
 /**
+ * Whether a turn on a provider starts a new session in the project's chat, which then drops its provider and model.
+ * @param {object|null|undefined} record project orchestrator record
+ * @param {object|null|undefined} chat its chat
+ * @param {string|null|undefined} provider provider the turn runs on
+ * @returns {boolean}
+ */
+export function leavesProvider(record, chat, provider) {
+  return Boolean(record?.provider && provider && record.provider !== provider && chat && !chat.pendingTaskId);
+}
+
+/**
  * @param {object} options
  * @param {object} options.stateGraph
  * @param {() => number} [options.now]
@@ -110,10 +121,9 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
       cwd,
     });
     let record = get(key);
-    let sameProvider = !record?.provider || !provider || record.provider === provider;
     let chat = record?.chatId && stateGraph.readWorkingChat(record.chatId);
     if (chat) {
-      if (!sameProvider && !chat.pendingTaskId) {
+      if (leavesProvider(record, chat, provider)) {
         stateGraph.updateChatSession(chat.id, null);
         stateGraph.updateChat(chat.id, { provider: null, model: null, reasoningEffort: null, serviceTier: null }, source);
         record = replaceSession(key, {

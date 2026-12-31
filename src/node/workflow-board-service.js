@@ -169,6 +169,7 @@ import {
   orchestratorTurnBlock,
   PLAN_TEXT_LIMIT,
   projectOrchestratorKey,
+  leavesProvider,
 } from './project-orchestrators.js';
 import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORKFLOW_PAUSE_REASON } from './orchestration/card-pause.js';
 import { journalEventId, journalEvents } from './orchestration/orchestration-journal.js';
@@ -191,7 +192,7 @@ import { createChatLifecycle } from './orchestration/chat-lifecycle.js';
 import { createOrchestratorInboxes } from './orchestration/orchestrator-inbox.js';
 import { hasEffectiveChange, hasInterruptedChange, startedChanges } from './main-rights/started-change.js';
 import { isRuntimeSignal } from './orchestration/runtime-signals.js';
-import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
+import { defaultProvider, isProviderEnabled } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
 import { readDirRefusal } from '../../packages/agent-pool-mcp/src/runner/read-dirs.js';
@@ -4030,21 +4031,24 @@ export function createWorkflowBoardService(opts = {}) {
     return next;
   }
 
-  // What the window of the next orchestrator turn of a card holds beside the answer, or null when it is unknown. The
-  // turn takes its route from the card, its column, the chat of its orchestrator and the policy.
+  // What the window of the next orchestrator turn of a card holds beside the answer, null when it is unknown, undefined
+  // when no route can run it. The turn takes its route from the card, its column, the chat of its orchestrator and the
+  // policy.
   function turnLimitOf(board, card) {
     let main = isMainTurn(card);
-    let chatId = main ? orchestration.main()?.chatId : projectOrchestrators.get(turnSessionKeyOf(card))?.chatId;
-    let chat = chatId ? stateGraph.readWorkingChat(chatId) : null;
+    let record = main ? orchestration.main() : projectOrchestrators.get(turnSessionKeyOf(card));
+    let chat = record?.chatId ? stateGraph.readWorkingChat(record.chatId) : null;
     let columnId = columnIdByAction(board, 'orchestrate');
     let explicit = card.provider || card.model;
     let group = normalizeResourceGroup(card.resourceGroup ?? cardAutomation(board, { ...card, columnId }).resourceGroup
       ?? (explicit ? null : activeGroup()) ?? chat?.resource_group);
+    let left = !main && !card.metadata.runRecovery
+      && leavesProvider(record, chat, (group ? null : card.provider) ?? defaultProvider());
     let choices = group ? executionOptions(group, 'orchestrate', main ? 'main' : columnId, ORCHESTRATOR_AGENT) : [{
-      provider: card.provider ?? chat?.provider,
-      model: card.model ?? chat?.model,
+      provider: card.provider ?? (left ? null : chat?.provider),
+      model: card.model ?? (left ? null : chat?.model),
     }];
-    return turnWindow(stateGraph, choices.map(({ provider, model }) => resolveRoute({
+    let routes = choices.map(({ provider, model }) => resolveRoute({
       stage: 'orchestrate',
       role: ORCHESTRATOR_AGENT,
       projectId: card.projectId,
@@ -4052,7 +4056,24 @@ export function createWorkflowBoardService(opts = {}) {
       provider,
       model,
       authorization: card.modelAuthorization,
-    })))?.largest.limit ?? null;
+    }));
+    if (!routes.some(route => !route.refused && isProviderEnabled(route.provider))) return undefined;
+    return turnWindow(stateGraph, routes)?.largest?.limit ?? null;
+  }
+
+  // An earlier version kept no recovery with its stop: the failed run it names is diagnosed again.
+  function withStoppedRecovery(board, card, stop, ts) {
+    if (stop.recovery || card.metadata.orchestratorBlock.cause !== 'run_recovery') return stop;
+    let { orchestratorBlock, ...metadata } = card.metadata;
+    let run = stateGraph.get(`workflowRuns/${orchestratorBlock.sourceRunId}`);
+    let task = run && stateGraph.get(`tasks/${run.taskIds[0]}`);
+    // The question about the stop has moved the card. The recovery belongs to the column it returns to.
+    let columnId = card.columnId === decisionColumnId(board) ? metadata.ownerHoldQuestion?.columnId ?? card.columnId : card.columnId;
+    let settled = run && recoveries.settle({ ...card, columnId, metadata }, run, new Map(task ? [[task.id, task]] : []), ts);
+    return settled?.wake ? {
+      ...stop,
+      recovery: settled.metadata.runRecovery,
+    } : null;
   }
 
   // A turn that did not fit its window is due again once the window can hold it. A pause or a blocker comes first.
@@ -4060,6 +4081,8 @@ export function createWorkflowBoardService(opts = {}) {
     let stop = contextStopOf(card);
     if (!stop || heldByPause(card.id) || card.blockers?.length || activeRunForCard(card.id)) return card;
     let ts = now();
+    stop = withStoppedRecovery(board, card, stop, ts);
+    if (!stop) return card;
     let next = cardWithMetadata(card, { metadata: withoutContextStop(card, stop, ts) }, ts, principal);
     if (!fitsNow(stop, turnLimitOf(board, next))) return card;
     stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: next }], sourceForPrincipal(principal));
@@ -17426,11 +17449,18 @@ export function createWorkflowBoardService(opts = {}) {
       ops.push({ op: 'delete', path: `workflowLeases/${card.id}` });
     }
     let asksOwner = false;
+    let size = routeRefusal?.reason === CONTEXT_WINDOW_EXCEEDED ? {
+      mandatoryTokens: delegated.routing.mandatoryTokens,
+      limitTokens: delegated.routing.limitTokens,
+    } : null;
     // No accepted task means no failed conversation. Retain bounded admission retries,
     // except when delivery was ambiguous or an existing recovery would be replayed.
     if (delegationFailed && !advancedRun && (card.metadata?.runRecovery || delegated.deliveryUnknown)) {
       nextRun.error ??= delegated.sideEffects[0]?.reason ?? 'The task could not start.';
-      let failure = recoveries.settle(nextCard, nextRun, new Map(), now(), { unavailable: true });
+      let failure = recoveries.settle(nextCard, nextRun, new Map(), now(), {
+        unavailable: true,
+        context: size,
+      });
       if (failure) {
         nextCard.metadata = failure.metadata;
         nextCard.recoveryFlags = card.recoveryFlags;
@@ -17455,12 +17485,7 @@ export function createWorkflowBoardService(opts = {}) {
       let settled = asksOwner ? startQuestionOps(board, nextCard, reason, refusalRecord, principal)
         : stageAction === 'orchestrate' ? blockOrchestratorOps(nextCard, reason, principal, now(), {
           cause: routeRefusal.kind === 'start' ? 'reengagement_cap' : 'orchestrator_route_refused',
-          ...(routeRefusal.reason === CONTEXT_WINDOW_EXCEEDED ? {
-            context: {
-              mandatoryTokens: delegated.routing.mandatoryTokens,
-              limitTokens: turnLimitOf(board, requestedCard),
-            },
-          } : {}),
+          ...(size ? { context: size } : {}),
         }, refusalRecord)
           : returnToOrchestratorOps(board, nextCard, {
             cause: 'route_refused',

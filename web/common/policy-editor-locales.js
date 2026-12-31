@@ -21,7 +21,7 @@ export const POLICY_EDITOR_LOCALE_MESSAGES = Object.freeze({
     'portal.policyView.contextBudget': 'Coordinator and project orchestrator compaction threshold, tokens',
     'portal.policyView.contextBudgetHint': 'How many tokens a Workspace Coordinator or '
       + 'Project Orchestrator turn may use before context is compacted. It stops no turn. '
-      + 'Empty: 50% of the context window of the model',
+      + 'Empty: 50% of the context window of the model, or 100,000 while the window is unknown',
     'portal.policyView.maxSteps': 'Escalation steps per run',
     'portal.policyView.onMismatch': 'Observed model mismatch',
     'portal.policyView.allowPremium': 'Premium tier with an owner authorization',
@@ -108,7 +108,7 @@ export const POLICY_EDITOR_LOCALE_MESSAGES = Object.freeze({
       'Порог сжатия контекста координатора и оркестратора, токены',
     'portal.policyView.contextBudgetHint':
       'Сколько токенов может занять контекст хода координатора или оркестратора до сжатия. '
-      + 'Порог не останавливает ход. Пусто: 50% контекстного окна модели',
+      + 'Порог не останавливает ход. Пусто: 50% контекстного окна модели или 100 000, пока размер окна неизвестен',
     'portal.policyView.maxSteps': 'Шагов эскалации на запуск',
     'portal.policyView.onMismatch': 'Несовпадение наблюдаемой модели',
     'portal.policyView.allowPremium': 'Премиальный уровень с разрешением владельца',
@@ -195,7 +195,7 @@ export const POLICY_EDITOR_LOCALE_MESSAGES = Object.freeze({
       'Umbral de compactación del coordinador y del orquestador del proyecto, tokens',
     'portal.policyView.contextBudgetHint': 'Cuántos tokens puede ocupar el contexto de un turno del '
       + 'coordinador del espacio de trabajo o del orquestador del proyecto antes de compactarse. '
-      + 'No detiene ningún turno. Vacío: el 50% de la ventana de contexto del modelo',
+      + 'No detiene ningún turno. Vacío: el 50% de la ventana de contexto del modelo, o 100.000 mientras no se conozca su tamaño',
     'portal.policyView.maxSteps': 'Pasos de escalado por ejecución',
     'portal.policyView.onMismatch': 'Modelo observado distinto',
     'portal.policyView.allowPremium': 'Nivel premium con autorización del propietario',

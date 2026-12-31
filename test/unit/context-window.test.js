@@ -341,6 +341,185 @@ describe('context window of orchestrator turns', () => {
       assert.equal(card('counted').metadata.orchestratorReturns.count, 2);
     });
 
+    it('continues a card that MAIN read and left without a decision', async () => {
+      open();
+      learnWindow(1_000);
+      let { detail } = storedStop('old', 'project');
+      let stops = {
+        old: { reason: detail },
+        current: {
+          reason: 'The orchestrate run did not start.',
+          context: { mandatoryTokens: 5_000, limitTokens: 800 },
+        },
+        other: { reason: 'The project turn ended without a decision.' },
+      };
+      for (let [id, stop] of Object.entries(stops)) {
+        harness.readyCard(id, { projectId: id });
+        hold(id, {
+          cause: 'undecided',
+          code: 'missing_decision',
+          actor: 'MAIN',
+          detail: `${stop.reason} MAIN: No stage decision or actionable wait.`,
+        }, { mainStop: { at: 1, due: false, atLimit: false, ...stop } });
+      }
+      await ticks();
+      assert.equal(harness.pool.calls.length, 0, 'still too large');
+      for (let id of ['old', 'current']) assert.equal(card(id).metadata.escalation?.kind, 'needs_human');
+      learnWindow(200_000);
+      await ticks();
+      for (let id of ['old', 'current']) {
+        assert.equal(card(id).metadata.orchestratorBlock, undefined, id);
+        assert.equal(card(id).metadata.escalation, undefined, id);
+        assert.equal(runs(id).length, 1, id);
+        assert.notEqual(runs(id)[0].projectOrchestrator, 'main');
+        assert.equal(card(id).columnId, 'ready', id);
+      }
+      assert.equal(card('other').metadata.orchestratorBlock.cause, 'undecided');
+      assert.equal(runs('other').length, 0);
+    });
+
+    it('keeps a decision and another question that followed the turn of MAIN', async () => {
+      open();
+      let mainStop = { at: 1, due: false, atLimit: false, reason: storedStop('asked', 'project').detail };
+      harness.readyCard('asked');
+      let question = { kind: 'needs_human', detail: 'Which domain?', firstAt: 1, lastAt: 1, active: true, attemptCount: 0 };
+      harness.sg.merge('workflowCards/asked/metadata', { mainStop, escalation: question }, 'test');
+      harness.readyCard('stopped');
+      hold('stopped', { cause: 'stopped_by_person', actor: 'Owner', detail: 'The owner stopped this card.' }, { mainStop });
+      await ticks();
+      assert.equal(card('asked').metadata.escalation.detail, 'Which domain?');
+      assert.equal(card('stopped').metadata.orchestratorBlock.cause, 'stopped_by_person');
+      assert.equal(harness.pool.calls.length, 0);
+    });
+
+    it('waits while no route can run, and keeps the size of the turn', async () => {
+      open();
+      learnWindow(1_000);
+      harness.readyCard('routeless');
+      await harness.service.orchestrateWorkItem({ cardId: 'routeless', force: true });
+      let { context } = card('routeless').metadata.orchestratorBlock;
+      let withProviders = (providers, modelRouting = {}) => fs.writeFileSync(process.env.PORTAL_CONFIG_PATH, JSON.stringify({ agentPortal: { providers, modelRouting } }));
+      withProviders({ enabled: [] });
+      await ticks();
+      withProviders({ enabled: ['codex'], default: 'codex' });
+      harness.sg.merge('workflowCards/routeless', { provider: 'claude' }, 'test');
+      await ticks();
+      assert.deepEqual(card('routeless').metadata.orchestratorBlock.context, context);
+      assert.equal(runs('routeless').length, 1);
+      writePolicy({});
+      learnWindow(200_000);
+      await ticks();
+      assert.equal(runs('routeless').length, 2);
+      assert.equal(runs('routeless')[1].status, 'running');
+    });
+
+    it('keeps the limit of the route the refused start named', async () => {
+      open();
+      learnWindow(1_000, 'claude-haiku-5-5');
+      learnWindow(200_000);
+      harness.readyCard('named');
+      await harness.service.orchestrateWorkItem({ cardId: 'named', force: true, provider: 'claude', model: 'claude-haiku-5-5' });
+      assert.equal(card('named').metadata.orchestratorBlock.context.limitTokens, 800);
+      await ticks();
+      assert.equal(runs('named').length, 2);
+      assert.equal(runs('named')[1].status, 'running');
+    });
+
+    it('measures the model the next turn gets after a change of the default provider', async () => {
+      open();
+      harness.readyCard('first');
+      await harness.service.orchestrateWorkItem({ cardId: 'first', force: true });
+      await harness.finish('first', 'Plan.\nWORKFLOW_RESULT: completed');
+      let { chatId } = harness.service.projectOrchestrators()[0];
+      harness.sg.updateChat(chatId, { provider: 'claude', model: 'claude-haiku-5-5' });
+      harness.sg.updateChatTask(chatId, null);
+      learnWindow(1_000, 'claude-haiku-5-5');
+      harness.readyCard('moved');
+      await harness.service.orchestrateWorkItem({ cardId: 'moved', force: true });
+      assert.ok(card('moved').metadata.orchestratorBlock?.context);
+      fs.writeFileSync(process.env.PORTAL_CONFIG_PATH, JSON.stringify({
+        agentPortal: {
+          providers: {
+            enabled: ['codex', 'claude'],
+            default: 'codex',
+          },
+        },
+      }));
+      await ticks();
+      assert.equal(card('moved').metadata.orchestratorBlock, undefined);
+      assert.equal(runs('moved').at(-1).status, 'running');
+      assert.equal(runs('moved').at(-1).routing.provider, 'codex');
+    });
+
+    describe('recovery turns', () => {
+      async function failedTurn(id) {
+        harness.readyCard(id);
+        await harness.service.orchestrateWorkItem({ cardId: id, force: true });
+        await harness.finish(id, 'The provider failed.', 'error');
+        assert.equal(card(id).metadata.runRecovery?.phase, 'diagnose');
+      }
+
+      it('continues the same diagnosis when it fits', async () => {
+        open();
+        await failedTurn('broken');
+        let { runRecovery } = card('broken').metadata;
+        learnWindow(1_000);
+        await ticks(2);
+        let { orchestratorBlock: block } = card('broken').metadata;
+        assert.equal(block.cause, 'run_recovery');
+        assert.equal(block.context.limitTokens, 800);
+        assert.equal(runs('broken').length, 2);
+        await ticks(2);
+        assert.equal(runs('broken').length, 2, 'not released and refused again');
+        learnWindow(200_000);
+        await ticks();
+        assert.equal(card('broken').metadata.orchestratorBlock, undefined);
+        assert.equal(card('broken').metadata.escalation, undefined);
+        assert.deepEqual(card('broken').metadata.runRecovery, runRecovery);
+        assert.equal(runs('broken').length, 3);
+        assert.equal(runs('broken')[2].status, 'running');
+        assert.equal(runs('broken')[2].recoveryFor, runRecovery.runId);
+      });
+
+      it('continues what an earlier version stopped at the saved budget, and no other failure', async () => {
+        open();
+        let texts = {
+          size: storedStop('size', 'MAIN').detail.replace(/^.*?: /, '').replace(/\. Waiting.*$/, ''),
+          pinned: 'Retrying the original session exceeds the context budget. No conversation was replaced.',
+          other: 'The provider lost the conversation.',
+        };
+        for (let [id, text] of Object.entries(texts)) {
+          harness.readyCard(id, { projectId: id });
+          await harness.service.orchestrateWorkItem({ cardId: id, force: true });
+          let [failed] = runs(id);
+          harness.sg.merge(`workflowRuns/${failed.id}`, { status: 'failed', error: 'The provider failed.', completedAt: harness.clock.value }, 'test');
+          harness.sg.merge(`workflowCards/${id}`, { lifecycle: 'idle' }, 'test');
+          hold(id, {
+            cause: 'run_recovery',
+            code: 'run_recovery',
+            sourceRunId: failed.id,
+            actor: 'MAIN',
+            detail: `Recovery of ${failed.id} failed on run-refused: ${text} Repair the cause and supply new evidence before resuming.`,
+          });
+        }
+        learnWindow(1_000);
+        await ticks(1);
+        assert.equal(card('size').metadata.escalation?.kind, 'needs_human');
+        assert.notEqual(card('size').columnId, 'ready');
+        learnWindow(200_000);
+        await ticks();
+        for (let id of ['size', 'pinned']) {
+          assert.equal(card(id).columnId, 'ready', id);
+          assert.equal(card(id).metadata.orchestratorBlock, undefined, id);
+          assert.equal(card(id).metadata.escalation, undefined, id);
+          assert.equal(card(id).metadata.runRecovery?.runId, runs(id)[0].id, id);
+          assert.equal(card(id).metadata.runRecovery.phase, 'diagnose', id);
+        }
+        assert.equal(card('other').metadata.orchestratorBlock.cause, 'run_recovery');
+        assert.equal(runs('other').length, 1);
+      });
+    });
+
     it('gives MAIN its decision back when only the turn of MAIN was refused', async () => {
       open();
       harness.readyCard('ordered');

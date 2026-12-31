@@ -4,7 +4,8 @@
 // editor); otherwise it is half of the real window of the model that runs the turn. Portal-only: Agent Pool
 // does not read it.
 // The window is what the provider reported for the model after a run (`modelContextWindows`), or the limit the
-// model pool publishes. A turn is impossible only when it does not fit into the window beside its answer.
+// model pool publishes. A turn is impossible only when it does not fit into the window beside its answer. Only a
+// run measures a window again, so an old measurement sets the threshold but refuses nothing: the next run renews it.
 import { readConfig } from '../config-store.js';
 import { MODEL_POOL_PROVIDER_ID, isModelPoolModel, readModelPoolDescriptor } from '../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
 
@@ -15,6 +16,7 @@ const WINDOW_SHARE = 0.5;
 const OUTPUT_RESERVE_TOKENS = 20_000;
 const OUTPUT_RESERVE_SHARE = 0.2;
 const WINDOWS = 'modelContextWindows';
+const WINDOW_VALID_MS = 24 * 60 * 60 * 1000;
 
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -46,13 +48,12 @@ export function recordContextWindow(stateGraph, reported) {
   if (!reported?.provider || !Number.isInteger(reported.tokens) || reported.tokens <= 0) return;
   let { provider, tokens, maxOutputTokens = null } = reported;
   for (let model of reported.models ?? []) {
-    let known = stateGraph.get(windowPath(provider, model));
-    if (known?.tokens === tokens && known.maxOutputTokens === maxOutputTokens) continue;
     stateGraph.set(windowPath(provider, model), {
       provider,
       model,
       tokens,
       maxOutputTokens,
+      measuredAt: Date.now(),
     }, 'context-window');
   }
 }
@@ -61,22 +62,31 @@ function modelWindow(stateGraph, { provider, model } = {}) {
   if (!provider || !model) return null;
   if (isModelPoolModel(model)) {
     let limit = readModelPoolDescriptor()?.models[model.slice(MODEL_POOL_PROVIDER_ID.length + 1)]?.limit;
-    return limit?.context ? { model, tokens: limit.context, maxOutputTokens: limit.output ?? null } : null;
+    return limit?.context ? {
+      model,
+      tokens: limit.context,
+      maxOutputTokens: limit.output ?? null,
+      measuredAt: Date.now(),
+    } : null;
   }
   return stateGraph.get(windowPath(provider, model)) ?? null;
 }
 
 /**
- * The window of a turn that runs on one of the given routes, or null when one of them is unknown. The threshold
- * follows the smallest window; the turn is impossible only when the largest cannot hold it either.
+ * The window of a turn that runs on one of the given routes, or null when none is known. The threshold follows the
+ * smallest known window, so the conversation stays small enough for each of these routes. The turn is impossible only
+ * when the largest cannot hold it either: `largest` is null while a window is unknown or its measurement is old.
  * @param {object} stateGraph
- * @param {Array<{provider?: string|null, model?: string|null}>} routes
- * @returns {{tokens: number, capacity: number, largest: {model: string, tokens: number, reserve: number, limit: number}}|null}
+ * @param {Array<{provider?: string|null, model?: string|null, refused?: boolean}>} routes
+ * @returns {{tokens: number, capacity: number, largest: {model: string, tokens: number, reserve: number, limit: number}|null}|null}
  */
 export function turnWindow(stateGraph, routes) {
-  let windows = routes.map(route => modelWindow(stateGraph, route));
-  if (!windows.length || windows.includes(null)) return null;
-  let sized = windows.map(({ model, tokens, maxOutputTokens }) => {
+  let windows = routes.filter(route => !route.refused).map(route => modelWindow(stateGraph, route));
+  let known = windows.filter(Boolean);
+  if (!known.length) return null;
+  let oldest = Date.now() - WINDOW_VALID_MS;
+  let certain = known.length === windows.length && known.every(({ measuredAt }) => measuredAt >= oldest);
+  let sized = known.map(({ model, tokens, maxOutputTokens }) => {
     let reserve = Math.min(maxOutputTokens ?? Infinity, OUTPUT_RESERVE_TOKENS, Math.floor(tokens * OUTPUT_RESERVE_SHARE));
     return {
       model,
@@ -88,7 +98,7 @@ export function turnWindow(stateGraph, routes) {
   return {
     tokens: sized[0].tokens,
     capacity: sized[0].limit,
-    largest: sized.at(-1),
+    largest: certain ? sized.at(-1) : null,
   };
 }
 

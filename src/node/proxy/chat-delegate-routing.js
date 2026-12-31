@@ -460,7 +460,10 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
       reason: refusal.reason,
       message: refusal.message,
       transient: refusal.transient === true,
-      ...(refusal.mandatoryTokens ? { mandatoryTokens: refusal.mandatoryTokens } : {}),
+      ...(refusal.mandatoryTokens ? {
+        mandatoryTokens: refusal.mandatoryTokens,
+        limitTokens: refusal.limitTokens,
+      } : {}),
       resolvedBy: 'portal',
     };
   }
