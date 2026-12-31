@@ -58,6 +58,38 @@ export function recordContextWindow(stateGraph, reported) {
   }
 }
 
+/**
+ * Keep the size a finished run reported for its session on the chat, where it outlives the record of the task. `start`
+ * is the size the session began with, null when an earlier run began it.
+ * @param {object} stateGraph
+ * @param {string} chatId
+ * @param {string|null} sessionId
+ * @param {{contextTokens?: number|null, contextStartTokens?: number|null, scope?: string}|null|undefined} stats
+ */
+export function recordSessionSize(stateGraph, chatId, sessionId, stats) {
+  if (!sessionId || !stats?.contextTokens) return;
+  let known = sessionSize(stateGraph, chatId, sessionId);
+  let began = stats.scope === 'resumed_session' ? null : stats.contextStartTokens ?? stats.contextTokens;
+  stateGraph.merge(`chats/${chatId}`, {
+    sessionSize: {
+      sessionId,
+      start: known ? known.start : began,
+      tokens: stats.contextTokens,
+    },
+  }, 'context-window');
+}
+
+/**
+ * @param {object} stateGraph
+ * @param {string} chatId
+ * @param {string|null|undefined} sessionId
+ * @returns {{sessionId: string, start: number|null, tokens: number}|null} null when no run of this session reported one
+ */
+export function sessionSize(stateGraph, chatId, sessionId) {
+  let size = stateGraph.get(`chats/${chatId}`)?.sessionSize;
+  return size && size.sessionId === sessionId ? size : null;
+}
+
 function modelWindow(stateGraph, { provider, model } = {}) {
   if (!provider || !model) return null;
   if (isModelPoolModel(model)) {

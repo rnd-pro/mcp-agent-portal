@@ -24,6 +24,7 @@ function storedStop(pattern, text) {
  * @property {number} [limitTokens] what the window held then; absent on a stop of an earlier version
  * @property {boolean} [main] the refused turn was MAIN's decision on another stop of a project card
  * @property {object} [recovery] the recovery whose turn was refused
+ * @property {string} [facts] what the deciding turn reads about a failed run that no recovery can continue
  */
 
 /**
@@ -99,5 +100,5 @@ export function withoutContextStop(card, stop, at) {
     }),
   );
   if (stop.main) metadata.mainStop = { ...metadata.mainStop, due: true };
-  return withOrchestratorTurn(metadata, stop.main ? metadata.mainStop.reason : null, at);
+  return withOrchestratorTurn(metadata, stop.main ? metadata.mainStop.reason : stop.facts ?? null, at);
 }

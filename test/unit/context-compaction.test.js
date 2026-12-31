@@ -1,17 +1,22 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { prepareOrchestratorTurn } from '../../src/node/orchestration/turn-context.js';
+import { createProjectOrchestrators } from '../../src/node/project-orchestrators.js';
+import { TaskRouter } from '../../src/node/proxy/task-router.js';
+import { runtimeSnapshot } from '../../src/node/runtime-snapshot/index.js';
 import { recordContextWindow } from '../../src/node/resource-policy/context-budget.js';
 
 const ROUTE = {
   provider: 'claude',
   model: 'claude-sonnet-5-5',
 };
+const SESSION = crypto.randomUUID();
 const FALLBACK = {
   provider: 'codex',
   model: 'gpt-test',
@@ -31,7 +36,7 @@ describe('compaction of an orchestrator session', () => {
     fs.writeFileSync(process.env.PORTAL_CONFIG_PATH, JSON.stringify({ agentPortal: {} }));
     harness = createBoardHarness();
     ({ chatId } = harness.service.orchestration.ensureMain());
-    harness.sg.updateChatSession(chatId, 'session-1');
+    harness.sg.updateChatSession(chatId, SESSION);
   });
 
   afterEach(async () => {
@@ -51,6 +56,14 @@ describe('compaction of an orchestrator session', () => {
     });
   }
 
+  function writePolicy(tokens) {
+    fs.writeFileSync(process.env.PORTAL_CONFIG_PATH, JSON.stringify({
+      agentPortal: {
+        modelRouting: tokens ? { contextBudget: { tokens } } : {},
+      },
+    }));
+  }
+
   function say(tokens, message = {}) {
     harness.sg.appendChatMessage(chatId, {
       role: 'agent',
@@ -59,18 +72,27 @@ describe('compaction of an orchestrator session', () => {
     });
   }
 
-  function finishedRun(sessionId, contextTokens) {
-    let taskId = `task-${sessionId}-${contextTokens}`;
-    harness.sg.merge(`tasks/${taskId}`, {
+  // `start` is what the provider counted for the first call of a new session.
+  function finishedRun(sessionId, contextTokens, start = null, purged = true) {
+    let taskId = crypto.randomUUID();
+    harness.sg.merge(`tasks/${taskId}`, { sessionId }, 'test');
+    let router = new TaskRouter({ stateGraph: harness.sg, broadcastMonitor() {} });
+    router.persistFinalTaskResult(chatId, taskId, 'Done.', Date.now(), {
       sessionId,
-      usage: {
+      response: 'Done.',
+      stats: {
+        tokens: {
+          total: contextTokens,
+        },
+        scope: start ? 'new_session' : 'resumed_session',
         contextTokens,
+        contextStartTokens: start,
       },
     });
-    say(10, { taskId });
+    if (purged) harness.sg.del(`tasks/${taskId}`, 'test');
   }
 
-  function turn({ system = 0, session = 'session-1', routes = null } = {}) {
+  function turn({ system = 0, session = SESSION, routes = null } = {}) {
     let args = {
       prompt: 'Go on.',
       system_prompt: 's'.repeat(4 * system),
@@ -109,7 +131,7 @@ describe('compaction of an orchestrator session', () => {
     let { args, refusal, turnContext } = turn({ system: 113_000 });
     assert.equal(refusal, null);
     assert.equal(turnContext.compacted, null);
-    assert.equal(args.session_id, 'session-1');
+    assert.equal(args.session_id, SESSION);
   });
 
   it('replaces that session once it no longer fits the window', () => {
@@ -117,7 +139,7 @@ describe('compaction of an orchestrator session', () => {
     say(80_000);
     let { args, refusal, turnContext } = turn({ system: 113_000 });
     assert.equal(refusal, null);
-    assert.equal(turnContext.compacted?.replacedSessionId, 'session-1');
+    assert.equal(turnContext.compacted?.replacedSessionId, SESSION);
     assert.equal(args.session_id, undefined);
   });
 
@@ -153,27 +175,88 @@ describe('compaction of an orchestrator session', () => {
     assert.equal(refusal?.reason, 'context_window_exceeded');
   });
 
+  it('replaces a long conversation also when the mandatory part is above the threshold', () => {
+    writePolicy(100_000);
+    say(900_000);
+    assert.ok(turn({ system: 113_000 }).turnContext.compacted);
+  });
+
   describe('size the provider reported', () => {
-    it('counts for the session it belongs to', () => {
+    it('counts for the session it belongs to, also without its task record', () => {
       learnWindow(200_000);
-      finishedRun('session-0', 190_000);
-      assert.equal(turn().turnContext.compacted, null, 'a replaced session');
-      finishedRun('session-1', 150_000);
-      let { turnContext } = turn();
-      assert.equal(turnContext.compacted?.replacedSessionId, 'session-1');
-      assert.ok(turnContext.compacted.historyTokens > 140_000);
+      finishedRun(crypto.randomUUID(), 190_000, 20_000);
+      harness.sg.updateChatSession(chatId, SESSION);
+      assert.equal(turn().turnContext.compacted, null, 'another session');
+      finishedRun(SESSION, 20_000, 20_000);
+      finishedRun(SESSION, 150_000);
+      assert.equal(turn().turnContext.compacted?.replacedSessionId, SESSION);
     });
 
-    it('holds the instructions already, so the next turn does not compact again', () => {
+    it('replaces a session of unknown start at most once', () => {
       learnWindow(200_000);
-      finishedRun('session-1', 150_000);
+      finishedRun(SESSION, 150_000);
       assert.ok(turn({ system: 60_000 }).turnContext.compacted);
-      harness.sg.updateChatSession(chatId, 'session-2');
-      finishedRun('session-2', 70_000);
-      let { args, turnContext } = turn({ system: 60_000, session: 'session-2' });
-      assert.equal(turnContext.compacted, null);
-      assert.equal(args.session_id, 'session-2');
+      let next = crypto.randomUUID();
+      finishedRun(next, 121_000, 120_000);
+      assert.equal(turn({ system: 60_000, session: next }).turnContext.compacted, null);
     });
+
+    // Invariant: a session is not replaced again without real growth, and a large conversation above the
+    // threshold is replaced once.
+    for (let kind of ['MAIN', 'project']) {
+      for (let system of [40_000, 95_000, 113_000]) {
+        for (let provider of [{ overhead: 0, factor: 1 }, { overhead: 30_000, factor: 1.3 }, { overhead: 45_000, factor: 1.3 }]) {
+          it(`stays stable over turns: ${kind}, mandatory ${system}, overhead ${provider.overhead}`, t => {
+            t.mock.method(runtimeSnapshot, 'promptText', () => 'Runtime snapshot');
+            for (let window of [200_000, 1_000_000, null]) {
+              for (let saved of [500_000, 100_000, null]) {
+                for (let purged of [false, true]) {
+                  for (let large of [false, true]) checkTurns({ kind, system, provider, window, saved, purged, large });
+                }
+              }
+            }
+          });
+        }
+      }
+    }
+
+    function checkTurns({ kind, system, provider: { overhead, factor }, window, saved, purged, large }) {
+      let label = JSON.stringify({ window, saved, purged, large });
+      if (kind === 'project') {
+        ({ chatId } = createProjectOrchestrators({ stateGraph: harness.sg }).ensure({
+          projectId: `site-${crypto.randomUUID()}`,
+          cwd: harness.dir,
+        }));
+      }
+      harness.sg.updateChatSession(chatId, null);
+      harness.sg.del('modelContextWindows', 'test');
+      if (window) learnWindow(window);
+      writePolicy(saved);
+      let threshold = saved ? Math.min(saved, window ? window - 20_000 : saved) : (window ?? 200_000) / 2;
+      let size = 0;
+      let start = 0;
+      let session = null;
+      let replaced = [];
+      let expected = 0;
+      for (let count = 0; count < 6; count++) {
+        let { args, turnContext, refusal } = turn({ system, session });
+        assert.equal(refusal, null, label);
+        if (turnContext.compacted) replaced.push(count);
+        let fresh = !args.session_id;
+        if (fresh) {
+          session = crypto.randomUUID();
+          start = factor * (args.system_prompt.length + args.prompt.length) / 4 + overhead;
+          size = start;
+        } else size += factor * args.prompt.length / 4;
+        if (count === 0 && large) {
+          size = Math.min(start + 800_000, 0.97 * (window ?? Infinity));
+          if (size > threshold && size > 2 * start) expected = 1;
+        } else size += 1_000;
+        finishedRun(session, Math.round(size), fresh ? Math.round(start) : null, purged);
+      }
+      if (!large || expected) assert.equal(replaced.length, expected, `${label} replaced on ${replaced}`);
+      assert.ok(replaced.length <= 1, `${label} replaced on ${replaced}`);
+    }
   });
 
   it('refuses nothing on an old measurement and measures the time again with every run', () => {

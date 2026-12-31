@@ -9,7 +9,7 @@ import { lowDiskWatch } from './low-disk.js';
 import { validSessionId } from './session-id.js';
 import { createRecoverySettlement, REPLACED } from './orchestration/recovery-settlement.js';
 import { normalizeSessionChange, sessionChangeBlock } from './orchestration/session-change.js';
-import { continuationBrief, diagnosticPrompt, pinRecoveryRoute, recoveryFinal } from './orchestration/run-recovery.js';
+import { continuationBrief, diagnosticPrompt, pinRecoveryRoute, recoveryFacts, recoveryFinal, recoveryRequest } from './orchestration/run-recovery.js';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
 import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -244,7 +244,7 @@ import { resultsFolder, resultsFolderName } from './workspace-lifecycle/stored-r
 import { orchestratorReports, REPORT_LIMIT } from './orchestration/stored-reports.js';
 import { normalizeChatGoalInput } from '../iso/chat-goals.js';
 import { projectReviewFacts } from './workflow-review-facts.js';
-import { providerLimitWait, runErrorText, threadBusy } from './workflow-run-error.js';
+import { outOfCredits, providerLimitWait, runErrorText, threadBusy } from './workflow-run-error.js';
 import {
   activeGroup, agentExecutionOptions, checkedModelChoice, executeBinding, executionOptions,
 } from './resource-policy/execution-groups.js';
@@ -4070,10 +4070,31 @@ export function createWorkflowBoardService(opts = {}) {
     // The question about the stop has moved the card. The recovery belongs to the column it returns to.
     let columnId = card.columnId === decisionColumnId(board) ? metadata.ownerHoldQuestion?.columnId ?? card.columnId : card.columnId;
     let settled = run && recoveries.settle({ ...card, columnId, metadata }, run, new Map(task ? [[task.id, task]] : []), ts);
-    return settled?.wake ? {
+    if (settled?.wake) {
+      return {
+        ...stop,
+        recovery: settled.metadata.runRecovery,
+      };
+    }
+    // The record of a failed turn of MAIN is gone, or MAIN has another conversation: a normal turn decides with the facts.
+    let continued = task && stateGraph.readWorkingChat(run.sessionChatId)?.sessionId === task.sessionId;
+    if (!settled || settled.cleared || !isMainCard(card) || continued) return null;
+    let alive = taskWorkerState({
+      pid: task?.pid,
+      trackedChildren: [
+        ...(task?.trackedChildren ?? []),
+        ...(run.workerProcesses ?? []),
+      ],
+    }) === WORKER_ALIVE;
+    if (alive || run.deliveryUnknown || task?.deliveryUnknown || task?.suspended || run.stopped || run.stopRequest
+      || outOfCredits(task) || outOfCredits(run)) return null;
+    return {
       ...stop,
-      recovery: settled.metadata.runRecovery,
-    } : null;
+      facts: recoveryFacts(
+        recoveryRequest(run, task, card, stageScopeRevision(card)),
+        'The failed turn of MAIN cannot be continued. Check its effects before you repeat an action.',
+      ),
+    };
   }
 
   // A turn that did not fit its window is due again once the window can hold it. A pause or a blocker comes first.

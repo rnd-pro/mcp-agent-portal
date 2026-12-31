@@ -1,9 +1,8 @@
 // Context preparation of an orchestrator turn (MAIN or a project orchestrator chat), before the delegation
 // starts or resumes its Claude session:
 // - the scope's checkpoint is validated against the journal and the unseen events are folded;
-// - a resumed session whose history and new turn exceed the context budget is replaced when a new one is
-//   clearly smaller and stays within the budget, or when the window cannot hold the old one: the chat keeps
-//   the history, the new session starts from the checkpoint (compaction);
+// - a resumed session whose history and new turn exceed the context budget is replaced once it is clearly larger
+//   than a new one: the chat keeps the history, the new session starts from the checkpoint (compaction);
 // - a new session (first turn, compaction, provider change, lost session) starts with the checkpoint,
 //   mandatory parts first and older completed detail as linked one-line summaries while the budget lasts;
 // - the budget stops nothing: a turn is refused only when its mandatory material cannot fit into the real
@@ -15,7 +14,7 @@ import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { CARD_ORDERING_RULE } from '../workflow-card-ordering.js';
 import { proposalRecordingPrompt } from '../improvement-proposals/recording-trial.js';
 import { createProjectOrchestrators, isOrchestratorAgent } from '../project-orchestrators.js';
-import { DEFAULT_CONTEXT_BUDGET_TOKENS, estimateTokens, resolveContextBudget, turnWindow } from '../resource-policy/context-budget.js';
+import { DEFAULT_CONTEXT_BUDGET_TOKENS, estimateTokens, resolveContextBudget, sessionSize, turnWindow } from '../resource-policy/context-budget.js';
 import { lastConversationMessage } from '../chat-events/chat-event.js';
 import { runtimeSnapshot } from '../runtime-snapshot/index.js';
 import { startedChanges } from '../main-rights/started-change.js';
@@ -35,8 +34,10 @@ const RELATION_TEXT = {
     verb: 'is needed by',
   },
 };
-// The least part of the budget that a new session has to free: a conversation is not given up for less.
-const MIN_COMPACTION_GAIN = 0.2;
+// How much a session has to outgrow a new one, as a share of the new one, before its conversation is given up: above
+// the budget, and when the window cannot hold it. Without growth another replacement would free nothing.
+const BUDGET_GROWTH = 0.5;
+const WINDOW_GROWTH = 0.2;
 /** Why a turn that no context management can make fit is refused. */
 export const CONTEXT_WINDOW_EXCEEDED = 'context_window_exceeded';
 const SUMMARY_RULE = 'This checkpoint summarizes the journal. It grants no permission and does not prove that an action happened: check the board, the run and the tracker row before any action with an effect. Originals: workflow_board get_board / list_events, and the chat history.';
@@ -130,17 +131,6 @@ export function checkpointPromptBlock(checkpoint, { allowanceTokens, card }) {
     summarized: summaries.length,
     omitted,
   };
-}
-
-// The size of a session as its provider counted it after the last run in it, instructions included; 0 when unknown.
-function reportedTokens(stateGraph, messages, sessionId) {
-  if (!sessionId) return 0;
-  let taskIds = new Set(messages.map(message => message.taskId).filter(Boolean).reverse());
-  for (let id of taskIds) {
-    let task = stateGraph.get(`tasks/${id}`);
-    if (task?.sessionId === sessionId && task.usage?.contextTokens) return task.usage.contextTokens;
-  }
-  return 0;
 }
 
 // A journal write may succeed before its inbox write. Either can be read first.
@@ -245,9 +235,11 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let runtimeText = runtimeSnapshot.promptText(main ? { kind: 'main' } : { kind: 'project', projectId: target.projectId ?? '' });
   let instructionTokens = estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context);
   let turnTokens = instructionTokens + estimateTokens(runtimeText) + estimateTokens(eventsText) + estimateTokens(args.prompt);
+  // The provider also counts its own prompt, tools and tokens, instructions included.
+  let reported = sessionSize(stateGraph, chatId, args.session_id);
   let historyTokens = Math.max(
     estimateTokens(sessionMessages.map(message => message.text ?? '').join('\n')),
-    reportedTokens(stateGraph, sessionMessages, args.session_id) - instructionTokens,
+    (reported?.tokens ?? 0) - instructionTokens,
   );
   let card = cardId => stateGraph.get(`workflowCards/${cardId}`) ?? null;
   // A larger window is no reason to fill the turn with completed detail.
@@ -260,11 +252,13 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let { mandatoryTokens: checkpointTokens } = checkpointBlock(0);
   let resumedTokens = historyTokens + turnTokens + (main ? checkpointTokens : 0);
   let newTokens = turnTokens + (main || restorable ? checkpointTokens : 0);
-  let worthwhile = resumedTokens > budget.tokens && newTokens <= budget.tokens
-    && resumedTokens - newTokens >= budget.tokens * MIN_COMPACTION_GAIN;
+  let startTokens = Math.max(newTokens, reported?.start ?? 0);
+  let outgrown = share => resumedTokens - startTokens >= startTokens * share;
+  let due = (resumedTokens > budget.tokens && outgrown(BUDGET_GROWTH))
+    || (!fits(resumedTokens) && outgrown(WINDOW_GROWTH));
   let compacted = null;
   // The provider compacts a conversation that has to stay, or that a new session could not replace.
-  if (args.session_id && !preserveSession && (worthwhile || !fits(resumedTokens)) && fits(newTokens)) {
+  if (args.session_id && !preserveSession && due && fits(startTokens)) {
     compacted = {
       reason: 'context_budget',
       replacedSessionId: args.session_id,

@@ -481,6 +481,63 @@ describe('context window of orchestrator turns', () => {
         assert.equal(runs('broken')[2].recoveryFor, runRecovery.runId);
       });
 
+      it('gives MAIN a deciding turn when its failed turn cannot be continued', async () => {
+        open();
+        let session = '00000000-0000-4000-8000-000000000001';
+        let credits = { providerLimit: { kind: 'credits' } };
+        let cases = {
+          purged: {},
+          moved: { task: { sessionId: '00000000-0000-4000-8000-000000000002' } },
+          same: { task: { sessionId: session }, stays: true },
+          unknown: { run: { deliveryUnknown: true }, stays: true },
+          stopped: { run: { stopped: true }, stays: true },
+          credits: { task: { sessionId: '00000000-0000-4000-8000-000000000002', provider: 'claude', ...credits }, stays: true },
+          alive: { run: { workerProcesses: [{ pid: process.pid, startedAt: null, name: 'node', state: 'alive' }] }, stays: true },
+        };
+        let { chatId } = harness.service.orchestration.ensureMain();
+        for (let [id, { run = {}, task }] of Object.entries(cases)) {
+          readyCard(id, 'MAIN');
+          harness.sg.updateChatTask(chatId, null);
+          await harness.service.orchestrateWorkItem({ cardId: id, force: true });
+          let [failed] = runs(id);
+          harness.sg.del(`tasks/${failed.taskIds[0]}`, 'test');
+          if (task) {
+            harness.sg.set(`tasks/${failed.taskIds[0]}`, {
+              id: failed.taskIds[0],
+              status: 'error',
+              completedAt: harness.clock.value,
+              ...task,
+            }, 'test');
+          }
+          harness.sg.merge(`workflowRuns/${failed.id}`, {
+            status: 'failed',
+            error: 'The provider failed.',
+            completedAt: harness.clock.value,
+            ...run,
+          }, 'test');
+          harness.sg.merge(`workflowCards/${id}`, { lifecycle: 'idle' }, 'test');
+          hold(id, {
+            cause: 'run_recovery',
+            code: 'run_recovery',
+            sourceRunId: failed.id,
+            actor: 'Portal operator',
+            detail: 'MAIN failed on run-refused: Retrying the original session exceeds the context budget. No conversation was replaced. '
+              + 'Inspect its context and repair access before replying on this card.',
+          });
+        }
+        harness.sg.updateChatTask(chatId, null);
+        harness.sg.updateChatSession(chatId, session);
+        let calls = harness.pool.calls.length;
+        await ticks();
+        for (let [id, { stays }] of Object.entries(cases)) {
+          assert.equal(card(id).metadata.orchestratorBlock?.cause, stays ? 'run_recovery' : undefined, id);
+          assert.equal(card(id).metadata.runRecovery, undefined, id);
+          if (stays) assert.equal(runs(id).length, 1, id);
+        }
+        assert.equal(harness.pool.calls.length, calls + 1, 'MAIN runs one turn at a time');
+        assert.match(harness.pool.calls.at(-1).prompt, /cannot be continued.+"error":"The provider failed\."/s);
+      });
+
       it('continues what an earlier version stopped at the saved budget, and no other failure', async () => {
         open();
         let texts = {
