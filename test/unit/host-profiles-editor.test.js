@@ -28,7 +28,7 @@ describe('operation profiles in the resource editor', () => {
     });
   });
 
-  it('lists the eight built-in profiles before anything is saved', () => {
+  it('lists the built-in profiles before anything is saved', () => {
     let data = readHostProfiles();
     assert.deepEqual(data.saved, {});
     for (let name of ['light-test', 'heavy-test', 'cli-e2e', 'build', 'browser', 'install', 'render', 'dev-server']) {
