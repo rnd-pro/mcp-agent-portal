@@ -116,7 +116,8 @@ export function stopEndReader(deps = {}) {
 
 export const LOST_RUN_END_CALL_LIMIT = 3;
 export const LOST_RUN_END_INTERVAL_MS = 60_000;
-const UNCONFIRMED_STOP_PERSON_MS = 15 * 60_000;
+/** How long a stop may stay unproven before a person is asked. */
+export const UNCONFIRMED_STOP_PERSON_MS = 15 * 60_000;
 
 /**
  * Whether a run whose stop was requested has no proven end long enough that a person must decide. A lost run is asked

@@ -630,6 +630,9 @@ describe('MAIN tracker intake and input revisions', () => {
     harness.editRow('T-5', { assignee: 'w2' });
     let released = await harness.poll();
     assert.deepEqual(released.events.map(item => item.kind), ['reassignment']);
+    assert.equal(harness.row('T-5').claim, firstClaim, 'the running stage has not stopped yet');
+    await harness.suspend(cardId);
+    await harness.poll();
     assert.equal(harness.row('T-5').claim, '');
     assert.ok(service.getCard(cardId).blockers.some(blocker => blocker.startsWith('Reassigned in the tracker')));
 

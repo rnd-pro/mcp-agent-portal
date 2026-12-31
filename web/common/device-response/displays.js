@@ -2,8 +2,8 @@
 // light. An LCD takes its new rows from the top while the old dots drain away; an emissive display strikes at once and
 // its old glyphs glow after. Each display keeps its own remnants and its own strike time. A change inside the pause of
 // an emissive display shows its words at once and lets the running glyphs fade. Remnants are overlays with aria-hidden
-// that take no pointer; one set per display, removed when that display changes again, when the page is quiet or when
-// the response is disposed.
+// that take no pointer; one set per display, removed when that display changes again, when the page is quiet, when
+// the display leaves the page or when the response is disposed.
 
 import { LIGHT_TURN_MS } from './values.js';
 
@@ -13,8 +13,9 @@ import { LIGHT_TURN_MS } from './values.js';
  * @property {() => boolean} quiet true when nothing may move
  * @property {Set<Animation>} animations
  * @property {Map<HTMLElement, Map<HTMLElement, Animation>>} remnants the remnants of each display with their fade
- * @property {Array<() => void>} restore
- * @property {Map<HTMLElement, number>} lastStrike the time of the last strike of each emissive display, in ms
+ * @property {Map<HTMLElement, () => void>} restore puts back the position of each display the module made relative
+ * @property {Map<HTMLElement, Set<Animation>>} rows the running row animations of each display
+ * @property {WeakMap<HTMLElement, number>} lastStrike the time of the last strike of each emissive display, in ms
  */
 
 /** Text appearance a remnant keeps, so the old glyphs lie over the same place. No background or border. */
@@ -116,10 +117,10 @@ function keepRemnants(live, el) {
  * @param {DisplayLive} live
  */
 function ensurePositioned(el, live) {
-  if (getComputedStyle(el).position !== 'static') return;
+  if (live.restore.has(el) || getComputedStyle(el).position !== 'static') return;
   let before = el.style.position;
   el.style.position = 'relative';
-  live.restore.push(() => { el.style.position = before; });
+  live.restore.set(el, () => { el.style.position = before; });
 }
 
 /**
@@ -178,6 +179,7 @@ export function changeDisplay(el, apply, kind, live) {
   let height = Math.max(el.clientHeight, 1);
   let late = (row) => (kind === 'lcd' ? (sweep * row.top) / height : 0);
   let fadingOld = old.some((row) => !nowKeys.has(row.key));
+  let rowAnimations = live.rows.get(el) ?? new Set();
   for (let row of now) {
     if (oldKeys.has(row.key)) continue;
     /** @type {Array<Record<string, any>>} */
@@ -185,10 +187,10 @@ export function changeDisplay(el, apply, kind, live) {
       ? [{ opacity: 0.08, clipPath: 'inset(-2px -4px 70% -4px)' }, { opacity: 0.8, clipPath: 'inset(-2px -4px 0% -4px)', offset: 0.6 }, { opacity: 1, clipPath: 'inset(-2px -4px -2px -4px)' }]
       : [{ opacity: 0.35, filter: 'brightness(1.1)' }, { opacity: 1, filter: 'brightness(1.75)', offset: 0.35 }, { opacity: 1, filter: 'brightness(1)' }];
     if (kind === 'emissive' && row.textOnly && fadingOld) frames = frames.map(({ filter, offset }) => ({ filter, offset }));
-    track(live, row.node.animate(frames, { duration: rise, delay: late(row), fill: 'backwards' }));
+    trackRow(live, el, rowAnimations, row.node.animate(frames, { duration: rise, delay: late(row), fill: 'backwards' }));
   }
+  if (rowAnimations.size) live.rows.set(el, rowAnimations);
   let owned = new Map();
-  live.remnants.set(el, owned);
   for (let row of old) {
     if (nowKeys.has(row.key)) continue;
     let remnant = row.clone;
@@ -207,18 +209,55 @@ export function changeDisplay(el, apply, kind, live) {
       : [{ opacity: 0.5 }, { opacity: 0.2, offset: 0.2 }, { opacity: 0.08, offset: 0.55 }, { opacity: 0 }];
     let animation = remnant.animate(frames, { duration: fall, fill: 'both' });
     owned.set(remnant, animation);
-    track(live, animation, () => { remnant.remove(); owned.delete(remnant); });
+    trackRemnant(live, el, owned, remnant, animation);
   }
+  if (owned.size) live.remnants.set(el, owned);
 }
 
 /**
+ * A row animation leaves its display's record when it ends; the display forgets its set once none is left.
+ * @param {DisplayLive} live
+ * @param {HTMLElement} el
+ * @param {Set<Animation>} rows
+ * @param {Animation} animation
+ */
+function trackRow(live, el, rows, animation) {
+  rows.add(animation);
+  track(live, animation, () => {
+    rows.delete(animation);
+    if (!rows.size) live.rows.delete(el);
+  });
+}
+
+/**
+ * A remnant leaves the page when its fade ends; the display forgets its remnants once none is left.
+ * @param {DisplayLive} live
+ * @param {HTMLElement} el
+ * @param {Map<HTMLElement, Animation>} owned
+ * @param {HTMLElement} remnant
+ * @param {Animation} animation
+ */
+function trackRemnant(live, el, owned, remnant, animation) {
+  track(live, animation, () => {
+    remnant.remove();
+    owned.delete(remnant);
+    if (!owned.size && live.remnants.get(el) === owned) live.remnants.delete(el);
+  });
+}
+
+/**
+ * Keeps an animation in the record until it ends or is cancelled, then runs `done`.
  * @param {DisplayLive} live
  * @param {Animation} animation
  * @param {() => void} [done]
  */
 function track(live, animation, done = () => {}) {
   live.animations.add(animation);
-  animation.finished.then(() => { live.animations.delete(animation); done(); }, () => { live.animations.delete(animation); });
+  let end = () => {
+    live.animations.delete(animation);
+    done();
+  };
+  animation.finished.then(end, end);
 }
 
 /**
@@ -232,9 +271,38 @@ export function settleDisplays(live) {
 }
 
 /**
- * Restores the position that the display had before the response made it a containing block; used at disposal.
+ * Releases a display that has left the page: its remnants, its running animations and its position, so that nothing
+ * keeps the element. A display that the theme attaches again starts from its true state at its next change.
+ * @param {DisplayLive} live
+ * @param {HTMLElement} el
+ */
+export function releaseDisplay(live, el) {
+  clearRemnants(live, el);
+  for (let animation of live.rows.get(el) ?? []) {
+    live.animations.delete(animation);
+    animation.cancel();
+  }
+  live.rows.delete(el);
+  live.restore.get(el)?.();
+  live.restore.delete(el);
+}
+
+/**
+ * Releases every display of the response that is no longer connected.
+ * @param {DisplayLive} live
+ */
+export function releaseDisplays(live) {
+  let displays = new Set([...live.remnants.keys(), ...live.rows.keys(), ...live.restore.keys()]);
+  for (let el of displays) {
+    if (!el.isConnected) releaseDisplay(live, el);
+  }
+}
+
+/**
+ * Restores the position that each display had before the response made it a containing block; used at disposal.
  * @param {DisplayLive} live
  */
 export function restoreDisplays(live) {
-  for (let restore of live.restore.splice(0)) restore();
+  for (let restore of live.restore.values()) restore();
+  live.restore.clear();
 }

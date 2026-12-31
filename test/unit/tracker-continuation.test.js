@@ -428,7 +428,7 @@ describe('continuing a tracker task', () => {
     harness.editRow(TASK_ID, { assignee: 'w2' });
     await harness.poll();
     harness.editRow(TASK_ID, { assignee: 'w1', status: 'New', description: 'Three pages.' });
-    await harness.poll();
+    await harness.settle();
     let card = harness.service.getCard(CARD_ID);
     assert.match(card.body, /Three pages\./);
     assert.equal(card.metadata.tracker.revision, 2);

@@ -597,5 +597,7 @@ describe('runtime snapshot', () => {
     let items = classifyOperations(leases, table([ownerRow]));
     assert.deepEqual(items.map(item => item.state), ['running', 'left_over', 'unknown']);
     assert.equal(items[2].pid, null);
+    let [native] = classifyOperations([lease({ profile: 'native-build' })], table([ownerRow]));
+    assert.equal(native.kind, 'build', 'a native build counts as a build');
   });
 });

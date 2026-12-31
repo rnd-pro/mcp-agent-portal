@@ -2,6 +2,7 @@ import { canApply } from '../../common/theme-gallery-apply.js';
 import { buildPicture } from './ThemeGalleryPicture.js';
 import {
   changesWord,
+  isInstalledInterface,
   label,
   hasPicture,
   pictureUrl,
@@ -199,7 +200,7 @@ export function buildDetailPane(entry, context) {
   text.className = 'tg-detail-text';
   text.textContent = textOf(entry);
   fragment.append(buildHead(entry, context), picture, title, text);
-  if (entry.kind === 'interface') {
+  if (isInstalledInterface(entry)) {
     fragment.append(buildInterfaceActions(entry, context.interface), buildFacts(entry, context), buildExtraPictures(entry));
     return fragment;
   }

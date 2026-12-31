@@ -18,6 +18,7 @@ import {
 import { verifyDesktopCandidate } from './desktop-candidate.js';
 import { takeHelperLock } from './desktop-helper-lock.js';
 import { handoverFile, readHandover, treeDigest, writeDurable } from './desktop-recovery.js';
+import { desktopError } from './desktop-error-codes.js';
 import { continuityDir, readGeneration } from './generation.js';
 import { DRAIN_DEADLINE_MS } from './managed-restart.js';
 import { untilRecorded } from './record-retry.js';
@@ -199,35 +200,47 @@ function desktopOwner(stateDir) {
   let pid = Number(process.env.PORTAL_DESKTOP_PID);
   let generation = readGeneration(stateDir);
   let identity = currentBuildIdentity();
+  let recoveryHint = 'Restart the app from its bundle once; if this persists, reinstall the bundled Agent Portal.app.';
   if (!hasRecoverableBuild(identity)) {
-    throw new Error('The previous desktop has no recoverable runtime.');
+    throw new Error(`The running build has no complete recovery copy. ${recoveryHint}`);
   }
   if (process.platform !== 'darwin' || process.env.PORTAL_DESKTOP_MANAGED !== '1'
     || !bundle || !path.isAbsolute(bundle) || !bundle.endsWith('.app')
     || !identity.releaseDir.startsWith(bundle + path.sep) || !process.execPath.startsWith(bundle + path.sep)
     || generation?.process?.pid !== process.pid || generation.commit !== identity.commit) {
-    throw new Error('A managed macOS desktop runtime is required.');
+    throw new Error('Installation needs the bundled Agent Portal.app started from its own bundle. '
+      + 'Remove the portalDir, node or HARNESS_* overrides from harness.json or the environment, then restart the app.');
   }
   let desktopProcess = readProcessIdentity(pid);
   if (!desktopProcess || !Number.isSafeInteger(generation.generation)) {
-    throw new Error('The desktop supervisor identity is unavailable.');
+    throw new Error('The desktop supervisor cannot be identified. Restart the app and try again.');
   }
   let release = JSON.parse(fsSync.readFileSync(path.join(identity.releaseDir, 'release.json'), 'utf8'));
   if (release.commit !== identity.commit ||
     !fsSync.existsSync(path.join(identity.releaseDir, 'index.js')) ||
     !fsSync.existsSync(path.join(bundle, 'Contents', 'Resources', 'runtime', 'node', 'bin', 'node'))) {
-    throw new Error('The previous desktop has no recoverable runtime.');
+    throw new Error(`The running build has no complete recovery copy. ${recoveryHint}`);
   }
   let ledger = process.env.AGENT_POOL_LEDGER_DIR;
   if (ledger && !path.resolve(ledger).startsWith(path.resolve(stateDir) + path.sep)) {
-    throw new Error('The external agent ledger cannot be included in the snapshot.');
+    throw new Error('AGENT_POOL_LEDGER_DIR points outside the app state folder, so the recovery snapshot cannot '
+      + 'include it. Unset it or move the ledger into the app state folder.');
   }
   let relative = path.relative(bundle, stateDir);
-  if (!relative.startsWith('..') && !path.isAbsolute(relative)) throw new Error('State is inside the app.');
-  if (fsSync.realpathSync(stateDir) !== path.resolve(stateDir) || fsSync.realpathSync(bundle) !== bundle) {
-    throw new Error('Desktop state and bundle must use their canonical paths.');
+  if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
+    throw new Error('The app state folder is inside the app bundle. Move the state folder outside Agent Portal.app.');
   }
-  fsSync.accessSync(path.dirname(bundle), fsSync.constants.W_OK);
+  if (fsSync.realpathSync(stateDir) !== path.resolve(stateDir) || fsSync.realpathSync(bundle) !== bundle) {
+    throw new Error('The app or its state folder is reached through a symlink. '
+      + 'Open the app from its real location, such as /Applications.');
+  }
+  try {
+    fsSync.accessSync(path.dirname(bundle), fsSync.constants.W_OK);
+  } catch (error) {
+    if (error?.code !== 'EACCES' && error?.code !== 'EPERM') throw error;
+    throw new Error('The folder containing Agent Portal.app is not writable, so a rollback copy cannot be placed there. '
+      + 'Move the app to a folder you can write to, such as Applications, and try again.');
+  }
   return {
     bundle,
     desktopProcess,
@@ -296,7 +309,7 @@ export async function startDesktopHandover(input, runtime) {
     || candidate.commit !== commit || candidate.version !== version
     || plan.generation !== owner.generation.generation || plan.previousCommit !== owner.generation.commit
     || plan.bundle !== owner.bundle) {
-    throw new Error('The desktop preview is stale.');
+    throw desktopError('preview_stale', 'The desktop preview is stale.');
   }
   let unlock = commandLock(stateDir);
   if (!unlock) throw new Error('Another desktop command is in progress.');
@@ -386,7 +399,9 @@ export async function startDesktopHandover(input, runtime) {
     let result = await drained;
     record.intakePausedAt = result.startedAt;
     held = true;
-    if (result.outcome !== 'drained') throw new Error('The runtime did not drain before the deadline.');
+    if (result.outcome !== 'drained') {
+      throw desktopError('drain_timeout', 'The runtime did not drain before the deadline.');
+    }
     if (readGeneration(stateDir)?.generation !== record.fromGeneration) {
       throw new Error('The runtime restarted during the drain.');
     }
@@ -441,6 +456,11 @@ export async function startDesktopHandover(input, runtime) {
   }
 }
 
+/** @param {unknown} id */
+function validHandoverId(id) {
+  return typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id) ? id : null;
+}
+
 /**
  * Sanitized public summary of a desktop handover record (never includes paths or commands).
  * @param {any} record
@@ -456,6 +476,7 @@ export function formatHandoverSummary(record) {
     }
     : null;
   return {
+    id: validHandoverId(record.id),
     phase: record.phase,
     intakePausedAt: Number.isFinite(record.intakePausedAt) ? record.intakePausedAt : null,
     updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : null,

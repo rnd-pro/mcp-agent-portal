@@ -6,7 +6,8 @@ function landed(card, decision) {
   let { publication, commitApproval } = card.metadata;
   let ids = decision.commits;
   if (!Array.isArray(ids) || !ids.length || !Array.isArray(publication?.commits)) return false;
-  if (commitApproval?.artifactRevision !== decision.artifactRevision
+  let approvalRevision = decision.landedApprovalRevision ?? decision.artifactRevision;
+  if (commitApproval?.artifactRevision !== approvalRevision
     || commitApproval.committedSha !== ids.at(-1)) return false;
   let published = new Set(publication.commits.map(entry => entry?.sha));
   return ids.every(id => typeof id === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(id)

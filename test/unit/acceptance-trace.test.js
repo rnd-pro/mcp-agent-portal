@@ -305,13 +305,13 @@ describe('4G acceptance trace (isolated)', () => {
     let claim = h.row('T-1').claim;
     h.editRow('T-1', { assignee: 'w2' });
     assert.deepEqual((await h.poll()).events.map(item => item.kind), ['reassignment']);
-    assert.equal(h.row('T-1').claim, '');
+    assert.equal(h.row('T-1').claim, claim, 'the claim stays until the running stage has stopped');
     h.editRow('T-1', { assignee: 'w1' });
     let back = await h.poll();
-    assert.deepEqual(back.claimed.map(item => item.taskId), ['T-1']);
-    assert.notEqual(h.row('T-1').claim, claim);
+    assert.deepEqual(back.events.map(item => item.kind), ['handoff_cancelled']);
+    assert.equal(h.row('T-1').claim, claim);
     assert.deepEqual([h.runOf('tracker-t-1').routing.stage, h.runOf('tracker-t-1').status], ['execute', 'running'], 'the stage paused by the reassignment continues');
-    step('cancellation, reassignment', 'T-2 cancelled (rejected, claim released); T-1 released to w2 (its execute paused) and taken back only with a fresh claim, the execute run continuing');
+    step('cancellation, reassignment', 'T-2 cancelled (rejected, claim released); T-1 reassigned to w2 (its execute paused) and back before the release, the execute run continuing under the same claim');
   });
 
   it('execution, read-only acceptance and the result on the originating row', async () => {

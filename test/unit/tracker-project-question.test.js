@@ -446,14 +446,14 @@ describe('project of a tracker row before MAIN starts', () => {
     assert.match(harness.pool.calls[0].prompt, /Requested project: "Docs"/);
   });
 
-  it('gives MAIN the current project when a reassigned task returns under a fresh claim', async () => {
+  it('gives MAIN the current project when a reassigned task returns before its release', async () => {
     start('shop');
     register('Docs');
     await harness.poll();
     harness.editRow('T-1', { assignee: 'w2' });
     await harness.poll();
     harness.editRow('T-1', { assignee: 'w1', status: 'New', project: 'Docs' });
-    await harness.poll();
+    await harness.settle();
     let prior = harness.runOf(CARD_ID);
     assert.equal(prior.suspension?.supersededByRevision, 2);
     await harness.finish(CARD_ID, 'Outdated response.');

@@ -15,6 +15,9 @@ import { redeliveryFor } from './tracker-queue/redeliveries.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { auditHolds, scopeRevision } from './owner-controls/independent-audit.js';
 import { createCardPreview } from './preview-publication/card-preview.js';
+import { landedApprovalCommit } from './workflow-landed-commit.js';
+import { RUNNING_RUN_STATUSES } from './workflow-run-liveness.js';
+import { NO_CONTENT_REVISION } from './project-graph/content-revision.js';
 
 /**
  * @param {object} card
@@ -64,6 +67,16 @@ export function resultAuditCheckKey(checks) {
 export function isSuccessfulClose(board, columnId) {
   return Boolean(columnId && board.columns?.some(column => column.id === columnId
     && column.automation?.action === 'close' && column.automation?.closeKind !== 'rejected'));
+}
+
+/**
+ * @param {object} board
+ * @param {string} columnId
+ * @returns {boolean}
+ */
+export function isRejectedClose(board, columnId) {
+  return Boolean(columnId && board.columns?.some(column => column.id === columnId
+    && column.automation?.action === 'close' && column.automation?.closeKind === 'rejected'));
 }
 
 /**
@@ -316,7 +329,10 @@ export function createCardDelivery(deps) {
     let reason = textOrNull(args.reason);
     let decision;
     if (args.decision === 'finish') {
-      let commits = publicationCommits(card).filter(entry => Number(entry.at) >= Number(pending.at));
+      let landed = args.landed ?? null;
+      let commits = landed
+        ? publicationCommits(card).filter(entry => entry.sha === landed.sha && entry.approvalId === landed.approvalId)
+        : publicationCommits(card).filter(entry => Number(entry.at) >= Number(pending.at));
       if (!commits.length) {
         return {
           ok: false,
@@ -325,11 +341,21 @@ export function createCardDelivery(deps) {
           reason: 'no commit landed for this decision; commit through commit_review and commit_card, or record decision no_commit with a reason',
         };
       }
-      decision = { decision: 'committed', commits: commits.map(entry => entry.sha) };
+      decision = {
+        decision: 'committed',
+        commits: commits.map(entry => entry.sha),
+        ...(landed ? { landedApprovalRevision: landed.approvalRevision } : {}),
+      };
     } else if (args.decision === 'no_commit') {
       if (!reason) return { ok: false, error: 'reason_required', cardId: card.id, reason: 'a no_commit decision needs a reason' };
-      if (publicationCommits(card).some(entry => Number(entry.at) >= Number(pending.at))) {
-        return { ok: false, error: 'commits_recorded', cardId: card.id };
+      let approvedCommit = card.metadata?.commitApproval?.committedSha;
+      if (approvedCommit || publicationCommits(card).some(entry => Number(entry.at) >= Number(pending.at))) {
+        return {
+          ok: false,
+          error: 'commits_recorded',
+          cardId: card.id,
+          reason: 'an approved commit is recorded for this card; close it with complete_card instead of no_commit',
+        };
       }
       decision = { decision: 'no_commit', reason };
     } else {
@@ -369,8 +395,7 @@ export function createCardDelivery(deps) {
   }
 
   async function staleDecision(card, { resultOnly = false, revision = null } = {}) {
-    revision ??= deliveryCheckout(card)
-      ? await cardArtifactRevision(card) : (await auditArtifactRevision(card))?.key ?? null;
+    revision ??= await deliveryRevision(card);
     if (getCard(card.id).version !== card.version) return { ok: false, error: 'card_changed', cardId: card.id };
     let checks = getChecks(card.id);
     let audit = commitAuditFor(card, revision);
@@ -386,6 +411,34 @@ export function createCardDelivery(deps) {
     return null;
   }
 
+  // The revision the card's delivery is judged on. In a shared copy the card's files equal the approved commit again, so
+  // the commit-based revision of that commit is the empty revision that its current audit passed.
+  async function deliveryRevision(card) {
+    let wt = deliveryCheckout(card);
+    if (!wt) return (await auditArtifactRevision(card))?.key ?? null;
+    let key = await cardArtifactRevision(card);
+    let approval = card.metadata?.commitApproval;
+    if (!wt.shared || !approval || key !== approval.artifactRevision) return key;
+    let current = await auditArtifactRevision(card);
+    let checks = getChecks(card.id);
+    let passedEmpty = checkPassed(checks.audit) && checks.audit.artifactRevision === NO_CONTENT_REVISION;
+    return current?.commit === approval.committedSha && passedEmpty ? NO_CONTENT_REVISION : key;
+  }
+
+  // The approved commit that landed although the card's files are empty again (its own merge or a shared copy),
+  // with the approval revision that made it. Null unless the approval itself proves the commit.
+  async function landedRecord(card, revision) {
+    let approval = card.metadata?.commitApproval;
+    let wt = deliveryCheckout(card);
+    if (!approval || !wt) return null;
+    let approvalId = commitApprovalId(approval);
+    let sha = await landedApprovalCommit({
+      card, wt, revision, runs: getRunsForCard(card.id), entries: publicationCommits(card),
+      approvalId, manifestOk: manifestMatches(card, approval),
+    });
+    return sha ? { sha, approvalId, approvalRevision: approval.artifactRevision } : null;
+  }
+
   async function authorizedCommit(card, revision, since = 0) {
     let approval = card.metadata?.commitApproval;
     let matches = Boolean(revision && approval?.artifactRevision === revision
@@ -394,7 +447,8 @@ export function createCardDelivery(deps) {
       && publicationCommits(card).some(entry => entry.sha === approval.committedSha
         && entry.approvalId === commitApprovalId(approval) && Number(entry.at) >= Number(since)));
     let wt = deliveryCheckout(card);
-    if (!matches || !wt?.branch) return false;
+    if (!wt?.branch) return false;
+    if (!matches) return Boolean(await landedRecord(card, revision));
     let branch = await plainGit(['symbolic-ref', '--short', 'HEAD'], wt.path);
     if (!branch.ok || branch.stdout.trim() !== wt.branch) return false;
     let reachable = await plainGit(['merge-base', '--is-ancestor', approval.committedSha, 'HEAD'], wt.path, { keepShallow: true });
@@ -431,8 +485,7 @@ export function createCardDelivery(deps) {
     }
     let denied = await staleDecision(card, { resultOnly: decision.decision === 'no_commit' });
     if (denied) return denied;
-    let revision = deliveryCheckout(card)
-      ? await cardArtifactRevision(card) : (await auditArtifactRevision(card))?.key ?? null;
+    let revision = await deliveryRevision(card);
     if (decision.artifactRevision !== revision) {
       return { ok: false, error: 'audit_required', cardId: card.id };
     }
@@ -460,6 +513,14 @@ export function createCardDelivery(deps) {
     let reason = textOrNull(args.reason);
     if (!reason) return { ok: false, error: 'reason_required', cardId: card.id };
     if (prior) {
+      if (isRejectedClose(ensureBoard(card.boardId), card.columnId)) {
+        return { ok: false, error: 'already_decided', cardId: card.id };
+      }
+      if (prior.decision === 'committed' && isSuccessfulClose(ensureBoard(card.boardId), card.columnId)
+        && !card.metadata?.commitDecisionPending
+        && !getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status))) {
+        return { ok: true, cardId: card.id, idempotent: true, commitDecision: prior };
+      }
       let denied = await completionRefusal(card);
       if (denied) return denied;
       if (prior.decision !== 'committed' && prior.reason !== reason) {
@@ -474,9 +535,9 @@ export function createCardDelivery(deps) {
     if (card.metadata?.orchestratorBlock) return { ok: false, error: 'card_blocked', cardId: card.id };
     let denied = await staleDecision(card, { resultOnly: true });
     if (denied) return denied;
-    let revision = deliveryCheckout(card)
-      ? await cardArtifactRevision(card) : (await auditArtifactRevision(card))?.key ?? null;
-    let committed = await authorizedCommit(card, revision, pending.at);
+    let revision = await deliveryRevision(card);
+    let landed = await landedRecord(card, revision);
+    let committed = Boolean(landed) || await authorizedCommit(card, revision, pending.at);
     if (!committed && deliveryCheckout(card) && card.metadata?.commitApproval) {
       let recovered = await recoverCommit(card, deliveryCheckout(card), revision);
       if (!recovered.ok) {
@@ -509,7 +570,7 @@ export function createCardDelivery(deps) {
     }
     if (getCard(card.id).version !== card.version) return { ok: false, error: 'card_changed', cardId: card.id };
     return recordCommitDecision(card, principal, {
-      decision: committed ? 'finish' : 'no_commit', reason, artifactRevision: revision,
+      decision: committed ? 'finish' : 'no_commit', reason, artifactRevision: revision, landed,
     });
   }
 
@@ -542,8 +603,7 @@ export function createCardDelivery(deps) {
       if (!checkPassed(audit)) return { ok: false, error: 'audit_required', cardId: card.id };
       let denied = await staleDecision(card, { resultOnly: args.decision === 'no_commit' });
       if (denied) return denied;
-      let revision = deliveryCheckout(card)
-        ? await cardArtifactRevision(card) : (await auditArtifactRevision(card))?.key ?? null;
+      let revision = await deliveryRevision(card);
       if (deliveryCheckout(card) && card.metadata?.commitApproval
         && !(await authorizedCommit(card, revision, card.metadata?.commitDecisionPending?.at))) {
         let recovery = await recoverCommit(card, deliveryCheckout(card), revision);
@@ -564,7 +624,8 @@ export function createCardDelivery(deps) {
         && !(await authorizedCommit(card, revision, card.metadata?.commitDecisionPending?.at))) {
         return { ok: false, error: 'approval_stale', cardId: card.id };
       }
-      return recordCommitDecision(card, principal, { ...args, artifactRevision: revision });
+      let landed = args.decision === 'finish' ? await landedRecord(card, revision) : null;
+      return recordCommitDecision(card, principal, { ...args, artifactRevision: revision, landed });
     }
     let wt = deliveryCheckout(card);
     if (!wt) return { ok: false, error: 'no_worktree', cardId: card.id };

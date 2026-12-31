@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { NO_CONTENT_REVISION } from '../../src/node/project-graph/content-revision.js';
+import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import { filesRevision } from '../../src/node/shared-copy/copy-files.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
@@ -328,6 +330,299 @@ describe('board with one shared copy', () => {
     assert.match(busy.integration.blocked[0], /1 changed files/);
     assert.equal(read(place.repo, 'src/c.js'), 'a person edits\n');
   });
+
+  it('closes a card whose approved commit landed, when it holds its file again unchanged, and frees the file once', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    writeFiles(copyOf('one').path, { 'src/a.js': 'a2\n' });
+    await finish('one');
+    let landed = await commit('one', ['src/a.js']);
+    let approval = cardOf('one').metadata.commitApproval;
+    let claimed = await service.claimFiles({ cardId: 'one', files: ['src/a.js'] }, PERSON);
+    assert.equal(claimed.ok, true, JSON.stringify(claimed));
+    let empty = (await filesRevision(copyOf('one').path, ['src/a.js'])).key;
+    assert.equal(empty, NO_CONTENT_REVISION, 'the held file is unchanged, so the revision is empty');
+    assert.notEqual(empty, approval.artifactRevision);
+    let run = runOf('one');
+    stateGraph.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: {
+      ...run,
+      status: 'completed',
+      leaseOwner: 'code-reviewer',
+      roleRouting: { stage: 'audit' },
+      auditRevision: {
+        artifactRevision: approval.artifactRevision,
+        scopeRevision: scopeRevision(cardOf('one')),
+        passedAt: approval.reviewedAt - 1,
+      },
+    } }], 'test');
+    stateGraph.commit([{ op: 'set', path: 'workflowChecks/one', value: {
+      schema: 'workflow-checks/v1', cardId: 'one', updatedAt: clock, updatedBy: 'test',
+      checks: { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: empty, at: clock } },
+    } }], 'test');
+    stateGraph.merge('workflowCards/one', {
+      metadata: { ...cardOf('one').metadata, commitDecisionPending: { runId: run.id, at: clock++, owner: 'orchestrator' } },
+    }, 'test');
+    let publishedBefore = cardOf('one').metadata.publication.commits.length;
+    let done = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(cardOf('one').metadata.commitDecision.decision, 'committed');
+    assert.equal(cardOf('one').metadata.commitDecision.artifactRevision, NO_CONTENT_REVISION);
+    assert.deepEqual(cardOf('one').metadata.commitDecision.commits, [landed.sha]);
+    assert.notEqual(cardOf('one').columnId, 'done', 'the decision does not close the card');
+    let before = (await service.getCopiesReport()).copies[0].claims.filter(claim => claim.cardId === 'one');
+    assert.equal(before.length, 1, 'the claim is kept until the board closes the card');
+    stateGraph.merge('workflowCards/one', { columnId: 'quality-audit' }, 'test');
+    await service.reconcileWorkflowRuntimeTasks({ boardId: runOf('one').boardId }, new Map(), { drive: true });
+    assert.equal(cardOf('one').columnId, 'done', 'the board pass closes the card');
+    let { copies: [report] } = await service.getCopiesReport();
+    assert.equal(report.claims.some(claim => claim.cardId === 'one'), false, 'the closed card holds no file');
+    assert.equal(cardOf('one').metadata.publication.commits.length, publishedBefore, 'no second publication entry');
+    let again = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+    assert.equal(again.ok, true, JSON.stringify(again));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: runOf('one').boardId }, new Map(), { drive: true });
+    assert.equal(cardOf('one').metadata.publication.commits.length, publishedBefore, 'a second call adds nothing');
+    let next = await service.claimFiles({ cardId: 'two', files: ['src/a.js'] }, PERSON);
+    assert.equal(next.ok, true, 'another card may hold the file after the close');
+  });
+
+  // Card one has landed its approved commit and holds the file unchanged, with its audit passed; the file is still claimed.
+  async function landedAndAudited(id) {
+    writeFiles(copyOf(id).path, { 'src/a.js': 'a2\n' });
+    await finish(id);
+    let landed = await commit(id, ['src/a.js']);
+    let approval = cardOf(id).metadata.commitApproval;
+    let claimed = await service.claimFiles({ cardId: id, files: ['src/a.js'] }, PERSON);
+    assert.equal(claimed.ok, true, JSON.stringify(claimed));
+    let empty = (await filesRevision(copyOf(id).path, ['src/a.js'])).key;
+    assert.equal(empty, NO_CONTENT_REVISION, 'the held file is unchanged, so the revision is empty');
+    let run = runOf(id);
+    stateGraph.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: {
+      ...run,
+      status: 'completed',
+      leaseOwner: 'code-reviewer',
+      roleRouting: { stage: 'audit' },
+      auditRevision: {
+        artifactRevision: approval.artifactRevision,
+        scopeRevision: scopeRevision(cardOf(id)),
+        passedAt: approval.reviewedAt - 1,
+      },
+    } }], 'test');
+    stateGraph.commit([{ op: 'set', path: `workflowChecks/${id}`, value: {
+      schema: 'workflow-checks/v1', cardId: id, updatedAt: clock, updatedBy: 'test',
+      checks: { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision: empty, at: clock } },
+    } }], 'test');
+    stateGraph.merge(`workflowCards/${id}`, {
+      metadata: { ...cardOf(id).metadata, commitDecisionPending: { runId: run.id, at: clock++, owner: 'orchestrator' } },
+    }, 'test');
+    return { landed, approval };
+  }
+
+  async function closeByBoard(id) {
+    stateGraph.merge(`workflowCards/${id}`, { columnId: 'quality-audit' }, 'test');
+    await service.reconcileWorkflowRuntimeTasks({ boardId: runOf(id).boardId }, new Map(), { drive: true });
+  }
+
+  it('closes a card whose file another card claimed after its audit passed and before complete_card', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    let { landed } = await landedAndAudited('one');
+    let taken = await service.claimFiles({ cardId: 'two', files: ['src/a.js'] }, PERSON);
+    assert.equal(taken.ok, true, JSON.stringify(taken));
+    let done = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.deepEqual(cardOf('one').metadata.commitDecision.commits, [landed.sha]);
+    await closeByBoard('one');
+    assert.equal(cardOf('one').columnId, 'done', 'the board pass closes the card without a new audit');
+  });
+
+  it('closes a card whose file another card claimed after complete_card and before the board pass', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    let { landed } = await landedAndAudited('one');
+    let done = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.deepEqual(cardOf('one').metadata.commitDecision.commits, [landed.sha]);
+    let taken = await service.claimFiles({ cardId: 'two', files: ['src/a.js'] }, PERSON);
+    assert.equal(taken.ok, true, JSON.stringify(taken));
+    await closeByBoard('one');
+    assert.equal(cardOf('one').columnId, 'done', 'the board pass closes the card without a new audit');
+  });
+
+  it('closes a landed card when another card committed a later version of its file in the same copy', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    let { landed } = await landedAndAudited('one');
+    let taken = await service.claimFiles({ cardId: 'two', files: ['src/a.js'] }, PERSON);
+    assert.equal(taken.ok, true, JSON.stringify(taken));
+    await start('two');
+    writeFiles(copyOf('two').path, { 'src/a.js': 'a3 by two\n' });
+    await finish('two');
+    let later = await commit('two', ['src/a.js']);
+    let done = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.deepEqual(cardOf('one').metadata.commitDecision.commits, [landed.sha]);
+    await closeByBoard('one');
+    assert.equal(cardOf('one').columnId, 'done', 'the approved commit is in the branch beneath the later commit');
+    assert.equal(git(['rev-parse', 'HEAD'], copyOf('two').path), later.sha, 'the later commit of the other card stays the head');
+    assert.equal(read(copyOf('two').path, 'src/a.js'), 'a3 by two\n', 'the other card keeps its file content');
+    assert.equal(cardOf('two').columnId === 'done', false, 'the other card is not closed by this');
+  });
+
+  async function laterCommitBy(id, content) {
+    writeFiles(copyOf(id).path, { 'src/a.js': content });
+    await finish(id);
+    return commit(id, ['src/a.js']);
+  }
+
+  // Card one landed its approved commit; card two then committed a later version of the same file in the shared copy.
+  async function freedByLaterCommit() {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    await start('one');
+    let { landed } = await landedAndAudited('one');
+    let taken = await service.claimFiles({ cardId: 'two', files: ['src/a.js'] }, PERSON);
+    assert.equal(taken.ok, true, JSON.stringify(taken));
+    await start('two');
+    let later = await laterCommitBy('two', 'a3 by two\n');
+    return { landed, later };
+  }
+
+  it('leaves a dependent card blocked until its card_done upstream closes, and releases it exactly once', async () => {
+    createCard('one', ['src/a.js']);
+    createCard('two', ['src/b.js']);
+    createCard('three', ['src/c.js']);
+    assert.equal(service.linkDependency({ cardId: 'three', dependsOn: ['one'] }).ok, true);
+    assert.equal(cardOf('three').lifecycle, 'blocked', 'the dependent card waits for its upstream');
+    await start('one');
+    await landedAndAudited('one');
+    let done = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(cardOf('three').lifecycle, 'blocked', 'the dependent card stays blocked before the board closes the upstream');
+    let publishedBefore = cardOf('one').metadata.publication.commits.length;
+    await closeByBoard('one');
+    assert.equal(cardOf('one').columnId, 'done');
+    assert.equal(cardOf('three').lifecycle, 'blocked', 'the release waits for the release tick');
+    let released = service.releaseDependencies(runOf('one').boardId).released;
+    assert.deepEqual(released.map(entry => entry.cardId), ['three'], 'the release tick releases the dependent card once');
+    assert.equal(cardOf('three').lifecycle, 'queued');
+    assert.equal(service.releaseDependencies(runOf('one').boardId).released.length, 0, 'a further tick releases nothing');
+    let again = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+    assert.equal(again.ok, true, JSON.stringify(again));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: runOf('one').boardId }, new Map(), { drive: true });
+    assert.equal(cardOf('one').metadata.publication.commits.length, publishedBefore, 'no second publication entry');
+    assert.equal(service.releaseDependencies(runOf('one').boardId).released.length, 0, 'the second close releases nothing');
+    assert.equal(service.releaseDependencies(runOf('one').boardId).released.length, 0, 'the repeated close releases nothing');
+    assert.equal(cardOf('three').lifecycle, 'queued');
+  });
+
+  it('closes a landed card once after two later commits of its file by another card before the board pass', async () => {
+    let { landed } = await freedByLaterCommit();
+    let done = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+    assert.equal(done.ok, true, JSON.stringify(done));
+    await service.claimFiles({ cardId: 'two', files: ['src/a.js'] }, PERSON);
+    await laterCommitBy('two', 'a4 by two\n');
+    await closeByBoard('one');
+    assert.equal(cardOf('one').columnId, 'done', 'the board pass closes the card once');
+    assert.deepEqual(cardOf('one').metadata.commitDecision.commits, [landed.sha]);
+    let closedAt = cardOf('one').metadata.enteredColumnAt;
+    await service.reconcileWorkflowRuntimeTasks({ boardId: runOf('one').boardId }, new Map(), { drive: true });
+    assert.equal(cardOf('one').metadata.enteredColumnAt, closedAt, 'a later pass adds no close');
+  });
+
+  for (let refused of [
+    { name: 'a PASS that does not cover the approval revision', mutate: () => {
+      let run = runOf('one');
+      stateGraph.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: {
+        ...run, auditRevision: { ...run.auditRevision, artifactRevision: 'other' },
+      } }], 'test');
+    } },
+    { name: 'a changed manifest', mutate: () => stateGraph.merge('workflowCards/one', {
+      metadata: { ...cardOf('one').metadata, commitManifest: ['src/a.js', 'src/z.js'] },
+    }, 'test') },
+  ]) {
+    it(`refuses to close a landed card whose file another card committed later, with ${refused.name}`, async () => {
+      await freedByLaterCommit();
+      refused.mutate();
+      let done = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+      assert.equal(done.ok, false, `completed despite ${refused.name}`);
+      assert.equal(done.error, 'approval_stale', JSON.stringify(done));
+      await closeByBoard('one');
+      assert.notEqual(cardOf('one').columnId, 'done', `closed despite ${refused.name}`);
+    });
+  }
+
+  const REFUSED_LANDING = [
+    {
+      name: 'a dirty held file',
+      error: 'audit_required',
+      mutate: () => writeFiles(copyOf('one').path, { 'src/a.js': 'dirty\n' }),
+    },
+    {
+      name: 'a changed scope',
+      error: 'approval_stale',
+      mutate: () => stateGraph.merge('workflowCards/one', { body: 'Work item, widened after the audit.' }, 'test'),
+    },
+    {
+      name: 'a changed manifest',
+      error: 'approval_stale',
+      mutate: () => stateGraph.merge('workflowCards/one', {
+        metadata: { ...cardOf('one').metadata, commitManifest: ['src/a.js', 'src/z.js'] },
+      }, 'test'),
+    },
+    {
+      name: 'no current independent PASS',
+      error: 'audit_required',
+      mutate: () => stateGraph.commit([{ op: 'set', path: 'workflowChecks/one', value: {
+        schema: 'workflow-checks/v1', cardId: 'one', updatedAt: clock, updatedBy: 'test',
+        checks: { audit: { status: 'failed', signedBy: 'code-reviewer', artifactRevision: 'other', at: clock } },
+      } }], 'test'),
+    },
+    {
+      name: 'a PASS that does not cover the approval revision',
+      error: 'approval_stale',
+      mutate: () => {
+        let run = runOf('one');
+        stateGraph.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: {
+          ...run,
+          auditRevision: { ...run.auditRevision, artifactRevision: 'other' },
+        } }], 'test');
+      },
+    },
+    {
+      name: 'a publication entry of another approval',
+      error: 'approval_stale',
+      mutate: () => stateGraph.merge('workflowCards/one', {
+        metadata: {
+          ...cardOf('one').metadata,
+          publication: {
+            ...cardOf('one').metadata.publication,
+            commits: cardOf('one').metadata.publication.commits.map(entry => ({ ...entry, approvalId: 'unmatched' })),
+          },
+        },
+      }, 'test'),
+    },
+  ];
+
+  for (let refused of REFUSED_LANDING) {
+    it(`refuses to close a landed card with ${refused.name}, and keeps its claim`, async () => {
+      createCard('one', ['src/a.js']);
+      createCard('two', ['src/b.js']);
+      await start('one');
+      await landedAndAudited('one');
+      refused.mutate();
+      let done = await service.completeCard({ cardId: 'one', reason: 'The change is committed.' }, PERSON);
+      assert.equal(done.ok, false, `completed despite ${refused.name}`);
+      assert.equal(done.error, refused.error, `${refused.name}: ${JSON.stringify(done)}`);
+      await closeByBoard('one');
+      assert.notEqual(cardOf('one').columnId, 'done', `closed despite ${refused.name}`);
+      let { copies: [report] } = await service.getCopiesReport();
+      assert.equal(report.claims.some(claim => claim.cardId === 'one'), true, 'the claim is kept');
+    });
+  }
 
   it('pushes a commit beside the board, and the card and its closing do not notice', async t => {
     let remote = path.join(place.root, 'remote.git');

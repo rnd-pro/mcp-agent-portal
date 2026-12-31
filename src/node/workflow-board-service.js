@@ -19718,6 +19718,7 @@ export function createWorkflowBoardService(opts = {}) {
     cardsBelow: (rootId, options) => allCardsBelow(rootId, options).map(clone),
     openTaskCards: cardId => openTaskCards(cardId).map(clone),
     pendingResult: mainResults.pendingResult,
+    retryPush: branchPush.retry,
     trackerDelivery,
     createOrUpdateCard,
     getBoardProjection,
