@@ -33,7 +33,8 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {boolean} [rowOver] whether the last status seen on the row of an ended task was one that accepts or cancels it
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
  * @property {boolean} [paused] paused by a status event
- * @property {number} [statusEvents] status events (pause, resume, cancellation, owner response) delivered so far
+ * @property {{ reported: string }} [handoff] reassigned and not released yet, with the `reported` state before it
+ * @property {number} [statusEvents] status and assignee events delivered so far
  * @property {string[]} [handled] logical event keys already delivered
  * @property {string} [waitingForGroup] the status written on release while the owner must act (an unresolved group
  *   or an unrecognised card)

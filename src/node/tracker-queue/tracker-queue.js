@@ -21,6 +21,7 @@ import { createContinuation, startStatusOf } from './continuation.js';
 import { createNewClaims } from './new-claims.js';
 import { inputSnapshot } from './input-revision.js';
 import { createRowArchive } from './row-archive.js';
+import { createHandoff } from './handoff.js';
 import { createRunningTasks } from './running-tasks.js';
 import { createRedeliver } from './redeliver.js';
 import { createTrackerAlert } from './tracker-alert.js';
@@ -56,10 +57,12 @@ import {
  * `locate` finds the card that already holds a task; `problem` says why no single card can be named. A task that
  * continues starts with the `cardId` to continue and a higher `revision` when its card must take the row again;
  * `asksToRun` says the owner set a start status. `rests` says that nothing runs or is open on a card and below it.
+ * `handoff` says whether a reassigned task can be released; without it the release follows the reassignment at once.
  * @typedef {object} TrackerDispatcher
  * @property {(task: TrackerTask & {revision?: number, fingerprint?: string, cardId?: string|null, asksToRun?: boolean}) => Promise<{ sessionId: string }>} start
  * @property {(task: TrackerTask, sessionId?: string) => {card: import('./continuation.js').HeldCard|null, problem: string|null}} [locate]
  * @property {(sessionId: string) => boolean} [rests]
+ * @property {(sessionId: string) => Promise<import('../orchestration/task-handoff.js').HandoffState>} [handoff]
  * @property {(sessionId: string, task?: TrackerTask, state?: {settling: boolean, asked: boolean}) => Promise<TrackerRunState | TrackerRunReport>} status
  * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string, stillOpen?: boolean }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
@@ -285,7 +288,7 @@ export function createTrackerQueue(options) {
     return asksToRun(status) && !ownStatuses.has(status.toLowerCase());
   }
 
-  let { inputFields, statusEvents, applyOwnerStatus, applyAcceptance, applyTaskEvents, revisionVerified } = createTaskEvents({
+  let { inputFields, statusEvents, applyOwnerStatus, applyAcceptance, closeHandedOver, applyTaskEvents, revisionVerified } = createTaskEvents({
     dispatcher, fields, options, coalesceMs, owner, journal,
     assignedHere, acknowledge, release, alert, now,
     asksToRun: ownerAsksToRun,
@@ -338,6 +341,9 @@ export function createTrackerQueue(options) {
     assignedHere, takenHere, applyTaskEvents, revisionVerified, yieldToClaimHolder,
     writeRow, claimStartPatch, release, finish, recoverDelivery, renewClaim, reportPause, reportProgress,
     asksToRun: ownerAsksToRun,
+    advanceHandoff: createHandoff({
+      dispatcher, fields, owner, reportProgress, renewClaim, release, alert,
+    }),
   });
   let claimNew = createNewClaims({
     source, fields, writtenFields, guardFields, inputFields, owner, journal, history, alert, now, sleep, settleMs,
@@ -423,6 +429,7 @@ export function createTrackerQueue(options) {
           noteRowEnd(task);
           try {
             await applyAcceptance(journal.get(task.taskId), task, result);
+            await closeHandedOver(journal.get(task.taskId), task, result);
           } catch (error) {
             if (error.code !== 'event_failed') throw error;
           }

@@ -1,5 +1,6 @@
 import { createTaskArtifacts } from '../artifacts/artifact-index.js';
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
+import { createTaskHandoff } from '../orchestration/task-handoff.js';
 import { cardReport, cardRests } from './board-progress.js';
 import { createRowProjects } from './row-project.js';
 import { trackerGroup } from '../resource-policy/execution-groups.js';
@@ -393,6 +394,8 @@ export function createBoardDispatcher(options) {
     asksIntakeQuestion: projects.asksForProject,
   });
 
+  let handoffState = createTaskHandoff(service, main.isClosed);
+
   function takeIntake(task, card) {
     main.ready({
       task,
@@ -443,6 +446,12 @@ export function createBoardDispatcher(options) {
           closed: main.isClosed(card),
         } : null,
         problem,
+      };
+    },
+    async handoff(sessionId) {
+      return existingCard(sessionId) ? handoffState(sessionId) : {
+        state: 'ready',
+        detail: 'Its card no longer exists here.',
       };
     },
     rests: sessionId => cardRests(service, service.getCard(sessionId)),

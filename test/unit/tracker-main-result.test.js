@@ -2694,6 +2694,8 @@ describe('what wakes MAIN while its child cards work', () => {
     await harness.poll();
     harness.editRow('T-1', { assignee: 'w2' });
     await harness.poll();
+    await harness.suspend('a');
+    await harness.poll();
     assert.match(harness.row('T-1').notification, /^Released by [^]+\n\nThe margin is wide now\.$/);
     harness.editRow('T-1', {
       assignee: 'w1',
@@ -2711,6 +2713,8 @@ describe('what wakes MAIN while its child cards work', () => {
       if (answered) answerFrom(harness, 'The margin is wide now.');
       await harness.poll();
       harness.editRow('T-1', { assignee: 'w2' });
+      await harness.poll();
+      await harness.suspend('a');
       await harness.poll();
       assert.match(harness.row('T-1').notification, /^Released by /);
       harness.editRow('T-1', {

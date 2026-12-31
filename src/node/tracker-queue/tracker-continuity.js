@@ -75,6 +75,7 @@ export function fencedDispatcher(dispatcher, fence) {
     status: (sessionId, task, state) => dispatcher.status(sessionId, task, state),
     ...(dispatcher.artifactLookup ? { artifactLookup: () => dispatcher.artifactLookup() } : {}),
     ...(dispatcher.locate ? { locate: (task, sessionId) => dispatcher.locate(task, sessionId) } : {}),
+    ...(dispatcher.handoff ? { handoff: sessionId => dispatcher.handoff(sessionId) } : {}),
     ...(dispatcher.rests ? { rests: sessionId => dispatcher.rests(sessionId) } : {}),
     ...(dispatcher.applyEvent ? {
       applyEvent(sessionId, task, event) {

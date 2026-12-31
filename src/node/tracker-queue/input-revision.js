@@ -7,7 +7,7 @@
 // - a status change someone else made maps an existing status onto pause, resume, cancellation or an
 //   owner response; the status the queue wrote itself is ignored. While a question is open only a start status is an
 //   answer, and any other status makes the row show the question again;
-// - an assignee other than this worker is a reassignment.
+// - an assignee other than this worker is a reassignment, and this worker again before the release cancels it.
 // A missed event is the difference between the row and the entry, so it is recovered on the next poll;
 // every event has a stable key, and a key already handled is not delivered again.
 import crypto from 'node:crypto';
@@ -144,13 +144,14 @@ export function queueInputFields(options) {
 
 /**
  * @typedef {object} TaskEvent
- * @property {'requirement_change'|'owner_response'|'priority'|'pause'|'resume'|'cancellation'|'completion'|'reassignment'} kind
+ * @property {'requirement_change'|'owner_response'|'priority'|'pause'|'resume'|'cancellation'|'completion'|'reassignment'|'handoff_cancelled'|'handed_over'} kind
  * @property {string} key stable per logical event
  * @property {number} revision the input revision after the event
  * @property {string} [fingerprint]
  * @property {string[]} [changed] input fields changed by the event
  * @property {string} [status] the row status that caused it
  * @property {string} [assignee]
+ * @property {boolean} [isCancelled] the recipient's task was cancelled, not done
  * @property {boolean} [settling] a resume while an edit of the row is still settling
  * @property {boolean} [answersDecision] a resume that also answers the decision the row shows
  */
@@ -162,6 +163,32 @@ export function queueInputFields(options) {
  */
 export function isDecision(entry) {
   return String(entry.reported ?? '').startsWith('waiting:decision:');
+}
+
+/**
+ * @param {import('./queue-journal.js').JournalEntry} entry
+ * @returns {import('./queue-journal.js').JournalEntry} the entry from the reassignment to its release or its return
+ */
+export function withHandoff(entry) {
+  return {
+    ...entry,
+    handoff: {
+      reported: entry.reported ?? 'running',
+    },
+  };
+}
+
+/**
+ * The entry of a task that came back before its release: what the row showed before the handoff is shown again.
+ * @param {import('./queue-journal.js').JournalEntry} entry
+ * @returns {import('./queue-journal.js').JournalEntry}
+ */
+export function withoutHandoff({ handoff, ...entry }) {
+  return {
+    ...entry,
+    reported: handoff.reported,
+    ...(handoff.reported === 'running' ? {} : { reshow: true }),
+  };
 }
 
 /**
@@ -184,6 +211,9 @@ export function detectTaskEvents(options) {
     entry, task, assignedHere, asksToRun = false, snapshot, statusEvents,
     priorityField, projectFields = [], coalesceMs, now,
   } = options;
+  let returned = Boolean(assignedHere && entry.handoff);
+  let held = entry;
+  if (returned) entry = withoutHandoff(entry);
   let next = {
     ...entry,
   };
@@ -191,10 +221,17 @@ export function detectTaskEvents(options) {
   let revision = entry.revision ?? 1;
   let waitingForDecision = isDecision(entry);
   if (!assignedHere) {
+    if (entry.handoff) {
+      return {
+        events,
+        entry: next,
+      };
+    }
+    next.statusEvents = (entry.statusEvents ?? 0) + 1;
     let assignee = normalize(task.fields?.assignee ?? '');
     events.push({
       kind: 'reassignment',
-      key: `${entry.taskId}:reassignment:${revision}`,
+      key: `${entry.taskId}:reassignment:${revision}:${next.statusEvents}`,
       revision,
       assignee,
     });
@@ -206,6 +243,20 @@ export function detectTaskEvents(options) {
   let inputChanged = snapshot.fingerprint !== entry.fingerprint;
   let stable = entry.pending?.fingerprint === snapshot.fingerprint
     && now - entry.pending.firstSeenAt >= coalesceMs;
+  let projectEdited = inputChanged && projectFields.some(name => entry.inputValues?.[name] !== snapshot.values[name]);
+  // Like a pause, a handoff ends only once the new project is known.
+  if (returned && projectEdited && !stable) {
+    return {
+      events,
+      entry: {
+        ...held,
+        pending: entry.pending?.fingerprint === snapshot.fingerprint ? entry.pending : {
+          fingerprint: snapshot.fingerprint,
+          firstSeenAt: now,
+        },
+      },
+    };
+  }
   let resumeAfterEdit = false;
   let status = task.status.toLowerCase();
   let lastStatus = String(entry.lastStatus ?? entry.claimedStatus ?? '').toLowerCase();
@@ -226,8 +277,7 @@ export function detectTaskEvents(options) {
     else if (waitingForDecision) next.reshow = true;
     // Keep the previous status until the new project is known. Withdrawing
     // the edit, cancelling or reassigning the row takes effect on the next poll.
-    resumeAfterEdit = statusEvent === 'resume' && inputChanged
-      && projectFields.some(name => entry.inputValues?.[name] !== snapshot.values[name]);
+    resumeAfterEdit = statusEvent === 'resume' && projectEdited;
     if (resumeAfterEdit && !stable) {
       next.lastStatus = entry.lastStatus;
       statusEvent = null;
@@ -292,8 +342,19 @@ export function detectTaskEvents(options) {
       changed,
       ...(answer ? { status: answer } : {}),
     };
-    if (resumeAfterEdit) events.unshift(edit);
+    if (resumeAfterEdit || (returned && projectEdited)) events.unshift(edit);
     else events.push(edit);
+  }
+  if (returned) {
+    next.statusEvents = (next.statusEvents ?? 0) + 1;
+    // The work goes on only after a new project, a pause or an end that came with the return; an answer needs it to go on.
+    let first = events.findLastIndex(event => ['pause', 'cancellation', 'completion'].includes(event.kind)
+      || (projectEdited && event.fingerprint));
+    events.splice(first + 1, 0, {
+      kind: 'handoff_cancelled',
+      key: `${entry.taskId}:handoff_cancelled:${revision}:${next.statusEvents}`,
+      revision,
+    });
   }
   return {
     events,

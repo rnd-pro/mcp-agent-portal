@@ -2,7 +2,8 @@
 // task id, revision and claim; MAIN records why it was routed where it was (with the tracker row as the
 // source), its acceptance, priority, related work and the permission references in force, and later maps
 // each logical tracker event onto the board: a new revision replans only the affected card and fences its
-// stale result, pause/resume/cancel control the card, a reassignment pauses it until a fresh claim.
+// stale result, pause/resume/cancel control the card, a reassignment pauses it until a fresh claim or its
+// return, and it closes when the task ends under the other worker.
 // Every record goes to the journal with a deterministic id, so a retried event is applied once.
 import { pauseTree, REASSIGNED_PAUSE_REASON, resumeTree, TRACKER_PAUSE_REASON } from './card-pause.js';
 import { eventRecords, journalEventId } from './orchestration-journal.js';
@@ -523,7 +524,23 @@ export function createMainIntake({
     async reassignment(card, task, event) {
       await pauseTree(service, card.id, REASSIGNED_PAUSE_REASON, context);
       return {
-        note: `Released by ${owner ?? 'MAIN'}: reassigned to ${event.assignee || 'someone else'}.`,
+        note: `Reassigned to ${event.assignee || 'someone else'}: ${owner ?? 'MAIN'} stops its work and then releases the task.`,
+      };
+    },
+    async handoff_cancelled(card) {
+      resumeTree(service, card.id, REASSIGNED_PAUSE_REASON, context);
+      return {
+        note: `Handoff cancelled: the task stays with ${owner ?? 'MAIN'} and continues.`,
+      };
+    },
+    async handed_over(card, task, event) {
+      let reason = `Handed over to ${event.assignee || 'someone else'}; the task ended there with status "${event.status}".`;
+      await retire(card.id, {
+        reason,
+        resolution: event.isCancelled ? 'cancelled' : 'completed',
+      });
+      return {
+        note: reason,
       };
     },
   };
