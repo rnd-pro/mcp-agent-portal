@@ -3,7 +3,8 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 
-import { agentPrincipal } from '../../src/node/server/principal.js';
+import { pauseTree, resumeTree } from '../../src/node/orchestration/card-pause.js';
+import { agentPrincipal, daemonPrincipal } from '../../src/node/server/principal.js';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -61,11 +62,11 @@ describe('owner pauses and automatic restarts', () => {
     await harness.service.drainWorkflowQueue(harness.board.id, {});
   }
 
-  let lostTasks = run => new Map(run.taskIds.map(id => [id, {
+  let lostTasks = (run, completedAt = harness.clock.value) => new Map(run.taskIds.map(id => [id, {
     id,
     status: 'lost',
     pid: ENDED_PID,
-    completedAt: harness.clock.value,
+    completedAt,
     continuity: {
       outcome: 'lost',
     },
@@ -94,6 +95,40 @@ describe('owner pauses and automatic restarts', () => {
       assert.equal(metadata().orchestratorBlock, undefined);
     });
   }
+
+  it('counts no resume after a pause of the tracker row', async () => {
+    await open();
+    let intake = { principal: daemonPrincipal() };
+    for (let pause = 0; pause < 5; pause += 1) {
+      let run = latest();
+      await pauseTree(harness.service, 'work', REASON, intake);
+      harness.clock.value += HOUR_MS;
+      resumeTree(harness.service, 'work', REASON, intake);
+      await pass(lostTasks(run, harness.clock.value - 1000));
+      assert.notEqual(latest().id, run.id);
+      assert.equal(metadata().resumeCount ?? 0, 0, `pause ${pause + 1}`);
+    }
+  });
+
+  it('counts no resume when a person also pauses a run that an agent has paused', async () => {
+    let agent = { principal: agentPrincipal({ slug: 'orchestrator' }) };
+    await open();
+    let run = latest();
+    await harness.service.controlWorkItem({ cardId: 'work', action: 'pause', reason: 'Agent hold.' }, agent);
+    let before = latest();
+    harness.clock.value += 1000;
+    await harness.service.controlWorkItem({ cardId: 'work', action: 'pause', reason: REASON });
+    let { byPerson, ...suspension } = latest().suspension;
+    assert.equal(byPerson, true);
+    assert.deepEqual([suspension, latest().status], [before.suspension, before.status]);
+    harness.service.resumeWorkItem({ cardId: 'work', reason: 'Agent hold.' }, agent);
+    harness.clock.value += HOUR_MS;
+    let tasks = lostTasks(run, harness.clock.value - 1000);
+    harness.service.resumeWorkItem({ cardId: 'work', reason: REASON });
+    await pass(tasks);
+    assert.notEqual(latest().id, run.id);
+    assert.equal(metadata().resumeCount ?? 0, 0);
+  });
 
   it('uses up no attempt of a recovery turn', async () => {
     await open();

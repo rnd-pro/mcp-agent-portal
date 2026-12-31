@@ -18577,6 +18577,8 @@ export function createWorkflowBoardService(opts = {}) {
         processes: processes.length ? processes : run.stopRequest?.processes ?? [],
       }];
     }));
+    // The tracker intake acts for the owner of the row.
+    let pausedByPerson = action === 'pause' && principal.kind !== 'agent';
     let openStop = [...stopRequests.values()].find(Boolean) ?? null;
     let stopUnconfirmed = Boolean(openStop);
     let statusOf = run => (stopRequests.get(run.id) ? 'unconfirmed' : runStatus);
@@ -18597,7 +18599,7 @@ export function createWorkflowBoardService(opts = {}) {
           suspension: action === 'pause' && liveRuns.some(item => item.id === run.id)
             && (run.taskIds.length || pendingDispatches.has(run.id)) ? {
               reason: textOrNull(args.reason),
-              ...(principal.kind === 'human' ? { byPerson: true } : {}),
+              ...(pausedByPerson ? { byPerson: true } : {}),
               requestedAt: ts,
               pendingRequest: run.taskIds.some(id => !sideEffects.some(effect => effect.taskId === id && effect.status === 'requested')),
               taskIds: run.taskIds,
@@ -18605,6 +18607,21 @@ export function createWorkflowBoardService(opts = {}) {
         }, { id: run.id, now: ts, updatedAt: ts }),
       };
     });
+    // A run that an agent has paused already is held by the person too from now on.
+    if (pausedByPerson) {
+      runOps.push(...getRunsForCard(card.id).filter(({ status, suspension }) => status === 'paused' && suspension
+        && !suspension.drainId && !suspension.byPerson && !suspension.reachedAt && !suspension.settledAt).map(run => ({
+        op: 'set',
+        path: `workflowRuns/${run.id}`,
+        value: {
+          ...run,
+          suspension: {
+            ...run.suspension,
+            byPerson: true,
+          },
+        },
+      })));
+    }
     // The journal records the runs control ended, so no checkpoint keeps waiting for their callbacks.
     let controlEventId = runs.length || action === 'pause' ? nextId(makeId, 'runtime') : null;
     let controlEventOps = controlEventId ? [{

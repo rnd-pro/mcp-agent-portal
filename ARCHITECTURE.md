@@ -283,14 +283,16 @@ returns to the orchestrator only when no prerequisite is proven to go on.
 Cards whose files are held by a card that nothing continues have stopped too: the orchestrator of the holder gets one
 return for all of them, with the cards, the files and the reasons, as soon as it can start, and decides.
 
-A worker that ends while a pause a person asked for holds its card (`suspension.byPerson`), or that such a pause stops at
-its checkpoint, uses up no automatic resume, recovery attempt or run of the run limit. A pause by an agent counts.
+A worker that ends while a pause a person asked for holds its card (`suspension.byPerson`), or that such a pause stops
+at its checkpoint, uses up no automatic resume, recovery attempt or run of the run limit. A pause of the tracker row is
+one of a person, and a person can take over the pause of an agent. A pause by an agent alone counts.
 
 MAIN hears of its restart or update once by its result. One that gives none within the limit of its recorded phase plus
 10 minutes, with no update helper running, is reported once as `stalled` with phase, times and evidence
 (`change-results.js`), and its card gets one turn to decide. It has to stay past that time for 24 periodic checks of one
-process in a row, about two minutes, so that after a sleep of the computer the change can go on or end first. Nothing is
-repeated, and a later result is still delivered.
+process in a row, about two minutes, so that after a sleep of the computer the change can go on or end first. A
+publication step that needs longer to end itself after a long sleep is still reported as `stalled` before its result.
+Nothing is repeated, and a later result is still delivered.
 
 A parent card hears of a child once per outcome (`src/node/orchestration/child-outcomes.js`): the child closed with no
 work open below it, stopped, or asks a person. A finished stage run of an open child is not reported. A failed run is
