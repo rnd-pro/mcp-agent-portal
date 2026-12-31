@@ -55,7 +55,7 @@ export function newPart(el, kind) {
 function glide(part, name, goal, time, dt, still) {
   let gap = goal - part[name];
   if (!gap) return false;
-  part[name] = still || Math.abs(gap) < 0.004 ? goal : part[name] + gap * (1 - Math.exp((-3 * dt) / time));
+  part[name] = still || time <= 0 || Math.abs(gap) < 0.004 ? goal : part[name] + gap * (1 - Math.exp((-3 * dt) / time));
   return true;
 }
 
