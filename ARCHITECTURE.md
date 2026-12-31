@@ -268,6 +268,23 @@ using the protocol recorded on that run, or moves the card with the `transition`
 edge. A running turn changes the lifecycle. An undecided turn, a repeated plan, a refused orchestrator route
 or an exhausted automatic retry limit records a visible `guard` wait. The card stays in its stage.
 
+The board pass audits liveness without a model (`auditBoardLiveness`). A card has stopped when it rests in an automatic
+column longer than the column's stale age, and no run, queue entry, retry, person, prerequisite or child card proves that
+it goes on. That covers cards that never ran, waits for a stopped card, a recovery past its due time and idle MAIN chains.
+The pass moves and starts nothing for it: it records reason and time once in `metadata.stoppedSince`, logs a new stop
+once, and removes the record when the card goes on. The card view shows it as `stopped`, and the runtime snapshot names it
+to MAIN and to the project's own orchestrator. A card whose files are held by a card that nothing continues has stopped
+too: the orchestrator of the holder gets one return for that wait, with both cards, the files and the reasons, and
+decides. The record of a recovery is no run. A dependency wait past 24 hours returns to the orchestrator only when no
+prerequisite is proven to go on.
+
+A worker that ends while the owner's pause holds its card, or that a pause stops at its checkpoint, uses up no automatic
+resume, recovery attempt or run of the run limit.
+
+MAIN hears of its restart or update once by its result. One that gives none within the limit of its recorded phase plus
+10 minutes, with no update helper running, is reported once as `stalled` with phase, times and evidence
+(`change-results.js`), and its card gets one turn to decide. Nothing is repeated, and a later result is still delivered.
+
 A parent card hears of a child once per outcome (`src/node/orchestration/child-outcomes.js`): the child closed with no
 work open below it, stopped, or asks a person. A finished stage run of an open child is not reported. A failed run is
 reported at once only when nothing restarts the child. An actionable intermediate return is routed as it is raised.
