@@ -86,6 +86,7 @@ describe('auditBoardLiveness (runtime alarm)', () => {
   let tmpDir;
   let sg;
   let service;
+  let n;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'liveness-runtime-'));
@@ -95,7 +96,7 @@ describe('auditBoardLiveness (runtime alarm)', () => {
       walPath: path.join(tmpDir, 'state.wal'),
       chatsDir: path.join(tmpDir, 'chats'),
     });
-    let n = 1000;
+    n = 1000;
     service = createWorkflowBoardService({
       stateGraph: sg,
       now: () => n++,
@@ -160,6 +161,7 @@ describe('auditBoardLiveness (runtime alarm)', () => {
         ...base, lifecycle: 'idle', recoveryFlags: [], metadata: { ...base.metadata },
       } },
     ], 'plant-frozen', { durable: true });
+    n += 2 * 60 * 60 * 1000;
     let result = service.auditBoardLiveness(DEFAULT_WORKFLOW_BOARD_ID);
     assert.equal(result.ok, false, 'the frozen card makes the audit fail');
     assert.ok(result.frozen.some(f => f.cardId === card.id), 'the stalled card is flagged frozen');

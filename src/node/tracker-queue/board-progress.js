@@ -87,7 +87,9 @@ function waitReason(service, card, column, waiting) {
     let why = sentence(message ?? waiting.detail ?? label);
     if (actor) return `${stage}: ${why} ${nextAction}`;
     let returned = reason === 'backoff' && card.metadata?.escalation?.kind === 'rework';
-    let when = dueAt ? ` at ${timeOf(dueAt)}` : returned ? '' : ' on reconciliation';
+    // A recovery is checked on each pass; its due time only bounds it.
+    let when = reason === 'run_error' ? ` on reconciliation${dueAt ? `, due by ${timeOf(dueAt)}` : ''}`
+      : dueAt ? ` at ${timeOf(dueAt)}` : returned ? '' : ' on reconciliation';
     return `${stage}: ${why} ${returned ? 'Orchestrator decides the next step' : 'Scheduler checks recovery'}${when}.`;
   }
   return label;

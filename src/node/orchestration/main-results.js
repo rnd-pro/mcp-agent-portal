@@ -243,6 +243,11 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     hasUnreadOutcome,
     isOpen,
     pendingResult,
+    /**
+     * @param {object} card an open card
+     * @returns {Progress} what proves that the card or the work below it goes on, or why nothing does
+     */
+    progress: card => progressWithBelow(card, new Map()),
     resultOf,
     undeliveredChild,
     workBelow,

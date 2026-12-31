@@ -282,7 +282,7 @@ it('opens the way back to the orchestrator only, not to the rejected column', as
 
 it('diagnoses a failed decision although its prerequisite is open for more than a day, and reads the reply', async () => {
   let h = await recoveringProject();
-  h.readyCard('upstream', { projectId: 'shop', columnId: 'needs-decision' });
+  h.readyCard('upstream', { projectId: 'shop', acceptanceCriteria: [] });
   await h.finish(MAIN, 'WAIT_FOR: upstream | its result\nWORKFLOW_RESULT: completed');
   await h.tick();
   assert.equal(h.turns().length, 1);
