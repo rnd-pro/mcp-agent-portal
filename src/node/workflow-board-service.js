@@ -3229,6 +3229,12 @@ export function createWorkflowBoardService(opts = {}) {
     return Number.isFinite(tokens) && tokens > 0;
   }
 
+  // A pause of the owner ended the run, and another one takes the same work up: only that one counts.
+  function endedByOwnerPause(run) {
+    let { drainId, lostInPause, reachedAt } = run.suspension ?? {};
+    return !drainId && Boolean(lostInPause || run.status === 'stopped' && reachedAt);
+  }
+
   // Board budget status: cumulative spend evaluated against the board's configured budget. ok=true and
   // configured=false when no budget is authored (uncapped — the prior behaviour).
   function boardBudgetStatus(board) {
@@ -3459,7 +3465,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     for (let run of runs) {
       let count = counts.get(run.cardId);
-      if (count && run.startedAt > count.since && chargesRootConvergenceRun(run)) count.runCount += 1;
+      if (count && run.startedAt > count.since && chargesRootConvergenceRun(run) && !endedByOwnerPause(run)) count.runCount += 1;
     }
     return counts;
   }
@@ -9428,6 +9434,18 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  // Whether the worker of a run ended while the owner held it: after the pause, and before the owner lifted it. A worker
+  // that only fell silent gave its last sign of life before that.
+  function lostInOwnerPause(run, runtimeTasks) {
+    let { requestedAt, resumedAt, drainId } = run.suspension ?? {};
+    return Boolean(resumedAt) && !drainId && run.taskIds.every(id => {
+      let task = runtimeTasks.get(id);
+      if (Number.isFinite(task?.completedAt)) return task.completedAt >= requestedAt && task.completedAt <= resumedAt;
+      let seenAt = task?.lastEventAt ?? task?.updatedAt;
+      return Number.isFinite(seenAt) && seenAt <= resumedAt;
+    });
+  }
+
   // A stage column resolved by archetype: the first column whose automation.action matches. The
   // service never branches on a literal column id — a renamed or reshaped board resolves identically.
   function columnIdByAction(board, action) {
@@ -12205,6 +12223,8 @@ export function createWorkflowBoardService(opts = {}) {
         // escalation → bounded rework/reject) so the loop surfaces instead of grinding.
         let resumeCount = Number(latestCard.metadata?.resumeCount ?? 0);
         let resumeExhausted = resumeCount >= (runTolerances(run).lostTaskResumeLimit ?? LOST_TASK_RESUME_LIMIT);
+        // A worker that ended while the owner held its card did not fail: its new start uses up no automatic one.
+        let lostInPause = lostInOwnerPause(run, runtimeTasks);
         // Agent Pool stopped the run on an unauthorized model: no resume, rework or retry runs it again;
         // the card waits for a person's decision.
         let routeStop = terminal && !settledByDecomposition
@@ -12215,7 +12235,7 @@ export function createWorkflowBoardService(opts = {}) {
           && (watchdogLost || runInterruptionResumable(run, runtimeTasks));
         // A lost recovery turn repeats its own phase (recoveries.settle). A turn that ordered a restart or an update is not
         // repeated, because it could order it again: the card waits for the result (withOwnResultDue).
-        let resumableInterruption = lostWorker && !run.recoveryFor && !resumeExhausted && !orderedChange(run);
+        let resumableInterruption = lostWorker && !run.recoveryFor && (lostInPause || !resumeExhausted) && !orderedChange(run);
         // The record keeps the error of a run its limit stopped; for the card its stage has ended.
         let recordedStatus = nextStatus;
         if (nextStatus === 'error' && !watchdogLost && !routeStop && endedAtItsLimit(run, runtimeTasks)) nextStatus = 'completed';
@@ -12269,6 +12289,7 @@ export function createWorkflowBoardService(opts = {}) {
           routeCheck: runtimeRouteCheck(run, runtimeTasks) ?? run.routeCheck,
           routing: runtimeBillingRoute(run, runtimeTasks) ?? run.routing,
           effortCheck: runtimeEffortCheck(run, runtimeTasks) ?? run.effortCheck,
+          ...(lostWorker && lostInPause ? { suspension: { ...run.suspension, lostInPause: true } } : {}),
         }, {
           id: run.id,
           now: currentNow,
@@ -12283,7 +12304,7 @@ export function createWorkflowBoardService(opts = {}) {
 
         let settlement = terminal && !settledByDecomposition && !routeStop && !revisionHold && !resumableInterruption
           && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
-          ? recoveries.settle(latestCard, nextRun, runtimeTasks, completedAt ?? currentNow, { interrupted: lostWorker }) : null;
+          ? recoveries.settle(latestCard, nextRun, runtimeTasks, completedAt ?? currentNow, { interrupted: lostWorker, uncounted: lostInPause }) : null;
         // Its parent and the cards that depend on it hear of a failure only when nothing restarts the card.
         let unattended = false;
         if (settlement) {
@@ -12793,7 +12814,7 @@ export function createWorkflowBoardService(opts = {}) {
         // a genuine terminal (success or a non-resumable failure), so the ceiling above is meaningful.
         if (terminal) {
           let resumeMeta = nextMetadata && typeof nextMetadata === 'object' ? { ...nextMetadata } : {};
-          if (resumableInterruption) resumeMeta.resumeCount = resumeCount + 1;
+          if (resumableInterruption) resumeMeta.resumeCount = resumeCount + (lostInPause ? 0 : 1);
           else delete resumeMeta.resumeCount;
           if (isOrchestrateRun && !resumableInterruption) delete resumeMeta.dependencyDecision;
           if (isOrchestrateRun && nextStatus === 'completed') {
@@ -17653,6 +17674,7 @@ export function createWorkflowBoardService(opts = {}) {
       value: normalizeWorkflowRunInput({
         ...item,
         status: item.taskIds.length ? 'running' : 'requested',
+        ...(item.suspension ? { suspension: { ...item.suspension, resumedAt: ts } } : {}),
       }, { id: item.id, now: ts, updatedAt: ts }),
     }));
     let heldLease = stateGraph.get(`workflowLeases/${card.id}`);
