@@ -5,10 +5,9 @@
 // stale result, pause/resume/cancel control the card, a reassignment pauses it until a fresh claim or its
 // return, and it closes when the task ends under the other worker.
 // Every record goes to the journal with a deterministic id, so a retried event is applied once.
-import { cardPauses, pauseTree, REASSIGNED_PAUSE_REASON, resumeTree, TRACKER_PAUSE_REASON } from './card-pause.js';
+import { pauseTree, REASSIGNED_PAUSE_REASON, resumeTree, TRACKER_PAUSE_REASON } from './card-pause.js';
 import { eventRecords, journalEventId } from './orchestration-journal.js';
 import { createOwnerAnswers } from './owner-answers.js';
-import { shortList, shownTitle } from './task-handoff.js';
 import { projectTabsFor } from '../project-tabs.js';
 
 const DOCS_LINK = /\/document\/d\/([A-Za-z0-9_-]{10,})/;
@@ -362,54 +361,10 @@ export function createMainIntake({
     };
   }
 
-  // The board counts a paused run as stopped, but its worker may not have reached the checkpoint yet.
-  async function stopPaused(card, reason) {
-    let paused = service.getRunsForCard(card.id).filter(run => run.status === 'paused');
-    if (!paused.length) return true;
-    let writing = paused.filter(({ suspension }) => suspension && !suspension.reachedAt && !suspension.settledAt).flatMap(run => run.taskIds);
-    let stopped = await service.controlWorkItem({
-      cardId: card.id,
-      action: 'cancel',
-      reason,
-      continues: true,
-    }, context);
-    if (stopped.ok === false) throw new Error(`Card ${card.id} was not stopped: ${stopped.reason ?? 'refused'}`);
-    return !stopped.sideEffects.some(effect => effect.status === 'failed' && writing.includes(effect.taskId));
-  }
-
-  async function close(cardId, options) {
+  // A run that could not be cancelled leaves the card open; the event is then delivered again at the next poll.
+  async function retire(cardId, options) {
     let retired = await service.retireWorkItem({ cardId, ...options }, context);
     if (retired.ok === false) throw new Error(`Card ${cardId} was not closed: ${retired.reason ?? retired.error ?? 'refused'}`);
-  }
-
-  function isUndelivered(card, endedAt) {
-    let { publication, releaseRecord, resolution } = card.metadata ?? {};
-    return resolution?.status === 'cancelled' && resolution.at >= endedAt && publication?.commits?.length > 0 && !releaseRecord?.reconciled;
-  }
-
-  /**
-   * End a task with every card below it. A refusal throws, and the event is delivered again until the whole tree is closed.
-   * @param {string} cardId
-   * @param {{ reason: string, resolution?: 'cancelled'|'completed' }} options
-   * @returns {Promise<string>} what the receipt has to add
-   */
-  async function retire(cardId, options) {
-    let unproven = [];
-    for (let card of [service.getCard(cardId), ...service.cardsBelow(cardId)]) {
-      if (!await stopPaused(card, options.reason)) unproven.push(card);
-    }
-    await close(cardId, options);
-    // The board ends the open cards below too, but not again when that was interrupted.
-    for (let card of service.cardsBelow(cardId, { open: true })) await close(card.id, { reason: 'The task above ended.' });
-    let below = service.cardsBelow(cardId);
-    // Only now: no card is open and no run is paused that a lifted pause could start again.
-    for (let reason of new Set([service.getCard(cardId), ...below].flatMap(cardPauses))) resumeTree(service, cardId, reason, context);
-    let endedAt = service.getCard(cardId).metadata.resolution?.at ?? Infinity;
-    let undelivered = below.filter(card => isUndelivered(card, endedAt));
-    return [
-      ...(undelivered.length ? [` Committed but not delivered: ${undelivered.length} (${shortList(undelivered.map(shownTitle))}).`] : []),
-      ...(unproven.length ? [` The end of a paused run is not confirmed: ${shortList(unproven.map(shownTitle))}.`] : []),
-    ].join('');
   }
 
   // What MAIN does for each logical event; each returns the acknowledgement written to the row.
@@ -552,18 +507,18 @@ export function createMainIntake({
       };
     },
     async cancellation(card) {
-      let rest = await retire(card.id, { reason: 'Cancelled in the tracker.' });
+      await retire(card.id, { reason: 'Cancelled in the tracker.' });
       return {
-        note: `Cancelled by ${owner ?? 'MAIN'}; the card is retired.${rest}`,
+        note: `Cancelled by ${owner ?? 'MAIN'}; the card is retired.`,
       };
     },
     async completion(card) {
-      let rest = await retire(card.id, {
+      await retire(card.id, {
         reason: 'Marked done in the tracker.',
         resolution: 'completed',
       });
       return {
-        note: `Completed in the tracker; closed by ${owner ?? 'MAIN'}.${rest}`,
+        note: `Completed in the tracker; closed by ${owner ?? 'MAIN'}.`,
       };
     },
     async reassignment(card, task, event) {
@@ -580,12 +535,12 @@ export function createMainIntake({
     },
     async handed_over(card, task, event) {
       let reason = `Handed over to ${event.assignee || 'someone else'}; the task ended there with status "${event.status}".`;
-      let rest = await retire(card.id, {
+      await retire(card.id, {
         reason,
         resolution: event.isCancelled ? 'cancelled' : 'completed',
       });
       return {
-        note: `${reason}${rest}`,
+        note: reason,
       };
     },
   };

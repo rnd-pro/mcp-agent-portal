@@ -819,8 +819,7 @@ agent stays a technical stop.
 A person who cancels a card ends it with every open card below it. The cards
 beside it go on. A card cancelled in the app stays open with its question while
 its process may still run. A card that ends with the task above it closes and
-keeps the note about that process. A cancel in the app does not end the worker of a
-paused part and does not repeat an interrupted end; an end on the tracker row does.
+keeps the note about that process.
 
 A task ends only when a person ends it: Done or a cancel on the tracker row, or a
 cancel or rejection of the task card in the app. The open cards below it end on the

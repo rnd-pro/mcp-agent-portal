@@ -11,12 +11,7 @@ import {
   withHandoff,
 } from './input-revision.js';
 import { outcomeOf } from './acceptance-patch.js';
-import { isFinished } from './continuation.js';
 import { PAUSED_STATUS } from './tracker-continuity.js';
-
-// A task that cannot be ended is tried at three polls in a row, then after these times.
-const END_RETRY_MS = [0, 0, 60_000, 5 * 60_000, 15 * 60_000];
-const ENDINGS = new Set(['cancellation', 'completion', 'handed_over']);
 
 /** @typedef {import('./queue-journal.js').JournalEntry} JournalEntry */
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
@@ -63,41 +58,17 @@ export function createTaskEvents(context) {
   let projectFields = ['project', 'projectRoot', 'repository']
     .map(key => options.cardFields?.[key]).filter(Boolean);
 
-  /** @type {Map<string, { count: number, nextAt: number, message: string }>} */
-  let failedEnds = new Map();
-
-  // A refused event holds only its own task: a later poll delivers it again under the same key.
+  // A refused event holds only its own task: the next poll delivers it again under the same key.
   async function deliver(sessionId, task, event) {
-    let failed = failedEnds.get(event.key);
-    if (failed && now() < failed.nextAt) throw Object.assign(new Error(failed.message), { code: 'event_failed' });
     try {
       let applied = await dispatcher.applyEvent(sessionId, task, event);
-      failedEnds.delete(event.key);
       alert.forget('event_failed', task.taskId);
       return applied;
     } catch (error) {
       if (error.code === 'generation_fenced') throw error;
-      if (!failed) alert('event_failed', `Task ${task.taskId}: its ${event.kind.replace('_', ' ')} could not be applied: ${error.message}. It is tried again.`, task.taskId);
-      if (ENDINGS.has(event.kind)) {
-        let count = failed?.count ?? 0;
-        failedEnds.set(event.key, {
-          count: count + 1,
-          nextAt: now() + END_RETRY_MS[Math.min(count, END_RETRY_MS.length - 1)],
-          message: error.message,
-        });
-      }
+      alert('event_failed', `Task ${task.taskId}: its ${event.kind.replace('_', ' ')} could not be applied: ${error.message}. The next poll tries again.`, task.taskId);
       throw Object.assign(new Error(error.message, { cause: error }), { code: 'event_failed' });
     }
-  }
-
-  // The card of an ended row while it or a card below is open. A look that finds nothing open is not repeated.
-  function cardToEnd(entry, task, key) {
-    if (entry.handled?.includes(key)) return null;
-    let card = dispatcher.locate?.(task, entry.sessionId).card;
-    if (!card) return null;
-    if (!card.closed || dispatcher.rests?.(card.sessionId) === false) return card;
-    journal.put(markHandled(entry, key));
-    return null;
   }
 
   /**
@@ -209,18 +180,19 @@ export function createTaskEvents(context) {
   }
 
   /**
-   * The owner's word on an ended task with an open card, its own or one below: a done status accepts it, a cancel status
-   * drops it. The status is the owner's own, so the row needs no write; a start status reopens the task (continuation.js).
+   * The owner's word on a finished result whose card is still open: a done status accepts it, a cancel status drops
+   * it. The status is the owner's own, so the row needs no write; a start status reopens the task (continuation.js).
    * @param {JournalEntry|undefined} entry
    * @param {TrackerTask} task
    * @param {{events: Array<{taskId: string, kind: string, revision: number}>}} result
    */
   async function applyAcceptance(entry, task, result) {
-    if (!isFinished(entry) || !entry.sessionId || !dispatcher.applyEvent || !assignedHere(task)) return;
+    if (entry?.state !== 'done' || !entry.sessionId || !dispatcher.applyEvent || !assignedHere(task)) return;
     let status = task.status.toLowerCase();
     if (status === String(entry.writtenStatus ?? '').toLowerCase()) return;
     let kind = statusEvents.done.includes(status) ? 'completion' : statusEvents.cancel.includes(status) ? 'cancellation' : null;
-    if (!kind) return;
+    let card = kind && dispatcher.locate?.(task, entry.sessionId).card;
+    if (!card || card.closed) return;
     let revision = entry.revision ?? 1;
     let event = {
       kind,
@@ -228,7 +200,6 @@ export function createTaskEvents(context) {
       revision,
       status: task.status,
     };
-    if (!cardToEnd(entry, task, event.key)) return;
     await deliver(entry.sessionId, task, event);
     journal.put({
       ...markHandled(entry, event.key),
@@ -251,7 +222,8 @@ export function createTaskEvents(context) {
   async function closeHandedOver(entry, task, result) {
     if (entry?.state !== 'released' || !entry.sessionId || !dispatcher.applyEvent || assignedHere(task)) return;
     let outcome = outcomeOf(task.status, statusEvents);
-    if (!outcome) return;
+    let card = outcome && dispatcher.locate?.(task, entry.sessionId).card;
+    if (!card || card.closed) return;
     let revision = entry.revision ?? 1;
     /** @type {import('./input-revision.js').TaskEvent} */
     let event = {
@@ -262,7 +234,7 @@ export function createTaskEvents(context) {
       assignee: String(task.fields[fields.assignee] ?? '').trim(),
       isCancelled: outcome === 'cancel',
     };
-    if (!cardToEnd(entry, task, event.key)) return;
+    if (entry.handled?.includes(event.key)) return;
     await deliver(entry.sessionId, task, event);
     journal.put(markHandled(entry, event.key));
     result.events.push({

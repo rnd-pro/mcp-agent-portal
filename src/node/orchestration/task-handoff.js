@@ -48,7 +48,7 @@ const FAILED_CHECKS = [false, 'failed', 'fail', 'error', 'rejected'];
  * @property {string[]} [unpushedCards] cards whose recorded commits are on no remote
  */
 
-export function shortList(items) {
+function shortList(items) {
   let more = items.length - SHOWN_ITEMS;
   return [...items.slice(0, SHOWN_ITEMS), ...(more > 0 ? [`${more} more`] : [])].join('; ');
 }
@@ -58,7 +58,7 @@ function shownText(text, limit = NAME_LENGTH) {
   return compactRedacted(String(text ?? ''), limit);
 }
 
-export function shownTitle(card) {
+function shownTitle(card) {
   return quotedName(shownText(card.title));
 }
 
