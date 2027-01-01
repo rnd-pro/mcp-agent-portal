@@ -222,10 +222,11 @@ All of this must hold as well. Otherwise the row waits for review, and its outpu
 - The board has a record that each commit was pushed. A missing record keeps the review. No push is needed when the project has no remote or its owner allows no push.
 - Each child card with a commit has a passed `tests` check of the host for the audited execution, a successful `npm test` operation on that commit or the testing decision `none`. A recorded failed check, a failed `npm test` on the delivered commit or an operation history that cannot be read always keeps the review.
 - The task delivered at least one commit. A report alone waits for the owner.
-- No card of the task has a turn that is due, queued or running.
 - No card of the task has an open question, stop, pause, preview, review or commit decision, and no person wrote on one since the task was taken from the row.
 
-The result, finish date and other cells are the same as at any end. The next poll checks all of this again. When it still holds, the card closes and releases the tasks that wait for it, as after the owner's `Done`. When it does not, the row goes back to the end status, the notification names the reason and the app alerts once, unless a person changed the status meanwhile. The output keeps its text. A `Done` of the owner then closes the card as usual. If a `Done` is wrong later, set a start status: the same card continues.
+A turn of a card of the task that is due, queued or running can still change the result. When it is all that is missing, the task is not finished yet: the row stays in progress, its stage names the card with the turn, and each poll looks again. When the turn has not ended after the stale age of the column of MAIN's card (1 hour by default), for example because the card is paused or the turn cannot start, the row waits for review and its output names the turn. The time counts from the first poll that found the turn, and starts again after the owner paused the row.
+
+The result, finish date and other cells are the same as at any end. The next poll checks all of this again. When it still holds, the card closes and releases the tasks that wait for it, as after the owner's `Done`. When only an open turn is in the way, the row goes back to in progress as above, and a second `Done` raises no second alert. When anything else is missing, the row goes back to the end status, the notification names the reason and the app alerts once, unless a person changed the status meanwhile. The output keeps its text. A `Done` of the owner then closes the card as usual. If a `Done` is wrong later, set a start status: the same card continues.
 
 ### Rows the app adds
 

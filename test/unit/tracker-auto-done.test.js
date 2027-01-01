@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
-  AGENT, closeTasks, HUMAN, LAYOUT, MAIN, open, reviewedResult, started, THEME,
+  AGENT, closeTasks, HOUR, HUMAN, LAYOUT, MAIN, open, reviewedResult, started, THEME,
 } from './fixtures/tracker-task-board.js';
 import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import { registerAmendment, unregisterAmendment } from '../../src/node/tracker-queue/amendments.js';
@@ -312,7 +312,7 @@ let turns = {
     open: h => h.sg.set(`workflowLeases/${MAIN}`, {
       cardId: MAIN,
       boardId: h.board.id,
-      expiresAt: h.clock.value + WEEK,
+      leaseExpiresAt: h.clock.value + WEEK,
     }),
   },
   'a turn of MAIN is due but not queued yet': {
@@ -332,6 +332,225 @@ let turns = {
     }),
   },
 };
+
+const OPEN_TURN = /has a turn that is due, queued or running/;
+
+function endOpenTurn(h, cardId) {
+  endTurns(h, cardId);
+  h.patchCard(cardId, { returns: [] }, { lifecycle: 'idle' });
+}
+
+function assertInProgress(h, cardId, name = 'the row') {
+  let row = h.row('T-1');
+  assert.equal(row.status, 'In progress', name);
+  assert.ok(row.stage.startsWith(`Waiting: "${h.card(cardId).title}" has a turn`), `${name}: ${row.stage}`);
+  assert.notEqual(row.claim, '', name);
+  assert.equal(h.card().columnId, 'ready', name);
+}
+
+let doneAlerts = h => h.alerts.filter(alert => alert.reason === 'task_done' && alert.taskId === 'T-1');
+
+function countWrites(h) {
+  let writes = [];
+  let { updateRow } = h.source;
+  h.source.updateRow = async (rowKey, patch, ...rest) => {
+    await updateRow(rowKey, patch, ...rest);
+    writes.push(patch);
+  };
+  return writes;
+}
+
+describe('a finished result beside an open turn', () => {
+  for (let [name, { cardId, open: openTurn }] of Object.entries(turns)) {
+    it(`stays in progress while ${name}, and is done after it`, async () => {
+      let h = await finished({ change: openTurn });
+      await h.poll();
+      assertInProgress(h, cardId, name);
+      let writes = countWrites(h);
+      await h.poll();
+      await h.poll();
+      assert.deepEqual(writes, [], 'nothing is written again');
+      assert.deepEqual(doneAlerts(h), []);
+      endOpenTurn(h, cardId);
+      await h.poll();
+      assert.equal(h.row('T-1').status, 'Done', h.row('T-1').output);
+      assert.equal(h.row('T-1').claim, '');
+      await h.poll();
+      assert.equal(h.card().columnId, 'done');
+      assert.equal(doneAlerts(h).length, 1);
+    });
+
+    it(`goes back to in progress when ${name} after Done, and is done once more without a second alert`, async () => {
+      let h = await finished();
+      await h.poll();
+      assert.equal(h.row('T-1').status, 'Done');
+      await openTurn(h);
+      await h.poll();
+      assertInProgress(h, cardId, name);
+      assert.doesNotMatch(h.row('T-1').notification, /Done by/);
+      await h.poll();
+      assertInProgress(h, cardId, name);
+      endOpenTurn(h, cardId);
+      await h.poll();
+      assert.equal(h.row('T-1').status, 'Done', h.row('T-1').output);
+      await h.poll();
+      assert.equal(h.card().columnId, 'done');
+      assert.equal(doneAlerts(h).length, 1);
+    });
+
+    it(`waits for review when the turn never ends: ${name}`, async () => {
+      for (let isDone of [false, true]) {
+        let h = await finished(isDone ? {} : { change: openTurn });
+        if (isDone) {
+          await h.poll();
+          await openTurn(h);
+        }
+        await h.poll();
+        await h.poll(HOUR - 1);
+        assertInProgress(h, cardId, name);
+        let told = doneAlerts(h).length;
+        await h.poll(1);
+        assertReview(h, OPEN_TURN, name);
+        assert.equal(doneAlerts(h).length, told + 1);
+        await h.poll();
+        assertReview(h, OPEN_TURN, name);
+        assert.equal(doneAlerts(h).length, told + 1);
+        h.editRow('T-1', { status: 'Done' });
+        await h.poll();
+        assert.equal(h.card().columnId, 'done', `${name}: the Done of the owner`);
+      }
+    });
+  }
+
+  let queued = turns['a lifted stop queued a turn of MAIN'].open;
+
+  it('runs the queued turn of a normal release and takes its new result', async () => {
+    let h = await finished({ change: queued });
+    await h.poll();
+    assertInProgress(h, MAIN);
+    await h.tick();
+    assert.equal(h.runOf(MAIN).status, 'running');
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'In progress');
+    await h.finish(MAIN, ACCEPTED.replace('The margin is set.', 'The margin is checked again.'));
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'Done', h.row('T-1').output);
+    assert.match(h.row('T-1').output, /checked again/);
+    await h.poll();
+    assert.equal(h.card().columnId, 'done');
+  });
+
+  it('ends in review when the turn leaves something open', async () => {
+    let h = await finished({ change: queued });
+    await h.poll();
+    await h.tick();
+    await h.finish(MAIN, REPORT);
+    await h.poll();
+    assertReview(h, /MAIN did not report/);
+  });
+
+  it('waits through a pause of the card, and counts the time anew after a pause on the row', async () => {
+    let card = await finished({ change: queued });
+    await card.service.controlWorkItem({ cardId: MAIN, action: 'pause', reason: 'Paused.' }, HUMAN);
+    await card.poll();
+    assertInProgress(card, MAIN, 'paused card');
+    card.service.resumeWorkItem({ cardId: MAIN, reason: 'Paused.' }, HUMAN);
+    await card.poll();
+    assertInProgress(card, MAIN, 'lifted pause');
+    await card.tick();
+    await card.finish(MAIN, ACCEPTED);
+    await card.poll();
+    assert.equal(card.row('T-1').status, 'Done', card.row('T-1').output);
+
+    let row = await finished({ change: h => queueTurn(h, 'a') });
+    await row.poll();
+    row.editRow('T-1', { status: 'Paused' });
+    await row.poll();
+    await row.poll(3 * HOUR);
+    assert.equal(row.row('T-1').status, 'Paused');
+    row.editRow('T-1', { status: 'In progress' });
+    await row.poll();
+    await row.poll();
+    assertInProgress(row, 'a', 'resumed row');
+    endOpenTurn(row, 'a');
+    await row.poll();
+    assert.equal(row.row('T-1').status, 'Done', row.row('T-1').output);
+  });
+
+  it('does not count an expired lease', async () => {
+    let h = await finished({
+      change: item => item.sg.set(`workflowLeases/${MAIN}`, {
+        cardId: MAIN,
+        boardId: item.board.id,
+        leaseExpiresAt: item.clock.value - 1,
+      }),
+    });
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'Done', h.row('T-1').output);
+  });
+
+  it('goes to review at once when something else is missing or the row does not waive the acceptance', async () => {
+    let missing = await finished({
+      async change(h) {
+        recordPush(h, 'a', { state: 'stopped', code: 'content_refused' });
+        queueTurn(h, 'a');
+      },
+    });
+    await missing.poll();
+    assertReview(missing, /not pushed/);
+
+    let plain = await finished({
+      row: { description: WORK },
+      change: h => queueTurn(h, 'a'),
+    });
+    await plain.poll();
+    assertReview(plain);
+  });
+
+  it('keeps a status a person sets while the done status is taken back', async () => {
+    let h = await finished();
+    await h.poll();
+    queueTurn(h, 'a');
+    let { updateRow } = h.source;
+    h.source.updateRow = async (rowKey, patch, ...rest) => {
+      if (patch.status === 'In progress') h.editRow('T-1', { status: 'Waiting for user' });
+      return updateRow(rowKey, patch, ...rest);
+    };
+    await h.poll();
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'Waiting for user');
+    assert.equal(h.card().columnId, 'ready');
+  });
+
+  it('takes the done status back once also after a stop around the write', async () => {
+    for (let isWritten of [false, true]) {
+      let h = await finished();
+      await h.poll();
+      queueTurn(h, 'a');
+      let { updateRow } = h.source;
+      h.source.updateRow = async (rowKey, patch, ...rest) => {
+        if (patch.status !== 'In progress') return updateRow(rowKey, patch, ...rest);
+        if (isWritten) await updateRow(rowKey, patch, ...rest);
+        throw Object.assign(new Error('stopped'), {
+          code: 'generation_fenced',
+        });
+      };
+      await assert.rejects(h.poll(), /stopped/);
+      await h.close();
+      let restarted = open({
+        rows: [],
+        dir: h.dir,
+      });
+      await restarted.poll();
+      assertInProgress(restarted, 'a', `written: ${isWritten}`);
+      endOpenTurn(restarted, 'a');
+      await restarted.poll();
+      await restarted.poll();
+      assert.equal(restarted.row('T-1').status, 'Done');
+      assert.equal(restarted.card().columnId, 'done');
+    }
+  });
+});
 
 describe('a delivered task that keeps the review of the owner', () => {
   it('when MAIN does not deny every request, question and failure in the exact line', async () => {
@@ -509,26 +728,6 @@ describe('a delivered task that keeps the review of the owner', () => {
     assertReview(h, /the operation history is damaged/);
     assert.equal(h.row('T-3').status, 'In progress');
   });
-
-  for (let [name, { cardId, open: openTurn }] of Object.entries(turns)) {
-    it(`when ${name}, before Done and between Done and the close of the card`, async () => {
-      let before = await finished({ change: openTurn });
-      await before.poll();
-      assertReview(before, new RegExp(`"${before.card(cardId).title}" has a turn that is due, queued or running`), name);
-
-      let after = await finished();
-      await after.poll();
-      assert.equal(after.row('T-1').status, 'Done');
-      await openTurn(after);
-      await after.poll();
-      assert.equal(after.card().columnId, 'ready', name);
-      assert.equal(after.row('T-1').status, 'Ready for Review', name);
-      assert.match(after.row('T-1').notification, /has a turn that is due, queued or running/, name);
-      after.editRow('T-1', { status: 'Done' });
-      await after.poll();
-      assert.equal(after.card().columnId, 'done', `${name}: the Done of the owner`);
-    });
-  }
 
   it('keeps the record of a push while the task is open, so a stopped one still counts after a week', async () => {
     for (let isPushed of [true, false]) {
@@ -782,7 +981,7 @@ describe('the status of a person and a restart', () => {
 // What can happen between the done status the queue wrote and the poll that closes the card.
 let changes = {
   'a comment of a person': [h => h.service.addCardComment({ cardId: 'a', body: 'The footer moved.' }, HUMAN), /a person wrote/],
-  'a reply of a person': [h => h.service.replyToCard({ cardId: MAIN, message: 'Use 14 px on mobile.' }, HUMAN), /has a turn that is due, queued or running/],
+  'a reply of a person': [h => h.service.replyToCard({ cardId: MAIN, message: 'Use 14 px on mobile.' }, HUMAN), /a person wrote/],
   'a failed npm test': [h => recordTestRun(h, SHA, 1), /failed test run/],
   'damage to the operation history': [damageHistory, /operation history is damaged/],
   'a new text on the row': [h => h.editRow('T-1', { description: WORK }), /the row has new input/],

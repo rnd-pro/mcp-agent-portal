@@ -1,5 +1,6 @@
 // The status a tracker row gets at the end of its work, and the done status the queue writes itself when nobody has to accept the
-// result. The card closes at the next poll, and only while its result still stands; until then the row can go back to review.
+// result. The card closes at the next poll, and only while its result still stands; until then the row can go back to review, or to
+// the running tasks while a turn is open.
 import { acceptedStatusOf, withReviewEnding, withReviewLine } from './review-stage.js';
 import { REVIEW_WAIT_STAGE } from './owner-stage.js';
 import { shownOrRetried } from './tracker-acceptance.js';
@@ -75,6 +76,9 @@ export function createEndStatus({ field, patches, endAwaitsReview, statusEvents,
  * @param {object} context
  * @param {import('./tracker-rows.js').TrackerFieldMap} context.fields
  * @param {Record<string, string>} context.donePatch
+ * @param {Record<string, string>} context.claimedPatch
+ * @param {(entry: object, expiresAt: number) => string} context.claimCell
+ * @param {number} context.leaseTtlMs
  * @param {Record<string, string>} context.notifications
  * @param {string} context.owner
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
@@ -89,7 +93,7 @@ export function createEndStatus({ field, patches, endAwaitsReview, statusEvents,
  */
 export function createAutomaticDone(context) {
   let { fields, donePatch, notifications, owner, journal, dispatcher, writeRow, withWrittenStatus, snapshotPatch } = context;
-  let { revisionVerified, assignedHere, alert, now } = context;
+  let { claimedPatch, claimCell, leaseTtlMs, revisionVerified, assignedHere, alert, now } = context;
 
   // From here on the row is like any row that waits for review, so a done status of the owner closes the card.
   function waitForOwner(entry, task, reason = '') {
@@ -134,7 +138,47 @@ export function createAutomaticDone(context) {
   }
 
   function acceptanceGapOf(entry, task) {
-    return dispatcher.acceptanceGap ? dispatcher.acceptanceGap(entry.sessionId, task) : 'its result cannot be checked again';
+    if (!revisionVerified(entry, task, {})) return { reason: 'the row has new input' };
+    return dispatcher.acceptanceGap ? dispatcher.acceptanceGap(entry.sessionId, task) : { reason: 'its result cannot be checked again' };
+  }
+
+  // The task runs again under its old claim token, and this poll already reports on it like on any running task.
+  function keepRunning(entry, task, expiresAt) {
+    task.claim = {
+      owner,
+      token: entry.token,
+      expiresAt,
+    };
+    journal.put({
+      ...entry,
+      state: 'running',
+      rowKey: task.rowKey,
+      accepted: undefined,
+      rowOver: undefined,
+      turnSince: undefined,
+      doneTold: true,
+      note: '',
+      reported: 'running',
+      reshow: true,
+      writtenStatus: task.status,
+      lastStatus: task.status,
+      expiresAt,
+      updatedAt: now(),
+    });
+  }
+
+  async function takeBack(entry, task) {
+    let expiresAt = now() + leaseTtlMs;
+    await writeRow(task, {
+      ...claimedPatch,
+      [fields.status]: claimedPatch[fields.status] ?? entry.claimedStatus ?? task.status,
+      [fields.claim]: claimCell({
+        ...entry,
+        note: '',
+      }, expiresAt),
+      ...snapshotPatch({}),
+    });
+    keepRunning(entry, task, expiresAt);
   }
 
   /** @returns {Promise<'retry'|void>} */
@@ -151,13 +195,19 @@ export function createAutomaticDone(context) {
       });
       return;
     }
+    // The queue stopped right behind the write that took the done status back: a finished row holds no claim of its own.
+    if (!isArchived && task.claim?.owner === owner && task.claim.token === entry.token) {
+      keepRunning(entry, task, task.claim.expiresAt);
+      return;
+    }
     // A person gave the row another status or moved it to the history tab, which is the owner's word.
     if (isArchived || task.status.toLowerCase() !== String(entry.writtenStatus ?? '').toLowerCase()) {
       waitForOwner(entry, task);
       return;
     }
-    let reason = revisionVerified(entry, task, {}) ? acceptanceGapOf(entry, task) : 'the row has new input';
-    if (reason) await setBack(entry, task, reason);
+    let gap = acceptanceGapOf(entry, task);
+    if (gap?.waitMs) await takeBack(entry, task);
+    else if (gap) await setBack(entry, task, gap.reason);
   }
 
   return {

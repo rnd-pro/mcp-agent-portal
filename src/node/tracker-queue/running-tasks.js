@@ -64,6 +64,18 @@ export function createRunningTasks(context) {
     result.claimed.push({ taskId: entry.taskId, rowKey: task.rowKey, sessionId });
   }
 
+  // The wait for an open turn is measured from the first poll that saw it, without the time the owner paused the task.
+  function withOpenTurn(entry, isOpen) {
+    let turnSince = isOpen ? entry.turnSince ?? now() : undefined;
+    if (turnSince === entry.turnSince) return entry;
+    let updated = {
+      ...entry,
+      turnSince,
+    };
+    journal.put(updated);
+    return updated;
+  }
+
   async function reconcileActive({ tasks, archive, problem }, result) {
     let notOccupying = new Set();
     let reserved = 0;
@@ -147,7 +159,7 @@ export function createRunningTasks(context) {
       }
       // A task the owner paused keeps its claim and the pause acknowledgement until it resumes.
       if (entry.paused) {
-        let shown = await reportPause(entry, task);
+        let shown = await reportPause(withOpenTurn(entry, false), task);
         if (await renewClaim(shown, task) === 'conflict') await yieldToClaimHolder(shown, task);
         else notOccupying.add(entry.taskId);
         return;
@@ -155,6 +167,7 @@ export function createRunningTasks(context) {
       let report = runReport(await dispatcher.status(entry.sessionId ?? '', task, {
         settling: Boolean(entry.pending),
         asked: isDecision(entry),
+        turnWaitedMs: entry.turnSince ? now() - entry.turnSince : 0,
       }));
       if (['done', 'failed'].includes(report.state) && !revisionVerified(entry, task, report)) {
         let reason = entry.pending ? 'edit pending' : `current revision ${entry.revision ?? 1}`;
@@ -163,7 +176,7 @@ export function createRunningTasks(context) {
         report = { state: 'running' };
       }
       if (report.state === 'running' || report.state === 'waiting') {
-        let progressed = await reportProgress(entry, task, report);
+        let progressed = await reportProgress(withOpenTurn(entry, Boolean(report.openTurn)), task, report);
         if (await renewClaim(progressed, task) === 'conflict') await yieldToClaimHolder(progressed, task);
         else if (report.state === 'waiting') notOccupying.add(entry.taskId);
         return;

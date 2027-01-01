@@ -10440,7 +10440,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   // Whether a turn of the card runs, is queued or is due. No turn reads the returns of a closed card.
   function hasOpenTurn(card) {
-    return hasRuntimeAdvanceOwner(card) || Boolean(liveQueueEntryForCard(card.boardId, card.id))
+    return hasRuntimeAdvanceOwner(card, now()) || Boolean(liveQueueEntryForCard(card.boardId, card.id))
       || !closedAs(card) && (inPlaceTurnDue(ensureBoard(card.boardId), card) || hasQueuedActionableReturn(card));
   }
 
@@ -20224,6 +20224,7 @@ export function createWorkflowBoardService(opts = {}) {
   let ownerAcceptance = createOwnerAcceptance({
     stateGraph,
     hasOpenTurn,
+    restGapOf: card => restGapMs(ensureBoard(card.boardId), card),
     pendingResult: mainResults.pendingResult,
     unusedRoute: mainResults.unusedRoute,
     childrenOf: childCardsForParent,

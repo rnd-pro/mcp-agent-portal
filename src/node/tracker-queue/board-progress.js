@@ -12,6 +12,7 @@ import { endingOf } from './review-stage.js';
 import { formatTrackerDate } from './tracker-rows.js';
 
 /** @typedef {Parameters<typeof ownerWaiver>[0]} RowTexts */
+/** @typedef {import('../orchestration/owner-acceptance.js').AcceptanceGap} AcceptanceGap */
 
 function columnTitle(column) {
   return column?.title ?? column?.id ?? 'Unknown column';
@@ -319,11 +320,13 @@ export function cardRests(service, card) {
  * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
  * @param {Record<string, any>} card
  * @param {RowTexts} rowTexts
- * @returns {string|null} why a finished result waits for the owner; null when it needs no separate acceptance
+ * @returns {AcceptanceGap|null} why a finished result waits for the owner; null when it needs no separate acceptance
  */
 export function acceptanceGap(service, card, rowTexts) {
   let { sentence, problem } = ownerWaiver(rowTexts);
-  return sentence ? service.ownerAcceptance(card) : problem ?? 'the row does not say that no owner acceptance is required';
+  return sentence ? service.ownerAcceptance(card) : {
+    reason: problem ?? 'the row does not say that no owner acceptance is required',
+  };
 }
 
 /**
@@ -331,16 +334,27 @@ export function acceptanceGap(service, card, rowTexts) {
  * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
  * @param {Record<string, any>} card
  * @param {RowTexts|null} [rowTexts] without them the result waits for the owner
+ * @param {number} [turnWaitedMs] how long the row already waits for an open turn beside a finished result
  * @returns {import('./tracker-reports.js').TrackerRunReport}
  */
-export function cardReport(service, card, rowTexts = null) {
+export function cardReport(service, card, rowTexts = null, turnWaitedMs = 0) {
   let board = service.ensureBoard(card.boardId);
   let column = board.columns?.find(item => item.id === card.columnId);
   let pending = service.pendingResult(card);
   if (pending) {
-    let delivery = service.trackerDelivery(card);
     let { sentence: waiver, problem } = ownerWaiver(rowTexts ?? { stating: [] });
-    let left = waiver ? service.ownerAcceptance(card) : problem;
+    let gap = waiver ? service.ownerAcceptance(card) : null;
+    if (gap?.waitMs > turnWaitedMs) {
+      return {
+        state: 'running',
+        openTurn: true,
+        progress: 99,
+        stage: oneLine(redactText(`Waiting: ${gap.reason}`)),
+        ...resultAnswer(card),
+      };
+    }
+    let delivery = service.trackerDelivery(card);
+    let left = waiver ? gap?.reason ?? null : problem;
     return {
       state: 'done',
       ...(waiver && left === null ? { accepted: true } : {}),

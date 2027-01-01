@@ -33,6 +33,8 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {boolean} [rowOver] whether the last status seen on the row of an ended task was one that accepts or cancels it
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
  * @property {boolean} [accepted] the queue wrote an accepted done status itself: the card closes at the next poll
+ * @property {number} [turnSince] when a finished result first waited for nothing but an open turn
+ * @property {boolean} [doneTold] the done alert was sent before an open turn took the done status back
  * @property {boolean} [paused] paused by a status event
  * @property {{ reported: string, since: number, hasRetriedPush?: boolean }} [handoff] reassigned and not released yet, with the
  *   `reported` state before it

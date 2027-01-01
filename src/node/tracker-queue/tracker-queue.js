@@ -65,8 +65,8 @@ import {
  * @property {(sessionId: string) => boolean} [rests]
  * @property {(sessionId: string) => Promise<import('../orchestration/task-handoff.js').HandoffState>} [handoff]
  * @property {(cardId: string) => boolean} [retryPush] one more try for a push of recorded commits that was given up
- * @property {(sessionId: string, task?: TrackerTask, state?: {settling: boolean, asked: boolean}) => Promise<TrackerRunState | TrackerRunReport>} status
- * @property {(sessionId: string, task: TrackerTask) => string|null} [acceptanceGap] why a finished result waits for the
+ * @property {(sessionId: string, task?: TrackerTask, state?: {settling: boolean, asked: boolean, turnWaitedMs: number}) => Promise<TrackerRunState | TrackerRunReport>} status
+ * @property {(sessionId: string, task: TrackerTask) => import('../orchestration/owner-acceptance.js').AcceptanceGap|null} [acceptanceGap] why a finished result waits for the
  *   owner, without any effect on the card; null when the row and the board need no separate acceptance
  * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string, stillOpen?: boolean }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
@@ -268,7 +268,7 @@ export function createTrackerQueue(options) {
 
   let endAwaitsReview = awaitsOwnerReview(donePatch[fields.status], options.statusEvents);
   let {
-    writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
+    writeRow, withWrittenStatus, claimCell, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
     renewClaim, acknowledge, release, snapshotPatch, finishedPatch, recoverDelivery, complete,
   } = createRowWriter({
     writeChecked: checked.write,
@@ -306,7 +306,7 @@ export function createTrackerQueue(options) {
 
   let automaticDone = createAutomaticDone({
     fields, donePatch, notifications, owner, journal, dispatcher, writeRow, withWrittenStatus, snapshotPatch,
-    revisionVerified, assignedHere, alert, now,
+    claimedPatch, claimCell, leaseTtlMs, revisionVerified, assignedHere, alert, now,
   });
 
   let lateInput = createLateInputHint({

@@ -461,7 +461,9 @@ export function createBoardDispatcher(options) {
     },
     acceptanceGap(sessionId, task) {
       let card = existingCard(sessionId);
-      return card ? acceptanceGap(service, card, rowTexts(task)) : 'its card no longer exists';
+      return card ? acceptanceGap(service, card, rowTexts(task)) : {
+        reason: 'its card no longer exists',
+      };
     },
     retryPush: cardId => service.retryPush(cardId),
     rests: sessionId => cardRests(service, service.getCard(sessionId)),
@@ -550,7 +552,7 @@ export function createBoardDispatcher(options) {
     delivered(delivery) {
       main.delivered(delivery);
     },
-    async status(sessionId, task, { settling = false, asked = false } = {}) {
+    async status(sessionId, task, { settling = false, asked = false, turnWaitedMs = 0 } = {}) {
       let card;
       try {
         card = service.getCard(sessionId);
@@ -577,7 +579,7 @@ export function createBoardDispatcher(options) {
           message: `Could not follow the questions of workflow card ${sessionId}: ${error?.message ?? String(error)}. Retrying on the next poll.`,
         });
       }
-      return cardReport(service, service.getCard(sessionId), task ? rowTexts(task) : null);
+      return cardReport(service, service.getCard(sessionId), task ? rowTexts(task) : null, turnWaitedMs);
     },
   };
 }
