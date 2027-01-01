@@ -615,15 +615,20 @@ The host checks only this form. It does not see a note such as "suspended" insid
 an entry that keeps `Mode: allowed within stated scope.`; that is left to the
 orchestrator and the audit.
 
-A preview that exceeds the 300-staged-file limit can be committed once under a
-recorded owner approval. The host has one such allowance, fixed in code: it is
-bound to one card, one audited source revision and one file count (505 staged
-files) for a publish request only. It does not change the limit for other cards,
-revisions or counts, and no request field or environment variable grants it. The
-publisher sets the commit's `ALLOW_LARGE_COMMIT` only for that commit. The
-allowance is used up when the site branch holds a commit with that card's
-`Card:` and `Source-Revision:` trailers; a removal, a later republish of the same
-revision or a shallow or unreadable site history grants nothing.
+A preview that exceeds the 300-staged-file limit, or holds files over 5 MB, can be
+published once under a recorded owner approval. The publisher has one such
+allowance, fixed in code: it is bound to one slug, one card, one audited source
+revision, 505 staged files and exactly four recorded files over 5 MB (paths and
+sizes). It applies to a publish request only. No other card, revision, count or
+large-file set is granted, and no request field or environment variable grants it.
+For the one commit of a granted publication, and for its push, the publisher sets
+`ALLOW_LARGE_COMMIT` and `ALLOW_LARGE_FILES`; every other publication removes both
+from the commit and the push, including inherited or configured values. The push
+gets the large-file variable only if the commit still holds exactly the approved
+set. The allowance is used up when the site branch holds a commit with that card's
+`Card:` and `Source-Revision:` trailers; a refused or failed push does not use it
+up. A removal, a later republish of the same revision, or a shallow or unreadable
+site history grants nothing.
 
 ### Settings
 

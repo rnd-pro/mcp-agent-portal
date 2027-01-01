@@ -16,7 +16,7 @@ import { workingContentRevision } from '../../src/node/project-graph/technical-c
 import { contentHit } from '../../src/node/preview-publication/preview-content.js';
 import { withoutLinks } from '../../src/node/preview-publication/preview-refusal.js';
 import { createSiteRepository } from '../../src/node/preview-publication/site-repository.js';
-import { COMMIT_ALLOWANCE, grantsAllowance } from '../../src/node/preview-publication/commit-allowance.js';
+import { COMMIT_ALLOWANCE, grantsAllowance, grantsLargeFiles } from '../../src/node/preview-publication/commit-allowance.js';
 import { setCopyLimit } from '../../src/node/shared-copy/copy-limit.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { StateGraph } from '../../src/node/state-graph.js';
@@ -1648,80 +1648,132 @@ fs.appendFileSync(${JSON.stringify(seen)}, process.cwd() + '\\n');
   });
 });
 
-// The one-time allowance for a large preview. The hook imitates the host's refusal recorded in the run
-// (limit 300, the same variable) and one unrelated rule that the variable does not lift; it is not the host hook.
+// The one-time allowance of a large preview. The hooks imitate the host's rules as the audit recorded them: a count of
+// 300 staged files, a 5 MB file limit on commit and push, and a rule no variable lifts. They are not the host's hooks.
 describe('one-time commit allowance of a large preview', () => {
   const SLUG = 'bulk-album';
-  const RECORD = Object.freeze({ card: 'card', sourceRevision: 'rev-1', stagedFiles: 505, task: 'test record' });
+  const LARGE = [
+    { rel: 'close-ups/table/table.glb', bytes: 5242881 },
+    { rel: 'close-ups/control-unit/control-unit-web.glb', bytes: 5242882 },
+    { rel: 'concepts/shared/models/control-unit-web.glb', bytes: 5242883 },
+    { rel: 'pages/shared/models/control-unit-web.glb', bytes: 5242884 },
+  ];
+  const RECORD = Object.freeze({
+    slug: SLUG,
+    card: 'card',
+    sourceRevision: 'rev-1',
+    stagedFiles: 505,
+    largeFiles: Object.freeze(LARGE.map(item => Object.freeze({ path: `apps/${SLUG}/${item.rel}`, bytes: item.bytes }))),
+    task: 'test record',
+  });
   const BULK_SCRIPT = [
     "import fs from 'node:fs';",
-    'let [count, flag, seen, action, ...rest] = process.argv.slice(2);',
+    "import path from 'node:path';",
+    'let [count, flag, large, action, ...rest] = process.argv.slice(2);',
     "let slug = rest.find(item => item.startsWith('--slug=')).slice('--slug='.length);",
-    "let dir = 'apps/' + slug;",
-    "fs.appendFileSync(seen, String(process.env.ALLOW_LARGE_COMMIT) + '\\n');",
+    "let dir = path.join('apps', slug);",
     'fs.rmSync(dir, { recursive: true, force: true });',
     "if (action === 'publish') {",
     '  fs.mkdirSync(dir, { recursive: true });',
     '  let total = Number(count);',
     '  for (let index = 0; index < total; index += 1) {',
     "    let name = flag === 'blocked' && index === total - 1 ? 'last.forbidden' : 'file-' + index + '.txt';",
-    "    fs.writeFileSync(dir + '/' + name, 'file ' + index + '\\n');",
+    "    fs.writeFileSync(path.join(dir, name), 'file ' + index + '\\n');",
+    '  }',
+    '  for (let item of JSON.parse(large)) {',
+    '    let target = path.join(dir, item.rel);',
+    '    fs.mkdirSync(path.dirname(target), { recursive: true });',
+    '    fs.writeFileSync(target, Buffer.alloc(item.bytes, 1));',
     '  }',
     '}',
     "console.log('Checked the site.');",
     "console.log('https://previews.example.com/p/token/' + slug + '/');",
     '',
   ].join('\n');
-  const HOOK = [
-    '#!/bin/sh',
-    'n=$(git diff --cached --name-only | wc -l | tr -d " ")',
-    'if [ "$n" -gt 300 ] && [ "$ALLOW_LARGE_COMMIT" != "1" ]; then',
-    '  echo "Commit rejected: $n staged files, over the limit of 300. Stage explicit paths; if this is intended, commit with ALLOW_LARGE_COMMIT=1." >&2',
-    '  exit 1',
-    'fi',
-    'if git diff --cached --name-only | grep -q "[.]forbidden$"; then',
-    '  echo "Commit rejected: a staged file is forbidden by policy." >&2',
-    '  exit 1',
-    'fi',
-    'exit 0',
-    '',
-  ].join('\n');
   let root;
-  let seen;
   let site;
+  let commitLog;
+  let pushLog;
+  let failMarker;
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'commit-allowance-'));
     site = createSiteFixture(root);
-    seen = path.join(root, 'seen-env');
+    commitLog = path.join(root, 'commit-env');
+    pushLog = path.join(root, 'push-env');
+    failMarker = path.join(root, 'fail-push-once');
     site.pushOther({ 'scripts/bulk.mjs': BULK_SCRIPT });
-    fs.writeFileSync(path.join(site.checkout, '.git/hooks/pre-commit'), HOOK, { mode: 0o755 });
+    fs.writeFileSync(path.join(site.checkout, '.git/hooks/pre-commit'), [
+      '#!/bin/sh',
+      `echo "$ALLOW_LARGE_COMMIT|$ALLOW_LARGE_FILES" >> '${commitLog}'`,
+      'n=$(git diff --cached --name-only | wc -l | tr -d " ")',
+      'if [ "$n" -gt 300 ] && [ "$ALLOW_LARGE_COMMIT" != "1" ]; then',
+      '  echo "Commit rejected: $n staged files, over the limit of 300. Stage explicit paths; if this is intended, commit with ALLOW_LARGE_COMMIT=1." >&2',
+      '  exit 1',
+      'fi',
+      'for f in $(git diff --cached --name-only --diff-filter=AM); do',
+      '  size=$(git cat-file -s ":$f")',
+      '  if [ "$size" -gt 5242880 ] && [ "$ALLOW_LARGE_FILES" != "1" ]; then',
+      '    echo "Commit rejected: $f is over 5 MB; if this is intended, commit with ALLOW_LARGE_FILES=1." >&2',
+      '    exit 1',
+      '  fi',
+      'done',
+      'if git diff --cached --name-only | grep -q "[.]forbidden$"; then',
+      '  echo "Commit rejected: a staged file is forbidden by policy." >&2',
+      '  exit 1',
+      'fi',
+      'exit 0',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    fs.writeFileSync(path.join(site.checkout, '.git/hooks/pre-push'), [
+      '#!/bin/sh',
+      `echo "$ALLOW_LARGE_FILES" >> '${pushLog}'`,
+      `if [ -f '${failMarker}' ]; then`,
+      `  rm '${failMarker}'`,
+      '  echo "Push rejected: the test refuses this push once." >&2',
+      '  exit 1',
+      'fi',
+      'while read local_ref local_sha remote_ref remote_sha; do',
+      '  for f in $(git diff-tree --no-commit-id --name-only -r --diff-filter=AM "$local_sha^" "$local_sha"); do',
+      '    size=$(git cat-file -s "$local_sha:$f")',
+      '    if [ "$size" -gt 5242880 ] && [ "$ALLOW_LARGE_FILES" != "1" ]; then',
+      '      echo "Push rejected: $f is over 5 MB; if this is intended, push with ALLOW_LARGE_FILES=1." >&2',
+      '      exit 1',
+      '    fi',
+      '  done',
+      'done',
+      'exit 0',
+      '',
+    ].join('\n'), { mode: 0o755 });
   });
 
   afterEach(() => {
     delete process.env.ALLOW_LARGE_COMMIT;
+    delete process.env.ALLOW_LARGE_FILES;
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  const commandFor = (count, flag = '-') => ['node', 'scripts/bulk.mjs', count, flag, seen];
+  const commandFor = (small, large = LARGE, flag = '-') => ['node', 'scripts/bulk.mjs', String(small), flag, JSON.stringify(large)];
   const repository = (options = {}) => createSiteRepository({ allowance: RECORD, ...options });
-  const request = extra => ({
+  const request = (extra = {}) => ({
     kind: 'publish',
     slug: SLUG,
     contentHash: 'hash-1',
     sourceRevision: 'rev-1',
     card: 'card',
     rule: { document: 'doc', revision: 1 },
+    link: null,
+    person: false,
     ...extra,
   });
-  const deliver = (extra = {}, command = commandFor('505'), options = {}) => repository(options)
-    .deliver({ ...site.settings, command, paths: ['apps/{slug}/'] }, request(extra), async () => {});
+  const deliver = (extra = {}, command = commandFor(501), options = {}, settings = {}) => repository(options)
+    .deliver({ ...site.settings, ...settings, command, paths: ['apps/{slug}/'] }, request(extra), async () => {});
   const commitCount = () => Number(gitIn(site.bare, ['rev-list', '--count', 'main']));
   const filesOfLastCommit = () => gitIn(site.bare, ['show', '--name-only', '--format=', 'main'])
     .split('\n')
     .filter(Boolean)
     .length;
-  const seenEnvironment = () => fs.readFileSync(seen, 'utf8').trim().split('\n');
+  const lines = file => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').replace(/\n$/, '').split('\n') : []);
 
   async function refused(promise, pattern) {
     let error = await promise.then(() => null, caught => caught);
@@ -1740,16 +1792,18 @@ describe('one-time commit allowance of a large preview', () => {
     gitIn(clone, ['push', '-q', 'origin', 'main']);
   }
 
-  it('commits the audited 505-file preview once, and the command sees no variable', async () => {
+  it('commits and pushes the audited set once, and both hooks saw the grant', async () => {
     let before = commitCount();
     let result = await deliver();
     assert.ok(result.commit);
+    assert.equal(result.repeated, false);
     assert.equal(commitCount(), before + 1);
     assert.equal(filesOfLastCommit(), 505);
-    assert.deepEqual(seenEnvironment(), ['undefined']);
+    assert.deepEqual(lines(commitLog), ['1|1']);
+    assert.deepEqual(lines(pushLog), ['1']);
   });
 
-  it('refuses a repeated publication after a removal, from a fresh repository instance', async () => {
+  it('refuses a repeat after the grant landed, from a fresh repository instance', async () => {
     await deliver();
     landRemoval();
     let before = commitCount();
@@ -1757,34 +1811,57 @@ describe('one-time commit allowance of a large preview', () => {
     assert.equal(commitCount(), before);
   });
 
-  it('refuses another card, another revision, 504 and 506 files, and no record, at the limit', async () => {
+  it('refuses a fifth large file, a missing one, a changed path and a changed size', async () => {
+    let before = commitCount();
+    let withFifth = [...LARGE, { rel: 'extra/model.glb', bytes: 5242885 }];
+    let missing = LARGE.slice(0, 3);
+    let changedPath = LARGE.map((item, index) => (index === 0 ? { ...item, rel: 'close-ups/table/other.glb' } : item));
+    let changedSize = LARGE.map((item, index) => (index === 0 ? { ...item, bytes: item.bytes + 1 } : item));
+    await refused(deliver({}, commandFor(500, withFifth)), /Commit rejected/);
+    await refused(deliver({}, commandFor(501, missing)), /Commit rejected/);
+    await refused(deliver({}, commandFor(501, changedPath)), /Commit rejected/);
+    await refused(deliver({}, commandFor(501, changedSize)), /Commit rejected/);
+    assert.equal(commitCount(), before);
+  });
+
+  it('refuses another card, another revision, 504 and 506 files, and no record', async () => {
     let before = commitCount();
     await refused(deliver({ card: 'other' }), /over the limit of 300/);
     await refused(deliver({ sourceRevision: 'rev-2' }), /over the limit of 300/);
-    await refused(deliver({}, commandFor('504')), /over the limit of 300/);
-    await refused(deliver({}, commandFor('506')), /over the limit of 300/);
-    await refused(deliver({}, commandFor('505'), { allowance: null }), /over the limit of 300/);
+    await refused(deliver({}, commandFor(500)), /Commit rejected/);
+    await refused(deliver({}, commandFor(502)), /over the limit of 300/);
+    await refused(deliver({}, commandFor(501), { allowance: null }), /over the limit of 300/);
     assert.equal(commitCount(), before);
   });
 
-  it('keeps an unrelated hook rule in force while the allowance applies', async () => {
+  it('keeps an unrelated hook rule in force while the grant applies', async () => {
     let before = commitCount();
-    await refused(deliver({}, commandFor('505', 'blocked')), /forbidden by policy/);
+    await refused(deliver({}, commandFor(501, LARGE, 'blocked')), /forbidden by policy/);
     assert.equal(commitCount(), before);
   });
 
-  it('keeps the allowance for a push that failed, and uses it up by the commit that landed', async () => {
+  it('retries a refused push, which lands once, and keeps the grant for it', async () => {
     let before = commitCount();
-    let failed = await repository()
-      .deliver({ ...site.settings, command: commandFor('505'), paths: ['apps/{slug}/'] }, request(), async () => {
-        throw new Error('push stopped');
-      })
-      .then(() => null, caught => caught);
-    assert.equal(failed?.message, 'push stopped');
+    fs.writeFileSync(failMarker, '');
+    let error = await deliver().then(() => null, caught => caught);
+    assert.equal(error?.code, 'push_failed');
     assert.equal(commitCount(), before);
     let result = await deliver();
+    assert.equal(result.repeated, false);
+    assert.equal(commitCount(), before + 1);
+    assert.deepEqual(lines(commitLog), ['1|1', '1|1']);
+    assert.deepEqual(lines(pushLog), ['1', '1']);
+  });
+
+  it('gives a small preview neither variable, inherited or configured', async () => {
+    process.env.ALLOW_LARGE_COMMIT = '1';
+    process.env.ALLOW_LARGE_FILES = '1';
+    let before = commitCount();
+    let result = await deliver({}, commandFor(3, []), {}, { pushEnvironment: { ALLOW_LARGE_FILES: '1' } });
     assert.ok(result.commit);
     assert.equal(commitCount(), before + 1);
+    assert.deepEqual(lines(commitLog), ['|']);
+    assert.deepEqual(lines(pushLog), ['']);
   });
 
   it('grants nothing when the history is shallow or unreadable', async () => {
@@ -1792,42 +1869,47 @@ describe('one-time commit allowance of a large preview', () => {
     let shallow = (args, ...rest) => (args[0] === 'rev-parse' && args[1] === '--is-shallow-repository'
       ? Promise.resolve({ ok: true, code: 0, killed: false, stdout: 'true\n', stderr: '', error: null })
       : git(args, ...rest));
-    await refused(deliver({}, commandFor('505'), { git: shallow }), /over the limit of 300/);
+    await refused(deliver({}, commandFor(501), { git: shallow }), /over the limit of 300/);
     let unreadable = (args, ...rest) => (args[0] === 'log' && args.some(item => item.startsWith('--grep=^Source-Revision'))
       ? Promise.resolve({ ok: false, code: 1, killed: false, stdout: '', stderr: 'unreadable', error: new Error('unreadable') })
       : git(args, ...rest));
-    let error = await deliver({}, commandFor('505'), { git: unreadable }).then(() => null, caught => caught);
+    let error = await deliver({}, commandFor(501), { git: unreadable }).then(() => null, caught => caught);
     assert.equal(error?.code, 'site_unavailable');
     assert.equal(commitCount(), before);
   });
 
-  it('does not let extra fields of the preview input grant it', async () => {
+  it('does not let extra fields of the request grant it', async () => {
     let before = commitCount();
     await refused(deliver({
-      sourceRevision: 'rev-2',
+      card: 'other',
       allowLargeCommit: true,
+      allowLargeFiles: true,
       commitAllowance: RECORD,
-      stagedFiles: 505,
     }), /over the limit of 300/);
     assert.equal(commitCount(), before);
   });
 
-  it('grants nothing from an inherited variable, and the command still sees none', async () => {
-    process.env.ALLOW_LARGE_COMMIT = '1';
-    let before = commitCount();
-    await refused(deliver({ card: 'other' }), /over the limit of 300/);
-    assert.equal(commitCount(), before);
-    assert.deepEqual(seenEnvironment(), ['undefined']);
-  });
-
-  it('matches card, audited revision, file count and publish kind exactly', () => {
-    let match = { kind: 'publish', card: COMMIT_ALLOWANCE.card, sourceRevision: COMMIT_ALLOWANCE.sourceRevision, stagedFiles: 505 };
+  it('matches the exact publication, audited revision, file count and large set', () => {
+    let match = {
+      kind: 'publish',
+      slug: COMMIT_ALLOWANCE.slug,
+      card: COMMIT_ALLOWANCE.card,
+      sourceRevision: COMMIT_ALLOWANCE.sourceRevision,
+      stagedFiles: 505,
+    };
     assert.equal(grantsAllowance(COMMIT_ALLOWANCE, match), true);
     assert.equal(grantsAllowance(COMMIT_ALLOWANCE, { ...match, stagedFiles: 504 }), false);
     assert.equal(grantsAllowance(COMMIT_ALLOWANCE, { ...match, stagedFiles: 506 }), false);
     assert.equal(grantsAllowance(COMMIT_ALLOWANCE, { ...match, sourceRevision: 'aabc2550d6e' }), false);
+    assert.equal(grantsAllowance(COMMIT_ALLOWANCE, { ...match, slug: 'other-slug' }), false);
     assert.equal(grantsAllowance(COMMIT_ALLOWANCE, { ...match, kind: 'remove' }), false);
     assert.equal(grantsAllowance(null, match), false);
+    let large = COMMIT_ALLOWANCE.largeFiles.map(item => ({ ...item }));
+    assert.equal(grantsLargeFiles(COMMIT_ALLOWANCE, large), true);
+    assert.equal(grantsLargeFiles(COMMIT_ALLOWANCE, large.slice(1)), false);
+    assert.equal(grantsLargeFiles(COMMIT_ALLOWANCE, [...large, { path: 'apps/photopizza-review-2/x.glb', bytes: 5242881 }]), false);
+    assert.equal(grantsLargeFiles(COMMIT_ALLOWANCE, large.map((item, index) => (index === 0 ? { ...item, bytes: item.bytes + 1 } : item))), false);
+    assert.equal(grantsLargeFiles(null, large), false);
     assert.equal(Object.isFrozen(COMMIT_ALLOWANCE), true);
   });
 });

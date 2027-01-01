@@ -10,7 +10,7 @@ import { commitMessageRefusal } from '../workflow-commit-gate.js';
 import { liveEvidence } from './live-evidence.js';
 import { copiedContentHash, ignoredFiles } from './preview-content.js';
 import { PreviewRefusal, withoutLinks } from './preview-refusal.js';
-import { COMMIT_ALLOWANCE, grantsAllowance } from './commit-allowance.js';
+import { COMMIT_ALLOWANCE, grantsAllowance, grantsLargeFiles, LARGE_FILE_BYTES } from './commit-allowance.js';
 
 // The host's path to a site repository: a temporary checkout of the freshly fetched branch, one change made and checked
 // by the site's own command, one commit and one push without force. What a preview looks like on the site is known only
@@ -214,15 +214,35 @@ export function createSiteRepository({ git = runGit, allowance = COMMIT_ALLOWANC
     });
   }
 
-  // Counts the staged files as the host's check counts them: every path of the change, no renames folded into one.
+  // The blob behind every path of a change, with its size in bytes; a deleted path has none. Sizes are read one at a time.
+  async function changeEntries(dir, refs) {
+    let raw = await gitOrFail(['diff', '--raw', '-z', '--no-renames', '--no-abbrev', ...refs], dir, 'commit_failed', 'the change cannot be read');
+    let fields = raw.split('\0').filter(Boolean);
+    let entries = [];
+    for (let index = 0; index < fields.length; index += 2) {
+      let [, , , blob, status] = fields[index].split(' ');
+      let bytes = status === 'D' ? 0 : Number(await gitOrFail(['cat-file', '-s', blob], dir, 'commit_failed', 'the size of a file cannot be read'));
+      entries.push({ path: fields[index + 1], bytes });
+    }
+    return entries;
+  }
+
+  function largeOf(entries) {
+    return entries.filter(entry => entry.bytes > LARGE_FILE_BYTES).map(({ path, bytes }) => ({ path, bytes }));
+  }
+
+  // Every path of the change is counted, with renames split. The host's own counting is not read here; this preview
+  // only adds paths, so a folded rename cannot change its count.
   async function commitAllowed(dir, base, request) {
-    let staged = (await gitOrFail(['diff', '--cached', '--name-only', '--no-renames', '-z', base], dir, 'commit_failed', 'the staged files cannot be counted'))
-      .split('\0').filter(Boolean).length;
-    if (!grantsAllowance(allowance, { kind: request.kind, card: request.card, sourceRevision: request.sourceRevision, stagedFiles: staged })) return false;
+    let staged = await changeEntries(dir, ['--cached', base]);
+    if (!grantsAllowance(allowance, { ...allowanceFields(request), stagedFiles: staged.length })) return false;
+    if (!grantsLargeFiles(allowance, largeOf(staged))) return false;
     if (await isShallow(dir)) return false;
     return !(await hasLanded(dir, base, request));
   }
 
+  // Returns the commit and whether its push may carry the large-file variable. Both variables reach only the one commit
+  // call of a granted publication; an undefined value removes an inherited variable from that call alone.
   async function commitChange(dir, base, allowed, subject, request) {
     let removal = request.kind === 'remove';
     let trailers = [
@@ -232,16 +252,25 @@ export function createSiteRepository({ git = runGit, allowance = COMMIT_ALLOWANC
       ...(removal ? [] : [`Source-Revision: ${request.sourceRevision}`]),
       `Permission: ${request.rule.document}@${request.rule.revision}`,
     ];
-    // Only this call may carry the allowance; an undefined value removes an inherited variable from this call alone.
     let granted = await commitAllowed(dir, base, request);
     await gitOrFail(['commit', '-q', '-m', subject, '-m', trailers.join('\n')], dir, 'commit_failed', 'the commit was refused', {
       ALLOW_LARGE_COMMIT: granted ? '1' : undefined,
+      ALLOW_LARGE_FILES: granted ? '1' : undefined,
     });
-    // Read from the commit, so a file a commit hook added is seen too.
-    let changed = await gitOrFail(['diff', '--name-only', '--no-renames', '-z', base, 'HEAD'], dir, 'commit_failed', 'the commit cannot be read');
-    let foreign = changed.split('\0').filter(Boolean).find(file => !allowed.some(item => (item.endsWith('/') ? file.startsWith(item) : file === item)));
+    // Read from the commit, so a file a commit hook added is seen too; the push may carry the large files only if the
+    // commit still holds exactly the approved set.
+    let committed = await changeEntries(dir, [base, 'HEAD']);
+    let foreign = committed.map(entry => entry.path).find(file => !allowed.some(item => (item.endsWith('/') ? file.startsWith(item) : file === item)));
     if (foreign) throw new PreviewRefusal('foreign_change', `the change would touch a file of the site outside this preview: ${foreign}`);
-    return (await gitOrFail(['rev-parse', 'HEAD'], dir, 'commit_failed', 'the commit cannot be read')).trim();
+    let commit = (await gitOrFail(['rev-parse', 'HEAD'], dir, 'commit_failed', 'the commit cannot be read')).trim();
+    let largeAllowed = granted
+      && grantsAllowance(allowance, { ...allowanceFields(request), stagedFiles: committed.length })
+      && grantsLargeFiles(allowance, largeOf(committed));
+    return { commit, largeAllowed };
+  }
+
+  function allowanceFields(request) {
+    return { kind: request.kind, slug: request.slug, card: request.card, sourceRevision: request.sourceRevision };
   }
 
   /**
@@ -307,12 +336,12 @@ export function createSiteRepository({ git = runGit, allowance = COMMIT_ALLOWANC
           repeated: true,
         };
       }
-      let commit = await commitChange(dir, base, settings.paths.map(place), subject, request);
+      let { commit, largeAllowed } = await commitChange(dir, base, settings.paths.map(place), subject, request);
       let push = await inRefTurn(async () => {
         await beforePush();
         return git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], dir, {
           timeout: NETWORK_TIMEOUT_MS,
-          env: pushEnvironment,
+          env: { ...pushEnvironment, ALLOW_LARGE_FILES: largeAllowed ? '1' : undefined },
         });
       });
       if (!push.ok) {
