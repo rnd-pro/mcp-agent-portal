@@ -208,23 +208,23 @@ To allow it, write one of these sentences in the description or in a `contextFie
 
 - `No separate owner acceptance is required.`
 - `No owner acceptance is required.`
-- `Separate owner acceptance is not required.`
-- `Owner acceptance is not required.`
 - `Separate owner acceptance: not required`
 - `Owner acceptance: not required`
 
-Upper and lower case and the last full stop make no difference. The sentence follows a full stop or stands on a line of its own; when the line above it has no full stop, leave an empty line between them. It does not count with a condition or exception in it or right after it, in quotation marks or in a code block. Another sentence of the row that asks for the acceptance, approval or review of the owner contradicts it, and the row waits for review. Only the text of the row at that moment counts, not the card: agents can edit the card but cannot amend the row through the board.
+Upper and lower case and the last full stop make no difference. The sentence follows a full stop or stands on a line of its own; when the line above it has no full stop, leave an empty line between them. It does not count with a condition or exception in it or right after it, in quotation marks or in a code block. When the sentence is there but does not count, the output of the row names the reason. Only the text of the row at that moment counts, not the card: agents can edit the card but cannot amend the row through the board.
+
+By rule only an English sentence of the row contradicts it: one with the word `owner` and a word such as `accept`, `approve`, `review`, `confirm` or `sign off`, or one that says that an acceptance is required. Every other demand beside the sentence, for example `show me first`, a demand in another language or a demand in a child card, depends on the judgement of MAIN alone. When in doubt, delete the sentence: the row then waits for review.
 
 All of this must hold as well. Otherwise the row waits for review, and its output says what is missing:
 
 - MAIN ends its turn with the line `OPEN_FOR_OWNER: no request, no question, no unfixed failure` above `WORKFLOW_RESULT: completed`. It says that the task, its context, the child cards and every report ask the owner for nothing. The line alone sets nothing to done.
 - Every child card is closed and delivered with a current independent audit and its commits are recorded. A rejected child card keeps the review, except a route that was never used.
 - The board has a record that each commit was pushed. A missing record keeps the review. No push is needed when the project has no remote or its owner allows no push.
-- Each child card with a commit has a passed `tests` check of the host for the audited execution, a successful `npm test` operation on that commit or the testing decision `none`. A recorded failed check, or a failed `npm test` on the delivered commit, always keeps the review.
+- Each child card with a commit has a passed `tests` check of the host for the audited execution, a successful `npm test` operation on that commit or the testing decision `none`. A recorded failed check, a failed `npm test` on the delivered commit or an operation history that cannot be read always keeps the review.
 - The task delivered at least one commit. A report alone waits for the owner.
 - No card of the task has an open question, stop, pause, preview, review or commit decision, and no person wrote on one since the task was taken from the row.
 
-The result, finish date and other cells are the same as at any end. The next poll checks all of this again. When it still holds, the card closes and releases the tasks that wait for it, as after the owner's `Done`. When it does not, the row goes back to the end status with the reason, unless a person changed the status meanwhile. A `Done` of the owner then closes the card as usual. If a `Done` is wrong later, set a start status: the same card continues.
+The result, finish date and other cells are the same as at any end. The next poll checks all of this again. When it still holds, the card closes and releases the tasks that wait for it, as after the owner's `Done`. When it does not, the row goes back to the end status, the notification names the reason and the app alerts once, unless a person changed the status meanwhile. The output keeps its text. A `Done` of the owner then closes the card as usual. If a `Done` is wrong later, set a start status: the same card continues.
 
 ### Rows the app adds
 

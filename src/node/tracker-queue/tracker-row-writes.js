@@ -91,6 +91,8 @@ export function createRowWriter(context) {
     for (let name of Object.keys(guard)) {
       if (typeof patch[name] === 'string') task.fields[name] = patch[name];
     }
+    // What reads the task later in this poll must not take the queue's own status for the edit of a person.
+    if (fields.status && typeof patch[fields.status] === 'string') task.status = patch[fields.status].trim();
   }
 
   // The entry after a write: the status it wrote is the queue's own, never an event.

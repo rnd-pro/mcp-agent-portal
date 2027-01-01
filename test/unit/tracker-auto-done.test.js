@@ -54,6 +54,11 @@ function recordTestRun(h, commit, exitCode) {
   }));
 }
 
+function damageHistory(h) {
+  recordTestRun(h, SHA, 0);
+  fs.writeFileSync(path.join(h.dir, 'ledger', HISTORY_FILE), '{"entries": [');
+}
+
 function recordPush(h, id, patch = {}) {
   h.sg.set(`workflowBranchPushes/${id}`, {
     cardId: id,
@@ -262,15 +267,16 @@ describe('a delivered task that keeps the review of the owner', () => {
 
   it('when the row has no such sentence of the owner, limits it or contradicts it, whatever MAIN says', async () => {
     let rows = [
-      { description: WORK },
-      { description: `${WORK} No separate owner acceptance is required if the tests pass.` },
-      { acceptance: 'The owner accepts the page.' },
-      { title: 'Layout for the review of the owner' },
+      [{ description: WORK }, /open until the owner accepts it\n/],
+      [{ description: `${WORK} No separate owner acceptance is required if the tests pass.` }, /accepts it \(the sentence .* is limited or part of another one: "No separate/],
+      [{ description: `${TASK} Except for the header.` }, /accepts it \(the sentence .* is limited by the next one: "Except/],
+      [{ acceptance: 'The owner accepts the page.' }, /accepts it \(another sentence of the row contradicts .*: "The owner accepts the page\."\)/],
+      [{ title: 'Layout for the review of the owner' }, /accepts it \(another sentence of the row contradicts/],
     ];
-    for (let row of rows) {
+    for (let [row, reason] of rows) {
       let h = await finished({ row });
       await h.poll();
-      assertReview(h, /open until the owner accepts it\n/, JSON.stringify(row));
+      assertReview(h, reason, JSON.stringify(row));
     }
   });
 
@@ -395,6 +401,28 @@ describe('a delivered task that keeps the review of the owner', () => {
       await h.poll();
       assertReview(h, /failed test run/, mode);
     }
+  });
+
+  it('when the operation history cannot be read, and the poll goes on with the other rows', async () => {
+    let h = await finished({
+      change(harness) {
+        damageHistory(harness);
+        fs.writeFileSync(harness.file, JSON.stringify({
+          rows: [
+            ...harness.readRows(),
+            {
+              ...THEME,
+              id: 'T-3',
+              'Task #': '3',
+              assignee: 'w1',
+            },
+          ],
+        }));
+      },
+    });
+    await h.poll();
+    assertReview(h, /the operation history is damaged/);
+    assert.equal(h.row('T-3').status, 'In progress');
   });
 
   it('keeps the record of a push while the task is open, so a stopped one still counts after a week', async () => {
@@ -583,6 +611,51 @@ describe('the status of a person and a restart', () => {
     assert.equal(row.claim, '');
   });
 
+  it('writes the failed status when the start fails in the poll that claimed the row, without configured start statuses', async () => {
+    let h = open({
+      rows: [
+        {
+          ...LAYOUT,
+          status: 'Ready',
+        },
+      ],
+      queueOptions: {
+        donePatch: {
+          status: 'Ready for Review',
+        },
+        failedPatch: {
+          status: 'Failed',
+        },
+      },
+    });
+    h.dispatcher.start = async () => {
+      throw new Error('board refused');
+    };
+    await h.poll();
+    let row = h.row('T-1');
+    assert.equal(row.status, 'Failed');
+    assert.match(row.stage, /^Failed: dispatch_failed: board refused/);
+    assert.equal(row.claim, '');
+  });
+
+  it('does not take its own end status for a later request of the owner', async () => {
+    let h = await finished({
+      answer: REPORT,
+      queueOptions: {
+        donePatch: {
+          status: 'Ready for Review',
+        },
+      },
+    });
+    await h.poll();
+    assertReview(h);
+    let journal = path.join(h.dir, 'queue');
+    let [file] = fs.readdirSync(journal).filter(name => /^[0-9a-f]+\.json$/.test(name));
+    let entry = JSON.parse(fs.readFileSync(path.join(journal, file), 'utf8')).tasks['T-1'];
+    assert.equal(entry.state, 'done');
+    assert.equal(entry.statusLeft, undefined);
+  });
+
   it('replaces a custom status where the end status is already a done status, so the row ends', async () => {
     let h = await finished({
       queueOptions: {
@@ -604,8 +677,9 @@ describe('the status of a person and a restart', () => {
 // What can happen between the done status the queue wrote and the poll that closes the card.
 let changes = {
   'a comment of a person': [h => h.service.addCardComment({ cardId: 'a', body: 'The footer moved.' }, HUMAN), /a person wrote/],
-  'a reply of a person': [h => h.service.replyToCard({ cardId: MAIN, message: 'Use 14 px on mobile.' }, HUMAN), /\(/],
+  'a reply of a person': [h => h.service.replyToCard({ cardId: MAIN, message: 'Use 14 px on mobile.' }, HUMAN), /the card still waits for something else/],
   'a failed npm test': [h => recordTestRun(h, SHA, 1), /failed test run/],
+  'damage to the operation history': [damageHistory, /operation history is damaged/],
   'a new text on the row': [h => h.editRow('T-1', { description: WORK }), /the row has new input/],
 };
 
@@ -615,9 +689,7 @@ describe('a done status of the queue whose result no longer stands', () => {
     assert.equal(row.status, 'Ready for Review', name);
     assert.equal(row.stage, 'Waiting for owner review', name);
     assert.match(row.notification, /^Work finished; waits for the owner's review\.\nSet back to review: /, name);
-    assert.match(row.output, /open until the owner accepts it \(/, name);
-    assert.match(row.output, reason, name);
-    assert.doesNotMatch(row.output, /no separate acceptance required/, name);
+    assert.match(row.notification, reason, name);
     assert.match(row.output, /The margin is set\./, name);
     assert.notEqual(h.card().columnId, 'done', name);
   }
@@ -641,6 +713,9 @@ describe('a done status of the queue whose result no longer stands', () => {
       assertSetBack(h, reason, name);
       await h.poll();
       assertSetBack(h, reason, 'the next poll');
+      let told = h.alerts.filter(alert => /waits for the owner's review after all/.test(alert.message));
+      assert.deepEqual(told.map(alert => [alert.reason, alert.taskId]), [['task_done', 'T-1']]);
+      assert.match(told[0].message, reason);
       await assertOwnerCloses(h, name);
     });
   }

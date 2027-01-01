@@ -84,28 +84,30 @@ export function createEndStatus({ field, patches, endAwaitsReview, statusEvents,
  * @param {(shown: object) => object} context.snapshotPatch
  * @param {(entry: JournalEntry, task: TrackerTask, report: object) => boolean} context.revisionVerified
  * @param {(task: TrackerTask) => boolean} context.assignedHere
+ * @param {(reason: string, message: string, taskId?: string) => void} context.alert
  * @param {() => number} context.now
  */
 export function createAutomaticDone(context) {
   let { fields, donePatch, notifications, owner, journal, dispatcher, writeRow, withWrittenStatus, snapshotPatch } = context;
-  let { revisionVerified, assignedHere, now } = context;
+  let { revisionVerified, assignedHere, alert, now } = context;
 
   // From here on the row is like any row that waits for review, so a done status of the owner closes the card.
-  function waitForOwner(entry, task) {
+  function waitForOwner(entry, task, reason = '') {
     // After a stop right behind the write that set the row back, its review status is the queue's own.
-    let review = task.status === donePatch[fields.status] ? donePatch : {};
+    let isSetBack = task.status === donePatch[fields.status];
     journal.put({
       ...withWrittenStatus({
         ...entry,
         accepted: undefined,
         writtenStatus: undefined,
-      }, review),
+      }, isSetBack ? donePatch : {}),
       shown: {
         ...entry.shown,
         stage: REVIEW_WAIT_STAGE,
       },
       updatedAt: now(),
     });
+    if (isSetBack) alert('task_done', `Task ${entry.taskId} waits for the owner's review after all${reason ? `: ${reason}` : ''}.`, entry.taskId);
   }
 
   function notificationOf(entry, task, reason) {
@@ -121,17 +123,14 @@ export function createAutomaticDone(context) {
   }
 
   async function setBack(entry, task, reason) {
-    let output = fields.output ? String(task.fields[fields.output] ?? '') : '';
     await writeRow(task, {
       ...donePatch,
       ...(fields.notification ? { [fields.notification]: notificationOf(entry, task, reason) } : {}),
-      ...(output ? { [fields.output]: withReviewEnding(output, reason) } : {}),
       ...snapshotPatch({
         stage: REVIEW_WAIT_STAGE,
       }),
     });
-    task.status = donePatch[fields.status];
-    waitForOwner(entry, task);
+    waitForOwner(entry, task, reason);
   }
 
   function acceptanceGapOf(entry, task) {

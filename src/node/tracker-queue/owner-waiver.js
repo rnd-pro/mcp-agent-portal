@@ -2,7 +2,10 @@
 // only the owner writes, and never from the card. Only a whole sentence in one of the forms below counts.
 import { outsideFences } from '../workflow-run-markers.js';
 
-const WAIVER = /^(?:no (?:separate )?owner acceptance is required|(?:separate )?owner acceptance(?: is|:) not required)\.?$/i;
+const FORMS = '(?:no (?:separate )?owner acceptance is required|(?:separate )?owner acceptance: not required)';
+const WAIVER = new RegExp(`^${FORMS}\\.?$`, 'i');
+// The same words with something before or after them in the sentence.
+const PARTIAL = new RegExp(`\\b${FORMS}`, 'i');
 // A sentence that goes on with the one before it, most often with an exception.
 const LIMITS = /^(?:except\w*|unless|only|but|however|though|although|if|until|when|while|provided|otherwise|apart from|other than|as long as)\b/i;
 // Another word about the acceptance of the owner contradicts the waiver or limits it.
@@ -13,6 +16,7 @@ const DEMANDS = [
 const ACCEPTANCE_NEEDED = /\bacceptance\b.*\b(?:required|needed|necessary|mandatory)\b/i;
 // "This applies to the texts only." limits the sentence before it, too.
 const LIMITED_REFERENCE = /^(?:this|that|it)\b.*\b(?:only|except|unless|if|until|when|not)\b/i;
+const QUOTE_LIMIT = 120;
 const ABBREVIATION = /\b(e\.g|i\.e|etc|vs)\./gi;
 
 // A line break ends a sentence only after a full stop, or around a line that holds nothing but the waiver.
@@ -49,17 +53,30 @@ function speaksOfAcceptance(sentence) {
  * @param {object} row the current texts of the tracker row
  * @param {string[]} row.stating the description and the context fields: the owner writes the sentence there
  * @param {string[]} [row.others] the other input of the task, which can only contradict it
- * @returns {string|null} the sentence of the owner; null without one, with a limit after it or with a contradiction
+ * @returns {{sentence: string|null, problem: string|null}} the sentence of the owner, or why one that is there does not count
  */
 export function ownerWaiver({ stating, others = [] }) {
   let texts = stating.map(sentencesOf);
-  let waivers = texts.flatMap(sentences => sentences.filter(sentence => WAIVER.test(sentence)));
-  if (!waivers.length) return null;
-  let isLimited = texts.some(sentences => sentences.some((sentence, index) => index > 0
+  let refused = (what, sentence) => ({
+    sentence: null,
+    problem: `${what}: "${sentence.slice(0, QUOTE_LIMIT)}"`,
+  });
+  let all = texts.flat();
+  let sentence = all.find(item => WAIVER.test(item)) ?? null;
+  let partial = all.find(item => PARTIAL.test(item) && !WAIVER.test(item));
+  if (partial) return refused('the sentence that no owner acceptance is required is limited or part of another one', partial);
+  if (!sentence) return {
+    sentence,
+    problem: null,
+  };
+  let limit = texts.flatMap(sentences => sentences.filter((sentence, index) => index > 0
     && WAIVER.test(sentences[index - 1]) && (LIMITS.test(sentence) || LIMITED_REFERENCE.test(sentence))));
-  let isContradicted = [...texts, ...others.map(sentencesOf)].flat()
-    .some(sentence => !WAIVER.test(sentence) && speaksOfAcceptance(sentence));
-  return isLimited || isContradicted ? null : waivers[0];
+  if (limit.length) return refused('the sentence that no owner acceptance is required is limited by the next one', limit[0]);
+  let demand = [...all, ...others.flatMap(sentencesOf)].find(item => !WAIVER.test(item) && speaksOfAcceptance(item));
+  return demand ? refused('another sentence of the row contradicts that no owner acceptance is required', demand) : {
+    sentence,
+    problem: null,
+  };
 }
 
 /**

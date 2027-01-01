@@ -89,7 +89,14 @@ export function createOwnerAcceptance(board) {
     let record = stateGraph.get(`workflowChecks/${card.id}`);
     if (Object.values(record?.checks ?? {}).some(check => checkFailed(check) || check?.ok === false)) return 'has a failed check';
     if (!commits.length) return null;
-    let latest = latestTestRun(commits);
+    let latest;
+    try {
+      latest = latestTestRun(commits);
+    } catch (error) {
+      // It may hold a failure, and it must not stop the poll of the other rows.
+      console.error(`[owner-acceptance] the operation history cannot be read: ${error.message}`);
+      return 'has test runs that cannot be read: the operation history is damaged';
+    }
     if (latest) {
       let { commit, run } = latest;
       if (run.commit !== commit || run.exitReason !== 'success' || run.exitCode !== 0) return 'has a failed test run';

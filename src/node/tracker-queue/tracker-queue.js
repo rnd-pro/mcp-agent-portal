@@ -306,7 +306,7 @@ export function createTrackerQueue(options) {
 
   let automaticDone = createAutomaticDone({
     fields, donePatch, notifications, owner, journal, dispatcher, writeRow, withWrittenStatus, snapshotPatch,
-    revisionVerified, assignedHere, now,
+    revisionVerified, assignedHere, alert, now,
   });
 
   let lateInput = createLateInputHint({

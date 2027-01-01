@@ -322,8 +322,8 @@ export function cardRests(service, card) {
  * @returns {string|null} why a finished result waits for the owner; null when it needs no separate acceptance
  */
 export function acceptanceGap(service, card, rowTexts) {
-  return ownerWaiver(rowTexts) ? service.ownerAcceptance(card)
-    : 'the row does not say clearly that no separate owner acceptance is required';
+  let { sentence, problem } = ownerWaiver(rowTexts);
+  return sentence ? service.ownerAcceptance(card) : problem ?? 'the row does not say that no owner acceptance is required';
 }
 
 /**
@@ -339,8 +339,8 @@ export function cardReport(service, card, rowTexts = null) {
   let pending = service.pendingResult(card);
   if (pending) {
     let delivery = service.trackerDelivery(card);
-    let waiver = rowTexts ? ownerWaiver(rowTexts) : null;
-    let left = waiver ? service.ownerAcceptance(card) : null;
+    let { sentence: waiver, problem } = ownerWaiver(rowTexts ?? { stating: [] });
+    let left = waiver ? service.ownerAcceptance(card) : problem;
     return {
       state: 'done',
       ...(waiver && left === null ? { accepted: true } : {}),

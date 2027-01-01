@@ -9,7 +9,7 @@ const WAIVER = 'No separate owner acceptance is required.';
 function waiverOf(...stating) {
   return ownerWaiver({
     stating,
-  });
+  }).sentence;
 }
 
 describe('the waiver of the owner', () => {
@@ -17,8 +17,6 @@ describe('the waiver of the owner', () => {
     for (let sentence of [
       'No separate owner acceptance is required.',
       'No owner acceptance is required.',
-      'Separate owner acceptance is not required.',
-      'Owner acceptance is not required.',
       'Separate owner acceptance: not required',
       'Owner acceptance: not required',
       'owner acceptance: NOT required.',
@@ -54,10 +52,23 @@ describe('the waiver of the owner', () => {
       '```\nNo separate owner acceptance is required.\n```',
       'No separate acceptance is required.',
       'No review is required.',
+      'Owner acceptance is not required.',
       'Owner acceptance: required',
       'Is no separate owner acceptance is required?',
       '',
     ]) assert.equal(waiverOf(text), null, text);
+  });
+
+  it('names why a sentence that is there does not count, and nothing without one', () => {
+    let problemOf = text => ownerWaiver({
+      stating: [
+        text,
+      ],
+    }).problem;
+    assert.match(problemOf('No owner acceptance is required if the tests pass.'), /is limited or part of another one: "No owner/);
+    assert.match(problemOf(`${WAIVER} Except for the header.`), /is limited by the next one: "Except for the header\."/);
+    assert.equal(problemOf('Set the margin.'), null);
+    assert.equal(problemOf(WAIVER), null);
   });
 
   it('does not count beside a sentence that asks for the acceptance of the owner', () => {
@@ -70,9 +81,11 @@ describe('the waiver of the owner', () => {
     ]) {
       assert.equal(waiverOf(`${WAIVER} ${text}`), null, text);
       assert.equal(waiverOf(WAIVER, text), null, text);
-      assert.equal(ownerWaiver({ stating: [WAIVER], others: [text] }), null, text);
+      let { sentence, problem } = ownerWaiver({ stating: [WAIVER], others: [text] });
+      assert.equal(sentence, null, text);
+      assert.ok(problem.startsWith('another sentence of the row contradicts') && problem.includes(text), problem);
     }
-    assert.ok(ownerWaiver({ stating: [WAIVER], others: ['The acceptance criteria are in the tests.'] }));
+    assert.ok(ownerWaiver({ stating: [WAIVER], others: ['The acceptance criteria are in the tests.'] }).sentence);
     assert.ok(waiverOf(`${WAIVER} Owner acceptance: not required.`));
   });
 
@@ -92,7 +105,7 @@ describe('the waiver of the owner', () => {
       fields: {
         [field]: WAIVER,
       },
-    }));
+    })).sentence;
     assert.ok(waiverIn('notes'));
     for (let field of ['notification', 'stage', 'criteria']) assert.equal(waiverIn(field), null, field);
     assert.equal(waiverIn('other', { title: WAIVER }), null);
