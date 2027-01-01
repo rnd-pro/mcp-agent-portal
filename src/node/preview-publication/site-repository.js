@@ -10,6 +10,7 @@ import { commitMessageRefusal } from '../workflow-commit-gate.js';
 import { liveEvidence } from './live-evidence.js';
 import { copiedContentHash, ignoredFiles } from './preview-content.js';
 import { PreviewRefusal, withoutLinks } from './preview-refusal.js';
+import { COMMIT_ALLOWANCE, grantsAllowance } from './commit-allowance.js';
 
 // The host's path to a site repository: a temporary checkout of the freshly fetched branch, one change made and checked
 // by the site's own command, one commit and one push without force. What a preview looks like on the site is known only
@@ -65,14 +66,15 @@ export function createTurns() {
 }
 
 /**
- * @param {{ git?: typeof runGit }} [options]
+ * @param {{ git?: typeof runGit, allowance?: import('./commit-allowance.js').CommitAllowance|null }} [options] `allowance` is
+ *   the code-only seam for a test record; `null` grants nothing
  */
-export function createSiteRepository({ git = runGit } = {}) {
+export function createSiteRepository({ git = runGit, allowance = COMMIT_ALLOWANCE } = {}) {
   // A fetch and a push both write the remote ref of the checkout: at the same time one of them would fail on its lock.
   let inRefTurn = createTurns();
 
-  async function gitOrFail(args, cwd, code, reason) {
-    let result = await git(args, cwd, { timeout: NETWORK_TIMEOUT_MS });
+  async function gitOrFail(args, cwd, code, reason, env) {
+    let result = await git(args, cwd, { timeout: NETWORK_TIMEOUT_MS, env });
     if (!result.ok) throw failure(code, reason, result.stderr || result.stdout);
     return result.stdout;
   }
@@ -203,6 +205,24 @@ export function createSiteRepository({ git = runGit } = {}) {
     return link;
   }
 
+  // A commit of this card and this audited revision on the site branch uses the allowance up, whatever came after it.
+  async function hasLanded(checkout, base, { card, sourceRevision }) {
+    let log = await gitOrFail(['log', '--format=%B%x00', `--grep=^Source-Revision: ${sourceRevision}$`, base], checkout, 'site_unavailable', 'the site history cannot be read');
+    return log.split('\0').some(body => {
+      let lines = body.split('\n').map(line => line.trim());
+      return lines.includes(`Card: ${card}`) && lines.includes(`Source-Revision: ${sourceRevision}`);
+    });
+  }
+
+  // Counts the staged files as the host's check counts them: every path of the change, no renames folded into one.
+  async function commitAllowed(dir, base, request) {
+    let staged = (await gitOrFail(['diff', '--cached', '--name-only', '--no-renames', '-z', base], dir, 'commit_failed', 'the staged files cannot be counted'))
+      .split('\0').filter(Boolean).length;
+    if (!grantsAllowance(allowance, { kind: request.kind, card: request.card, sourceRevision: request.sourceRevision, stagedFiles: staged })) return false;
+    if (await isShallow(dir)) return false;
+    return !(await hasLanded(dir, base, request));
+  }
+
   async function commitChange(dir, base, allowed, subject, request) {
     let removal = request.kind === 'remove';
     let trailers = [
@@ -212,7 +232,11 @@ export function createSiteRepository({ git = runGit } = {}) {
       ...(removal ? [] : [`Source-Revision: ${request.sourceRevision}`]),
       `Permission: ${request.rule.document}@${request.rule.revision}`,
     ];
-    await gitOrFail(['commit', '-q', '-m', subject, '-m', trailers.join('\n')], dir, 'commit_failed', 'the commit was refused');
+    // Only this call may carry the allowance; an undefined value removes an inherited variable from this call alone.
+    let granted = await commitAllowed(dir, base, request);
+    await gitOrFail(['commit', '-q', '-m', subject, '-m', trailers.join('\n')], dir, 'commit_failed', 'the commit was refused', {
+      ALLOW_LARGE_COMMIT: granted ? '1' : undefined,
+    });
     // Read from the commit, so a file a commit hook added is seen too.
     let changed = await gitOrFail(['diff', '--name-only', '--no-renames', '-z', base, 'HEAD'], dir, 'commit_failed', 'the commit cannot be read');
     let foreign = changed.split('\0').filter(Boolean).find(file => !allowed.some(item => (item.endsWith('/') ? file.startsWith(item) : file === item)));

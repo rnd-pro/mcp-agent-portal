@@ -615,6 +615,16 @@ The host checks only this form. It does not see a note such as "suspended" insid
 an entry that keeps `Mode: allowed within stated scope.`; that is left to the
 orchestrator and the audit.
 
+A preview that exceeds the 300-staged-file limit can be committed once under a
+recorded owner approval. The host has one such allowance, fixed in code: it is
+bound to one card, one audited source revision and one file count (505 staged
+files) for a publish request only. It does not change the limit for other cards,
+revisions or counts, and no request field or environment variable grants it. The
+publisher sets the commit's `ALLOW_LARGE_COMMIT` only for that commit. The
+allowance is used up when the site branch holds a commit with that card's
+`Card:` and `Source-Revision:` trailers; a removal, a later republish of the same
+revision or a shallow or unreadable site history grants nothing.
+
 ### Settings
 
 The feature is off by default. Turn it on per host in `agent-portal.json`:
