@@ -389,6 +389,87 @@ review and delivery, no declared files, separate worktree or publication, and
 no outstanding holds or additional delivery gates. The report decision
 authorizes no Git operation. When the card names a result document, delivery
 to that document must succeed before closure.
+## Preparing an existing pull request for review
+
+An active project orchestrator can prepare its own delivery card without writing Git history.
+The project must allow both `Merge into main` and `Prepare reviewed pull requests`
+for the repository. Use the same permission format for each. Open the PR's actual
+branch as a clean, registered linked worktree of the project. Leave it available
+to the card through review. The checkout must contain the current main base.
+
+Send `workflow_board` only `action: "commit_card"`, `cardId`, the current orchestrator
+`runId` and `gitPrepare: {number, head, base}`. Portal obtains the repository and
+branch from the registered project and the open GitHub PR. It checks both full SHAs
+and finds the linked worktree in Git. This assignment gives execution and review
+read-only access. The orchestrator continues in the project root. It cannot replace
+an existing assignment, claim files or commit changes in the review worktree.
+
+Request a short execute stage to inspect the checkout. Reuse applicable results
+already verified by Portal or Agent Pool. For tests outside the board, repeat
+`gitPrepare` in the next turn to obtain `receiptTarget`. A null target means the
+latest execution does not establish a clean inspection. A null `witness` means
+there is no registered independent test witness for this repository.
+
+### Independent external results
+
+An authorized project administrator can bind one independently verified witness
+identity and public key in the Agent Permissions section. Use a separate entry
+with this exact form, substituting the actual repository, identity and public
+Ed25519 JWK `x` value (43 unpadded base64url characters).
+
+```text
+Agent Permissions · Owner · Independent test witness. Mode: allowed within stated scope. example/project verifier Ed25519:<public-x>.
+```
+
+Keep the private key outside the workflow. Never use a key suggested by the caller.
+The witness verifies the original report, source session, repository, tested commit
+and applicable suites. It signs the UTF-8 bytes of the compact JSON object produced
+by `JSON.stringify` with the complete `receiptTarget` unchanged and these additional fields.
+
+- `author` is the registered witness. `sourceActor` identifies the original test producer.
+  Both must be independent of this card's workers, orchestrator and final reviewer.
+- `session` is the original session's non-secret identifier. `reportSha256` is the
+  lowercase SHA-256 digest of the original report bytes, which the witness retains.
+- `verifiedAt` is the witness verification time in Unix milliseconds after inspection.
+- `suites` contains one to twelve distinct `{name, passed, failed, skipped}` summaries.
+  Use lowercase slugs, positive integer pass counts and zero failures and skips.
+
+The witness returns unpadded base64url of the JSON bytes, a dot and unpadded
+base64url of their Ed25519 signature (8192 characters maximum in total).
+Add this as `receipt` inside `gitPrepare`. Portal authenticates the witness's
+attestation. The original logs stay with the witness. Never reconstruct a missing
+report from a summary. After a lost response check `receiptId` by omitting the receipt.
+An import cannot overwrite tests or serve a different execution.
+
+Request the independent audit on this same card. The reviewer receives the verified
+test summary. A separate explicit merge requires a passing review bound to this
+receipt. Revoking the witness before submission invalidates the evidence.
+
+## Delivering a reviewed pull request
+
+During its active turn the project orchestrator can explicitly merge an existing
+GitHub pull request into `main` with `workflow_board`. Send only `action: "commit_card"`,
+`cardId`, `runId` and `gitMerge: {number, head, base, auditCardId}`. Both revisions are
+full lowercase commit hashes. This operation can run without a pending local commit
+decision. It leaves the card open.
+
+The registered project needs current permission to merge into main in that repository.
+The independent code audit must cover the complete head in a clean checkout on this
+card or a directly related card in the same project. A shared checkout can prove one
+commit when the audit covers all its changed files. Reuse the verified host `tests` field
+on the reviewed execution or a successful Agent Pool `npm test` operation on that exact commit.
+GitHub checks and branch protections still apply. The signed-in GitHub CLI on the host
+submits the expected head. As its last remote read before submission, Portal compares
+the requested base with the actual commit of `main`; if `main` has moved, nothing is
+submitted and the pull request needs an update, new tests and a new audit. GitHub's merge
+call cannot pin the base, so a push to `main` in the moment after this read is found only
+by the check of both parents afterwards.
+
+After an uncertain response, repeat the same request to reconcile the recorded
+attempt. Portal checks the result without sending another merge. Inspect any mismatch
+before proceeding. A confirmed refusal requires resolving the cause before a new turn
+can try again. The operation neither pushes a branch nor publishes a release.
+
 ## Push to a development branch
 
 After a commit is recorded on its card, the host pushes that commit to a branch of its
@@ -621,11 +702,11 @@ allowance, fixed in code: it is bound to one slug, one card, one audited source
 revision, 505 staged files and exactly four recorded files over 5 MB (paths and
 sizes). It applies to a publish request only. No other card, revision, count or
 large-file set is granted, and no request field or environment variable grants it.
-For the one commit of a granted publication, and for its push, the publisher sets
-`ALLOW_LARGE_COMMIT` and `ALLOW_LARGE_FILES`; every other publication removes both
-from the commit and the push, including inherited or configured values. The push
-gets the large-file variable only if the commit still holds exactly the approved
-set. The allowance is used up when the site branch holds a commit with that card's
+For the one commit of a granted publication the publisher sets `ALLOW_LARGE_COMMIT`
+and `ALLOW_LARGE_FILES`; for its push it sets only `ALLOW_LARGE_FILES`, and only if
+the commit still holds exactly the approved set. Every other publication removes
+both from the commit and the large-file variable from the push, including inherited
+or configured values. The allowance is used up when the site branch holds a commit with that card's
 `Card:` and `Source-Revision:` trailers; a refused or failed push does not use it
 up. A removal, a later republish of the same revision, or a shallow or unreadable
 site history grants nothing.

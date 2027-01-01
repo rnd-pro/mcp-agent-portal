@@ -588,6 +588,7 @@ export function createCardDelivery(deps) {
     if (hasReportDecision(card)) {
       return { ok: false, error: 'result_only', cardId: card.id };
     }
+    if (Object.hasOwn(args, 'gitMerge') || Object.hasOwn(args, 'gitPrepare')) return deps.mergeCard(args, context);
     if (args.preview !== undefined && args.preview !== null) {
       return cardPreview.request(card, args.preview, { person: principal.kind === 'human' });
     }

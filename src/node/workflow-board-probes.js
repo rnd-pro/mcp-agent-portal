@@ -27,9 +27,10 @@ function porcelainPath(line) {
  * @param {string} cwd
  * @param {string} commit
  * @param {string|null} base
+ * @param {string[]|null} [reviewedPaths] a shared card covers only the named files of its last commit
  * @returns {Promise<boolean>}
  */
-export async function cleanReviewedCommit(cwd, commit, base = null) {
+export async function cleanReviewedCommit(cwd, commit, base = null, reviewedPaths = null) {
   let fullSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
   if (!cwd || !fullSha.test(commit) || (base && !fullSha.test(base))) return false;
   let git = args => plainGit(args, cwd, { timeout: 5000 });
@@ -37,7 +38,14 @@ export async function cleanReviewedCommit(cwd, commit, base = null) {
   let paths = await git(base
     ? ['log', '--format=', '--no-renames', '-m', '--name-only', '-z', `${base}..${commit}`, '--']
     : ['ls-tree', '-r', '-z', '--name-only', commit]);
-  if (!paths.ok || paths.stdout.split('\0').filter(Boolean).some(isCommitForbiddenPath)) return false;
+  if (!paths.ok) return false;
+  let changed = paths.stdout.split('\0').filter(Boolean);
+  if (changed.some(isCommitForbiddenPath)) return false;
+  if (reviewedPaths) {
+    let parents = await git(['rev-list', '--parents', '-1', commit]);
+    if (!parents.ok || parents.stdout.trim() !== `${commit} ${base}` || !changed.length
+      || changed.some(file => !reviewedPaths.includes(file))) return false;
+  }
   let status = await git(['status', '--porcelain', '-z', '--untracked-files=all', '--ignore-submodules=none']);
   let head = await git(['rev-parse', 'HEAD']);
   return status.ok && !status.stdout && head.ok && head.stdout.trim() === commit;
