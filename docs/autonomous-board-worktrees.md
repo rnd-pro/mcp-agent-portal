@@ -866,6 +866,16 @@ keeps its column, worktree and outcome in `metadata.orchestratorBlock`. The
 Only the orchestrator's explicit request for a human decision parks the card
 for a person.
 
+A delivered prerequisite resumes it too. When a card it is linked to with
+`dependsOn` closes as done after the stop, and no other prerequisite is open, the
+board clears the stop, its counters and the old escalation, and starts one
+orchestrator turn that names the delivery and the previous stop. This covers the
+retry limit, the return limit and a missing permission that the orchestrator
+reported. It grants no permission. The same delivery lifts no later stop, and a
+rejected or cancelled card, or one that was done before it was linked, lifts none.
+A stop by a person, a pause, a question to the owner, an undecided turn, a restart
+or root limit, a failed recovery and a refused route stay as they are.
+
 When work depends on another card, end the turn with
 `WAIT_FOR: card-id, other-card-id | reason` before `WORKFLOW_RESULT: completed`.
 For a specific operation, name one active upstream run ID or one task ID

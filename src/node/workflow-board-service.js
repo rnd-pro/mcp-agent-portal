@@ -181,6 +181,7 @@ import { createChildOutcomes, lostResultsBlock } from './orchestration/child-out
 import { createMainResults } from './orchestration/main-results.js';
 import { createStopVerdicts } from './orchestration/stop-verdicts.js';
 import { createStopLadder } from './orchestration/stop-ladder.js';
+import { resolvedPrerequisites, yieldsToPrerequisite } from './orchestration/resolved-prerequisites.js';
 import { contextStopOf, fitsNow, withoutContextStop } from './orchestration/context-hold.js';
 import { CONTEXT_WINDOW_EXCEEDED } from './orchestration/turn-context.js';
 import {
@@ -2634,7 +2635,10 @@ export function createWorkflowBoardService(opts = {}) {
     }
 
     card.metadata = withLinkedReturns(card.metadata, card.dependsOn);
-    let ops = [{ op: 'set', path: `workflowCards/${card.id}`, value: card }];
+    let ops = [
+      { op: 'set', path: `workflowCards/${card.id}`, value: card },
+      ...(current ? linkEventOps(current, card.dependsOn, principal, ts) : []),
+    ];
     let checks = getChecks(card.id);
 
     if (input.checks !== undefined) {
@@ -4842,14 +4846,7 @@ export function createWorkflowBoardService(opts = {}) {
     return blocked;
   }
 
-  // Persist the dependent out of `blocked` back to `idle` (blocked→idle), clearing the blocked-age
-  // clock. The release tick / auto-admit path then decides whether to enqueue.
-  function commitDependencyUnblock(card, principal) {
-    let lifecycle = normalizeWorkflowLifecycle(card.lifecycle);
-    let hasBlock = Boolean(dependencyBlockState(card));
-    let hasDependencyFailureEscalation = Boolean(dependencyFailureEscalationUpstreamId(card));
-    if (lifecycle !== 'blocked' && !hasBlock && !hasDependencyFailureEscalation) return card;
-    let ts = now();
+  function releasedMetadata(card, ts) {
     let metadata = { ...(card.metadata ?? {}) };
     delete metadata.dependencyBlock;
     metadata = withoutCardWait(metadata);
@@ -4858,6 +4855,18 @@ export function createWorkflowBoardService(opts = {}) {
     // old pre-block column timestamp as stale before the scheduler drains it. It is no order of a new audit, and a closed
     // card keeps the time of its closing.
     if (!closedAs(card) && !auditNeedsOrder(ensureBoard(card.boardId), card)) metadata.enteredColumnAt = ts;
+    return metadata;
+  }
+
+  // Persist the dependent out of `blocked` back to `idle` (blocked→idle), clearing the blocked-age
+  // clock. The release tick / auto-admit path then decides whether to enqueue.
+  function commitDependencyUnblock(card, principal) {
+    let lifecycle = normalizeWorkflowLifecycle(card.lifecycle);
+    let hasBlock = Boolean(dependencyBlockState(card));
+    let hasDependencyFailureEscalation = Boolean(dependencyFailureEscalationUpstreamId(card));
+    if (lifecycle !== 'blocked' && !hasBlock && !hasDependencyFailureEscalation) return card;
+    let ts = now();
+    let metadata = releasedMetadata(card, ts);
     if (hasDependencyFailureEscalation) delete metadata.escalation;
     let nextLifecycle = lifecycle === 'blocked' ? 'idle' : lifecycle;
     let next = dependencyLifecycleCard(card, nextLifecycle, principal, ts, metadata);
@@ -5328,6 +5337,76 @@ export function createWorkflowBoardService(opts = {}) {
     return resolved;
   }
 
+  // When the journal linked a card to an upstream last. An edge the card was created with has no record.
+  function linkedAt(card, upstreamCardId) {
+    return Math.max(0, ...listEvents({ cardId: card.id, eventTypes: ['dependency'], limit: MAX_EVENT_LIMIT })
+      .filter(event => event.sideEffects?.some(effect => effect.relation === 'depends_on' && effect.to?.cardId === upstreamCardId))
+      .map(event => event.createdAt));
+  }
+
+  // The prerequisites that answer the stop of a card, when nothing else holds it and no start is under way.
+  function prerequisitesAnswering(board, card) {
+    let { orchestratorBlock, escalation, ownerEscalation, runRecovery } = card.metadata ?? {};
+    if (!yieldsToPrerequisite(orchestratorBlock) || runRecovery || normalizeWorkflowBoardAutomation(board.automation).recovery !== 'auto') return [];
+    if (closedAs(card) || stopLadder.isTaskOver(card) || ownerEscalation || escalation?.humanEscalated
+      || waitsForOwner(card) || hasOwnerQuestion(card)) return [];
+    if (heldByPause(card.id) || card.blockers?.length || hasRuntimeAdvanceOwner(card, now())) return [];
+    if (!allDependenciesSatisfied(card, board, classifyWorkflowGraph(board), releasedEdgesFor(card))) return [];
+    return resolvedPrerequisites(card, {
+      edges: cardDependsOn(card),
+      cardOf: id => stateGraph.get(`workflowCards/${id}`),
+      closedAs,
+      isOpen: mainResults.isOpen,
+      linkedAt: id => linkedAt(card, id),
+    });
+  }
+
+  // The card without its stale stop and its used-up retries. The turn that is due reads what was delivered, and this
+  // evidence orders no other turn.
+  function withPrerequisitesAnswered(board, card, resolved, ts) {
+    let { orchestratorBlock: block } = card.metadata;
+    let metadata = releasedMetadata(card, ts);
+    releaseOrchestratorBlock(metadata);
+    let evidence = normalizeWorkflowReturnEvent({
+      kind: 'discovered',
+      detail: `Delivered since this card stopped: ${resolved.map(item => `${item.id} "${item.title}"`).join(', ')}. `
+        + `Go on from the recorded state of the card and repeat no finished work. Previous stop: ${block.detail}`,
+      payload: { cause: block.cause },
+    }, {
+      correlationId: card.id,
+      raisedBy: daemonPrincipal().label,
+      now: ts,
+      routed: true,
+      eventId: `resolved-${card.id}-${block.at}`,
+    });
+    metadata.returns = coalesceReturnEvents(withoutGuardWake(card, metadata.returns, ts), {
+      ...evidence,
+      consumedAt: ts,
+      awaitingTurn: true,
+    });
+    return withTurnDue(board, { ...card, metadata }, PREREQUISITES_DONE);
+  }
+
+  // One commit ends the stop and queues the turn, so a restart finds both or neither. A queued start stays the only one.
+  function resumeAfterPrerequisites(board, card, principal) {
+    let resolved = prerequisitesAnswering(board, card);
+    if (!resolved.length) return null;
+    let ts = now();
+    let entry = liveQueueEntryForCard(board.id, card.id);
+    let next = {
+      ...withPrerequisitesAnswered(board, clone(card), resolved, ts),
+      lifecycle: entry ? 'queued' : 'idle',
+    };
+    if (!autoOrchestrationCandidate(board, next).ok) return null;
+    if (!entry) return enqueueWorkItem(board, next, { launch: { trigger: 'dependency', actor: principal.label } }).entry ?? null;
+    stateGraph.commit([{
+      op: 'set',
+      path: `workflowCards/${card.id}`,
+      value: cardWithMetadata(next, {}, ts, principal),
+    }], sourceForPrincipal(principal), { durable: true });
+    return entry;
+  }
+
   // Release tick (inv 21, 24): for each `blocked` card on the board, if every edge is satisfied →
   // enqueue it (blocked→queued via the S8 enqueue path). A card blocked past MAX_BLOCKED_AGE_MS
   // escalates to needs_decision (never a silent permanent block). Runs at the TOP of the admission
@@ -5346,6 +5425,11 @@ export function createWorkflowBoardService(opts = {}) {
       // members were already satisfied at materialization is created `idle`, so the plain blocked
       // guard would skip it and the owner would never be woken.
       let pendingJoin = card.kind === 'join' && !card.metadata?.ownerNotifiedAt;
+      let resumed = resumeAfterPrerequisites(board, card, principal);
+      if (resumed) {
+        released.push({ cardId: card.id, admissionId: resumed.admissionId });
+        continue;
+      }
       let dependencyBlocked = Boolean(dependencyBlockState(card));
       if (normalizeWorkflowLifecycle(card.lifecycle) !== 'blocked' && !pendingJoin && !dependencyBlocked) continue;
       if (hasOwnerQuestion(card) || decidesDespiteUpstream(card)) continue;
@@ -6362,6 +6446,40 @@ export function createWorkflowBoardService(opts = {}) {
     return ownerWoken;
   }
 
+  // The journal keeps the new edges, so MAIN and the project checkpoints know what the card waits for.
+  function linkEventOps(card, edges, principal, ts) {
+    let endpoint = item => ({
+      cardId: item.id,
+      taskId: textOrNull(item.metadata?.tracker?.taskId),
+      projectId: textOrNull(item.projectId),
+    });
+    let addedUpstreams = edges.filter(dep => !cardDependsOn(card).some(existing => existing.cardId === dep.cardId))
+      .map(dep => stateGraph.get(`workflowCards/${dep.cardId}`)).filter(Boolean);
+    if (!addedUpstreams.length) return [];
+    let id = nextId(makeId, 'dependency');
+    let event = normalizeWorkflowTransitionEvent({
+      id,
+      eventType: 'dependency',
+      boardId: card.boardId,
+      cardId: card.id,
+      fromColumnId: card.columnId,
+      toColumnId: card.columnId,
+      actor: principal.label,
+      mode: 'manual',
+      reason: `${card.id} depends on ${addedUpstreams.map(item => item.id).join(', ')}.`,
+      status: 'accepted',
+      sideEffects: addedUpstreams.map(upstream => ({
+        type: 'dependency',
+        relation: 'depends_on',
+        from: endpoint(card),
+        to: endpoint(upstream),
+        crossProject: textOrNull(upstream.projectId) !== textOrNull(card.projectId),
+        resolved: false,
+      })),
+    }, { id, now: ts });
+    return [{ op: 'set', path: `workflowTransitions/${id}`, value: event }];
+  }
+
   // Link a dependency: set/extend the dependent's `dependsOn` with `{ cardId|dependsOnCardId }`
   // upstream edges. Gated as a card mutation (card.write). Rejects (no commit) on a cycle (inv 23).
   // After link, recompute the dependent's lifecycle: an unsatisfied edge on an idle/blocked card →
@@ -6424,38 +6542,9 @@ export function createWorkflowBoardService(opts = {}) {
         orchestratorWait: { ...linked.metadata.orchestratorWait, linkPending: false },
       };
     }
-    // The journal keeps the new edges, so MAIN and the project checkpoints know what the card waits for.
-    let endpoint = item => ({
-      cardId: item.id,
-      taskId: textOrNull(item.metadata?.tracker?.taskId),
-      projectId: textOrNull(item.projectId),
-    });
-    let addedUpstreams = additions.filter(dep => !cardDependsOn(card).some(existing => existing.cardId === dep.cardId))
-      .map(dep => getCard(dep.cardId));
-    let linkEventId = nextId(makeId, 'dependency');
-    let linkEvent = normalizeWorkflowTransitionEvent({
-      id: linkEventId,
-      eventType: 'dependency',
-      boardId: board.id,
-      cardId: card.id,
-      fromColumnId: card.columnId,
-      toColumnId: card.columnId,
-      actor: principal.label,
-      mode: 'manual',
-      reason: `${card.id} depends on ${addedUpstreams.map(item => item.id).join(', ')}.`,
-      status: 'accepted',
-      sideEffects: addedUpstreams.map(upstream => ({
-        type: 'dependency',
-        relation: 'depends_on',
-        from: endpoint(card),
-        to: endpoint(upstream),
-        crossProject: textOrNull(upstream.projectId) !== textOrNull(card.projectId),
-        resolved: false,
-      })),
-    }, { id: linkEventId, now: ts });
     stateGraph.commit([
       { op: 'set', path: `workflowCards/${card.id}`, value: linked },
-      ...(addedUpstreams.length ? [{ op: 'set', path: `workflowTransitions/${linkEvent.id}`, value: linkEvent }] : []),
+      ...linkEventOps(card, additions, principal, ts),
     ], sourceForPrincipal(principal));
     let outcome = recomputeDependencyLifecycle(board, linked, principal);
     return { ok: true, card: outcome.card, dependsOn: outcome.card.dependsOn, lifecycle: outcome.card.lifecycle, ...outcome.extra };
@@ -7045,7 +7134,13 @@ export function createWorkflowBoardService(opts = {}) {
     return ['\n\nCards below that wait for the owner; only the owner\'s answer lets them go on:', ...asking.map(item => `- ${item.id}: ${item.title}`)].join('\n');
   }
 
-  // Only a verified order in place can answer a permission stop. A link or a move between columns cannot.
+  // The notice of a stop wakes nobody once the stop is lifted.
+  function withoutGuardWake(card, returns, at) {
+    return (returns ?? []).map(item => (isWakeDrivingReturn(item) && item.eventId?.startsWith(`guard-${card.id}-`)
+      ? { ...item, consumedAt: at } : item));
+  }
+
+  // Of all orders only a verified one in place can answer a permission stop. A link or a move between columns cannot.
   function withOrderedRestart(card, request = null) {
     let technical = request && card.metadata?.orchestratorBlock?.cause === 'insufficient_permission';
     if (!isUndecided(card) && !technical) return card;
@@ -7057,9 +7152,7 @@ export function createWorkflowBoardService(opts = {}) {
       at,
       restartedAt: at,
     };
-    metadata.returns = (metadata.returns ?? []).map(item =>
-      isWakeDrivingReturn(item) && item.eventId?.startsWith(`guard-${card.id}-`)
-        ? { ...item, consumedAt: at } : item);
+    metadata.returns = withoutGuardWake(card, metadata.returns, at);
     if (technical) {
       delete metadata.escalation;
       // The transition already starts the turn. Deliver the evidence with it, without scheduling another wake.
