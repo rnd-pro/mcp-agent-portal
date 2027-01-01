@@ -82,6 +82,19 @@ async function stoppedCard(block = { cause: 'reengagement_cap', attempts: 6 }, m
   return harness;
 }
 
+// No card is above it, and MAIN has read the stop: the board asks the owner.
+async function askedCard() {
+  let harness = await stoppedCard({ cause: 'reengagement_cap', attempts: 6, actor: 'MAIN' });
+  harness.patchCard('b', { parentCardId: null });
+  await linkTo(harness, 'fix');
+  harness.service.escalateStaleCards(harness.board.id);
+  let { columnId, metadata } = harness.card('b');
+  assert.equal(columnId, 'needs-decision');
+  assert.equal(metadata.escalation.kind, 'needs_human');
+  await deliver(harness, 'fix');
+  return harness;
+}
+
 async function linkTo(harness, ...ids) {
   let linked = await harness.service.linkDependency({
     cardId: 'b',
@@ -91,6 +104,59 @@ async function linkTo(harness, ...ids) {
   }, HUMAN);
   assert.equal(linked.ok, true, JSON.stringify(linked));
 }
+
+// The card closes through the gate, so the journal has the event from which MAIN later records the end of each link.
+async function deliver(harness, cardId) {
+  let run = harness.runOf(cardId);
+  let { columns } = harness.service.ensureBoard();
+  harness.patchCard(cardId, {
+    columnId: columns.find(column => column.automation?.action === 'publish').id,
+    lifecycle: 'idle',
+  });
+  // The clock steps of these tests outlast a silent turn, so its end is written here.
+  let ended = run?.status === 'running' ? [{
+    op: 'set',
+    path: `workflowRuns/${run.id}`,
+    value: {
+      ...run,
+      status: 'completed',
+      completedAt: harness.clock.value,
+      stopRequest: null,
+    },
+  }, {
+    op: 'delete',
+    path: `workflowLeases/${cardId}`,
+  }] : [];
+  harness.sg.commit([...ended, {
+    op: 'set',
+    path: `workflowChecks/${cardId}`,
+    value: {
+      cardId,
+      checks: {
+        audit: {
+          status: 'passed',
+        },
+        cleanDiff: {
+          status: 'passed',
+        },
+        hygiene: {
+          status: 'passed',
+        },
+      },
+    },
+  }], 'test');
+  let closed = await harness.service.requestWorkflowTransition({
+    cardId,
+    toColumnId: 'done',
+    reason: 'Delivered.',
+  }, HUMAN);
+  assert.equal(closed.status, 'accepted', JSON.stringify(closed));
+}
+
+let endOfLink = (harness, upstream) => harness.service.listWorkflowEvents({
+  cardId: 'b',
+  eventTypes: ['dependency'],
+}).events.find(event => event.sideEffects.some(effect => effect.to?.cardId === upstream && effect.resolved));
 
 // The state an earlier version left: the delivery released the card into the queue, and the stop refused every start.
 function queueAsBefore(harness, { entry = true } = {}) {
@@ -131,12 +197,12 @@ describe('a delivered prerequisite answers the stop of a card', () => {
     assert.equal(linked.ok, true, JSON.stringify(linked));
     await endMainTurn(harness);
     await assertStays(harness, block, turns, 'the prerequisite is open');
-    await harness.closeDone('fix');
+    await deliver(harness, 'fix');
     await assertResumedOnce(harness, turns);
     assert.equal(harness.card('b').columnId, 'ready');
     assert.equal(harness.sg.get('workflowChecks/b').checks.audit.status, 'passed', 'the passed audit stays');
     let prompt = harness.pool.calls.at(-1).prompt;
-    assert.match(prompt, /Delivered since this card stopped: fix "Part fix"[^]*20 staged files, limit 10/);
+    assert.match(prompt, /Delivered since the last turn of this card started: fix "Part fix"[^]*20 staged files, limit 10/);
     await harness.finish('b', 'WAIT_FOR: second | the next part\nWORKFLOW_RESULT: completed');
     await harness.tick();
     assert.equal(harness.turns('b').length, turns + 1, 'the evidence wakes no second turn');
@@ -147,7 +213,7 @@ describe('a delivered prerequisite answers the stop of a card', () => {
       let harness = await exhaustedCard();
       let turns = harness.turns('b').length;
       await linkTo(harness, 'fix');
-      await harness.closeDone('fix');
+      await deliver(harness, 'fix');
       queueAsBefore(harness, { entry });
       assert.ok(blockOf(harness).at < harness.card('fix').metadata.enteredColumnAt);
       await stopBoard(harness);
@@ -156,11 +222,128 @@ describe('a delivered prerequisite answers the stop of a card', () => {
     });
   }
 
+  it('resumes a card whose released links the board journaled after they closed', async () => {
+    let harness = await startedCard();
+    await linkTo(harness, 'second');
+    await deliver(harness, 'second');
+    await harness.tick();
+    assert.ok(endOfLink(harness, 'second'), 'an earlier prerequisite ended before the stop');
+    await refuseUntilStopped(harness);
+    let turns = harness.turns('b').length;
+    // Without automatic recovery the release tick works as in the version that left the card stopped.
+    harness.service.updateWorkflowBoard({ patch: { automation: { recovery: 'manual' } }, reason: 'test' }, HUMAN);
+    await linkTo(harness, 'fix');
+    await harness.tick();
+    assert.equal(harness.card('b').lifecycle, 'blocked');
+    await deliver(harness, 'fix');
+    await harness.tick();
+    queueAsBefore(harness);
+    let card = harness.card('b');
+    assert.equal(card.metadata.orchestratorBlock.cause, 'reengagement_cap');
+    assert.ok(endOfLink(harness, 'fix').createdAt > harness.card('fix').metadata.enteredColumnAt);
+    assert.equal(harness.turns('b').length, turns);
+    // What else such a card stores: an open commit decision and the result of an ended turn that wakes nobody.
+    harness.patchCard('b', {}, {
+      commitDecisionPending: {
+        runId: harness.runOf('b').id,
+        at: harness.clock.value,
+        owner: 'orchestrator',
+      },
+      returns: [
+        ...card.metadata.returns,
+        {
+          eventId: 'term-b',
+          kind: 'completed',
+          terminal: true,
+          actionable: true,
+          routed: false,
+          correlationId: 'b',
+          runId: harness.runOf('b').id,
+          raisedBy: 'escalation-channel',
+          raisedAt: harness.clock.value,
+        },
+      ],
+    });
+    harness.service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto' } }, reason: 'test' }, HUMAN);
+    await stopBoard(harness);
+    await assertResumedOnce(openBoard({ dir: harness.dir, load: true }), turns);
+  });
+
+  for (let order of ['before', 'after']) {
+    it(`resumes when the release tick runs ${order} the end of the link is journaled`, async () => {
+      let harness = await stoppedCard();
+      let turns = harness.turns('b').length;
+      await linkTo(harness, 'fix');
+      await deliver(harness, 'fix');
+      if (order === 'before') harness.service.releaseDependencies(harness.board.id);
+      else harness.service.orchestration.consolidatePending();
+      assert.equal(Boolean(endOfLink(harness, 'fix')), order === 'after');
+      await assertResumedOnce(harness, turns);
+    });
+  }
+
+  it('counts a delivery during the last turn before the stop, once', async () => {
+    let harness = await startedCard();
+    await linkTo(harness, 'fix');
+    await deliver(harness, 'fix');
+    harness.clock.value++;
+    await harness.finish('b', DENIED);
+    assert.ok(blockOf(harness).at > harness.card('fix').metadata.enteredColumnAt);
+    await assertResumedOnce(harness, 1);
+    await harness.finish('b', DENIED);
+    await assertStays(harness, blockOf(harness), 2, 'the same delivery');
+  });
+
+  it('withdraws the question of the board about the stop', async () => {
+    let harness = await askedCard();
+    await assertResumedOnce(harness, 1);
+    assert.equal(harness.card('b').columnId, 'ready');
+  });
+
+  it('keeps the one restart that an orchestrator may order', async () => {
+    let harness = await stoppedCard(undefined, {
+      orchestratorReturns: {
+        count: 1,
+        cause: 'ordered_restart',
+        at: 1,
+        restartedAt: 1,
+      },
+    });
+    await linkTo(harness, 'fix');
+    await deliver(harness, 'fix');
+    await assertResumedOnce(harness, 1);
+    let { count, restartedAt } = harness.card('b').metadata.orchestratorReturns;
+    assert.deepEqual({ count, restartedAt }, { count: 0, restartedAt: 1 });
+  });
+
+  it('resumes three times without a completed stage, and again after input of a person', async () => {
+    let harness = await startedCard();
+    let deliverNext = async id => {
+      await harness.finish('b', DENIED);
+      harness.readyCard(id, { columnId: 'ideas', projectId: 'docs' });
+      await linkTo(harness, id);
+      await deliver(harness, id);
+    };
+    for (let turns of [1, 2, 3]) {
+      await deliverNext(`small-${turns}`);
+      assert.doesNotMatch(blockOf(harness).detail, /another delivery does not resume it/);
+      await assertResumedOnce(harness, turns);
+    }
+    await deliverNext('small-4');
+    assert.match(blockOf(harness).detail, /resumed this card 3 times without a completed stage, so another delivery does not resume it/);
+    await assertStays(harness, blockOf(harness), 4, 'the limit');
+    harness.service.replyToCard({ cardId: 'b', body: 'Use the other checkout.' }, HUMAN);
+    await harness.tick();
+    assert.equal(harness.turns('b').length, 5);
+    await deliverNext('small-5');
+    await assertResumedOnce(harness, 5);
+  });
+
   it('keeps one queued turn over a restart between the release and the start', async () => {
     let harness = await stoppedCard();
     let turns = harness.turns('b').length;
     await linkTo(harness, 'fix');
-    await harness.closeDone('fix');
+    await deliver(harness, 'fix');
     harness.service.releaseDependencies(harness.board.id);
     harness.service.releaseDependencies(harness.board.id);
     assert.equal(blockOf(harness), undefined);
@@ -174,23 +357,23 @@ describe('a delivered prerequisite answers the stop of a card', () => {
     let turns = harness.turns('b').length;
     let block = blockOf(harness);
     await linkTo(harness, 'fix', 'second');
-    await harness.closeDone('fix');
+    await deliver(harness, 'fix');
     await assertStays(harness, block, turns, 'one prerequisite is open');
-    await harness.closeDone('second');
+    await deliver(harness, 'second');
     await assertResumedOnce(harness, turns);
-    assert.match(harness.pool.calls.at(-1).prompt, /stopped: fix "Part fix", second "Part second"/);
+    assert.match(harness.pool.calls.at(-1).prompt, /started: fix "Part fix", second "Part second"/);
   });
 
   it('counts anew after a real failure, and only another delivery lifts the next stop', async () => {
     let harness = await exhaustedCard();
     await linkTo(harness, 'fix');
-    await harness.closeDone('fix');
+    await deliver(harness, 'fix');
     await assertResumedOnce(harness, harness.turns('b').length);
     assert.ok(await refuseUntilStopped(harness) > 1, 'the full limit counts again');
     await assertStays(harness, blockOf(harness), harness.turns('b').length, 'the same delivery');
     let turns = harness.turns('b').length;
     await linkTo(harness, 'second');
-    await harness.closeDone('second');
+    await deliver(harness, 'second');
     await assertResumedOnce(harness, turns);
   });
 
@@ -200,14 +383,14 @@ describe('a delivered prerequisite answers the stop of a card', () => {
     await harness.tick();
     assert.equal(blockOf(harness).cause, 'insufficient_permission');
     await linkTo(harness, 'fix');
-    await harness.closeDone('fix');
+    await deliver(harness, 'fix');
     await assertResumedOnce(harness, harness.turns('b').length);
   });
 
   it('answers a return limit', async () => {
     let harness = await stoppedCard({ cause: 'audit_rework', returns: 8, cap: 8 }, { orchestratorReturns: { count: 8 } });
     await linkTo(harness, 'fix');
-    await harness.closeDone('fix');
+    await deliver(harness, 'fix');
     await assertResumedOnce(harness, harness.turns('b').length);
     assert.equal(harness.card('b').metadata.orchestratorReturns, undefined);
   });
@@ -217,7 +400,7 @@ describe('a stop stays without a delivery that answers it', () => {
   async function deliveredCard(metadata = {}, patch = {}) {
     let harness = await stoppedCard();
     await linkTo(harness, 'fix');
-    await harness.closeDone('fix');
+    await deliver(harness, 'fix');
     queueAsBefore(harness, { entry: false });
     harness.patchCard('b', patch, metadata);
     return harness;
@@ -238,7 +421,7 @@ describe('a stop stays without a delivery that answers it', () => {
       queueAsBefore(harness, { entry: false });
       harness.service.releaseDependencies(harness.board.id);
       assert.deepEqual(blockOf(harness), block, 'the other one is open');
-      await harness.closeDone('second');
+      await deliver(harness, 'second');
       queueAsBefore(harness, { entry: false });
       await assertStays(harness, block, harness.turns('b').length, status);
     });
@@ -247,8 +430,8 @@ describe('a stop stays without a delivery that answers it', () => {
   it('a card that was done before the link is no prerequisite, by link or by update', async () => {
     let harness = await stoppedCard();
     let block = blockOf(harness);
-    await harness.closeDone('fix');
-    await harness.closeDone('second');
+    await deliver(harness, 'fix');
+    await deliver(harness, 'second');
     await linkTo(harness, 'fix');
     await assertStays(harness, block, harness.turns('b').length, 'linked late');
     await harness.service.updateWorkItem({
@@ -261,11 +444,39 @@ describe('a stop stays without a delivery that answers it', () => {
     await assertStays(harness, block, harness.turns('b').length, 'updated late');
   });
 
+  it('a link made again after its release is no new prerequisite', async () => {
+    let harness = await startedCard();
+    await linkTo(harness, 'fix');
+    await deliver(harness, 'fix');
+    await harness.tick();
+    assert.ok(endOfLink(harness, 'fix'));
+    await harness.finish('b', REFUSED);
+    // The last turn started before the delivery, so only the time of the second link speaks against it.
+    harness.patchCard('b', { lifecycle: 'idle' }, {
+      orchestratorBlock: {
+        cause: 'reengagement_cap',
+        attempts: 6,
+        detail: 'Automatic retries stopped.',
+        at: harness.clock.value++,
+      },
+    });
+    let block = blockOf(harness);
+    let turns = harness.turns('b').length;
+    let unlinked = harness.service.unlinkDependency({
+      cardId: 'b',
+      dependsOn: ['fix'],
+    }, HUMAN);
+    assert.equal(unlinked.ok, true);
+    harness.clock.value++;
+    await linkTo(harness, 'fix');
+    await assertStays(harness, block, turns, 'linked again');
+  });
+
   it('a delivery before the stop, time and an unrelated delivery change nothing', async () => {
     let harness = await startedCard();
-    await harness.closeDone('fix');
+    await deliver(harness, 'fix');
     await refuseUntilStopped(harness);
-    await harness.closeDone('second');
+    await deliver(harness, 'second');
     await assertStays(harness, blockOf(harness), harness.turns('b').length, 'no new fact');
   });
 
@@ -283,7 +494,7 @@ describe('a stop stays without a delivery that answers it', () => {
       let harness = await stoppedCard(block);
       let stop = blockOf(harness);
       await linkTo(harness, 'fix');
-      await harness.closeDone('fix');
+      await deliver(harness, 'fix');
       queueAsBefore(harness, { entry: false });
       harness.service.releaseDependencies(harness.board.id);
       assert.deepEqual(blockOf(harness), stop);
@@ -295,7 +506,7 @@ describe('a stop stays without a delivery that answers it', () => {
     let harness = await startedCard();
     await linkTo(harness, 'fix');
     harness.patchCard('b', {}, { orchestratorBlock: { cause: 'reengagement_cap', detail: 'Stopped.', at: harness.clock.value++ } });
-    await harness.closeDone('fix');
+    await deliver(harness, 'fix');
     harness.service.releaseDependencies(harness.board.id);
     assert.ok(blockOf(harness));
     assert.equal(harness.turns('b').length, 1);
@@ -308,7 +519,7 @@ describe('a stop stays without a delivery that answers it', () => {
       let block = blockOf(harness);
       await linkTo(harness, 'fix');
       await harness.service.controlWorkItem({ cardId, action: 'pause', reason: 'Paused.' }, HUMAN);
-      await harness.closeDone('fix');
+      await deliver(harness, 'fix');
       await assertStays(harness, block, turns, `paused ${cardId}`);
     }
   });
@@ -318,12 +529,34 @@ describe('a stop stays without a delivery that answers it', () => {
     let block = blockOf(harness);
     await linkTo(harness, 'fix');
     harness.readyCard('part', { columnId: 'ideas', projectId: 'docs', parentCardId: 'fix' });
-    await harness.closeDone('fix');
+    await deliver(harness, 'fix');
     harness.service.releaseDependencies(harness.board.id);
     assert.deepEqual(blockOf(harness), block);
-    await harness.closeDone('part');
+    await deliver(harness, 'part');
     harness.service.releaseDependencies(harness.board.id);
     assert.equal(blockOf(harness), undefined);
+  });
+
+  it('a question of an agent in the place of the question of the board stays open', async () => {
+    let harness = await askedCard();
+    let { escalation } = harness.card('b').metadata;
+    harness.patchCard('b', {}, {
+      escalation: {
+        ...escalation,
+        lastAt: escalation.lastAt + 1,
+      },
+    });
+    await assertStays(harness, blockOf(harness), 1, 'asked by an agent');
+    assert.equal(harness.card('b').columnId, 'needs-decision');
+  });
+
+  it('a stop before the publication waits for a person without a queued start', async () => {
+    let harness = await stoppedCard();
+    harness.patchCard('b', { columnId: 'commit-publish' });
+    await linkTo(harness, 'fix');
+    await deliver(harness, 'fix');
+    await assertStays(harness, blockOf(harness), 1, 'publication');
+    assert.deepEqual(harness.service.listQueueEntries(harness.board.id).filter(entry => entry.cardId === 'b'), []);
   });
 
   it('a question to the owner stays open', async () => {

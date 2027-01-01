@@ -181,7 +181,7 @@ import { createChildOutcomes, lostResultsBlock } from './orchestration/child-out
 import { createMainResults } from './orchestration/main-results.js';
 import { createStopVerdicts } from './orchestration/stop-verdicts.js';
 import { createStopLadder } from './orchestration/stop-ladder.js';
-import { resolvedPrerequisites, yieldsToPrerequisite } from './orchestration/resolved-prerequisites.js';
+import { MAX_PREREQUISITE_RESUMES, resolvedPrerequisites, yieldsToPrerequisite } from './orchestration/resolved-prerequisites.js';
 import { contextStopOf, fitsNow, withoutContextStop } from './orchestration/context-hold.js';
 import { CONTEXT_WINDOW_EXCEEDED } from './orchestration/turn-context.js';
 import {
@@ -309,7 +309,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'workRevisedAt', 'enteredColumn', 'enteredColumnAt', 'plan', 'auditPlan',
   'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist', 'outputs', 'reportedOutcome',
   'runRecovery', 'readFolders', 'auditStoppedAt', 'executionChildren', 'splitEntry', 'processedIdeaVersion',
-  'mainStop', 'lostOperations',
+  'mainStop', 'lostOperations', 'prerequisiteResumes',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -5337,11 +5337,26 @@ export function createWorkflowBoardService(opts = {}) {
     return resolved;
   }
 
-  // When the journal linked a card to an upstream last. An edge the card was created with has no record.
+  // When the journal linked a card to an upstream last. An edge the card was created with has no record. MAIN also
+  // journals the end of a link, after the upstream closed, and takes a wrong end back: neither is a new link.
   function linkedAt(card, upstreamCardId) {
+    let isLink = effect => effect.relation === 'depends_on' && effect.to?.cardId === upstreamCardId
+      && !effect.resolved && !effect.rejected && !effect.reopened;
     return Math.max(0, ...listEvents({ cardId: card.id, eventTypes: ['dependency'], limit: MAX_EVENT_LIMIT })
-      .filter(event => event.sideEffects?.some(effect => effect.relation === 'depends_on' && effect.to?.cardId === upstreamCardId))
+      .filter(event => event.sideEffects?.some(isLink))
       .map(event => event.createdAt));
+  }
+
+  // How often a delivery resumed the card since a person gave it input or a stage of it ended.
+  function prerequisiteResumes(card) {
+    let { count = 0, at = 0 } = card.metadata?.prerequisiteResumes ?? {};
+    return ownerInputAt(card) > at || stageRunsSince(card, at).some(run => run.status === 'completed') ? 0 : count;
+  }
+
+  // A delivery after this time is unknown to the turns of the card: the last one started before it.
+  function prerequisitesReadAt(card) {
+    let turn = storedRunsOf(card.id).filter(isDecidingTurn).at(-1);
+    return Math.max(turn?.startedAt ?? card.metadata.orchestratorBlock.at, card.metadata.prerequisiteResumes?.at ?? 0);
   }
 
   // The prerequisites that answer the stop of a card, when nothing else holds it and no start is under way.
@@ -5350,9 +5365,11 @@ export function createWorkflowBoardService(opts = {}) {
     if (!yieldsToPrerequisite(orchestratorBlock) || runRecovery || normalizeWorkflowBoardAutomation(board.automation).recovery !== 'auto') return [];
     if (closedAs(card) || stopLadder.isTaskOver(card) || ownerEscalation || escalation?.humanEscalated
       || waitsForOwner(card) || hasOwnerQuestion(card)) return [];
-    if (heldByPause(card.id) || card.blockers?.length || hasRuntimeAdvanceOwner(card, now())) return [];
+    if (heldByPause(card.id) || card.blockers?.length || hasRuntimeAdvanceOwner(card, now())
+      || prerequisiteResumes(card) >= MAX_PREREQUISITE_RESUMES) return [];
     if (!allDependenciesSatisfied(card, board, classifyWorkflowGraph(board), releasedEdgesFor(card))) return [];
-    return resolvedPrerequisites(card, {
+    return resolvedPrerequisites({
+      since: prerequisitesReadAt(card),
       edges: cardDependsOn(card),
       cardOf: id => stateGraph.get(`workflowCards/${id}`),
       closedAs,
@@ -5364,12 +5381,18 @@ export function createWorkflowBoardService(opts = {}) {
   // The card without its stale stop and its used-up retries. The turn that is due reads what was delivered, and this
   // evidence orders no other turn.
   function withPrerequisitesAnswered(board, card, resolved, ts) {
-    let { orchestratorBlock: block } = card.metadata;
+    let { orchestratorBlock: block, orchestratorReturns } = card.metadata;
     let metadata = releasedMetadata(card, ts);
     releaseOrchestratorBlock(metadata);
+    // An orchestrator restarts a card once; a delivery does not renew that order.
+    if (orchestratorReturns?.restartedAt) metadata.orchestratorReturns = { ...orchestratorReturns, count: 0 };
+    metadata.prerequisiteResumes = {
+      count: prerequisiteResumes(card) + 1,
+      at: ts,
+    };
     let evidence = normalizeWorkflowReturnEvent({
       kind: 'discovered',
-      detail: `Delivered since this card stopped: ${resolved.map(item => `${item.id} "${item.title}"`).join(', ')}. `
+      detail: `Delivered since the last turn of this card started: ${resolved.map(item => `${item.id} "${item.title}"`).join(', ')}. `
         + `Go on from the recorded state of the card and repeat no finished work. Previous stop: ${block.detail}`,
       payload: { cause: block.cause },
     }, {
@@ -5389,15 +5412,18 @@ export function createWorkflowBoardService(opts = {}) {
 
   // One commit ends the stop and queues the turn, so a restart finds both or neither. A queued start stays the only one.
   function resumeAfterPrerequisites(board, card, principal) {
+    let ts = now();
+    let withdrawal = asksAboutStop(card) ? ownerHoldWithdrawal(board, card, principal, ts) : null;
+    card = withdrawal?.card ?? card;
     let resolved = prerequisitesAnswering(board, card);
     if (!resolved.length) return null;
-    let ts = now();
     let entry = liveQueueEntryForCard(board.id, card.id);
     let next = {
       ...withPrerequisitesAnswered(board, clone(card), resolved, ts),
       lifecycle: entry ? 'queued' : 'idle',
     };
     if (!autoOrchestrationCandidate(board, next).ok) return null;
+    if (withdrawal) stateGraph.commit(withdrawal.ops, sourceForPrincipal(principal));
     if (!entry) return enqueueWorkItem(board, next, { launch: { trigger: 'dependency', actor: principal.label } }).entry ?? null;
     stateGraph.commit([{
       op: 'set',
@@ -5473,7 +5499,8 @@ export function createWorkflowBoardService(opts = {}) {
           continue;
         }
         let idle = commitDependencyUnblock(live, principal);
-        if (auditNeedsOrder(board, idle)) continue;
+        // A stop that a delivery can answer refuses every start until it is lifted, which queues the turn.
+        if (auditNeedsOrder(board, idle) || yieldsToPrerequisite(idle.metadata?.orchestratorBlock)) continue;
         let enqueued = enqueueWorkItem(board, idle, { launch: { trigger: 'dependency', actor: principal.label } });
         if (enqueued.ok) released.push({ cardId: card.id, admissionId: enqueued.entry?.admissionId });
         continue;
@@ -5876,9 +5903,19 @@ export function createWorkflowBoardService(opts = {}) {
     return { key, at: run.stopRequest.at, detail, runId: run.id };
   }
 
-  // The card returns to the column it rested in. The key stays, so one block is never asked twice.
+  // The open question is only the one the board asked about the present stop of the card.
+  function asksAboutStop(card) {
+    let { ownerHoldQuestion: question, escalation, orchestratorBlock } = card.metadata ?? {};
+    return Boolean(orchestratorBlock && question) && question.key === stopLadder.stopOf(card)?.key
+      && escalation?.kind === 'needs_human' && escalation.lastAt === question.at;
+  }
+
   function withdrawOwnerHoldQuestion(board, card, principal) {
-    let ts = now();
+    stateGraph.commit(ownerHoldWithdrawal(board, card, principal, now()).ops, sourceForPrincipal(principal));
+  }
+
+  // The card without the question, back in the column it rested in. The key stays, so one block is never asked twice.
+  function ownerHoldWithdrawal(board, card, principal, ts) {
     let metadata = { ...card.metadata };
     delete metadata.escalation;
     let next = { ...card, metadata };
@@ -5897,9 +5934,18 @@ export function createWorkflowBoardService(opts = {}) {
     // The turn that takes up the ended run is ordered already.
     let { orchestratorTurn } = card.metadata;
     if (returned && orchestratorTurn) returned.card.metadata = { ...returned.card.metadata, orchestratorTurn };
-    stateGraph.commit(returned ? returned.ops : [
-      { op: 'set', path: `workflowCards/${card.id}`, value: dependencyLifecycleCard(next, card.lifecycle, principal, ts) },
-    ], sourceForPrincipal(principal));
+    if (returned) return returned;
+    let rested = dependencyLifecycleCard(next, card.lifecycle, principal, ts);
+    return {
+      card: rested,
+      ops: [
+        {
+          op: 'set',
+          path: `workflowCards/${card.id}`,
+          value: rested,
+        },
+      ],
+    };
   }
 
   function askOwnerAboutHold(board, card, hold, principal) {
@@ -7172,8 +7218,11 @@ export function createWorkflowBoardService(opts = {}) {
   // Whether an orchestrator restarted the card and it requested no stage since.
   function restartSpent(card) {
     let at = card.metadata?.orchestratorReturns?.restartedAt;
-    return Boolean(at) && !storedRunsOf(card.id)
-      .some(run => run.startedAt >= at && ['execute', 'audit'].includes(run.roleRouting?.stage));
+    return Boolean(at) && !stageRunsSince(card, at).length;
+  }
+
+  function stageRunsSince(card, at) {
+    return storedRunsOf(card.id).filter(run => run.startedAt >= at && ['execute', 'audit'].includes(run.roleRouting?.stage));
   }
 
   // Outside the orchestrate column a card starts with an orchestrator turn where it rests.
@@ -9890,6 +9939,9 @@ export function createWorkflowBoardService(opts = {}) {
     let { mainStop } = card.metadata ?? {};
     if (mainStop?.due && marker.cause !== PERSON_STOP && !reason.includes(mainStop.reason)) {
       reason = `${mainStop.reason} MAIN could not decide on it: ${reason}`;
+    }
+    if (yieldsToPrerequisite(marker) && prerequisiteResumes(card) >= MAX_PREREQUISITE_RESUMES) {
+      reason = `${sentence(reason)} Delivered prerequisites resumed this card ${MAX_PREREQUISITE_RESUMES} times without a completed stage, so another delivery does not resume it.`;
     }
     let metadata = withoutCardWait({ ...asObject(card.metadata), orchestratorBlock: { ...marker, detail: reason, at: ts } });
     delete metadata.orchestratorTurn;

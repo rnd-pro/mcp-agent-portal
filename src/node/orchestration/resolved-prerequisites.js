@@ -1,5 +1,8 @@
 // A card whose automatic retries ended can wait for work on another card. Its delivery is new evidence of the board, so
-// the card gets one turn. The time of the stop and the time of the delivery decide, so one delivery never lifts a later stop.
+// the card gets one turn. That turn starts after the delivery, so one delivery never lifts a later stop.
+
+// An orchestrator can create a small prerequisite again and again.
+export const MAX_PREREQUISITE_RESUMES = 3;
 
 // The route of these stops needs an authorization, which no delivered card gives.
 const ROUTE_STOPS = new Set([
@@ -26,9 +29,9 @@ export function yieldsToPrerequisite(block) {
 }
 
 /**
- * The prerequisites that were delivered after the card stopped. Empty when another one failed since.
- * @param {object} card
+ * The prerequisites that were delivered since a time. Empty when another one failed since.
  * @param {object} board the edges of the card are satisfied
+ * @param {number} board.since
  * @param {{cardId: string, releaseWhen: string, onUpstreamFailure: string}[]} board.edges
  * @param {(cardId: string) => object|null|undefined} board.cardOf
  * @param {(card: object) => 'done'|'rejected'|null} board.closedAs
@@ -36,19 +39,19 @@ export function yieldsToPrerequisite(block) {
  * @param {(cardId: string) => number} board.linkedAt when the card was linked to it, 0 without a record
  * @returns {object[]}
  */
-export function resolvedPrerequisites(card, {
+export function resolvedPrerequisites({
+  since,
   edges,
   cardOf,
   closedAs,
   isOpen,
   linkedAt,
 }) {
-  let stoppedAt = Number(card.metadata.orchestratorBlock.at);
   let isFailed = upstream => closedAs(upstream) === 'rejected' || FAILED.has(upstream.metadata?.resolution?.status);
   let ended = edges.flatMap(edge => {
     let upstream = cardOf(edge.cardId);
     let at = Number(upstream?.metadata?.enteredColumnAt);
-    return at > stoppedAt && closedAs(upstream) ? [{ edge, upstream, at }] : [];
+    return at > since && closedAs(upstream) ? [{ edge, upstream, at }] : [];
   });
   if (ended.some(({ edge, upstream }) => isFailed(upstream) && edge.onUpstreamFailure !== 'release')) return [];
   // A link to a card that was done already is no wait for it.
