@@ -16,7 +16,7 @@ const TREE_LIMIT = 'root_convergence';
  */
 
 // Earlier versions did not record who ended a card. There, only a prerequisite rule cancelled one without a person.
-export function isEndedByPerson({ metadata, dependsOn }) {
+function isEndedByPerson({ metadata, dependsOn }) {
   let { status, byPerson } = metadata?.resolution ?? {};
   return byPerson ?? (status === 'completed'
     || (status === 'cancelled' && !dependsOn?.some(edge => edge.onUpstreamFailure === 'cancel_self')));

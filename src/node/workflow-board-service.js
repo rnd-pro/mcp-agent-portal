@@ -182,7 +182,7 @@ import { createMainResults } from './orchestration/main-results.js';
 import { createOwnerAcceptance } from './orchestration/owner-acceptance.js';
 import { operationHistory } from './main-rights/operation-history.js';
 import { createStopVerdicts } from './orchestration/stop-verdicts.js';
-import { createStopLadder, isEndedByPerson } from './orchestration/stop-ladder.js';
+import { createStopLadder } from './orchestration/stop-ladder.js';
 import { MAX_PREREQUISITE_RESUMES, resolvedPrerequisites, yieldsToPrerequisite } from './orchestration/resolved-prerequisites.js';
 import { contextStopOf, fitsNow, withoutContextStop } from './orchestration/context-hold.js';
 import { CONTEXT_WINDOW_EXCEEDED } from './orchestration/turn-context.js';
@@ -1036,7 +1036,7 @@ function cardWithMetadata(card, patch, at, principal) {
   });
 }
 
-// What an ended card keeps once its pauses are gone.
+// What a card that ends now keeps of its pauses.
 function withoutPauses(card) {
   let pauses = cardPauses(card);
   let { pauseReasons, ...metadata } = card.metadata ?? {};
@@ -5100,6 +5100,7 @@ export function createWorkflowBoardService(opts = {}) {
       lifecycle: 'idle',
       columnId: targetColumnId,
       metadata,
+      ...(byPerson ? withoutPauses({ ...card, metadata }) : {}),
       version: card.version + 1,
       updatedAt: ts,
       updatedBy: principal.label,
@@ -5607,21 +5608,11 @@ export function createWorkflowBoardService(opts = {}) {
     }
   }
 
-  // The owner ended the card or the task above it, so no pause holds it for later. A pause on any other closed card stays:
-  // it keeps the working copy of the card.
-  function isOverForGood(card) {
-    return Boolean(closedAs(card)) && (isEndedByPerson(card) || stopLadder.isTaskOver(card));
-  }
-
   // A closed card asks nobody, waits for nobody and recovers no run. What is still open below an ended task closes with it.
   function clearClosedCards(board, principal) {
     for (let card of boardWorkCards(board.id)) {
       if (stopLadder.isTaskOver(card) && !closedAs(card) && !activeRunForCard(card.id)) {
         card = cancelDependentCard(board, clone(card), principal, 'The task was closed without this part.');
-      }
-      if (cardPauses(card).length && isOverForGood(card)) {
-        card = cardWithMetadata(card, withoutPauses(card), now(), principal);
-        stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: card }], sourceForPrincipal(principal));
       }
       let { orchestratorBlock, runRecovery, escalation } = card.metadata ?? {};
       if (!closedAs(card) || !(orchestratorBlock || runRecovery || escalation?.kind === 'needs_human')) continue;
@@ -11990,6 +11981,27 @@ export function createWorkflowBoardService(opts = {}) {
     return { ops, complete: true, valid, preserveAcknowledgments };
   }
 
+  // An open card works while a run is in progress or a paused one goes on to its checkpoint. A paused run without a known
+  // worker keeps its slot until the end of that worker is proven, but its card does not work. The state is read and written
+  // in one step, so an edit or a resume during the pass is kept.
+  function correctLifecycles(board, runtimeTasks, stopEnd, principal) {
+    if (!gate('daemon.bookkeeping', principal, { boardId: board.id }).ok) return;
+    let isSuspending = run => run.status === 'paused' && holdsRunSlot(run) && (pendingDispatches.has(run.id)
+      || (run.taskIds.some(id => runtimeTasks.get(id) && !['lost', 'stale'].includes(runtimeStatusForTaskId(runtimeTasks, id)))
+        && stopEnd(run.stopRequest ?? null, runTaskRecords(run, runtimeTasks), run.workerProcesses) !== 'ended'));
+    let ops = [];
+    for (let card of boardWorkCards(board.id)) {
+      if (!['idle', 'running'].includes(card.lifecycle) || closedAs(card)) continue;
+      let runs = storedRunsOf(card.id);
+      let suspends = runs.some(isSuspending);
+      let works = suspends || runs.some(run => RUNNING_RUN_STATUSES.has(run.status));
+      if (card.lifecycle === 'running' ? works : !suspends) continue;
+      let lifecycle = suspends ? 'running' : liveQueueEntryForCard(board.id, card.id) ? 'queued' : 'idle';
+      ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: cardWithMetadata(clone(card), { lifecycle }, now(), principal) });
+    }
+    if (ops.length) stateGraph.commit(ops, sourceForPrincipal(principal));
+  }
+
   async function reconcileWorkflowRuntimeTasks(filter = {}, runtimeTasks = readStateGraphRuntimeTasks(), { drive = false } = {}) {
     // Schedule/projection-driven board self-reconciliation: the board's own automation
     // commits these runtime transitions, so the committing identity is the daemon.
@@ -12100,7 +12112,6 @@ export function createWorkflowBoardService(opts = {}) {
         });
         ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: card });
       }
-      let settledPauses = new Set();
       // Token backfill (timing-safe): a run's status can terminalize from its task before the
       // worker's token total lands on the task record (results persist asynchronously). Terminal
       // runs are not reprocessed below, so backfill their token total here while the runtime task is
@@ -12112,10 +12123,12 @@ export function createWorkflowBoardService(opts = {}) {
         let settled = pending && run.taskIds.length && run.taskIds.every(id => {
           let status = runtimeStatusForTaskId(runtimeTasks, id);
           let task = runtimeTasks.get(id);
-          // A worker that ended without an answer, for example over a restart, never reports its checkpoint.
-          if (!task) return stopEnd(run.stopRequest ?? null, [], run.workerProcesses) === 'ended';
-          if (['lost', 'stale'].includes(status)) {
+          if (run.suspension.supersededByRevision && ['lost', 'stale'].includes(status)) {
             return task.continuity?.outcome === 'lost' || taskWorkerState(task) === WORKER_EXITED;
+          }
+          // A worker that ended without an answer, for example over a restart, never reports its checkpoint.
+          if (!task || ['lost', 'stale'].includes(status)) {
+            return stopEnd(run.stopRequest ?? null, runTaskRecords(run, runtimeTasks), run.workerProcesses) === 'ended';
           }
           return task?.suspended || RUNTIME_DONE_STATUSES.has(status)
             || ['error', 'failed', 'cancelled'].includes(status);
@@ -12136,13 +12149,6 @@ export function createWorkflowBoardService(opts = {}) {
           if (!keepsRequest && checkpointLease && (!checkpointLease.runId || checkpointLease.runId === run.id)) {
             ops.push({ op: 'delete', path: `workflowLeases/${run.cardId}` });
           }
-          settledPauses.add(run.id);
-          continue;
-        }
-        if (run.status === 'paused' && !pending && isOverForGood(card)) {
-          ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput({
-            ...run, status: 'stopped', completedAt: currentNow,
-          }, { id: run.id, now: currentNow, updatedAt: currentNow }) });
           continue;
         }
         if (drive && pending && run.suspension.pendingRequest) pendingPauses.push(run.id);
@@ -12169,15 +12175,6 @@ export function createWorkflowBoardService(opts = {}) {
           },
           { id: run.id, now: currentNow, updatedAt: run.updatedAt ?? currentNow },
         ) });
-      }
-      // A paused card works only until its run has stopped, and not when no task of the run is known. A resume sets it to
-      // running again.
-      let mayWork = run => holdsRunSlot(run) && !settledPauses.has(run.id)
-        && (run.status !== 'paused' || pendingDispatches.has(run.id) || runTaskRecords(run, runtimeTasks).length > 0);
-      if (card.lifecycle === 'running' && !allRuns.some(mayWork)) {
-        let lifecycle = liveQueueEntryForCard(board.id, card.id) ? 'queued' : 'idle';
-        card = cardWithMetadata(card, { lifecycle }, currentNow, principal);
-        ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: card });
       }
       let runs = allRuns.filter(run => RUNNING_RUN_STATUSES.has(run.status))
         .map(run => runWithLinkedRuntimeTasks(run, runtimeTasks));
@@ -13442,6 +13439,7 @@ export function createWorkflowBoardService(opts = {}) {
         for (let turn of settledTurns.values()) applyTurnDependencies(board, turn, principal);
       }
     }
+    correctLifecycles(board, runtimeTasks, stopEnd, principal);
     for (let id of pendingPauses) await deliverPendingPause(id, proxyManager, principal);
     // on_enter drive (opt-in): an auto-advanced card (e.g. into quality-audit) only fires its
     // destination column's on_enter automation on the explicit transition/create paths today. The
@@ -18087,6 +18085,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (!resumeGate.ok) return resumeGate;
     let actor = principal.label;
     let card = getCard(cardId);
+    // Nothing goes on below an ended task, and the pause keeps the files of the card.
+    if (closedAs(card) && stopLadder.isTaskOver(card)) return { ok: true, card, run: null, resumedRunIds: [] };
     let ts = now();
     // A paused run reports again: a task that reached its safe checkpoint ends the run as suspended and the
     // card is queued to continue the session (reconcile); a task that has not reached it goes on, the
@@ -18104,7 +18104,7 @@ export function createWorkflowBoardService(opts = {}) {
     ];
     // Another pause on this card or above it keeps its runs paused until that one is lifted too.
     let stillPaused = pauseOver({ ...card, blockers });
-    let pausedRuns = stillPaused || (closedAs(card) && stopLadder.isTaskOver(card)) ? [] : getRunsForCard(card.id)
+    let pausedRuns = stillPaused ? [] : getRunsForCard(card.id)
       .filter(item => item.status === 'paused' && !item.suspension?.supersededByRevision);
     let resumedRunOps = pausedRuns.map(item => ({
       op: 'set',
@@ -18508,7 +18508,8 @@ export function createWorkflowBoardService(opts = {}) {
         sideEffects: ends ? await endsBelow() : [],
       };
     }
-    let running = storedRunsOf(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status) || run.status === 'paused');
+    // An agent does not end a run that is paused.
+    let running = storedRunsOf(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status) || (byPerson && run.status === 'paused'));
     let control = running ? await controlWorkItem({
       cardId,
       action: 'cancel',
