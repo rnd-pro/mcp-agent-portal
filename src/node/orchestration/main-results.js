@@ -1,16 +1,18 @@
 // What a MAIN card waits for while its child cards work, and when its result is ready for the owner. A child that
 // decomposed further stands for the cards below it. MAIN is woken for a child that closed, stopped or asks, not
-// for every stage a child completes; its card stays open until the owner accepts the result.
+// for every stage a child completes; its card stays open until the owner accepts the result, or until the row shows that
+// no separate acceptance is required (owner-acceptance.js).
 import { hasActiveEscalation } from '../../iso/workflow-board.js';
 import { auditHolds } from '../owner-controls/independent-audit.js';
 import { boundedAnswer, decidingTurn } from '../run-answer-turns.js';
 import { isDecidingTurn, isOrchestratorRun } from '../workflow-orchestrator-return.js';
 import { lastWorkflowResult } from '../workflow-run-markers.js';
 import { isStoppedByPerson } from './next-actor.js';
+import { leavesNothingOpen } from './owner-acceptance.js';
 
 const SUMMARY_LIMIT = 3_500;
 const WAIT_LINE = /^[ \t]*WAIT_FOR[ \t]*:/m;
-const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
+const CONTROL_LINES = /^[ \t]*(?:WORKFLOW_RESULT|OPEN_FOR_OWNER)[ \t]*:.*$/gim;
 
 /**
  * What proves that an open card goes on without MAIN. A state nobody foresaw proves nothing.
@@ -197,7 +199,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
    * @param {object} run
    * @param {string|null} answer
    * @param {number} at
-   * @returns {{runId: string, revision: number|null, summary: string, at: number}|null}
+   * @returns {{runId: string, revision: number|null, summary: string, at: number, nothingOpen?: boolean}|null}
    */
   function resultOf(card, run, answer, at) {
     let text = decidingTurn(answer);
@@ -209,6 +211,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return {
       runId: run.id,
       revision,
+      ...(leavesNothingOpen(text) ? { nothingOpen: true } : {}),
       summary: rejectedNote(children) + boundedAnswer(text.replace(CONTROL_LINES, '').trim(), SUMMARY_LIMIT),
       at,
     };
@@ -218,7 +221,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
    * The result that waits for the owner's acceptance. A newer turn, a newer input revision, a reopened
    * child or a child outcome the turn could not read ends it.
    * @param {object} card
-   * @returns {{runId: string, revision: number|null, summary: string, at: number}|null}
+   * @returns {{runId: string, revision: number|null, summary: string, at: number, nothingOpen?: boolean}|null}
    */
   function pendingResult(card) {
     let result = card.metadata?.awaitingAcceptance;
@@ -251,6 +254,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     progress: (card, ownOf) => progressWithBelow(card, new Map(), ownOf),
     resultOf,
     undeliveredChild,
+    unusedRoute,
     workBelow,
   };
 }

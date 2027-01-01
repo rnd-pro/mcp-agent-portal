@@ -52,7 +52,7 @@ const QUIET = new Set(['no_remote', 'not_permitted', 'permission_malformed', 'ex
  * @param {() => number} deps.now
  * @param {string} deps.source
  * @param {(projectId: string|null, repository: string) => Promise<any>} deps.ruleOf see milestoneSavesRule
- * @param {(cardId: string) => 'open'|'closed'|'gone'} deps.placeOf
+ * @param {(cardId: string) => 'open'|'kept'|'closed'|'gone'} deps.placeOf `kept`: closed, and its task still needs the record
  * @param {(cardId: string) => boolean} deps.isBusy a run or a commit decision is open
  * @param {(cardId: string, kind: string, detail: string, eventId: string) => void} deps.notify adds a return to the card
  * @param {{ repositoryOf?: (url: string) => string|null, pushMs?: number }} [options] test seams

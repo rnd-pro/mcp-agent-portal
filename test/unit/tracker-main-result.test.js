@@ -12,10 +12,9 @@ import { recordContextWindow } from '../../src/node/resource-policy/context-budg
 import { TaskRouter } from '../../src/node/proxy/task-router.js';
 import {
   AGENT, DAY, ENDED_PID, HOUR, HUMAN, LAYOUT, MAIN, REPORT, THEME,
-  closeTasks, decide, endTurn, failedAttempt, harnesses, open, projectSplit, recoveringProject, started,
+  closeTasks, decide, endTurn, failedAttempt, harnesses, open, projectSplit, recoveringProject, reviewedResult, started,
 } from './fixtures/tracker-task-board.js';
 import { appendChatMessage, createChat, deleteChat, flushChatWrites } from '../../src/node/config-store.js';
-import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import { callerRefusal } from '../../src/node/server/principal.js';
 import { callerFromTaskSecret } from '../../src/node/server/agent-identity-resolver.js';
 import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
@@ -846,39 +845,6 @@ async function delivered(options = {}) {
   await harness.tick();
   await harness.poll();
   return harness;
-}
-
-function reviewedResult(h, id, commits) {
-  h.closeChild(id);
-  let artifactRevision = 'reviewed';
-  let proof = {
-    runId: 'review-' + id,
-    artifactRevision,
-    scopeRevision: scopeRevision(h.card(id)),
-    at: h.clock.value++,
-  };
-  h.sg.set('workflowChecks/' + id, {
-    cardId: id,
-    checks: {
-      audit: {
-        ...proof,
-        status: 'passed',
-        source: 'review_run',
-        signedBy: 'code-reviewer',
-      },
-    },
-  });
-  h.patchCard(id, {
-    commitDecision: {
-      ...proof,
-      decision: commits.length ? 'committed' : 'no_commit',
-      reason: 'Accepted the verified result.',
-      commits,
-    },
-    releasedArtifactRevision: artifactRevision,
-    publication: { commits: commits.map(sha => ({ sha })) },
-    ...(commits.length ? { commitApproval: { artifactRevision, committedSha: commits.at(-1) } } : {}),
-  });
 }
 
 describe('the result of a MAIN task on its row', () => {

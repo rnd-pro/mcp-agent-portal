@@ -77,6 +77,7 @@ export function fencedDispatcher(dispatcher, fence) {
     ...(dispatcher.locate ? { locate: (task, sessionId) => dispatcher.locate(task, sessionId) } : {}),
     ...(dispatcher.handoff ? { handoff: sessionId => dispatcher.handoff(sessionId) } : {}),
     ...(dispatcher.retryPush ? { retryPush: cardId => dispatcher.retryPush(cardId) } : {}),
+    ...(dispatcher.acceptanceGap ? { acceptanceGap: (sessionId, task) => dispatcher.acceptanceGap(sessionId, task) } : {}),
     ...(dispatcher.rests ? { rests: sessionId => dispatcher.rests(sessionId) } : {}),
     ...(dispatcher.applyEvent ? {
       applyEvent(sessionId, task, event) {
