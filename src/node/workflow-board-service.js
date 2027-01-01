@@ -5352,10 +5352,11 @@ export function createWorkflowBoardService(opts = {}) {
       .map(event => event.createdAt));
   }
 
-  // How often a delivery resumed the card since a person gave it input or a stage of it ended.
+  // How often a delivery resumed the card since a person gave it input or an audit of it passed. Agents can repeat
+  // execute stages and failed audits without progress, so those do not count.
   function prerequisiteResumes(card) {
     let { count = 0, at = 0 } = card.metadata?.prerequisiteResumes ?? {};
-    return ownerInputAt(card) > at || stageRunsSince(card, at).some(run => run.status === 'completed') ? 0 : count;
+    return ownerInputAt(card) > at || storedRunsOf(card.id).some(run => run.auditRevision?.passedAt > at) ? 0 : count;
   }
 
   // A delivery after this time is unknown to the turns of the card: the last one started before it.
@@ -9946,7 +9947,7 @@ export function createWorkflowBoardService(opts = {}) {
       reason = `${mainStop.reason} MAIN could not decide on it: ${reason}`;
     }
     if (yieldsToPrerequisite(marker) && prerequisiteResumes(card) >= MAX_PREREQUISITE_RESUMES) {
-      reason = `${sentence(reason)} Delivered prerequisites resumed this card ${MAX_PREREQUISITE_RESUMES} times without a completed stage, so another delivery does not resume it.`;
+      reason = `${sentence(reason)} Delivered prerequisites resumed this card ${MAX_PREREQUISITE_RESUMES} times without a passed audit, so another delivery does not resume it.`;
     }
     let metadata = withoutCardWait({ ...asObject(card.metadata), orchestratorBlock: { ...marker, detail: reason, at: ts } });
     delete metadata.orchestratorTurn;

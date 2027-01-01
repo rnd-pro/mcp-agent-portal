@@ -875,9 +875,10 @@ This covers the retry limit, the return limit and a missing permission that the
 orchestrator reported. It grants no permission and renews no restart that an
 orchestrator ordered. The same delivery lifts no later stop, and a rejected or
 cancelled card, or one that was done before it was linked, lifts none. Deliveries
-resume a card three times; after that it needs a completed execute or audit stage
-or new input of a person. A card that rests before its publication still waits for
-a person there and gets no queued start.
+resume a card three times; after that it needs a passed audit or new input of a
+person. A completed execute stage or a failed audit does not count. A card that
+rests before its publication still waits for a person there and gets no queued
+start.
 A stop by a person, a pause, a question to the owner, an undecided turn, a restart
 or root limit, a failed recovery and a refused route stay as they are.
 

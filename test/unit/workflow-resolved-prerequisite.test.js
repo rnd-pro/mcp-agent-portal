@@ -316,7 +316,7 @@ describe('a delivered prerequisite answers the stop of a card', () => {
     assert.deepEqual({ count, restartedAt }, { count: 0, restartedAt: 1 });
   });
 
-  it('resumes three times without a completed stage, and again after input of a person', async () => {
+  it('resumes three times without a passed audit, and again after input of a person', async () => {
     let harness = await startedCard();
     let deliverNext = async id => {
       await harness.finish('b', DENIED);
@@ -330,7 +330,7 @@ describe('a delivered prerequisite answers the stop of a card', () => {
       await assertResumedOnce(harness, turns);
     }
     await deliverNext('small-4');
-    assert.match(blockOf(harness).detail, /resumed this card 3 times without a completed stage, so another delivery does not resume it/);
+    assert.match(blockOf(harness).detail, /resumed this card 3 times without a passed audit, so another delivery does not resume it/);
     await assertStays(harness, blockOf(harness), 4, 'the limit');
     harness.service.replyToCard({ cardId: 'b', body: 'Use the other checkout.' }, HUMAN);
     await harness.tick();
@@ -338,6 +338,48 @@ describe('a delivered prerequisite answers the stop of a card', () => {
     await deliverNext('small-5');
     await assertResumedOnce(harness, 5);
   });
+
+  for (let [name, stage, resumes] of [
+    ['a failed audit', 'audit', false],
+    ['a completed execute stage', 'execute', false],
+    ['a passed audit', 'audit', true],
+  ]) {
+    it(`counts ${resumes ? 'anew' : 'on'} after ${name}`, async () => {
+      let harness = await startedCard();
+      let deliverNext = async id => {
+        harness.readyCard(id, { columnId: 'ideas', projectId: 'docs' });
+        await linkTo(harness, id);
+        await deliver(harness, id);
+      };
+      for (let turns of [1, 2, 3]) {
+        await harness.finish('b', DENIED);
+        await deliverNext(`small-${turns}`);
+        await assertResumedOnce(harness, turns);
+      }
+      await harness.finish('b', DENIED);
+      let at = harness.clock.value++;
+      harness.sg.set('workflowRuns/stage-b', {
+        ...harness.runOf('b'),
+        id: 'stage-b',
+        taskIds: [],
+        status: 'completed',
+        startedAt: at,
+        completedAt: at,
+        projectOrchestrator: undefined,
+        roleRouting: {
+          stage,
+        },
+        ...(resumes ? {
+          auditRevision: {
+            passedAt: at,
+          },
+        } : {}),
+      });
+      await deliverNext('small-4');
+      if (resumes) await assertResumedOnce(harness, 5);
+      else await assertStays(harness, blockOf(harness), 5, name);
+    });
+  }
 
   it('keeps one queued turn over a restart between the release and the start', async () => {
     let harness = await stoppedCard();
