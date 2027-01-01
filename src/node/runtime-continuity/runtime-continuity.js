@@ -311,7 +311,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
       if (desktopTrialHeld()) return;
       if (ownershipChecks(false).some(check => check.state !== 'ok')) return;
       try {
-        if (!admissionHold()) results.report();
+        if (!admissionHold()) results.recheck();
         handoverError = null;
       } catch (error) {
         let message = error.message ?? String(error);

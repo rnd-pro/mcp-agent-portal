@@ -243,6 +243,18 @@ describe('unified Kanban board data', () => {
     assert.equal(waitingChip(face).label, 'Waiting: orchestrator busy');
   });
 
+  it('labels a stopped card with its reason and time', () => {
+    let chip = waitingChip({
+      waiting: {
+        reason: 'stopped',
+        since: Date.UTC(2026, 0, 2, 3, 4),
+        message: 'Nothing is queued.',
+      },
+    });
+    assert.equal(chip.label, 'Stopped: nothing continues it');
+    assert.match(chip.title, /since .+ · Nothing is queued\./);
+  });
+
   it('aggregates tokens over runs with sub-agents and shows the route, role and hierarchy', async () => {
     let parent = card('parent', 'alpha', { columnId: 'in-progress' });
     let child = card('child', 'alpha', { columnId: 'quality-audit', parentCardId: parent.id, dependsOn: [{ cardId: parent.id }] });

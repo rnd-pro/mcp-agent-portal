@@ -9,6 +9,7 @@ const PROMPT_TEXT_LIMIT = 6_000;
 const FULL_TEXT_LIMIT = 40_000;
 const UNATTRIBUTED_TEXT_CAP = 20;
 const NAME_LIMIT = 80;
+const REASON_LIMIT = 200;
 // Room for the closing line with its notes.
 const NOTE_ROOM = 300;
 export const STATUS_LIST_CAP = 5;
@@ -48,6 +49,7 @@ export const STATUS_LIST_CAP = 5;
  * @property {{version: Reading, commit: Reading, update: {state: Reading, checkedAt: Reading}}} app
  * @property {{heapUsed: Reading, heapLimit: Reading, rss: Reading, chatWritesWaiting: Reading}} backend the backend process: heap of the app thread (MB), its heap limit (MB), resident memory of the whole process (MB), chat files not yet on disk
  * @property {{count: Reading, items: object[], otherProjects: number}} pausedRuns paused workflow runs: state and observed end times
+ * @property {{count: Reading, items: Array<{cardId: string, projectId: string|null, since: number, reason: string}>, otherProjects: number}} stoppedCards open cards that nothing continues
  * @property {{kind: 'main'}|{kind: 'project', projectId: string}|{kind: 'totals'}} scope
  */
 
@@ -112,6 +114,7 @@ function withSafeNames(item) {
   for (let field of ['projectId', 'taskId', 'cardId', 'agent', 'runId']) {
     if (field in next) next[field] = nameText(next[field]);
   }
+  if (next.reason) next.reason = nameText(next.reason, REASON_LIMIT);
   if (next.taskIds) next.taskIds = next.taskIds.slice(0, 20).map(taskId => nameText(taskId));
   if (next.lease) next.lease = { ...next.lease, runId: nameText(next.lease.runId) };
   return next;
@@ -167,6 +170,7 @@ export function scopeRuntimeSnapshot(snapshot, scope) {
   let operations = split(snapshot.operations.items);
   let browsers = split(snapshot.browsers.items);
   let pausedRuns = split(snapshot.pausedRuns.items);
+  let stoppedCards = split(snapshot.stoppedCards.items);
   return {
     ...snapshot,
     scope: scope.kind === 'project' ? { ...scope, projectId: nameText(scope.projectId) } : scope,
@@ -174,6 +178,11 @@ export function scopeRuntimeSnapshot(snapshot, scope) {
       ...snapshot.pausedRuns,
       items: pausedRuns,
       otherProjects: snapshot.pausedRuns.items.length - pausedRuns.length,
+    },
+    stoppedCards: {
+      ...snapshot.stoppedCards,
+      items: stoppedCards,
+      otherProjects: snapshot.stoppedCards.items.length - stoppedCards.length,
     },
     agents: {
       ...snapshot.agents,
@@ -211,6 +220,7 @@ export function limitRuntimeItems(snapshot, cap = STATUS_LIST_CAP) {
       unattributed: snapshot.browsers.unattributed.slice(0, cap),
     },
     pausedRuns: { ...snapshot.pausedRuns, items: snapshot.pausedRuns.items.slice(0, cap) },
+    stoppedCards: { ...snapshot.stoppedCards, items: snapshot.stoppedCards.items.slice(0, cap) },
   };
 }
 
@@ -299,6 +309,15 @@ function pausedText(item, now) {
 }
 
 /**
+ * @param {{cardId: string, projectId: string|null, since: number, reason: string}} item
+ * @param {number} now
+ * @returns {string}
+ */
+function stoppedText(item, now) {
+  return `stopped card ${item.cardId}${item.projectId ? ` (project ${item.projectId})` : ''} since ${clockAt(item.since, now)}: ${item.reason}`;
+}
+
+/**
  * The item lines that fit into `room` characters.
  * @param {string[]} lines
  * @param {number} room
@@ -334,11 +353,13 @@ export function renderRuntimeSnapshotText(snapshot, now, { full = false } = {}) 
   // Items have no time of their own: they were seen when the snapshot was taken.
   let seen = now - snapshot.takenAt > SAMPLE_LIMIT_MS ? ` (seen ${clockAt(snapshot.takenAt, now)}, old)` : '';
   let pausedItems = snapshot.pausedRuns.items;
+  let stoppedItems = snapshot.stoppedCards.items;
   let lists = [
+    ...stoppedItems.slice(0, cap).map(item => `- ${stoppedText(item, now)}${seen}`),
     ...pausedItems.slice(0, cap).map(item => `- ${pausedText(item, now)}${seen}`),
     ...items.slice(0, cap).map(item => `- ${itemText(item, now)}${seen}`),
   ];
-  let hidden = items.length + pausedItems.length - lists.length;
+  let hidden = items.length + pausedItems.length + stoppedItems.length - lists.length;
   let unattributed = snapshot.browsers.unattributed;
   let shownUnattributed = unattributed.slice(0, Math.min(cap, UNATTRIBUTED_TEXT_CAP));
   let unattributedText = shownUnattributed.map(entry => `browser pid ${entry.pid} started ${clockAt(entry.startedAt, now)} (${nameText(entry.name)})${seen}`).join('; ');
@@ -359,6 +380,7 @@ export function renderRuntimeSnapshotText(snapshot, now, { full = false } = {}) 
     `- Agents running: ${readingText(snapshot.agents.running, now, { ...sample, format: String })} on this computer${otherAgents}`,
     `- Queue waiting for an agent slot: ${readingText(snapshot.queue.waiting, now, { ...sample, format: String })}`,
     pausedCountLine(snapshot.pausedRuns, now),
+    ...(snapshot.stoppedCards.count.value === 0 ? [] : [`- Stopped cards, which nothing continues: ${readingText(snapshot.stoppedCards.count, now, { ...sample, format: String })}${snapshot.stoppedCards.otherProjects ? `, ${snapshot.stoppedCards.otherProjects} not in this project` : ''}`]),
     `- Operations registered with Agent Pool: tests ${readingText(operations.tests.running, now, { ...sample, format: value => `${value} running` })}, ${readingText(operations.tests.queued, now, { ...sample, format: value => `${value} queued` })}; builds ${readingText(operations.builds.running, now, { ...sample, format: value => `${value} running` })}, ${readingText(operations.builds.queued, now, { ...sample, format: value => `${value} queued` })}; servers ${readingText(operations.servers.running, now, { ...sample, format: value => `${value} running` })}${operations.otherProjects ? `, ${operations.otherProjects} not in this project` : ''}`,
     `- Browsers: ${readingText(snapshot.browsers.totals.running, now, { ...sample, format: value => `${value} running` })}, ${readingText(snapshot.browsers.totals.leftOver, now, { ...sample, format: value => `${value} left over from finished runs` })}${otherBrowsers}`,
     `- Not attributed browsers: ${readingText(snapshot.browsers.notAttributed, now, { ...sample, format: String })}${unattributedText ? `; ${unattributedText}${unattributedMore > 0 ? ` (+${unattributedMore} more)` : ''}` : (snapshot.scope.kind === 'main' ? '' : ' (pids listed for the Workspace Coordinator only)')}`,

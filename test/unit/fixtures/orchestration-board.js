@@ -62,6 +62,7 @@ export function makePool({ firstTask = 0 } = {}) {
  * @param {boolean} [options.load] load the state found in `dir`
  * @param {() => number} [options.now]
  * @param {() => object|null} [options.runtimeActivation] the runtime activation the owner controls use
+ * @param {(stopped: object[], boardId: string) => void} [options.onLivenessAlert]
  */
 export function createBoardHarness(options = {}) {
   let dir = options.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'orchestration-board-'));
@@ -91,6 +92,7 @@ export function createBoardHarness(options = {}) {
     proxyManager: pool.proxy,
     defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
     runtimeActivation: options.runtimeActivation,
+    onLivenessAlert: options.onLivenessAlert,
   });
   let board = service.ensureBoard();
   service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, actor: 'test', reason: 'test' });

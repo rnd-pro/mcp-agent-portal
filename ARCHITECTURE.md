@@ -268,6 +268,32 @@ using the protocol recorded on that run, or moves the card with the `transition`
 edge. A running turn changes the lifecycle. An undecided turn, a repeated plan, a refused orchestrator route
 or an exhausted automatic retry limit records a visible `guard` wait. The card stays in its stage.
 
+The board pass audits liveness without a model (`auditBoardLiveness`). A card has stopped when it rests in an automatic
+column longer than the column's stale age, and no run, queue entry, retry, person, prerequisite or child card proves
+that it goes on. A queue entry proves nothing while the card has a blocker. That covers cards that never ran, waits for
+a stopped card, a recovery past its due time and idle MAIN chains. A card that a person has to start or move on has not
+stopped, nor has one that only waits for it. The audit judges each card once (`orchestration/stop-verdicts.js`): the set
+of cards that can go on grows through the prerequisites until nothing changes, and the rest, circles included, has
+stopped. The pass moves and starts nothing for a stop: it records reason and time once in `metadata.stoppedSince`, logs
+a new stop once (for a waiting card also another stopped prerequisite or cause), and removes the record when the card
+goes on or the board is stopped or in maintenance. The card view shows it as `stopped`, and the runtime snapshot names
+it to MAIN and to the project's own orchestrator. The record of a recovery is no run. A dependency wait past 24 hours
+returns to the orchestrator only when no prerequisite is proven to go on.
+
+Cards whose files are held by a card that nothing continues have stopped too: the orchestrator of the holder gets one
+return for all of them, with the cards, the files and the reasons, as soon as it can start, and decides.
+
+A worker that ends while a pause a person asked for holds its card (`suspension.byPerson`), or that such a pause stops
+at its checkpoint, uses up no automatic resume, recovery attempt or run of the run limit. A pause of the tracker row is
+one of a person, and a person can take over the pause of an agent. A pause by an agent alone counts.
+
+MAIN hears of its restart or update once by its result. One that gives none within the limit of its recorded phase plus
+10 minutes, with no update helper running, is reported once as `stalled` with phase, times and evidence
+(`change-results.js`), and its card gets one turn to decide. It has to stay past that time for 24 periodic checks of one
+process in a row, about two minutes, so that after a sleep of the computer the change can go on or end first. A
+publication step that needs longer to end itself after a long sleep is still reported as `stalled` before its result.
+Nothing is repeated, and a later result is still delivered.
+
 A parent card hears of a child once per outcome (`src/node/orchestration/child-outcomes.js`): the child closed with no
 work open below it, stopped, or asks a person. A finished stage run of an open child is not reported. A failed run is
 reported at once only when nothing restarts the child. An actionable intermediate return is routed as it is raised.

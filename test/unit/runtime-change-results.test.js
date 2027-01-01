@@ -13,6 +13,7 @@ import { createChangeResults, supervisorFailureFile } from '../../src/node/runti
 import { cancelAbandonedHandover, cancelInterruptedDrain } from '../../src/node/runtime-continuity/desktop-handover.js';
 import { takeHelperLock } from '../../src/node/runtime-continuity/desktop-helper-lock.js';
 import { handoverFile, readHandover, writeDurable } from '../../src/node/runtime-continuity/desktop-recovery.js';
+import { publicationFile } from '../../src/node/runtime-continuity/development-publication.js';
 import { commitOnMain } from '../../src/node/runtime-continuity/development-releases.js';
 import { managedRestartFile } from '../../src/node/runtime-continuity/managed-restart.js';
 import { attachRuntimeContinuity, claimRuntimeGeneration } from '../../src/node/runtime-continuity/runtime-continuity.js';
@@ -92,6 +93,109 @@ describe('the result of a restart or an update', () => {
     results.report();
     assert.deepEqual([signals().length, wakes, entry().pending, entry().failed], [1, 1, false, false]);
     assert.match(runtimeSignalText(signals()[0]), /change-1: done after 2 s, 2 running tasks were suspended/);
+  });
+
+  describe('a change without a result', () => {
+    const MINUTE = 60_000;
+    let now;
+
+    beforeEach(() => {
+      now = Date.now();
+      results = createChangeResults({
+        stateDir,
+        stateGraph: graph,
+        claimed: () => /** @type {any} */ ({ commit: COMMIT, generation: 4, activationId: null }),
+        wake: () => { wakes++; },
+        now: () => now,
+      });
+    });
+
+    function recheck(times = 24) {
+      for (let pass = 0; pass < times; pass += 1) results.recheck();
+    }
+
+    let open = right => saveRecord(graph, {
+      id: 'change-1',
+      right,
+      action: 'apply',
+      taskId: 'task-main',
+      pending: true,
+      failed: false,
+      at: new Date(now).toISOString(),
+    });
+
+    it('is told to MAIN once past its deadline, stays open and still reports its result', () => {
+      open('restart');
+      restart({ phase: 'stop_backend', requestedAt: now, updatedAt: now, fromGeneration: 3, backend: { pid: 41 } });
+      now += 5 * MINUTE;
+      recheck();
+      assert.deepEqual(signals(), [], 'a slow restart is no stall');
+      now += 10 * MINUTE;
+      recheck(23);
+      results.report();
+      assert.deepEqual(signals(), [], 'the code that ends the change acts first');
+      recheck();
+      assert.deepEqual([signals().length, wakes, entry().pending], [1, 1, true]);
+      let text = runtimeSignalText(signals()[0]);
+      for (let part of [/restart change-1 gave no result/, /phase stop_backend/, /Backend process 41/, /Nothing was repeated/]) assert.match(text, part);
+      restart({ requestedAt: now, updatedAt: now });
+      results.report();
+      assert.deepEqual([signals().map(signal => signal.outcome), entry().pending], [['stalled', 'done'], false]);
+    });
+
+    it('is no stall after a sleep of the computer when the change then goes on or ends', () => {
+      open('update');
+      let publish = change => writeDurable(publicationFile(stateDir), { id: 'change-1', phaseAt: now, updatedAt: now, ...change });
+      publish({ phase: 'building' });
+      now += 480 * MINUTE;
+      recheck(20);
+      publish({ phase: 'verifying' });
+      recheck(20);
+      assert.deepEqual(signals(), []);
+      now += 480 * MINUTE;
+      recheck(20);
+      publish({ phase: 'failed', reason: 'The build failed.' });
+      recheck();
+      assert.deepEqual(signals().map(signal => signal.outcome), ['cancelled']);
+    });
+
+    it('is no stall while the update helper runs, and one when it is gone', () => {
+      open('update');
+      let workDir = path.join(stateDir, 'work');
+      let lock = path.join(workDir, 'helper.lock');
+      fs.mkdirSync(workDir);
+      fs.writeFileSync(lock, JSON.stringify(readProcessIdentity(process.pid)));
+      handover({ phase: 'snapshotting', workDir, updatedAt: now });
+      now += 600 * MINUTE;
+      recheck();
+      assert.deepEqual(signals(), []);
+      fs.unlinkSync(lock);
+      recheck();
+      assert.deepEqual([signals().length, signals()[0].phase], [1, 'snapshotting']);
+    });
+
+    it('follows the limit of a publication phase', () => {
+      open('update');
+      writeDurable(publicationFile(stateDir), { id: 'change-1', phase: 'building', phaseAt: now, updatedAt: now });
+      now += 95 * MINUTE;
+      recheck();
+      assert.deepEqual(signals(), [], 'a long build works');
+      now += 10 * MINUTE;
+      recheck();
+      assert.equal(signals()[0]?.phase, 'building');
+    });
+
+    it('names a missing or an unreadable record', () => {
+      open('update');
+      now += 60 * MINUTE;
+      recheck();
+      assert.match(signals()[0].detail, /No record of the operation exists/);
+      saveRecord(graph, { ...entry(), id: 'change-2' });
+      handover({});
+      fs.writeFileSync(handoverFile(stateDir), '{');
+      for (let pass = 0; pass < 24; pass += 1) assert.throws(() => results.recheck());
+      assert.match(signals().at(-1).detail, /cannot be read/);
+    });
   });
 
   it('keeps the result of a restart when the next one begins before the recheck', async () => {

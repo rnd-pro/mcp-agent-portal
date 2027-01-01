@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { NO_CONTENT_REVISION } from '../../src/node/project-graph/content-revision.js';
+import { normalizeWorkflowReturnEvent } from '../../src/iso/workflow-board.js';
 import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import { filesRevision } from '../../src/node/shared-copy/copy-files.js';
 import { StateGraph } from '../../src/node/state-graph.js';
@@ -741,5 +742,163 @@ describe('board with one shared copy', () => {
     await service.reconcileWorkflowRuntimeTasks({ boardId: runOf('one').boardId }, new Map(), { drive: true });
     assert.equal(copyOf('one').retained, undefined);
     assert.equal(fs.existsSync(copyOf('one').path), true);
+  });
+});
+
+describe('a card that waits for the files of another card', () => {
+  async function ticks(count) {
+    for (let tick = 0; tick < count; tick += 1) {
+      clock += 61_000;
+      await service.reconcileTick.tickOnce();
+    }
+  }
+
+  let runsOf = id => Object.values(stateGraph.get('workflowRuns')).filter(run => run.cardId === id);
+  let turnsOf = id => runsOf(id).filter(run => run.status !== 'recovery_detected');
+  let fileNotices = () => cardOf('holder').metadata.returns.filter(event => event.eventId?.startsWith('file-claims-stop:'));
+
+  // The audit of the holder passed, and its files are not committed.
+  async function auditedHolder(id = 'holder', file = 'src/a.js') {
+    createCard(id, [file]);
+    await start(id);
+    writeFiles(copyOf(id).path, { [file]: 'a2\n' });
+    await finish(id);
+    stateGraph.merge(`workflowCards/${id}`, { columnId: 'quality-audit' }, 'test');
+    await start(id, { force: true });
+    await finish(id, 'Checked.\nWORKFLOW_RESULT: completed\nCOMPLETION_PROOF: PASS');
+    let { id: runId } = runOf(id);
+    let { metadata } = cardOf(id);
+    stateGraph.merge(`workflowCards/${id}`, {
+      metadata: {
+        ...metadata,
+        commitDecisionPending: {
+          runId,
+          at: clock,
+          owner: 'orchestrator',
+        },
+        returns: [normalizeWorkflowReturnEvent({
+          kind: 'discovered',
+          detail: 'Audit PASSED. Decide on the commit.',
+        }, {
+          now: clock,
+          correlationId: id,
+          raisedBy: 'daemon',
+          runId,
+          eventId: `commit-decision-${runId}`,
+        })],
+      },
+    }, 'test');
+    await ticks(2);
+    assert.equal(runOf(id).status, 'running', 'the orchestrator decides on the commit');
+  }
+
+  function queueWaiter(id = 'waiter') {
+    createCard(id, ['src/a.js', 'src/b.js']);
+    assert.equal(service.enqueueWorkItem(service.ensureBoard(), cardOf(id), {}).ok, true);
+  }
+
+  it('gives the orchestrator of the holder one turn when nothing else wakes it', async () => {
+    await auditedHolder();
+    queueWaiter();
+    await ticks(3);
+    assert.deepEqual(fileNotices(), [], 'the holder works');
+    await finish('holder', 'The other card corrects the file first.\nWORKFLOW_RESULT: needs_follow_up');
+    let turns = turnsOf('holder').length;
+    await ticks(3);
+
+    assert.equal(fileNotices().length, 1);
+    assert.match(fileNotices()[0].detail, /waiter.*src\/a\.js.*holder/s);
+    assert.equal(turnsOf('holder').length, turns + 1);
+    assert.equal(runOf('holder').status, 'running');
+    assert.match(delegated().at(-1).prompt, /src\/a\.js/);
+
+    await finish('holder', 'Nothing new.\nWORKFLOW_RESULT: needs_follow_up');
+    await ticks(6);
+    assert.equal(turnsOf('holder').length, turns + 1, 'one turn for one wait');
+    assert.equal(service.cardWaiting('waiter').reason, 'capacity');
+    let [record] = Object.values(stateGraph.get('workflowSharedCopies'));
+    assert.deepEqual(record.claims.map(claim => claim.cardId), ['holder']);
+    assert.deepEqual([cardOf('holder').columnId, cardOf('waiter').columnId], ['quality-audit', 'in-progress']);
+    let shown = (await service.getBoardProjectionWithRuntime({})).cards.find(card => card.id === 'waiter');
+    assert.equal(shown.waiting.reason, 'stopped');
+    assert.match(shown.waiting.message, /holder.*nobody decided on the commit/);
+  });
+
+  it('gives one turn for all waiting cards and announces each stop once', async () => {
+    let announced = [];
+    let { warn } = console;
+    console.warn = (...parts) => {
+      let text = parts.join(' ');
+      if (text.includes('frozen card')) announced.push(...text.match(/waiter-\w+@/g) ?? []);
+    };
+    try {
+      await auditedHolder();
+      queueWaiter('waiter-a');
+      queueWaiter('waiter-b');
+      await ticks(3);
+      await finish('holder', 'The other cards go first.\nWORKFLOW_RESULT: needs_follow_up');
+      let turns = turnsOf('holder').length;
+      await ticks(3);
+      assert.equal(fileNotices().length, 1);
+      for (let id of ['waiter-a', 'waiter-b']) assert.match(fileNotices()[0].detail, new RegExp(`${id} needs src/a\\.js`));
+      await finish('holder', 'Nothing new.\nWORKFLOW_RESULT: needs_follow_up');
+      await ticks(6);
+      assert.equal(turnsOf('holder').length, turns + 1);
+      assert.deepEqual(announced.sort(), ['waiter-a@', 'waiter-b@']);
+    } finally {
+      console.warn = warn;
+    }
+  });
+
+  it('gives the turn only once the holder can start it', async () => {
+    await auditedHolder();
+    queueWaiter();
+    await ticks(3);
+    await finish('holder', 'The other card goes first.\nWORKFLOW_RESULT: needs_follow_up');
+    let turns = turnsOf('holder').length;
+    service.updateWorkItem({ cardId: 'holder', patch: { blockers: ['No access.'] } }, PERSON);
+    clock += 2 * 3_600_000;
+    await ticks(3);
+    assert.deepEqual(fileNotices(), []);
+    assert.match(cardOf('waiter').metadata.stoppedSince.reason, /No access\./, 'the stop stays visible');
+    service.updateWorkItem({ cardId: 'holder', patch: { blockers: [] } }, PERSON);
+    await ticks(3);
+    assert.equal(fileNotices().length, 1);
+    assert.equal(turnsOf('holder').length, turns + 1);
+  });
+
+  it('tells each of two stopped holders once for each waiting card', async () => {
+    await auditedHolder();
+    await finish('holder', 'The other card goes first.\nWORKFLOW_RESULT: needs_follow_up');
+    await auditedHolder('second', 'src/b.js');
+    queueWaiter();
+    let noticesOf = id => (cardOf(id).metadata.returns ?? []).filter(event => event.eventId?.startsWith('file-claims-stop:')).length;
+    let settle = async () => {
+      for (let round = 0; round < 6; round += 1) {
+        for (let id of ['holder', 'second']) {
+          if (runOf(id).status === 'running') await finish(id, 'Nothing new.\nWORKFLOW_RESULT: needs_follow_up');
+        }
+        clock += 2 * 3_600_000;
+        await ticks(3);
+      }
+    };
+    await settle();
+    assert.deepEqual([noticesOf('holder'), noticesOf('second')], [1, 1]);
+    queueWaiter('waiter-late');
+    await settle();
+    assert.deepEqual([noticesOf('holder'), noticesOf('second')], [2, 2], 'only the new waiting card is news');
+  });
+
+  it('adds no run and no transition for a repeated refusal', async () => {
+    await auditedHolder();
+    queueWaiter();
+    await ticks(1);
+    let history = () => [
+      runsOf('waiter'),
+      Object.values(stateGraph.get('workflowTransitions')).filter(event => event.cardId === 'waiter'),
+    ];
+    let before = history();
+    await ticks(5);
+    assert.deepEqual(history(), before);
   });
 });

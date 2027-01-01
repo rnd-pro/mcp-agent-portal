@@ -120,10 +120,11 @@ const REPEATS = {
  * @param {object} task
  * @param {object} run
  * @param {'limitedRuns'|'lostRuns'} counter
+ * @param {boolean} [uncounted] the owner's pause ended the worker, which uses up no attempt
  * @returns {object|null} null once the attempts are used up
  */
-export function repeatedRecovery(recovery, task, run, counter) {
-  let count = (recovery?.[counter] ?? 0) + 1;
+export function repeatedRecovery(recovery, task, run, counter, uncounted = false) {
+  let count = (recovery?.[counter] ?? 0) + (uncounted ? 0 : 1);
   if (!recovery || count > REPEATS[counter]) return null;
   let sessionId = validSessionId(task?.sessionId);
   return {

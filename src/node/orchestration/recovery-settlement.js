@@ -168,10 +168,11 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
    * @param {object} [end]
    * @param {boolean} [end.unavailable] the run could not start
    * @param {boolean} [end.interrupted] the worker was lost, which says nothing about its work
+   * @param {boolean} [end.uncounted] a pause of the owner outlived the worker
    * @param {object} [end.context] the recovery turn did not fit the context window: its stop keeps the recovery
    * @returns {RecoverySettlement|null} null when the run is no matter of a recovery
    */
-  function settle(card, run, tasks, ts, { unavailable = false, interrupted = false, context = null } = {}) {
+  function settle(card, run, tasks, ts, { unavailable = false, interrupted = false, uncounted = false, context = null } = {}) {
     let recovery = card.metadata?.runRecovery;
     let task = taskOf(run, tasks);
     let failed = ['error', 'failed'].includes(run.status) || unavailable;
@@ -211,7 +212,7 @@ export function createRecoverySettlement({ readChat, isMain, scopeOf, returnCapO
     if (recovery && (run.recoveryFor !== recovery.runId || run.recoveryDecision !== (recovery.decision?.decisionRunId ?? null))) {
       return stop('The recovery target changed. Inspect the latest card revision and failed run before continuing.');
     }
-    let repeated = limited || interrupted ? repeatedRecovery(recovery, task, run, limited ? 'limitedRuns' : 'lostRuns') : null;
+    let repeated = limited || interrupted ? repeatedRecovery(recovery, task, run, limited ? 'limitedRuns' : 'lostRuns', uncounted) : null;
     if (repeated) return { detail: run.error, metadata: { ...card.metadata, runRecovery: repeated }, wake: true };
 
     let retry = recovery?.phase === 'approved';

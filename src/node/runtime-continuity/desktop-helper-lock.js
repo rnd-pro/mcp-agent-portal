@@ -38,6 +38,19 @@ function holderOf(file) {
   };
 }
 
+/**
+ * @param {string} workDir
+ * @returns {HelperLockHolder|null} null without a lock
+ */
+export function helperLockHolder(workDir) {
+  try {
+    return holderOf(path.join(workDir, 'helper.lock'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 function removeEnded({ file, inode }) {
   let aside = `${file}.${process.pid}`;
   // Only one process can move it. What it moved can be the lock another one has just taken.
