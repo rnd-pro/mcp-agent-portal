@@ -294,7 +294,9 @@ export function boardProgress(service, card, board, column) {
     ? Math.min(99, Math.floor((total - children.length) * 100 / total))
     : singleCardProgress(board, column);
   let stage = oneLine(stageOf(report, column, children[0]));
-  return { report: { ...report, ...hint, progress, stage, asking, replies } };
+  // An open card without a known wait counts as running, also while its next turn is only queued or its board is paused.
+  let assumed = report.state === 'running' && !own.active && !children.some(child => child.active) ? { assumed: true } : {};
+  return { report: { ...report, ...assumed, ...hint, progress, stage, asking, replies } };
 }
 
 // The receipt for an input revision announces an answer; it is none itself, so a result does not repeat it.

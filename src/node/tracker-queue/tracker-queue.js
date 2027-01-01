@@ -275,6 +275,7 @@ export function createTrackerQueue(options) {
     source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now, endAwaitsReview,
     statusEvents: options.statusEvents,
     asksToRun: status => asksToRun(status),
+    ownerAsksToRun,
     patches: {
       claimed: claimedPatch,
       done: donePatch,

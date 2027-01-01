@@ -464,19 +464,21 @@ describe('a finished result beside an open turn', () => {
     await card.poll();
     assert.equal(card.row('T-1').status, 'Done', card.row('T-1').output);
 
-    let row = await finished({ change: h => queueTurn(h, 'a') });
-    await row.poll();
-    row.editRow('T-1', { status: 'Paused' });
-    await row.poll();
-    await row.poll(3 * HOUR);
-    assert.equal(row.row('T-1').status, 'Paused');
-    row.editRow('T-1', { status: 'In progress' });
-    await row.poll();
-    await row.poll();
-    assertInProgress(row, 'a', 'resumed row');
-    endOpenTurn(row, 'a');
-    await row.poll();
-    assert.equal(row.row('T-1').status, 'Done', row.row('T-1').output);
+    for (let status of ['In progress', 'New']) {
+      let row = await finished({ change: h => queueTurn(h, 'a') });
+      await row.poll();
+      row.editRow('T-1', { status: 'Paused' });
+      await row.poll();
+      await row.poll(3 * HOUR);
+      assert.equal(row.row('T-1').status, 'Paused');
+      row.editRow('T-1', { status });
+      await row.poll();
+      await row.poll();
+      assertInProgress(row, 'a', 'resumed row');
+      endOpenTurn(row, 'a');
+      await row.poll();
+      assert.equal(row.row('T-1').status, 'Done', row.row('T-1').output);
+    }
   });
 
   it('does not count an expired lease', async () => {

@@ -563,7 +563,10 @@ export function createBoardDispatcher(options) {
           reason: 'status_unavailable',
           message: `Could not observe workflow card ${sessionId}: ${error?.message ?? String(error)}. Retrying on the next poll.`,
         });
-        return 'running';
+        return {
+          state: 'running',
+          assumed: true,
+        };
       }
       if (!card) return 'unknown';
       if (projects.answerWhenRegistered(card)) card = service.getCard(sessionId);

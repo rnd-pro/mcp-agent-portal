@@ -173,7 +173,10 @@ export function createRunningTasks(context) {
         let reason = entry.pending ? 'edit pending' : `current revision ${entry.revision ?? 1}`;
         let detail = `Task ${entry.taskId} held revision ${report.revision ?? '?'} (${reason}).`;
         alert('stale_result', detail, entry.taskId);
-        report = { state: 'running' };
+        report = {
+          state: 'running',
+          assumed: true,
+        };
       }
       if (report.state === 'running' || report.state === 'waiting') {
         let progressed = await reportProgress(withOpenTurn(entry, Boolean(report.openTurn)), task, report);
