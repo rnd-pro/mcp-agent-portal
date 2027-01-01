@@ -198,20 +198,33 @@ To bring a row back, send `POST /api/tracker-queue/restore` with the JSON body `
   - An input column that is renamed or removed in the sheet reads as empty, so every finished row that had text there gets the line until the name is back. A notification near the limit of 50,000 characters per cell has no room for the line; the app logs the refused write and tries again each poll.
 - A row that was moved to the history tab is accepted from there, with the same stage rule, and the history tab is not written on acceptance.
 - With an end status that is already a done status, the row shows `Done` at once, as before.
-- A status that a person set while the task ran, such as `Waiting for user`, stays when the work ends. The result is written beside it and waits for the owner. A start status is replaced.
+- With an end status that waits for review, a status that a person set while the task ran, such as `Waiting for user`, stays when the work ends or fails. The result or the failure is written beside it. A start status is replaced. With an end status that is already a done status, every such status is replaced, because no later status would end the row.
 
 #### Done without the owner
 
-With an end status that waits for review, the queue writes the first status of `statusEvents.done` (default `Done`) itself when no separate acceptance is required. The result, finish date and other cells are the same as at any end. The next poll closes the card and releases the tasks that wait for it, as after the owner's `Done`. All of this must hold, otherwise the row waits for review and its output says what is missing:
+With an end status that waits for review, the queue writes the first status of `statusEvents.done` (default `Done`) itself when the owner allowed it on the row and the records of the board agree. An installation whose `statusEvents.done` is empty has no such status, so its rows wait for review.
 
-- MAIN ends its turn with `OWNER_ACCEPTANCE: not required | <quote>` above `WORKFLOW_RESULT: completed`. The quote has at least three words and stands in the description, a context field or an acceptance criterion of the task. Without the line the row waits for review.
-- The title, text and criteria of the task, and the titles and criteria of its child cards, name no owner, acceptance, review, approval, confirmation, choice, decision or feedback. The check reads English words and is broad on purpose; a text in another script always waits for review. Only a whole sentence such as `No separate owner acceptance is required.` is no demand.
-- Every child card is closed and delivered with a current independent audit, and its commits are recorded and, where the project allows pushes, pushed. A rejected child card keeps the review, except a route that was never used.
-- Each child card with a commit has a passed `tests` check of the host for the audited execution, or a successful `npm test` operation on that commit, or the testing decision `none`. No recorded check has failed.
+To allow it, write one of these sentences in the description or in a `contextFields` column of the row:
+
+- `No separate owner acceptance is required.`
+- `No owner acceptance is required.`
+- `Separate owner acceptance is not required.`
+- `Owner acceptance is not required.`
+- `Separate owner acceptance: not required`
+- `Owner acceptance: not required`
+
+Upper and lower case and the last full stop make no difference. The sentence follows a full stop or stands on a line of its own; when the line above it has no full stop, leave an empty line between them. It does not count with a condition or exception in it or right after it, in quotation marks or in a code block. Another sentence of the row that asks for the acceptance, approval or review of the owner contradicts it, and the row waits for review. Only the text of the row at that moment counts, not the card: agents can edit the card but cannot amend the row through the board.
+
+All of this must hold as well. Otherwise the row waits for review, and its output says what is missing:
+
+- MAIN ends its turn with the line `OPEN_FOR_OWNER: no request, no question, no unfixed failure` above `WORKFLOW_RESULT: completed`. It says that the task, its context, the child cards and every report ask the owner for nothing. The line alone sets nothing to done.
+- Every child card is closed and delivered with a current independent audit and its commits are recorded. A rejected child card keeps the review, except a route that was never used.
+- The board has a record that each commit was pushed. A missing record keeps the review. No push is needed when the project has no remote or its owner allows no push.
+- Each child card with a commit has a passed `tests` check of the host for the audited execution, a successful `npm test` operation on that commit or the testing decision `none`. A recorded failed check, or a failed `npm test` on the delivered commit, always keeps the review.
 - The task delivered at least one commit. A report alone waits for the owner.
-- No card of the task has an open question, stop, pause, preview, review or commit decision, and no person wrote on one.
+- No card of the task has an open question, stop, pause, preview, review or commit decision, and no person wrote on one since the task was taken from the row.
 
-If such a `Done` is wrong, set a start status: the same card continues.
+The result, finish date and other cells are the same as at any end. The next poll checks all of this again. When it still holds, the card closes and releases the tasks that wait for it, as after the owner's `Done`. When it does not, the row goes back to the end status with the reason, unless a person changed the status meanwhile. A `Done` of the owner then closes the card as usual. If a `Done` is wrong later, set a start status: the same card continues.
 
 ### Rows the app adds
 

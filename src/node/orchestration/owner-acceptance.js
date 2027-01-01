@@ -1,5 +1,6 @@
-// Whether the delivered result of a MAIN card ends the task without the owner. MAIN has to state it and quote the task;
-// the statement only opens the check. What the board recorded decides, and every doubt keeps the owner's review.
+// Whether the delivered result of a MAIN card ends the task without the owner. The tracker row has to allow it first
+// (tracker-queue/owner-waiver.js). Here MAIN has to report that nothing is left for the owner, and the records of the board
+// have to agree. Every doubt keeps the owner's review.
 import { commandRunOn } from '../../../packages/agent-pool-mcp/src/operations/checkout-commit.js';
 import { openPreview } from '../../iso/design-preview.js';
 import { checkFailed, hasActiveEscalation } from '../../iso/workflow-board.js';
@@ -7,48 +8,24 @@ import { auditEvidence } from '../owner-controls/audit-evidence.js';
 import { auditHolds, independentAuditOf, scopeRevision } from '../owner-controls/independent-audit.js';
 import { decidingTurn } from '../run-answer-turns.js';
 import { outsideFences } from '../workflow-run-markers.js';
+import { timeOf } from '../workspace-lifecycle/card-journal.js';
+import { eventRecords } from './orchestration-journal.js';
 
-const STATEMENT = /^[ \t]*OWNER_ACCEPTANCE[ \t]*:[ \t]*(.*)$/i;
-const NOT_REQUIRED = /^not required[ \t]*\|[ \t]*(\S.*)$/i;
-const QUOTE_WORDS = 3;
-// Broad on purpose: a word that only looks like a demand costs the owner one look at the row.
-const DEMAND = /\b(?:owner|accept(?:s|ed|ing|ance)?|approv\w*|sign(?:s|ed)?[- ]?off|review\w*|confirm\w*|choose|choices?|chosen|decid\w*|decisions?|feedback|manual(?:ly)?|(?:ask|show|send|tell|let) (?:me|us))\b/i;
-const NO_DEMAND = /\bacceptance (?:criteri(?:a|on)|tests?)\b/gi;
-// Only a whole sentence counts, so a condition or an exception beside it keeps the demand.
-const WAIVER = /(^|[.;:!\n]) *(?:no (?:(?:separate|further|additional|owner(?:'s)?) )*(?:acceptance|approval|review|confirmation) (?:by the owner )?(?:is )?(?:required|needed|necessary)|(?:(?:separate|owner(?:'s)?) )*(?:acceptance|approval|review|confirmation) (?:by the owner )?is not (?:required|needed|necessary))(?= *(?:[.;!\n]|$))/gi;
-const OTHER_SCRIPT = /(?!\p{Script=Latin})\p{L}/u;
+/** The line by which MAIN denies everything that would be left for the owner. Any other wording keeps the review. */
+export const NOTHING_OPEN = 'OPEN_FOR_OWNER: no request, no question, no unfixed failure';
+const OPEN_LINE = /^[ \t]*OPEN_FOR_OWNER[ \t]*:/i;
 // The project has no place to push to, or its owner allows no push.
 const PUSH_NOT_REQUIRED = new Set(['no_remote', 'not_permitted']);
+// The app writes as the daemon, also when it passes on an answer from the row. Any other author may be a person.
+const NO_PERSON = new Set(['agent', 'daemon']);
 
 /**
  * @param {string} text the deciding turn of MAIN's answer
- * @returns {string|null} the words of the task by which MAIN states that no separate acceptance is required
+ * @returns {boolean} whether MAIN reports that the task, its context, the child cards and its own report ask the owner for nothing
  */
-export function acceptanceBasis(text) {
-  let values = outsideFences(decidingTurn(text).split(/\r?\n/)).lines.map(line => line.match(STATEMENT)?.[1]).filter(value => value !== undefined);
-  return values.length === 1 ? values[0].match(NOT_REQUIRED)?.[1].trim() ?? null : null;
-}
-
-function plain(text) {
-  return text.replace(/[\u2018\u2019]/g, '\'').replace(/[ \t]+/g, ' ');
-}
-
-/**
- * @param {string} text
- * @returns {boolean} whether the text may ask for a person's acceptance, review, choice or approval
- */
-export function asksForAcceptance(text) {
-  let rest = plain(text).replace(NO_DEMAND, '').replace(WAIVER, '$1');
-  return OTHER_SCRIPT.test(rest) || DEMAND.test(rest);
-}
-
-function quotesTask(card, basis) {
-  let words = text => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  let quote = words(basis);
-  // The default criterion only repeats the title.
-  let criteria = (card.acceptanceCriteria ?? []).filter(item => !item.includes(card.title));
-  return quote.length >= QUOTE_WORDS
-    && [card.body ?? '', ...criteria].some(text => ` ${words(text).join(' ')} `.includes(` ${quote.join(' ')} `));
+export function leavesNothingOpen(text) {
+  let lines = outsideFences(decidingTurn(text).split(/\r?\n/)).lines.filter(line => OPEN_LINE.test(line));
+  return lines.length === 1 && lines[0].trim().toLowerCase() === NOTHING_OPEN.toLowerCase();
 }
 
 function auditIsOld(card) {
@@ -59,7 +36,7 @@ function auditIsOld(card) {
 /**
  * @param {object} board
  * @param {any} board.stateGraph
- * @param {(card: object) => {basis?: string}|null} board.pendingResult
+ * @param {(card: object) => {nothingOpen?: boolean}|null} board.pendingResult
  * @param {(card: object) => boolean} board.unusedRoute
  * @param {(cardId: string) => object[]} board.childrenOf
  * @param {(cardId: string) => object[]} board.cardsBelow
@@ -80,22 +57,45 @@ export function createOwnerAcceptance(board) {
     if (hasActiveEscalation(card) || metadata.orchestratorBlock || metadata.awaitingHuman || card.blockers?.length) return 'has an open question or stop';
     if (metadata.commitDecisionPending) return 'has an open commit decision';
     if (auditHolds(card) || auditIsOld(card)) return 'has no approved audit of its current state';
-    if (metadata.humanAnswer || metadata.comments?.some(comment => comment.authorRole === 'human')) return 'has words of a person that the board cannot judge';
     if (openPreview(card)) return 'has a published preview to look at';
     let reviews = Object.values(stateGraph.get('reviewSets') ?? {}).filter(set => set.cardId === card.id);
     return reviews.length ? 'has a review by a person' : null;
   }
 
+  // Read from the event log: the comments on a card are a short copy that an update can change. What a person wrote
+  // before the task was taken from the row is part of its input.
+  function personWrote(card) {
+    let ids = new Set([card, ...board.cardsBelow(card.id)].map(item => item.id));
+    let events = Object.values(stateGraph.get('workflowTransitions') ?? {}).filter(event => ids.has(event?.cardId));
+    let taken = events.filter(event => event.cardId === card.id && event.eventType === 'intake'
+      && eventRecords(event, 'intake').some(record => record.kind === 'ready')).map(event => event.createdAt);
+    let since = Math.max(0, ...taken.filter(Number.isFinite));
+    return events.some(event => event.eventType === 'comment' && timeOf(event.createdAt) >= since
+      && !(eventRecords(event, 'comment').length && eventRecords(event, 'comment').every(comment => NO_PERSON.has(comment.authorRole))));
+  }
+
+  // The newest delivered commit with a finished `npm test` decides: a later commit without one does not undo a failure.
+  function latestTestRun(commits) {
+    return commits.toReversed().map(commit => ({
+      commit,
+      run: commandRunOn(board.history(), {
+        commit,
+        argv: ['npm', 'test'],
+      }),
+    })).find(item => item.run) ?? null;
+  }
+
   function testGap(card, commits) {
     let record = stateGraph.get(`workflowChecks/${card.id}`);
     if (Object.values(record?.checks ?? {}).some(check => checkFailed(check) || check?.ok === false)) return 'has a failed check';
-    if (!commits.length || card.metadata.testingDecision?.mode === 'none') return null;
-    let commit = commits.at(-1);
-    let run = commandRunOn(board.history(), {
-      commit,
-      argv: ['npm', 'test'],
-    });
-    if (run) return run.commit === commit && run.exitReason === 'success' && run.exitCode === 0 ? null : 'has a failed test run';
+    if (!commits.length) return null;
+    let latest = latestTestRun(commits);
+    if (latest) {
+      let { commit, run } = latest;
+      if (run.commit !== commit || run.exitReason !== 'success' || run.exitCode !== 0) return 'has a failed test run';
+      if (commit === commits.at(-1)) return null;
+    }
+    if (card.metadata.testingDecision?.mode === 'none') return null;
     let tests = {
       ...record,
       checks: {
@@ -108,6 +108,14 @@ export function createOwnerAcceptance(board) {
     return passed ? null : 'has no recorded passed tests';
   }
 
+  // A missing record proves nothing. The record names the last commit, whose push carries the earlier ones of the card.
+  function pushGap(card, commits) {
+    if (!commits.length) return null;
+    let push = stateGraph.get(`workflowBranchPushes/${card.id}`);
+    if (push?.sha !== commits.at(-1)) return 'has a commit without a recorded push';
+    return push.state === 'pushed' || PUSH_NOT_REQUIRED.has(push.code) ? null : 'has a commit that is not pushed';
+  }
+
   function deliveryGap(card) {
     let closed = closedAs(card);
     if (!closed) return 'is open';
@@ -117,30 +125,27 @@ export function createOwnerAcceptance(board) {
     if (isSplit && !card.metadata.commitDecision) return testGap(card, []);
     let delivery = board.deliveryOf(card);
     if (!delivery) return 'has no delivery with a current independent audit';
-    let push = stateGraph.get(`workflowBranchPushes/${card.id}`);
-    if (push && push.state !== 'pushed' && !PUSH_NOT_REQUIRED.has(push.code)) return 'has a commit that is not pushed';
-    return testGap(card, delivery.commits);
+    return pushGap(card, delivery.commits) ?? testGap(card, delivery.commits);
   }
 
   function gapBelow(card) {
     for (let child of board.cardsBelow(card.id)) {
-      let gap = openRequest(child) ?? deliveryGap(child)
-        ?? (asksForAcceptance([child.title, ...(child.acceptanceCriteria ?? [])].join('\n')) ? 'names acceptance, review or a decision' : null);
+      let gap = openRequest(child) ?? deliveryGap(child);
       if (gap) return `"${child.title}" ${gap}`;
     }
     return null;
   }
 
   return card => {
-    let basis = board.pendingResult(card)?.basis;
-    if (!basis) return 'MAIN did not state that no acceptance is required';
-    if (asksForAcceptance([card.title, card.body ?? '', ...(card.acceptanceCriteria ?? [])].join('\n'))) return 'the task names acceptance, review or a decision, or its text cannot be checked';
-    if (!quotesTask(card, basis)) return 'the stated basis is not in the task text';
+    let pending = board.pendingResult(card);
+    if (!pending) return 'the card has no result that waits for acceptance';
+    if (!pending.nothingOpen) return 'MAIN did not report that nothing is left for the owner';
     if (board.waitingOf(card.id)?.reason !== 'acceptance') return 'the card still waits for something else';
     let request = openRequest(card);
     if (request) return `the task ${request}`;
     let gap = gapBelow(card);
     if (gap) return gap;
+    if (personWrote(card)) return 'a person wrote on a card of the task';
     return board.taskDelivery(card)?.commits.length ? null : 'the task delivered no commit';
   };
 }

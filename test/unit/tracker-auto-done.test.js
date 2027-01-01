@@ -1,20 +1,71 @@
 // When a delivered MAIN result sets its row to done without the owner, and everything that keeps the owner's review.
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {
-  closeTasks, HUMAN, LAYOUT, MAIN, open, reviewedResult, started, THEME,
+  AGENT, closeTasks, HUMAN, LAYOUT, MAIN, open, reviewedResult, started, THEME,
 } from './fixtures/tracker-task-board.js';
 import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
-import { acceptanceBasis, asksForAcceptance } from '../../src/node/orchestration/owner-acceptance.js';
+import { registerAmendment, unregisterAmendment } from '../../src/node/tracker-queue/amendments.js';
+import { leavesNothingOpen } from '../../src/node/orchestration/owner-acceptance.js';
+import { commandHash } from '../../packages/agent-pool-mcp/src/operations/checkout-commit.js';
+import { HISTORY_FILE } from '../../packages/agent-pool-mcp/src/operations/operation-records.js';
 
 const SHA = 'a'.repeat(40);
-const TASK = 'Set the page margin to 12 px. The unit tests cover it.';
-const BASIS = 'Set the page margin to 12 px';
+const WAIVER = 'No separate owner acceptance is required.';
+const WORK = 'Set the page margin to 12 px. The unit tests cover it.';
+const TASK = `${WORK}\n\n${WAIVER}`;
 const REPORT = 'The margin is set.\nWORKFLOW_RESULT: completed';
-const ACCEPTED = `The margin is set.\nOWNER_ACCEPTANCE: not required | "${BASIS}"\nWORKFLOW_RESULT: completed`;
+const OPEN_LINE = 'OPEN_FOR_OWNER: no request, no question, no unfixed failure';
+const ACCEPTED = `The margin is set.\n${OPEN_LINE}\nWORKFLOW_RESULT: completed`;
+const WEEK = 7 * 86_400_000;
 
-afterEach(closeTasks);
+let { AGENT_POOL_LEDGER_DIR: ledgerDir } = process.env;
+
+afterEach(async () => {
+  await closeTasks();
+  if (ledgerDir === undefined) delete process.env.AGENT_POOL_LEDGER_DIR;
+  else process.env.AGENT_POOL_LEDGER_DIR = ledgerDir;
+});
+
+// A finished `npm test` operation of this host on a commit.
+function recordTestRun(h, commit, exitCode) {
+  let dir = path.join(h.dir, 'ledger');
+  process.env.AGENT_POOL_LEDGER_DIR = dir;
+  fs.mkdirSync(dir, {
+    recursive: true,
+  });
+  fs.writeFileSync(path.join(dir, HISTORY_FILE), JSON.stringify({
+    entries: [
+      {
+        leaseId: 'test-run',
+        commandHash: commandHash([
+          'npm',
+          'test',
+        ]),
+        commit,
+        startCommit: commit,
+        exitReason: exitCode ? 'failed' : 'success',
+        exitCode,
+      },
+    ],
+  }));
+}
+
+function recordPush(h, id, patch = {}) {
+  h.sg.set(`workflowBranchPushes/${id}`, {
+    cardId: id,
+    sha: SHA,
+    state: 'pushed',
+    submodules: [],
+    attempts: 1,
+    nextAt: 0,
+    at: h.clock.value,
+    ...patch,
+  });
+}
 
 // The host's test result for the execution that the audit has seen.
 function recordTests(h, id, status = 'passed') {
@@ -65,10 +116,11 @@ function deliver(h, id) {
     SHA,
   ]);
   recordTests(h, id);
+  recordPush(h, id);
 }
 
 // The turn of MAIN has ended, and no poll has read its result yet.
-async function finished({ row = {}, answer = ACCEPTED, ids = ['a'], close = deliver, change = () => {}, queueOptions } = {}) {
+async function finished({ row = {}, answer = ACCEPTED, ids = ['a'], close = deliver, change = () => {}, ...options } = {}) {
   let h = await started(ids, {
     rows: [
       {
@@ -79,7 +131,7 @@ async function finished({ row = {}, answer = ACCEPTED, ids = ['a'], close = deli
       },
       THEME,
     ],
-    ...(queueOptions ? { queueOptions } : {}),
+    ...options,
   });
   await h.finish('tracker-t-2', `WAIT_FOR: ${MAIN} | the layout\nWORKFLOW_RESULT: completed`);
   for (let id of ids) close(h, id);
@@ -100,7 +152,7 @@ function countEnds(h) {
   return ends;
 }
 
-function assertReview(h, reason, name) {
+function assertReview(h, reason, name = 'the row') {
   let row = h.row('T-1');
   assert.equal(row.status, 'Ready for Review', name);
   assert.equal(row.stage, 'Waiting for owner review', name);
@@ -120,9 +172,9 @@ describe('a delivered task without a separate acceptance', () => {
     assert.equal(row.claim, '');
     assert.match(row.notification, /^Done by w1@inst-1: tracker-t-1/);
     assert.equal(row['Git commit ID'], SHA);
-    assert.match(row.output, /no separate acceptance required: ""?Set the page margin to 12 px/);
+    assert.match(row.output, /no separate acceptance required: "No separate owner acceptance is required\."\n/);
     assert.match(row.output, /The margin is set\./);
-    assert.doesNotMatch(row.output, /OWNER_ACCEPTANCE|WORKFLOW_RESULT/);
+    assert.doesNotMatch(row.output, /OPEN_FOR_OWNER|WORKFLOW_RESULT/);
     let waited = h.turns('tracker-t-2').length;
     await h.poll();
     assert.equal(h.card().columnId, 'done');
@@ -132,22 +184,38 @@ describe('a delivered task without a separate acceptance', () => {
     assert.deepEqual(ends, ['Done']);
   });
 
-  it('accepts the testing decision none in place of tests, and a waiver sentence of the owner', async () => {
-    let waiver = 'No separate owner acceptance is required.';
+  it('accepts the testing decision none or a successful test operation in place of the recorded tests', async () => {
+    let proofs = {
+      none: h => h.patchCard('a', {
+        testingDecision: {
+          mode: 'none',
+        },
+      }),
+      operation: h => recordTestRun(h, SHA, 0),
+    };
+    for (let [name, prove] of Object.entries(proofs)) {
+      let h = await finished({
+        close(harness, id) {
+          reviewedResult(harness, id, [
+            SHA,
+          ]);
+          recordPush(harness, id);
+          prove(harness);
+        },
+      });
+      await h.poll();
+      assert.equal(h.row('T-1').status, 'Done', `${name}: ${h.row('T-1').output}`);
+    }
+  });
+
+  it('reads the sentence of the owner from a context field as well', async () => {
     let h = await finished({
+      contextFields: [
+        'notes',
+      ],
       row: {
-        description: `${TASK}\n${waiver}`,
-      },
-      answer: ACCEPTED.replace(`"${BASIS}"`, waiver),
-      close(harness, id) {
-        reviewedResult(harness, id, [
-          SHA,
-        ]);
-        harness.patchCard(id, {
-          testingDecision: {
-            mode: 'none',
-          },
-        });
+        description: WORK,
+        notes: 'Owner acceptance: not required',
       },
     });
     await h.poll();
@@ -176,36 +244,99 @@ describe('a delivered task without a separate acceptance', () => {
 });
 
 describe('a delivered task that keeps the review of the owner', () => {
-  it('when MAIN states nothing, states it unclearly or quotes words that are not in the task', async () => {
+  it('when MAIN does not deny every request, question and failure in the exact line', async () => {
     let answers = {
-      missing: [REPORT, /open until the owner accepts it\n/],
-      unclear: [ACCEPTED.replace('not required', 'probably not required'), /open until the owner accepts it\n/],
-      'without a basis': [ACCEPTED.replace(/ \| .*/, ''), /open until the owner accepts it\n/],
-      'foreign basis': [ACCEPTED.replace(BASIS, 'The result needs no second look'), /basis is not in the task text/],
-      required: [ACCEPTED.replace('not required', 'required'), /open until the owner accepts it\n/],
+      missing: REPORT,
+      weaker: ACCEPTED.replace(', no unfixed failure', ''),
+      extended: ACCEPTED.replace('no question', 'one question'),
+      twice: ACCEPTED.replace(OPEN_LINE, `OPEN_FOR_OWNER: the colour\n${OPEN_LINE}`),
     };
-    for (let [name, [answer, reason]] of Object.entries(answers)) {
+    for (let [name, answer] of Object.entries(answers)) {
       let h = await finished({ answer });
       await h.poll();
-      assertReview(h, reason, name);
+      assertReview(h, /MAIN did not report that nothing is left for the owner/, name);
       await h.poll();
-      assertReview(h, reason, name);
+      assertReview(h, null, name);
     }
   });
 
-  it('when the task names acceptance, a review, a choice or an approval, whatever MAIN says', async () => {
+  it('when the row has no such sentence of the owner, limits it or contradicts it, whatever MAIN says', async () => {
     let rows = [
-      { description: `${TASK} The owner accepts the result.` },
-      { description: `${TASK} Wait for approval before the release.` },
-      { description: `${TASK} I will choose one of two drafts.` },
-      { acceptance: 'The page was reviewed.' },
-      { title: 'Layout for review' },
+      { description: WORK },
+      { description: `${WORK} No separate owner acceptance is required if the tests pass.` },
+      { acceptance: 'The owner accepts the page.' },
+      { title: 'Layout for the review of the owner' },
     ];
     for (let row of rows) {
       let h = await finished({ row });
       await h.poll();
-      assertReview(h, /names acceptance, review or a decision/, JSON.stringify(row));
+      assertReview(h, /open until the owner accepts it\n/, JSON.stringify(row));
     }
+  });
+
+  it('when only the card holds the sentence, which an agent can write there', async () => {
+    for (let isEarly of [true, false]) {
+      let edit = harness => {
+        let result = harness.service.updateWorkItem({
+          cardId: MAIN,
+          patch: {
+            body: TASK,
+          },
+        }, AGENT);
+        assert.notEqual(result.ok, false);
+        assert.match(harness.card().body, /No separate owner acceptance is required\./);
+      };
+      let h = await finished({
+        row: {
+          description: WORK,
+        },
+        close(harness, id) {
+          if (isEarly) edit(harness);
+          deliver(harness, id);
+        },
+        ...(isEarly ? {} : { change: edit }),
+      });
+      await h.poll();
+      assertReview(h);
+      assert.equal(h.row('T-1').description, WORK);
+    }
+  });
+
+  it('because an agent cannot write the sentence into the row by a scope amendment', async () => {
+    let h = await finished({
+      row: {
+        description: WORK,
+      },
+    });
+    registerAmendment(h.source.id, args => h.queue.amendInput(args));
+    try {
+      let amendment = {
+        cardId: MAIN,
+        action: 'amend_scope',
+        params: {
+          body: TASK,
+        },
+      };
+      let byAgent = await h.service.ownerControls.preview(amendment, AGENT);
+      assert.equal(byAgent.reason, 'not_permitted');
+      let byOwner = await h.service.ownerControls.preview(amendment, HUMAN);
+      assert.equal(byOwner.available, true);
+    } finally {
+      unregisterAmendment(h.source.id);
+    }
+  });
+
+  it('when the owner takes the sentence off the row between the read and the write', async () => {
+    let h = await finished();
+    let { updateRow } = h.source;
+    h.source.updateRow = async (rowKey, patch, ...rest) => {
+      if (patch.status === 'Done') h.editRow('T-1', { description: WORK });
+      return updateRow(rowKey, patch, ...rest);
+    };
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'In progress');
+    await h.poll();
+    assert.notEqual(h.row('T-1').status, 'Done');
   });
 
   let gaps = {
@@ -214,7 +345,10 @@ describe('a delivered task that keeps the review of the owner', () => {
     'with tests of an older execution': [h => h.sg.set('workflowRuns/execute-a/verification/artifactRevision', 'older'), /no recorded passed tests/],
     'with a stale audit': [h => h.patchCard('a', {}, { acceptanceCriteria: ['Done', 'Also on mobile'] }), /no delivery with a current independent audit/],
     'with an audit of the worker itself': [h => h.sg.set('workflowChecks/a/checks/audit/signedBy', 'daemon'), /no delivery with a current independent audit/],
-    'with a commit that could not be pushed': [h => h.sg.set('workflowBranchPushes/a', { cardId: 'a', sha: SHA, state: 'stopped', code: 'content_refused' }), /not pushed/],
+    'with a commit that could not be pushed': [h => recordPush(h, 'a', { state: 'stopped', code: 'content_refused' }), /not pushed/],
+    'without a push record': [h => h.sg.set('workflowBranchPushes/a', null), /without a recorded push/],
+    'with the push of an earlier commit only': [h => recordPush(h, 'a', { sha: 'b'.repeat(40) }), /without a recorded push/],
+    'with an escalation': [h => h.patchCard('a', { escalation: { kind: 'needs_human', lastAt: 1 } }), /open question or stop/],
     'with an open question below': [h => h.patchCard('a', { orchestratorBlock: { at: 1, detail: 'Which margin?' } }), /open question or stop/],
     'with a review by a person': [h => h.sg.set('reviewSets/r1', { id: 'r1', cardId: 'a', rounds: [], comments: [] }), /review by a person/],
   };
@@ -226,15 +360,83 @@ describe('a delivered task that keeps the review of the owner', () => {
     });
   }
 
-  it('when a person wrote on the card', async () => {
-    let h = await finished({
-      change: harness => harness.service.addCardComment({
-        cardId: MAIN,
-        body: 'I want to see it on my phone.',
-      }, HUMAN),
-    });
-    await h.poll();
-    assertReview(h, /words of a person/);
+  it('when a person wrote on any card of the task, also when an agent empties the comments of the card', async () => {
+    for (let cardId of [MAIN, 'a']) {
+      let h = await finished({
+        change(harness) {
+          let written = harness.service.addCardComment({
+            cardId,
+            body: 'I want to see it on my phone.',
+          }, HUMAN);
+          assert.equal(written.ok, true);
+          harness.patchCard(cardId, {
+            comments: [],
+            humanAnswer: null,
+          });
+        },
+      });
+      await h.poll();
+      assertReview(h, /a person wrote on a card of the task/, cardId);
+    }
+  });
+
+  it('when npm test failed on the delivered commit, also with the testing decision none or a recorded pass', async () => {
+    for (let mode of ['none', 'tests']) {
+      let h = await finished({
+        change(harness) {
+          if (mode === 'none') harness.patchCard('a', {
+            testingDecision: {
+              mode,
+            },
+          });
+          recordTestRun(harness, SHA, 1);
+        },
+      });
+      await h.poll();
+      assertReview(h, /failed test run/, mode);
+    }
+  });
+
+  it('keeps the record of a push while the task is open, so a stopped one still counts after a week', async () => {
+    for (let isPushed of [true, false]) {
+      let h = await finished({
+        async change(harness) {
+          if (!isPushed) recordPush(harness, 'a', { state: 'stopped', code: 'content_refused' });
+          harness.clock.value += WEEK + 1_000;
+          await harness.service.reconcileTick.tickOnce();
+        },
+      });
+      assert.equal(h.sg.get('workflowBranchPushes/a')?.state, isPushed ? 'pushed' : 'stopped');
+      await h.poll();
+      if (!isPushed) {
+        assertReview(h, /not pushed/);
+        continue;
+      }
+      assert.equal(h.row('T-1').status, 'Done', h.row('T-1').output);
+      await h.poll();
+      await h.service.reconcileTick.tickOnce();
+      assert.equal(h.sg.get('workflowBranchPushes/a') ?? null, null, 'the record goes with the end of the task');
+    }
+  });
+
+  it('when no status of the installation accepts a result', async () => {
+    for (let done of [[], [' ']]) {
+      let h = await finished({
+        queueOptions: {
+          eligibleStatuses: [
+            'New',
+          ],
+          donePatch: {
+            status: 'Ready for Review',
+          },
+          statusEvents: {
+            done,
+          },
+        },
+      });
+      await h.poll();
+      assertReview(h, /this queue has no done status/);
+    }
   });
 
   it('when a part was rejected, or the task delivered only a report', async () => {
@@ -284,6 +486,8 @@ describe('the status of a person and a restart', () => {
     assert.equal(row.status, 'Waiting for user');
     assert.equal(row.stage, 'Waiting for owner review');
     assert.match(row.output, /The margin is set\./);
+    assert.match(row.output, /open until the owner accepts it \(the status "Waiting for user" was set by a person\)/);
+    assert.doesNotMatch(row.output, /no separate acceptance required/);
     await h.poll();
     assert.equal(h.card().columnId, 'ready');
     h.editRow('T-1', { status: 'Done' });
@@ -315,7 +519,7 @@ describe('the status of a person and a restart', () => {
       let turns = h.turns().length;
       h.editRow('T-1', {
         status: 'New',
-        description: `${TASK} Use 14 px on mobile.`,
+        description: `${WORK} Use 14 px on mobile.\n\n${WAIVER}`,
       });
       await h.poll();
       await h.tick();
@@ -324,7 +528,7 @@ describe('the status of a person and a restart', () => {
       // The commit of the earlier round proves nothing for the new one.
       await h.finish(MAIN, ACCEPTED);
       await h.poll();
-      assertReview(h, isClosed ? /delivered no commit/ : /words of a person/);
+      if (isClosed) assertReview(h, /delivered no commit/);
     }
   });
 
@@ -355,40 +559,188 @@ describe('the status of a person and a restart', () => {
     }
   });
 
-  it('keeps the card open when its result no longer stands at the next poll', async () => {
-    let h = await finished();
+  it('keeps a status a person set when the work fails, and writes the failure beside it', async () => {
+    let h = await finished({
+      queueOptions: {
+        eligibleStatuses: [
+          'New',
+        ],
+        donePatch: {
+          status: 'Ready for Review',
+        },
+        failedPatch: {
+          status: 'Failed',
+        },
+      },
+      change: harness => harness.patchCard(MAIN, {}, { columnId: 'rejected' }),
+    });
+    h.editRow('T-1', { status: 'Waiting for user' });
+    await h.poll();
+    let row = h.row('T-1');
+    assert.equal(row.status, 'Waiting for user');
+    assert.match(row.stage, /^Failed: /);
+    assert.match(row.notification, /failed/i);
+    assert.equal(row.claim, '');
+  });
+
+  it('replaces a custom status where the end status is already a done status, so the row ends', async () => {
+    let h = await finished({
+      queueOptions: {
+        eligibleStatuses: [
+          'New',
+        ],
+        donePatch: {
+          status: 'Done',
+        },
+      },
+    });
+    h.editRow('T-1', { status: 'Working on it' });
     await h.poll();
     assert.equal(h.row('T-1').status, 'Done');
-    await h.service.replyToCard({
-      cardId: MAIN,
-      message: 'Use 14 px on mobile.',
-    }, HUMAN);
-    await h.poll();
-    assert.equal(h.card().columnId, 'ready');
+    assert.doesNotMatch(h.row('T-1').output, /no separate acceptance required/);
   });
 });
 
-describe('the words that decide', () => {
-  it('reads one plain statement outside a code block', () => {
-    assert.equal(acceptanceBasis(ACCEPTED), `"${BASIS}"`);
-    assert.equal(acceptanceBasis('```\nOWNER_ACCEPTANCE: not required | the example text\n```\nWORKFLOW_RESULT: completed'), null);
-    assert.equal(acceptanceBasis(`OWNER_ACCEPTANCE: required | the text\n${ACCEPTED}`), null);
+// What can happen between the done status the queue wrote and the poll that closes the card.
+let changes = {
+  'a comment of a person': [h => h.service.addCardComment({ cardId: 'a', body: 'The footer moved.' }, HUMAN), /a person wrote/],
+  'a reply of a person': [h => h.service.replyToCard({ cardId: MAIN, message: 'Use 14 px on mobile.' }, HUMAN), /\(/],
+  'a failed npm test': [h => recordTestRun(h, SHA, 1), /failed test run/],
+  'a new text on the row': [h => h.editRow('T-1', { description: WORK }), /the row has new input/],
+};
+
+describe('a done status of the queue whose result no longer stands', () => {
+  function assertSetBack(h, reason, name = 'the row') {
+    let row = h.row('T-1');
+    assert.equal(row.status, 'Ready for Review', name);
+    assert.equal(row.stage, 'Waiting for owner review', name);
+    assert.match(row.notification, /^Work finished; waits for the owner's review\.\nSet back to review: /, name);
+    assert.match(row.output, /open until the owner accepts it \(/, name);
+    assert.match(row.output, reason, name);
+    assert.doesNotMatch(row.output, /no separate acceptance required/, name);
+    assert.match(row.output, /The margin is set\./, name);
+    assert.notEqual(h.card().columnId, 'done', name);
+  }
+
+  async function assertOwnerCloses(h, name = 'the row') {
+    h.editRow('T-1', { status: 'Done' });
+    await h.poll();
+    assert.equal(h.card().columnId, 'done', name);
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'Done', name);
+    assert.equal(h.row('T-1').stage, 'Done', name);
+  }
+
+  for (let [name, [change, reason]] of Object.entries(changes)) {
+    it(`goes back to review after ${name}, and the Done of the owner closes the card`, async () => {
+      let h = await finished();
+      await h.poll();
+      assert.equal(h.row('T-1').status, 'Done');
+      await change(h);
+      await h.poll();
+      assertSetBack(h, reason, name);
+      await h.poll();
+      assertSetBack(h, reason, 'the next poll');
+      await assertOwnerCloses(h, name);
+    });
+  }
+
+  it('leaves a status a person set meanwhile, and a later Done of the owner closes the card', async () => {
+    let h = await finished();
+    await h.poll();
+    await changes['a comment of a person'][0](h);
+    h.editRow('T-1', { status: 'Paused' });
+    await h.poll();
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'Paused');
+    assert.notEqual(h.card().columnId, 'done');
+    h.editRow('T-1', { status: 'Done' });
+    await h.poll();
+    assert.equal(h.card().columnId, 'done');
   });
 
-  it('takes only a whole sentence as a waiver and keeps the demand in a text it cannot read', () => {
-    for (let text of [
-      TASK,
-      'The acceptance criteria are in the tests.',
-      'No approval is needed.',
-      'Separate owner acceptance is not required.',
-    ]) assert.equal(asksForAcceptance(text), false, text);
-    for (let text of [
-      'Do not publish without approval.',
-      'If approval is not required, publish it.',
-      'No approval is needed until the release.',
-      'No review is required, but show me the page.',
-      'No publication before owner approval is required.',
-      '\u041f\u043e\u043a\u0430\u0436\u0438 \u043c\u043d\u0435 \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442.',
-    ]) assert.equal(asksForAcceptance(text), true, text);
+  it('never closes the card while the write that sets the row back is refused', async () => {
+    let h = await finished();
+    await h.poll();
+    await changes['a comment of a person'][0](h);
+    let { updateRow } = h.source;
+    h.source.updateRow = async () => {
+      throw Object.assign(new Error('the row changed'), {
+        code: 'row_changed',
+      });
+    };
+    await h.poll();
+    assert.notEqual(h.card().columnId, 'done');
+    h.source.updateRow = updateRow;
+    await h.poll();
+    assertSetBack(h, /a person wrote/);
+    await assertOwnerCloses(h);
+  });
+
+  it('goes back also after a restart at any point', async () => {
+    let stops = ['before the record of Done', 'after Done', 'before the write back', 'after the write back'];
+    for (let stop of stops) {
+      let h = await finished();
+      let { updateRow } = h.source;
+      let stopAt = (status, isWritten) => {
+        h.source.updateRow = async (rowKey, patch, ...rest) => {
+          if (patch.status !== status) return updateRow(rowKey, patch, ...rest);
+          if (isWritten) await updateRow(rowKey, patch, ...rest);
+          throw Object.assign(new Error('stopped'), {
+            code: 'generation_fenced',
+          });
+        };
+      };
+      if (stop === stops[0]) {
+        stopAt('Done', true);
+        await assert.rejects(h.poll(), /stopped/);
+      } else await h.poll();
+      assert.equal(h.row('T-1').status, 'Done', stop);
+      await changes['a comment of a person'][0](h);
+      if (stop === stops[2] || stop === stops[3]) {
+        stopAt('Ready for Review', stop === stops[3]);
+        await assert.rejects(h.poll(), /stopped/);
+      }
+      await h.close();
+
+      let restarted = open({
+        rows: [],
+        dir: h.dir,
+      });
+      for (let poll = 0; poll < 3; poll++) await restarted.poll();
+      assertSetBack(restarted, /a person wrote/, stop);
+      await assertOwnerCloses(restarted, stop);
+    }
+  });
+
+  it('asks the dispatcher behind the runtime fence as well', async () => {
+    let options = {
+      queueOptions: {
+        eligibleStatuses: [
+          'New',
+        ],
+        donePatch: {
+          status: 'Ready for Review',
+        },
+        fence: {
+          isCurrent: () => true,
+          assertCurrent() {},
+        },
+      },
+    };
+    let h = await finished(options);
+    await h.poll();
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'Done');
+    assert.equal(h.card().columnId, 'done');
+  });
+});
+
+describe('the line of MAIN', () => {
+  it('counts once, in the exact words and outside a code block', () => {
+    assert.equal(leavesNothingOpen(ACCEPTED), true);
+    assert.equal(leavesNothingOpen(`\`\`\`\n${OPEN_LINE}\n\`\`\`\nWORKFLOW_RESULT: completed`), false);
+    assert.equal(leavesNothingOpen(`${ACCEPTED}\n${OPEN_LINE}`), false);
+    assert.equal(leavesNothingOpen(ACCEPTED.replace('failure', 'failure except one')), false);
   });
 });

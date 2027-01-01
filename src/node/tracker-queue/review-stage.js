@@ -4,6 +4,7 @@
 import { DEFAULT_STATUS_EVENTS } from './input-revision.js';
 import { DONE_STAGE, REVIEW_WAIT_STAGE } from './owner-stage.js';
 
+const ACCEPTED_ENDING = /(?<=^Board [^\n]*, )no separate acceptance required: "[^"\n]*"/;
 const HINT_LINE = /^New input was seen after this work finished\. If it asks for more work, set the status to "[^"\n]*"; otherwise nothing is needed\.$/;
 
 /**
@@ -20,10 +21,31 @@ export function awaitsOwnerReview(endStatus, statusEvents = {}) {
 
 /**
  * @param {{ done?: string[] }} [statusEvents] configured done statuses of the installation
- * @returns {string} the status for a result that needs no separate acceptance, as the installation spells it
+ * @returns {string|null} the status for a result that needs no separate acceptance, as the installation spells it; null
+ *   when no status accepts a result there
  */
 export function acceptedStatusOf(statusEvents = {}) {
-  return statusEvents.done?.[0] ?? DONE_STAGE;
+  return (statusEvents.done ?? [DONE_STAGE]).find(status => status.trim()) ?? null;
+}
+
+/**
+ * How the result text of a row says whether the task still waits for its owner.
+ * @param {string|null} waiver the sentence of the owner that needs no acceptance
+ * @param {string|null} [reason] what keeps the review although the owner wrote such a sentence
+ * @returns {string}
+ */
+export function endingOf(waiver, reason = null) {
+  return waiver && !reason ? `no separate acceptance required: "${waiver}"`
+    : `open until the owner accepts it${reason ? ` (${reason})` : ''}`;
+}
+
+/**
+ * @param {string} output a result text
+ * @param {string|null} reason
+ * @returns {string} the same text for a row that waits for the owner after all
+ */
+export function withReviewEnding(output, reason) {
+  return output.replace(ACCEPTED_ENDING, () => endingOf(null, reason));
 }
 
 /**

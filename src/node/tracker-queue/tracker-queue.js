@@ -4,7 +4,8 @@ import { tryFileLock } from '../ops/file-lock.js';
 import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
 import { createQueueJournal, sourceKeyOf } from './queue-journal.js';
 import { reportDisplacedWrite } from './displaced-writes.js';
-import { acceptedStatusOf, awaitsOwnerReview } from './review-stage.js';
+import { createAutomaticDone } from './automatic-done.js';
+import { awaitsOwnerReview } from './review-stage.js';
 import { createClaimWriter, ownerFields } from './tracker-claim.js';
 import { createArchiveRules } from './archive-rules.js';
 import { createArchivedTasks } from './archived-tasks.js';
@@ -65,6 +66,8 @@ import {
  * @property {(sessionId: string) => Promise<import('../orchestration/task-handoff.js').HandoffState>} [handoff]
  * @property {(cardId: string) => boolean} [retryPush] one more try for a push of recorded commits that was given up
  * @property {(sessionId: string, task?: TrackerTask, state?: {settling: boolean, asked: boolean}) => Promise<TrackerRunState | TrackerRunReport>} status
+ * @property {(sessionId: string, task: TrackerTask) => string|null} [acceptanceGap] why a finished result waits for the
+ *   owner, without any effect on the card; null when the row and the board need no separate acceptance
  * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string, stillOpen?: boolean }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
  * @property {() => (task: TrackerTask) => import('../../../types/artifacts.d.ts').CardArtifact[]|null} [artifactLookup] reads
@@ -270,7 +273,7 @@ export function createTrackerQueue(options) {
   } = createRowWriter({
     writeChecked: checked.write,
     source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now, endAwaitsReview,
-    acceptedStatus: acceptedStatusOf(options.statusEvents),
+    statusEvents: options.statusEvents,
     asksToRun: status => asksToRun(status),
     patches: {
       claimed: claimedPatch,
@@ -299,6 +302,11 @@ export function createTrackerQueue(options) {
 
   let acceptanceDisplay = createAcceptanceDisplay({
     fields, statusEvents, notifications, owner, journal, writeRow, snapshotPatch, assignedHere, now,
+  });
+
+  let automaticDone = createAutomaticDone({
+    fields, donePatch, notifications, owner, journal, dispatcher, writeRow, withWrittenStatus, snapshotPatch,
+    revisionVerified, assignedHere, now,
   });
 
   let lateInput = createLateInputHint({
@@ -430,6 +438,7 @@ export function createTrackerQueue(options) {
           let unique = listed.filter(item => item.taskId === task.taskId).length === 1;
           if (!unique) continue;
           noteRowEnd(task);
+          if (await automaticDone.settle(task, !tasks.includes(task)) === 'retry') continue;
           try {
             await applyAcceptance(journal.get(task.taskId), task, result);
             await closeHandedOver(journal.get(task.taskId), task, result);

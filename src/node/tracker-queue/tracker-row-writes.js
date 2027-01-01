@@ -4,6 +4,8 @@
 import { isDeepStrictEqual } from 'node:util';
 
 import { CANCELLED_STAGE, CLAIMED_STAGE, DONE_STAGE, PAUSED_STAGE, RELEASED_STAGE } from './owner-stage.js';
+import { isNewAnswer, noteWith, standingAnswer } from './row-answer.js';
+import { createEndStatus } from './automatic-done.js';
 import { endStageOf, lateInputHintRemoval, withReviewLine } from './review-stage.js';
 import { resultEvidence } from './archived-tasks.js';
 import { rowGuard } from './tracker-claim.js';
@@ -17,22 +19,6 @@ const REPEAT = {
 
 function reportedState(report) {
   return report.state === 'waiting' ? `waiting:${report.kind ?? ''}:${report.reason ?? ''}` : 'running';
-}
-
-// A sheet cell holds 50,000 characters; the rest is for the claim line of a shared cell.
-const NOTE_LIMIT = 49_000;
-
-function shortened(text, room) {
-  if (text.length <= room) return text;
-  return room > 1 ? `${text.slice(0, room - 1).replace(/[\uD800-\uDBFF]$/, '')}…` : '';
-}
-
-// A question, a waiting note or a result comes first, the answer to the owner below it in the room that is left.
-function noteWith(note, answerText = '') {
-  let first = shortened(note ?? '', NOTE_LIMIT);
-  let separator = first && answerText ? '\n\n' : '';
-  let answer = shortened(answerText, NOTE_LIMIT - first.length - separator.length);
-  return answer ? `${first}${separator}${answer}` : first;
 }
 
 function shownOf(report, previous = {}) {
@@ -64,7 +50,7 @@ function progressPatch(source, fields, shown, previous = {}) {
  * @param {{ claimed: Record<string, string>, done: Record<string, string>, failed: Record<string, string>, waiting: Record<string, string> }} context.patches
  * @param {ReturnType<typeof import('./tracker-checked-writes.js').createCheckedWrites>['write']} context.writeChecked
  * @param {boolean} [context.endAwaitsReview] the end status waits for the owner's review
- * @param {string} [context.acceptedStatus] the status of a result that needs no separate acceptance
+ * @param {{ done?: string[] }} [context.statusEvents] configured done statuses of the installation
  * @param {(status: string) => boolean} [context.asksToRun] whether a status is a start status
  * @param {Record<string, string>} context.notifications
  * @param {import('./tracker-rows.js').TrackerDateFormat} context.dateFormat
@@ -90,6 +76,13 @@ function progressPatch(source, fields, shown, previous = {}) {
 export function createRowWriter(context) {
   let { source, fields, owner, journal, patches, notifications, dateFormat, leaseTtlMs, alert, onDelivered, now } = context;
   let endAwaitsReview = Boolean(context.endAwaitsReview);
+  let endStatus = createEndStatus({
+    field: fields.status,
+    patches,
+    endAwaitsReview,
+    statusEvents: context.statusEvents,
+    asksToRun: status => Boolean(context.asksToRun?.(status)),
+  });
 
   // `options.repeat`: the caller records the patch as shown, so an unconfirmed or displaced write is repeated later.
   async function writeRow(task, patch, options) {
@@ -149,24 +142,6 @@ export function createRowWriter(context) {
     };
   }
 
-  // The queue never replaces a status a person set during the run. A start status is no state of its own and is replaced.
-  function statusOfPerson(entry, task) {
-    let known = entry.writtenStatus ?? entry.claimedStatus;
-    return known !== undefined && task.status.toLowerCase() !== known.toLowerCase();
-  }
-
-  function endPatch(state, { accepted, statusKept } = {}) {
-    if (state !== 'done') return patches.failed;
-    if (accepted) return {
-      ...patches.done,
-      [fields.status]: context.acceptedStatus,
-    };
-    if (!statusKept) return patches.done;
-    let kept = { ...patches.done };
-    delete kept[fields.status];
-    return kept;
-  }
-
   let deliveryFields = [...(context.guardFields ?? []), fields.stage];
 
   async function recoverDelivery(entry, task, result) {
@@ -189,10 +164,10 @@ export function createRowWriter(context) {
 
   async function finish(entry, task, state, reason, result, report = {}) {
     let ownsClaim = task && task.claim?.token === entry.token;
-    let byPerson = Boolean(ownsClaim && state === 'done' && statusOfPerson(entry, task));
-    let accepted = Boolean(ownsClaim && state === 'done' && endAwaitsReview && report.accepted && !byPerson);
-    let statusKept = byPerson && !context.asksToRun?.(task.status);
-    let awaits = statusKept || (state === 'done' && endAwaitsReview && !accepted);
+    let end = ownsClaim ? endStatus.decide(entry, task, state, report) : { accepted: false, statusKept: false };
+    let { accepted, statusKept } = end;
+    let output = ownsClaim ? endStatus.output(report, end, task) : report.output;
+    let awaits = state === 'done' && endAwaitsReview && !accepted;
     let shown = state === 'done'
       ? { progress: 100, stage: endStageOf(awaits) }
       : { progress: entry.shown?.progress, stage: `Failed: ${reason ?? report.reason ?? 'run failed'}` };
@@ -211,12 +186,12 @@ export function createRowWriter(context) {
       // The claim is cleared first, so a claim field shared with the notification field ends up holding the message.
       let patch = {
         [fields.claim]: '',
-        ...endPatch(state, { accepted, statusKept }),
+        ...endStatus.patch(state, end),
         ...finishedPatch(),
         ...commitIdPatch(task, fields, report.commitId),
         ...mappedPatch([
           [fields.notification, noteWith(message, answer?.text)],
-          ...(report.output ? [[fields.output, report.output]] : []),
+          ...(output ? [[fields.output, output]] : []),
         ]),
         ...progressPatch(source, fields, shown, entry.shown),
         ...lastUpdatePatch(),
@@ -233,7 +208,7 @@ export function createRowWriter(context) {
           before: rowReceipt(task, fields, deliveryFields),
           receipt: rowReceipt(task, fields, deliveryFields, patch),
           evidence: resultEvidence(task, patch, [fields.notification, fields.output, fields.commitId]),
-          ...(report.output && fields.output ? { outputField: fields.output } : {}),
+          ...(output && fields.output ? { outputField: fields.output } : {}),
         },
       });
       try {
@@ -249,7 +224,7 @@ export function createRowWriter(context) {
     }
     await complete(entry, state, result, {
       reason,
-      output: report.output ?? reason ?? null,
+      output: output ?? reason ?? null,
       delivered: ownsClaim,
       accepted,
       statusKept,
@@ -273,7 +248,7 @@ export function createRowWriter(context) {
       }
     }
     journal.put({
-      ...withWrittenStatus(entry, endPatch(state, { accepted, statusKept })),
+      ...withWrittenStatus(entry, endStatus.patch(state, { accepted, statusKept })),
       state,
       ...(accepted ? { accepted } : {}),
       ...(reason ? { reason } : {}),
@@ -288,33 +263,6 @@ export function createRowWriter(context) {
     // Completion event: alert plugins on both outcomes, so whoever submitted the task resumes on it.
     if (state === 'failed') alert('task_failed', `Task ${entry.taskId} failed: ${reason ?? 'run failed'}.`, entry.taskId);
     else alert('task_done', `Task ${entry.taskId} is done${output ? `: ${output}` : ''}.`, entry.taskId);
-  }
-
-  function isNewAnswer(entry, answer) {
-    return Boolean(answer) && entry.answeredKey !== answer.key;
-  }
-
-  // The last answer to the owner with the cards whose question stood beside it, each with the owner's last reply then.
-  // A later reply on one of these cards ends the answer.
-  function standingAnswer(entry, report, decision) {
-    let { asking, replies = {} } = report;
-    let isNew = isNewAnswer(entry, report.answer);
-    let answerText = isNew ? report.answer.text : entry.answerText;
-    let beside = Object.entries((!isNew && entry.answerBeside) || {});
-    if (!answerText || beside.some(([cardId, reply]) => replies[cardId] && replies[cardId] !== reply)) {
-      return {
-        answerText: undefined,
-        answerBeside: undefined,
-      };
-    }
-    let cards = [
-      ...beside.filter(([cardId]) => !asking || asking.includes(cardId)),
-      ...(decision ? asking ?? [] : []).map(cardId => [cardId, replies[cardId] ?? '']),
-    ];
-    return {
-      answerText,
-      answerBeside: cards.length ? Object.fromEntries(cards) : undefined,
-    };
   }
 
   // Running and waiting runs report their state to the row once per change: a decision wait writes

@@ -1318,7 +1318,10 @@ export function createWorkflowBoardService(opts = {}) {
     ruleOf: async (projectId, repository) => milestoneSavesRule(projectId ? stateGraph.get(`projects/${projectId}`) : null, repository),
     placeOf: cardId => {
       let card = stateGraph.get(`workflowCards/${cardId}`);
-      return !card ? 'gone' : closedAs(card) ? 'closed' : 'open';
+      if (!card || !closedAs(card)) return card ? 'open' : 'gone';
+      // The end of a tracker task reads the pushes of its closed cards (orchestration/owner-acceptance.js).
+      let root = stateGraph.get(`workflowCards/${rootIdOf(card)}`);
+      return root?.metadata?.tracker && !closedAs(root) ? 'kept' : 'closed';
     },
     isBusy: cardId => {
       let { commitDecisionPending, commitDecision } = asObject(stateGraph.get(`workflowCards/${cardId}`)?.metadata);
