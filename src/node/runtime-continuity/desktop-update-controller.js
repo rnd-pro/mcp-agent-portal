@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 
 import { portalStateDir } from '../ops/portal-paths.js';
 import { discoverDevelopment, stageDesktopCandidate } from './desktop-candidate.js';
+import { desktopError, knownDesktopErrorCode } from './desktop-error-codes.js';
 import { runtimeContinuity, runtimeIdentity } from './runtime-continuity.js';
 
 /**
@@ -100,7 +101,8 @@ export function createDesktopUpdateController({
     try {
       let candidate = await discoverCandidate(stateDir(), selection);
       return candidate ? publicCandidate(candidate) : null;
-    } catch {
+    } catch (error) {
+      if (knownDesktopErrorCode(error)) throw error;
       throw new Error('Development staging failed. Check for updates again.');
     }
   }
@@ -116,7 +118,7 @@ export function createDesktopUpdateController({
   function defer({ previewId }) {
     activationOf();
     if (typeof previewId !== 'string' || command?.previewId === previewId) {
-      throw new Error('The preview is stale or already used.');
+      throw desktopError('preview_stale', 'The preview is stale or already used.');
     }
     if (preview?.id === previewId) dropPreview();
     return { ok: true };
@@ -129,7 +131,7 @@ export function createDesktopUpdateController({
       try {
         return await command.result;
       } catch (error) {
-        return { ok: true, state: 'failed', reason: error.message };
+        return { ok: true, state: 'failed', reason: error.message, ...(knownDesktopErrorCode(error) ? { code: knownDesktopErrorCode(error) } : {}) };
       }
     }
     if (preview && preview.id === previewId) {
@@ -151,7 +153,7 @@ export function createDesktopUpdateController({
       || generation !== identity().generation || planned.generation !== generation
       || planned.digest !== digest || planned.candidate?.digest !== planned.digest
       || planned.candidate.commit !== planned.commit || planned.candidate.version !== planned.version) {
-      throw new Error('The desktop preview is stale.');
+      throw desktopError('preview_stale', 'The desktop preview is stale.');
     }
     preview = {
       id: randomUUID(),
@@ -187,7 +189,7 @@ export function createDesktopUpdateController({
     assertIdle();
     if (!preview || preview.id !== previewId || preview.digest !== digest || preview.commit !== commit
       || preview.version !== version || preview.snapshotId !== snapshotId
-      || preview.generation !== identity().generation) throw new Error('The preview is stale.');
+      || preview.generation !== identity().generation) throw desktopError('preview_stale', 'The preview is stale.');
     dropPreview();
     starting = true;
     let result = Promise.resolve().then(async () => {

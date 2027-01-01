@@ -68,17 +68,35 @@ function watchChat(t, sg, chatId) {
     },
   });
   [first, ...others].forEach(deepFreeze);
-  for (let write of ['_chatFileText', '_flushChatFilesSync']) {
-    let original = sg[write];
-    t.mock.method(sg, write, function (...args) {
-      writing = true;
-      try {
-        return original.apply(this, args);
-      } finally {
-        writing = false;
-      }
-    });
-  }
+  let whileNext = (blocks) => {
+    let iterator = blocks[Symbol.iterator]();
+    return {
+      [Symbol.iterator]() {
+        return this;
+      },
+      next() {
+        writing = true;
+        try {
+          return iterator.next();
+        } finally {
+          writing = false;
+        }
+      },
+    };
+  };
+  let original = sg._chatFileText;
+  t.mock.method(sg, '_chatFileText', function (...args) {
+    return whileNext(original.apply(this, args));
+  });
+  let originalFlush = sg._flushChatFilesSync;
+  t.mock.method(sg, '_flushChatFilesSync', function (...args) {
+    writing = true;
+    try {
+      return originalFlush.apply(this, args);
+    } finally {
+      writing = false;
+    }
+  });
   return watched;
 }
 
@@ -99,7 +117,7 @@ for (let cycle of [false, true]) {
     let router;
     let chatId;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-shared-reads-'));
       sg = new StateGraph({
         snapshotPath: path.join(dir, 'state.json'),
@@ -119,6 +137,7 @@ for (let cycle of [false, true]) {
       }, 'test').id;
       sg.replaceChatMessages(chatId, HISTORY);
       sg.updateChatTask(chatId, TASK_ID);
+      await sg.flushChatWrites();
     });
 
     afterEach(async () => {
@@ -301,6 +320,7 @@ for (let cycle of [false, true]) {
         let chatId = harness.runOf('first').sessionChatId;
         await harness.finish('first', 'Nothing to start yet.\nWORKFLOW_RESULT: completed');
         harness.readyCard('second');
+        await harness.sg.flushChatWrites();
         let watched = watchChat(t, harness.sg, chatId);
         let calls = harness.pool.calls.length;
         await harness.service.orchestrateWorkItem({ cardId: 'second', force: true });

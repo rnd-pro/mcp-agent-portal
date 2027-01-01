@@ -148,8 +148,10 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
       if (params.priority === (state.card.priority ?? 'normal')) return { reason: 'unchanged' };
       return null;
     },
-    amend_scope: (state, params) => {
+    amend_scope: (state, params, context) => {
       if (state.terminal) return { reason: 'terminal' };
+      // The row holds the owner's own words, also the sentence that needs no acceptance: an agent cannot write them.
+      if (trackerOf(state) && ['agent', 'mcp'].includes(deps.principalOf(context).kind)) return { reason: 'not_permitted' };
       // A tracker task's scope belongs to its row: the amendment is written there, through the queue that
       // claimed the task, and reaches the card as a new input revision. Without that queue it cannot.
       if (trackerOf(state) && !amendmentFor(trackerOf(state).sourceId)) {

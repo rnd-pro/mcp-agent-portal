@@ -2,7 +2,7 @@
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { claimPaths } from './shared-copy/claim-paths.js';
-import { commonGitDir } from './card-worktree-location.js';
+import { commonGitDir, isCheckoutOf } from './card-worktree-location.js';
 import { copiesOf } from './shared-copy/copy-limit.js';
 import { plainGit, plainGitOver } from './git-command.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
@@ -38,6 +38,24 @@ export async function linkedCheckout(projectId, root, dir) {
 }
 
 /**
+ * Resolve a read-only PR checkout from Git, without accepting a directory from a caller.
+ * @param {string} projectId
+ * @param {string} root
+ * @param {string} branch current remote PR branch
+ * @param {string} head expected commit
+ * @returns {Promise<object|null>}
+ */
+export async function pullCheckout(projectId, root, branch, head) {
+  if (!projectId || !branch || branch === 'main') return null;
+  let copies = (await copiesOf(root)).slice(1).filter(copy => copy.branch === branch);
+  let [copy] = copies;
+  if (copies.length !== 1 || copy.head !== head || copy.path === root
+    || await realpath(copy.path) !== copy.path || !await isCheckoutOf(root, copy.path, branch)
+    || await openOperation(copy.path)) return null;
+  return { projectId, root, path: copy.path, common: await commonGitDir(root), branch, baseSha: head };
+}
+
+/**
  * The branch may have advanced by the reviewed commit during receipt recovery.
  * @param {object} link
  * @param {string} head
@@ -45,6 +63,10 @@ export async function linkedCheckout(projectId, root, dir) {
  */
 export async function matchesCheckout(link, head) {
   if (!link) return true;
+  if (link.pull) {
+    let current = await pullCheckout(link.projectId, link.root, link.branch, head).catch(() => null);
+    return Boolean(current && current.common === link.common && current.path === link.path && head === link.baseSha);
+  }
   let current = await linkedCheckout(link.projectId, link.root, link.path);
   return Boolean(current && current.common === link.common && current.branch === link.branch && current.baseSha === head);
 }
@@ -52,6 +74,7 @@ export async function matchesCheckout(link, head) {
 // The caller may add a clean file to its next handoff. Existing changes outside
 // the assignment belong to someone else, including staged and untracked work.
 export async function assignedFileProblem(link, files) {
+  if (link.pull) return 'The delivery checkout is read-only.';
   let dir = link.path;
   if (!await matchesCheckout(link, link.baseSha)) return 'The assigned checkout changed.';
   if (files.some(file => path.isAbsolute(file) || file.startsWith(':') || file.includes('\\')
@@ -77,6 +100,7 @@ async function indexClear(dir, paths, base) {
 }
 
 export async function assignedReviewTarget(dir, paths, scope, link) {
+  if (link?.pull) return { reason: 'The delivery checkout is read-only.' };
   if (!dir || !Array.isArray(paths) || !paths.length || paths.some(file => !scope.includes(file))) {
     return { reason: 'review requires the registered project and exact files declared on this card' };
   }

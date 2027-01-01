@@ -5,6 +5,17 @@ import { applyCardControl } from './workflow-card-controls.js';
 const CONTINUITY_ENDPOINT = '/api/runtime/continuity';
 const DESKTOP_ENDPOINT = `${CONTINUITY_ENDPOINT}/desktop`;
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/i;
+const STARTED_OUTCOMES = new Set(['committed', 'rolled_back', 'cancelled']);
+const OUTCOME_KEYS = {
+  committed: 'desktopRelease.outcomeCommitted',
+  rolled_back: 'desktopRelease.outcomeRolledBack',
+  cancelled: 'desktopRelease.outcomeCancelled',
+};
+const ERROR_KEYS = {
+  preview_stale: 'desktopRelease.previewStale',
+  drain_timeout: 'desktopRelease.drainTimeout',
+  signature_invalid: 'desktopRelease.signatureInvalid',
+};
 
 /**
  * @typedef {{source?: 'bundled'|'configured'|null, version: string|null, commit: string|null}} AgentPoolIdentity
@@ -15,7 +26,7 @@ const COMMIT_PATTERN = /^[0-9a-f]{40}$/i;
  *   snapshotId: string|null, commandId: string}} DesktopCommand
  * @typedef {{
  *   identity: {commit: string|null, version: string|null, agentPool?: AgentPoolIdentity, stateSchema: number, generation: number|null},
- *   handover: {phase: string, outcome: string|null, failure: string|null, intakePausedAt?: number|null,
+ *   handover: {id?: string|null, phase: string, outcome: string|null, failure: string|null, intakePausedAt?: number|null,
  *     updatedAt?: number|null, intakePauseMs?: number|null,
  *     candidate?: {version: string|null, commit: string|null}|null,
  *     previous?: {version: string|null, commit: string|null, agentPool?: {version: string|null, commit: string|null}}|null}|null,
@@ -81,6 +92,35 @@ export function activateRuntimeCandidate({ cardId, version, commit, snapshotId }
 }
 
 /**
+ * The terminal outcome of the handover this panel started, or null while it is still open or unrelated.
+ * @param {DesktopUpdateStatus['handover']|null|undefined} handover
+ * @param {string} startedId
+ * @returns {'committed'|'rolled_back'|'cancelled'|null}
+ */
+export function startedOutcome(handover, startedId) {
+  if (!startedId || !handover || handover.id !== startedId) return null;
+  return STARTED_OUTCOMES.has(handover.outcome ?? '') ? /** @type {any} */ (handover.outcome) : null;
+}
+
+/**
+ * Locale key for a terminal handover outcome.
+ * @param {string} outcome
+ * @returns {string|null}
+ */
+export function outcomeKey(outcome) {
+  return Object.hasOwn(OUTCOME_KEYS, outcome) ? OUTCOME_KEYS[outcome] : null;
+}
+
+/**
+ * Locale key for a stable desktop error code; null means show the server text.
+ * @param {string|null|undefined} code
+ * @returns {string|null}
+ */
+export function errorKey(code) {
+  return code && Object.hasOwn(ERROR_KEYS, code) ? ERROR_KEYS[code] : null;
+}
+
+/**
  * Format a handover's distinct candidate or previous build label relative to the active runtime.
  * Never labels the restored active commit as Previous after a rollback or cancellation.
  * @param {DesktopUpdateStatus['handover']|null|undefined} handover
@@ -143,8 +183,8 @@ export class DevelopmentRequestError extends Error {}
 async function developmentRequest(operation, input) {
   try {
     return await desktopRequest(operation, input);
-  } catch {
-    throw new DevelopmentRequestError(operation);
+  } catch (error) {
+    throw Object.assign(new DevelopmentRequestError(operation), { code: error?.code ?? null });
   }
 }
 
@@ -185,7 +225,7 @@ export function deferDesktopHandover(input) {
 /**
  * @param {{previewId: string, commandId: string}} input
  * @returns {Promise<{ok: boolean, id?: string, phase?: string,
- *   state?: 'not_started'|'failed'|'unknown', reason?: string}>}
+ *   state?: 'not_started'|'failed'|'unknown', reason?: string, code?: string}>}
  */
 export function readDesktopCommand(input) {
   return desktopRequest('status', input);

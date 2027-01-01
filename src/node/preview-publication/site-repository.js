@@ -10,6 +10,7 @@ import { commitMessageRefusal } from '../workflow-commit-gate.js';
 import { liveEvidence } from './live-evidence.js';
 import { copiedContentHash, ignoredFiles } from './preview-content.js';
 import { PreviewRefusal, withoutLinks } from './preview-refusal.js';
+import { COMMIT_ALLOWANCE, grantsAllowance, grantsLargeFiles, LARGE_FILE_BYTES } from './commit-allowance.js';
 
 // The host's path to a site repository: a temporary checkout of the freshly fetched branch, one change made and checked
 // by the site's own command, one commit and one push without force. What a preview looks like on the site is known only
@@ -65,14 +66,15 @@ export function createTurns() {
 }
 
 /**
- * @param {{ git?: typeof runGit }} [options]
+ * @param {{ git?: typeof runGit, allowance?: import('./commit-allowance.js').CommitAllowance|null }} [options] `allowance` is
+ *   the code-only seam for a test record; `null` grants nothing
  */
-export function createSiteRepository({ git = runGit } = {}) {
+export function createSiteRepository({ git = runGit, allowance = COMMIT_ALLOWANCE } = {}) {
   // A fetch and a push both write the remote ref of the checkout: at the same time one of them would fail on its lock.
   let inRefTurn = createTurns();
 
-  async function gitOrFail(args, cwd, code, reason) {
-    let result = await git(args, cwd, { timeout: NETWORK_TIMEOUT_MS });
+  async function gitOrFail(args, cwd, code, reason, env) {
+    let result = await git(args, cwd, { timeout: NETWORK_TIMEOUT_MS, env });
     if (!result.ok) throw failure(code, reason, result.stderr || result.stdout);
     return result.stdout;
   }
@@ -203,6 +205,44 @@ export function createSiteRepository({ git = runGit } = {}) {
     return link;
   }
 
+  // A commit of this card and this audited revision on the site branch uses the allowance up, whatever came after it.
+  async function hasLanded(checkout, base, { card, sourceRevision }) {
+    let log = await gitOrFail(['log', '--format=%B%x00', `--grep=^Source-Revision: ${sourceRevision}$`, base], checkout, 'site_unavailable', 'the site history cannot be read');
+    return log.split('\0').some(body => {
+      let lines = body.split('\n').map(line => line.trim());
+      return lines.includes(`Card: ${card}`) && lines.includes(`Source-Revision: ${sourceRevision}`);
+    });
+  }
+
+  // The blob behind every path of a change, with its size in bytes; a deleted path has none. Sizes are read one at a time.
+  async function changeEntries(dir, refs) {
+    let raw = await gitOrFail(['diff', '--raw', '-z', '--no-renames', '--no-abbrev', ...refs], dir, 'commit_failed', 'the change cannot be read');
+    let fields = raw.split('\0').filter(Boolean);
+    let entries = [];
+    for (let index = 0; index < fields.length; index += 2) {
+      let [, , , blob, status] = fields[index].split(' ');
+      let bytes = status === 'D' ? 0 : Number(await gitOrFail(['cat-file', '-s', blob], dir, 'commit_failed', 'the size of a file cannot be read'));
+      entries.push({ path: fields[index + 1], bytes });
+    }
+    return entries;
+  }
+
+  function largeOf(entries) {
+    return entries.filter(entry => entry.bytes > LARGE_FILE_BYTES).map(({ path, bytes }) => ({ path, bytes }));
+  }
+
+  // Every path of the change is counted, with renames split. The host's own counting is not read here; this preview
+  // only adds paths, so a folded rename cannot change its count.
+  async function commitAllowed(dir, base, request) {
+    let staged = await changeEntries(dir, ['--cached', base]);
+    if (!grantsAllowance(allowance, { ...allowanceFields(request), stagedFiles: staged.length })) return false;
+    if (!grantsLargeFiles(allowance, largeOf(staged))) return false;
+    if (await isShallow(dir)) return false;
+    return !(await hasLanded(dir, base, request));
+  }
+
+  // Returns the commit and whether its push may carry the large-file variable. Both variables reach only the one commit
+  // call of a granted publication; an undefined value removes an inherited variable from that call alone.
   async function commitChange(dir, base, allowed, subject, request) {
     let removal = request.kind === 'remove';
     let trailers = [
@@ -212,12 +252,25 @@ export function createSiteRepository({ git = runGit } = {}) {
       ...(removal ? [] : [`Source-Revision: ${request.sourceRevision}`]),
       `Permission: ${request.rule.document}@${request.rule.revision}`,
     ];
-    await gitOrFail(['commit', '-q', '-m', subject, '-m', trailers.join('\n')], dir, 'commit_failed', 'the commit was refused');
-    // Read from the commit, so a file a commit hook added is seen too.
-    let changed = await gitOrFail(['diff', '--name-only', '--no-renames', '-z', base, 'HEAD'], dir, 'commit_failed', 'the commit cannot be read');
-    let foreign = changed.split('\0').filter(Boolean).find(file => !allowed.some(item => (item.endsWith('/') ? file.startsWith(item) : file === item)));
+    let granted = await commitAllowed(dir, base, request);
+    await gitOrFail(['commit', '-q', '-m', subject, '-m', trailers.join('\n')], dir, 'commit_failed', 'the commit was refused', {
+      ALLOW_LARGE_COMMIT: granted ? '1' : undefined,
+      ALLOW_LARGE_FILES: granted ? '1' : undefined,
+    });
+    // Read from the commit, so a file a commit hook added is seen too; the push may carry the large files only if the
+    // commit still holds exactly the approved set.
+    let committed = await changeEntries(dir, [base, 'HEAD']);
+    let foreign = committed.map(entry => entry.path).find(file => !allowed.some(item => (item.endsWith('/') ? file.startsWith(item) : file === item)));
     if (foreign) throw new PreviewRefusal('foreign_change', `the change would touch a file of the site outside this preview: ${foreign}`);
-    return (await gitOrFail(['rev-parse', 'HEAD'], dir, 'commit_failed', 'the commit cannot be read')).trim();
+    let commit = (await gitOrFail(['rev-parse', 'HEAD'], dir, 'commit_failed', 'the commit cannot be read')).trim();
+    let largeAllowed = granted
+      && grantsAllowance(allowance, { ...allowanceFields(request), stagedFiles: committed.length })
+      && grantsLargeFiles(allowance, largeOf(committed));
+    return { commit, largeAllowed };
+  }
+
+  function allowanceFields(request) {
+    return { kind: request.kind, slug: request.slug, card: request.card, sourceRevision: request.sourceRevision };
   }
 
   /**
@@ -283,12 +336,12 @@ export function createSiteRepository({ git = runGit } = {}) {
           repeated: true,
         };
       }
-      let commit = await commitChange(dir, base, settings.paths.map(place), subject, request);
+      let { commit, largeAllowed } = await commitChange(dir, base, settings.paths.map(place), subject, request);
       let push = await inRefTurn(async () => {
         await beforePush();
         return git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], dir, {
           timeout: NETWORK_TIMEOUT_MS,
-          env: pushEnvironment,
+          env: { ...pushEnvironment, ALLOW_LARGE_FILES: largeAllowed ? '1' : undefined },
         });
       });
       if (!push.ok) {

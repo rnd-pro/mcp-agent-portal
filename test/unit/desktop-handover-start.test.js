@@ -41,6 +41,8 @@ for (let refused of [true, false]) {
   let events = [];
   let copies = () => fs.readdirSync('.').filter(name => name.startsWith('.incoming-')).length;
   let copiesInDrain = null;
+  let startedAt = Date.now();
+  let writtenAt = null;
   let seen = name => events.push([name, readHandover(stateDir).id === 'last' ? 'last' : readHandover(stateDir).phase]);
   await planDesktopHandover({ stateDir, digest: candidate.digest });
   let commandId = crypto.randomUUID();
@@ -64,6 +66,7 @@ for (let refused of [true, false]) {
       async drain({ generation }) {
         seen('drain of ' + generation);
         copiesInDrain = copies();
+        writtenAt = readHandover(stateDir).updatedAt;
         return { outcome: 'deadline', startedAt: Date.now() };
       },
       async release() {},
@@ -73,7 +76,7 @@ for (let refused of [true, false]) {
     getPort: () => 49321,
     reportLast: () => seen('reportLast'),
   }).then(() => null, failure => failure.message);
-  results.push({ error, events, copies: [copiesInDrain, copies()], left: readHandover(stateDir).id === 'last' ? 'last' : readHandover(stateDir).phase });
+  results.push({ hasTime: writtenAt >= startedAt, error, events, copies: [copiesInDrain, copies()], left: readHandover(stateDir).id === 'last' ? 'last' : readHandover(stateDir).phase });
 }
 process.stdout.write('RESULT ' + JSON.stringify(results));
 process.exit(0);
@@ -130,6 +133,7 @@ export let verifyDesktopCandidate = async () => (${JSON.stringify({ ...CANDIDATE
 
   it('asks for the last confirmation before anything is recorded or drained', () => {
     assert.deepEqual(refused, {
+      hasTime: false,
       error: 'The proof no longer holds.',
       events: [['reportLast', 'last'], ['confirm', 'last']],
       copies: [null, 0],
@@ -146,6 +150,7 @@ export let verifyDesktopCandidate = async () => (${JSON.stringify({ ...CANDIDATE
     ]);
     assert.match(begun.error, /did not drain/);
     assert.equal(begun.left, 'cancelled');
+    assert.equal(begun.hasTime, true, 'the record of the drain has its own time');
   });
 
   it('leaves no copy of the new app beside the installed one when it replaced nothing', () => {

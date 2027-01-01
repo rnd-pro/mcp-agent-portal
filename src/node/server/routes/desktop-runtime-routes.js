@@ -1,5 +1,6 @@
 import { portalStateDir } from '../../ops/portal-paths.js';
 import { readHandover } from '../../runtime-continuity/desktop-recovery.js';
+import { knownDesktopErrorCode } from '../../runtime-continuity/desktop-error-codes.js';
 import { desktopUpdates } from '../../runtime-continuity/desktop-update-controller.js';
 import { createDesktopUpdateMonitor } from '../../runtime-continuity/desktop-update-monitor.js';
 import {
@@ -44,7 +45,8 @@ export function createDesktopRuntimeRoutes(updates = desktopUpdates) {
         if (!body || typeof body !== 'object') throw new Error('A JSON object is required.');
         json(res, await ACTIONS[action](updates, body));
       } catch (error) {
-        json(res, { error: error.message }, 409);
+        let code = knownDesktopErrorCode(error);
+        json(res, code ? { error: error.message, code } : { error: error.message }, 409);
       }
     };
   }

@@ -712,7 +712,7 @@ exec '${real}/git' "$@"
     assert.deepEqual(notes.map(([cardId]) => cardId), ['two', 'one']);
   });
 
-  it('forgets a push of a card that is gone, and of a closed one when it arrived or after a week', () => {
+  it('forgets a push of a card that is gone, and of a closed one when it arrived or after a week, but not while its task is open', () => {
     let left = () => Object.keys(stateGraph.get('workflowBranchPushes') ?? {});
     let queue = () => {
       stopped('arrived', { state: 'pushed' });
@@ -724,6 +724,9 @@ exec '${real}/git' "$@"
     clock += 8 * 24 * 60 * MINUTE;
     push.tick();
     assert.deepEqual(left(), ['arrived', 'stopped'], 'an open card, also later');
+    place = 'kept';
+    push.tick();
+    assert.deepEqual(left(), ['arrived', 'stopped'], 'a closed card of an open task');
     place = 'closed';
     queue();
     assert.deepEqual(left(), ['stopped']);

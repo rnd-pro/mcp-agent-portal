@@ -8,13 +8,13 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createGroup } from '../../packages/agent-pool-mcp/src/tools/groups.js';
+import { recordContextWindow } from '../../src/node/resource-policy/context-budget.js';
 import { TaskRouter } from '../../src/node/proxy/task-router.js';
 import {
   AGENT, DAY, ENDED_PID, HOUR, HUMAN, LAYOUT, MAIN, REPORT, THEME,
-  closeTasks, decide, endTurn, failedAttempt, harnesses, open, projectSplit, recoveringProject, started,
+  closeTasks, decide, endTurn, failedAttempt, harnesses, open, projectSplit, recoveringProject, reviewedResult, started,
 } from './fixtures/tracker-task-board.js';
 import { appendChatMessage, createChat, deleteChat, flushChatWrites } from '../../src/node/config-store.js';
-import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import { callerRefusal } from '../../src/node/server/principal.js';
 import { callerFromTaskSecret } from '../../src/node/server/agent-identity-resolver.js';
 import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
@@ -154,20 +154,32 @@ it('keeps the actual context refusal and the original MAIN history when diagnosi
   await h.poll();
   await h.tick();
   let { sessionChatId } = h.runOf(MAIN);
-  h.sg.appendChatMessage(sessionChatId, { role: 'user', text: 'x'.repeat(600_000) });
+  let { provider, model } = h.runOf(MAIN).routing;
+  recordContextWindow(h.sg, { provider, models: [model], tokens: 1_000 });
   await interruptedMain(h);
   let count = () => h.sg.readWorkingChat(sessionChatId).messages.filter(message => message.role === 'user').length;
   let before = count();
   await h.tick();
   let rejected = h.runOf(MAIN);
-  assert.equal(rejected.routing.reason, 'context_budget_exceeded');
-  assert.match(rejected.error, /context budget/);
+  assert.equal(rejected.routing.reason, 'context_window_exceeded');
+  assert.match(rejected.error, /context window/);
   assert.equal(rejected.taskIds.length, 0);
   assert.equal(count(), before);
   assert.equal(h.sg.readWorkingChat(sessionChatId).sessionId, 'same-main-session');
   await h.tick();
   assert.equal(h.runOf(MAIN).id, rejected.id);
   assert.equal(h.pool.calls.length, 1);
+});
+
+it('diagnoses MAIN on its original conversation however long that is', async () => {
+  let h = open();
+  await h.poll();
+  await h.tick();
+  h.sg.appendChatMessage(h.runOf(MAIN).sessionChatId, { role: 'user', text: 'x'.repeat(600_000) });
+  await interruptedMain(h);
+  await h.tick();
+  assert.equal(h.runOf(MAIN).status, 'running');
+  assert.equal(h.pool.calls.at(-1).session_id, 'same-main-session');
 });
 
 it('restores a MAIN diagnosis once on the same conversation across restart and a late callback', async () => {
@@ -833,39 +845,6 @@ async function delivered(options = {}) {
   await harness.tick();
   await harness.poll();
   return harness;
-}
-
-function reviewedResult(h, id, commits) {
-  h.closeChild(id);
-  let artifactRevision = 'reviewed';
-  let proof = {
-    runId: 'review-' + id,
-    artifactRevision,
-    scopeRevision: scopeRevision(h.card(id)),
-    at: h.clock.value++,
-  };
-  h.sg.set('workflowChecks/' + id, {
-    cardId: id,
-    checks: {
-      audit: {
-        ...proof,
-        status: 'passed',
-        source: 'review_run',
-        signedBy: 'code-reviewer',
-      },
-    },
-  });
-  h.patchCard(id, {
-    commitDecision: {
-      ...proof,
-      decision: commits.length ? 'committed' : 'no_commit',
-      reason: 'Accepted the verified result.',
-      commits,
-    },
-    releasedArtifactRevision: artifactRevision,
-    publication: { commits: commits.map(sha => ({ sha })) },
-    ...(commits.length ? { commitApproval: { artifactRevision, committedSha: commits.at(-1) } } : {}),
-  });
 }
 
 describe('the result of a MAIN task on its row', () => {
@@ -1834,6 +1813,7 @@ describe('a MAIN card that waits for its open child cards', () => {
     let turns = harness.turns().length;
     assert.equal(harness.service.cardWaiting(MAIN), null);
     assert.equal(harness.service.cardWaiting('a'), null);
+    harness.clock.value += 2 * HOUR;
     assert.ok(harness.service.auditBoardLiveness(harness.board.id).frozen.some(item => item.cardId === MAIN));
     assert.ok(harness.service.getBoardProjection({ boardId: harness.board.id }).cards.some(card => card.id === 'other'));
     await hours(harness, 3);

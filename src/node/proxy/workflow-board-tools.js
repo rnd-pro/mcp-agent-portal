@@ -1,5 +1,6 @@
 import { withoutPrototypeKeys } from '../../iso/safe-keys.js';
 import path from 'node:path';
+import { validGitMergeCall, validGitPrepareCall } from '../../../packages/agent-pool-mcp/src/runner/read-only-calls.js';
 
 import {
   DEFAULT_WORKFLOW_BOARD_ID,
@@ -13,7 +14,7 @@ import { getStateGraph } from '../state-graph.js';
 import { listBackends } from '../server/backend-lifecycle.js';
 import { callProposalAction, isProposalAction } from '../improvement-proposals/proposal-tool.js';
 import { TESTING_MODES, VERIFICATION_PLAN } from '../workflow-stage-prompt.js';
-import { completionExample } from '../workflow-orchestrator-return.js';
+import { completionExample, GIT_MERGE_GUIDANCE } from '../workflow-orchestrator-return.js';
 
 const WORKFLOW_BOARD_TOOL_NAME = 'workflow_board';
 const WORKFLOW_BOARD_TOOL_SCHEMA = 'workflow-board-tool/v1';
@@ -92,7 +93,15 @@ const ACTIONS = {
   },
   commit_card: {
     method: 'commitCardForCard',
-    description: 'Explicitly commit the reviewed manifest on the reviewed branch of the assigned directory or card worktree, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A managed worktree may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits and any required delivery verification) or decision no_commit with a reason; the card then closes. The decision is a top-level argument of commit_card, never inside commitReview; a retry without it on a waiting card returns decision_required. With preview it commits nothing in the card worktree: the host publishes the audited preview folder to the configured site and returns its link; it needs a standing permission of the project, quoted from its context.md.',
+    description: 'Explicitly commit the reviewed manifest on the reviewed branch of the assigned directory or card worktree '
+      + 'using the /commit approval stored by commit_review. A regular commit never merges and the worktree is kept. '
+      + 'Each new commit in a managed worktree requires fresh review. Retrying a used approval returns the recorded commit. '
+      + 'After an audit PASS a card with changes waits for the orchestrator to close it with decision finish '
+      + '(after its commits and any required delivery verification) or decision no_commit with a reason. '
+      + 'Pass decision at the top level of commit_card, never inside commitReview. A retry without it on a waiting card returns decision_required. '
+      + 'With preview the host publishes the audited preview folder to the configured site and returns its link without committing '
+      + 'in the card worktree. Quote the standing project permission from context.md. '
+      + GIT_MERGE_GUIDANCE,
     required: ['cardId'],
     mutates: true,
   },
@@ -536,7 +545,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         view: { type: 'string', enum: ['status', 'queue'], description: 'Projection view for get_board/queue. Use status for compact monitoring, queue for scheduler depth.' },
         includeResolved: { type: 'boolean', description: 'Include resolved recovery records for recovery.' },
         cardId: { type: 'string', description: 'Workflow card/work-item ID.' },
-        runId: { type: 'string', description: 'Current orchestrator run. Required for request_stage; transition and link_dependency find the run themselves.' },
+        runId: { type: 'string', description: 'Current orchestrator run. Required for request_stage and commit_card with gitPrepare or gitMerge. transition and link_dependency find the run themselves.' },
         stage: { type: 'string', enum: ['execute', 'audit'], description: 'Requested stage.' },
         plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters. ' + VERIFICATION_PLAN },
         testingMode: {
@@ -604,6 +613,30 @@ export const WORKFLOW_BOARD_TOOLS = [
         subscription: { type: 'object', description: 'Optional orchestrator return subscription (e.g. a join over members) for create_item or orchestrate. Persisted on the card so the join materializes on first orchestration, including by auto-pickup. Pass subscription.wave (>=1) to tag the join for a specific re-decomposition wave: each re-decompose mints a FRESH join keyed on the parent\'s current wave, so a later wave\'s completion still wakes the owner exactly once; absent leaves the single-wave path unchanged.' },
         patch: { type: 'object', description: 'Fields to patch for update_item. metadata.modelChoice.execute selects an allowed resource group route with {provider, model, reasoningEffort, reason}. metadata.roleChoice records the orchestrator role choice of the stages: {execute: {agent, reason}, audit: {agent, reason}}, each stage merged on its own; execute takes any specialist role, audit only an agent connected to the audit stage. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
         commitReview: { type: 'object', description: 'Reviewed /commit record for commit_review: paths (manifest), message {subject, body}.' },
+        gitPrepare: {
+          type: 'object',
+          description: GIT_MERGE_GUIDANCE,
+          required: ['number', 'head', 'base'],
+          additionalProperties: false,
+          properties: {
+            number: { type: 'integer', minimum: 1 },
+            head: { type: 'string', pattern: '^[0-9a-f]{40}$' },
+            base: { type: 'string', pattern: '^[0-9a-f]{40}$' },
+            receipt: { type: 'string', maxLength: 8192 },
+          },
+        },
+        gitMerge: {
+          type: 'object',
+          description: GIT_MERGE_GUIDANCE,
+          required: ['number', 'head', 'base', 'auditCardId'],
+          additionalProperties: false,
+          properties: {
+            number: { type: 'integer', minimum: 1 },
+            head: { type: 'string', pattern: '^[0-9a-f]{40}$' },
+            base: { type: 'string', pattern: '^[0-9a-f]{40}$' },
+            auditCardId: { type: 'string', minLength: 1 },
+          },
+        },
         decision: {
           type: 'string',
           enum: [
@@ -975,6 +1008,8 @@ function serviceArgsForAction(action, args = {}) {
   }
   if (action === 'complete_card') return cleanUndefined({ ...common, reason: args.reason });
   if (action === 'commit_card') {
+    if (args.gitPrepare) return { cardId: args.cardId, runId: args.runId, gitPrepare: args.gitPrepare };
+    if (args.gitMerge) return { cardId: args.cardId, runId: args.runId, gitMerge: args.gitMerge };
     return cleanUndefined({ ...common, decision: args.decision, reason: args.reason, preview: args.preview });
   }
   if (action === 'reconcile_delivered') {
@@ -1253,7 +1288,9 @@ function wrapResult(action, args, result) {
     action,
     result,
     next: nextForAction(action, args, result),
-    hints: hintsForAction(action, result),
+    hints: action === 'commit_card' && args.gitMerge
+      ? ['Verify the pull request state and actual main revision before continuing. Never repeat an uncertain merge or change checks to force it.']
+      : hintsForAction(action, result),
   };
 }
 
@@ -1351,6 +1388,12 @@ async function runWorkflowBoardTool(proxyManager, toolName, args, source, option
     return errorResult(`Unknown workflow board tool: ${toolName}. Use ${WORKFLOW_BOARD_TOOL_NAME}.`);
   }
 
+  if (Object.hasOwn(args, 'gitPrepare') && !validGitPrepareCall(args)) {
+    return errorResult(`Invalid gitPrepare call. ${GIT_MERGE_GUIDANCE}`);
+  }
+  if (Object.hasOwn(args, 'gitMerge') && !validGitMergeCall(args)) {
+    return errorResult(`Invalid gitMerge call. ${GIT_MERGE_GUIDANCE}`);
+  }
   args = withoutPrototypeKeys(args);
   let action = String(args.action || '').trim();
   if (action === 'help') return textResult(helpPayload());

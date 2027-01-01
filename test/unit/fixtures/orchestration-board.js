@@ -56,10 +56,13 @@ export function makePool({ firstTask = 0 } = {}) {
 /**
  * @param {object} [options]
  * @param {string} [options.dir] state directory (a new temporary one by default)
+ * @param {boolean} [options.drive] dispatch stage transitions during reconciliation
+ * @param {object} [options.gitMergeOptions] simulated provider and permissions for PR delivery
  * @param {string} [options.ledgerDir] local Agent Pool results to read after restart
  * @param {boolean} [options.load] load the state found in `dir`
  * @param {() => number} [options.now]
  * @param {() => object|null} [options.runtimeActivation] the runtime activation the owner controls use
+ * @param {(stopped: object[], boardId: string) => void} [options.onLivenessAlert]
  */
 export function createBoardHarness(options = {}) {
   let dir = options.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'orchestration-board-'));
@@ -85,9 +88,11 @@ export function createBoardHarness(options = {}) {
     makeId: prefix => `${prefix}-${process.pid}-${++idSeq}`,
     projectRoot: dir,
     ledgerDir: options.ledgerDir,
+    gitMergeOptions: options.gitMergeOptions,
     proxyManager: pool.proxy,
     defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
     runtimeActivation: options.runtimeActivation,
+    onLivenessAlert: options.onLivenessAlert,
   });
   let board = service.ensureBoard();
   service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, actor: 'test', reason: 'test' });
@@ -145,7 +150,7 @@ export function createBoardHarness(options = {}) {
         events: [{ text }],
       }]),
     ]);
-    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, runtimeTasks);
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, runtimeTasks, { drive: options.drive });
   }
 
   // The paused run of a card reaches its safe checkpoint.

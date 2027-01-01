@@ -15,6 +15,7 @@ const WAITING_KINDS = {
   backoff: 'warning',
   return: 'warning',
   run_error: 'warning',
+  stopped: 'warning',
 };
 
 const WAITING_ICONS = {
@@ -24,6 +25,7 @@ const WAITING_ICONS = {
   backoff: 'schedule',
   return: 'reply',
   run_error: 'sync_problem',
+  stopped: 'sync_problem',
 };
 
 const RETRYING_WAITS = new Set([
@@ -83,8 +85,13 @@ export function waitingDetail(waiting) {
   let attempts = Number(waiting.attempts);
   // A dependency or human wait ends on an event; its dueAt is only the next reconcile check, not a retry.
   let retry = RETRYING_WAITS.has(waiting.reason) ? formatClock(waiting.dueAt) : '';
+  let since = waiting.reason === 'stopped' ? new Date(waiting.since).toLocaleString([], {
+    dateStyle: 'short',
+    timeStyle: 'short',
+  }) : '';
   return [
     waitingLabel(waiting),
+    since ? tPortal('workflow.waiting.since', { time: since }) : '',
     waiting.cause === 'cli_missing' ? missingCliText(waiting.provider) : asText(waiting.message),
     attempts > 0 ? tPortal('workflow.waiting.attempts', { count: attempts }) : '',
     retry ? tPortal('workflow.waiting.retryAt', { time: retry }) : '',
