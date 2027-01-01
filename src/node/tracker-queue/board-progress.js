@@ -7,7 +7,11 @@ import {
 } from './board-report.js';
 import { answerHint, childRunState, questionsWithNotice, questionWithOptions, waitingRollupReport, withChildQuestions } from './tracker-reports.js';
 import { sentence } from '../run-answer-turns.js';
+import { ownerWaiver } from './owner-waiver.js';
+import { endingOf } from './review-stage.js';
 import { formatTrackerDate } from './tracker-rows.js';
+
+/** @typedef {Parameters<typeof ownerWaiver>[0]} RowTexts */
 
 function columnTitle(column) {
   return column?.title ?? column?.id ?? 'Unknown column';
@@ -312,21 +316,36 @@ export function cardRests(service, card) {
 }
 
 /**
+ * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
+ * @param {Record<string, any>} card
+ * @param {RowTexts} rowTexts
+ * @returns {string|null} why a finished result waits for the owner; null when it needs no separate acceptance
+ */
+export function acceptanceGap(service, card, rowTexts) {
+  let { sentence, problem } = ownerWaiver(rowTexts);
+  return sentence ? service.ownerAcceptance(card) : problem ?? 'the row does not say that no owner acceptance is required';
+}
+
+/**
  * What a tracker row says about the card that does its work: the progress while it is open, then the result.
  * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
  * @param {Record<string, any>} card
+ * @param {RowTexts|null} [rowTexts] without them the result waits for the owner
  * @returns {import('./tracker-reports.js').TrackerRunReport}
  */
-export function cardReport(service, card) {
+export function cardReport(service, card, rowTexts = null) {
   let board = service.ensureBoard(card.boardId);
   let column = board.columns?.find(item => item.id === card.columnId);
   let pending = service.pendingResult(card);
   if (pending) {
     let delivery = service.trackerDelivery(card);
+    let { sentence: waiver, problem } = ownerWaiver(rowTexts ?? { stating: [] });
+    let left = waiver ? service.ownerAcceptance(card) : problem;
     return {
       state: 'done',
+      ...(waiver && left === null ? { accepted: true } : {}),
       revision: card.metadata?.tracker?.revision ?? null,
-      output: `Board ${board.id}, card ${card.id} (${columnTitle(column)}), open until the owner accepts it\n\n${pending.summary}`,
+      output: `Board ${board.id}, card ${card.id} (${columnTitle(column)}), ${endingOf(waiver, left)}\n\n${pending.summary}`,
       ...(delivery ? { commitId: delivery.noCommit ? '' : delivery.commits.join(', ') } : {}),
       ...resultAnswer(card),
     };

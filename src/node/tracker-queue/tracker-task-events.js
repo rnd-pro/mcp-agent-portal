@@ -182,6 +182,7 @@ export function createTaskEvents(context) {
   /**
    * The owner's word on a finished result whose card is still open: a done status accepts it, a cancel status drops
    * it. The status is the owner's own, so the row needs no write; a start status reopens the task (continuation.js).
+   * A done status the queue wrote itself closes the card the same way, once automatic-done.js has looked at it again.
    * @param {JournalEntry|undefined} entry
    * @param {TrackerTask} task
    * @param {{events: Array<{taskId: string, kind: string, revision: number}>}} result
@@ -189,7 +190,8 @@ export function createTaskEvents(context) {
   async function applyAcceptance(entry, task, result) {
     if (entry?.state !== 'done' || !entry.sessionId || !dispatcher.applyEvent || !assignedHere(task)) return;
     let status = task.status.toLowerCase();
-    if (status === String(entry.writtenStatus ?? '').toLowerCase()) return;
+    let isOwn = status === String(entry.writtenStatus ?? '').toLowerCase();
+    if (isOwn && !entry.accepted) return;
     let kind = statusEvents.done.includes(status) ? 'completion' : statusEvents.cancel.includes(status) ? 'cancellation' : null;
     let card = kind && dispatcher.locate?.(task, entry.sessionId).card;
     if (!card || card.closed) return;
@@ -203,6 +205,7 @@ export function createTaskEvents(context) {
     await deliver(entry.sessionId, task, event);
     journal.put({
       ...markHandled(entry, event.key),
+      accepted: undefined,
       ...(kind === 'cancellation' ? { state: 'cancelled' } : {}),
     });
     result.events.push({

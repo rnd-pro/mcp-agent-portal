@@ -37,7 +37,7 @@ export function createRowEndCheck(stateDir) {
       return 'unknown';
     }
     if (!entry) return 'unknown';
-    if (entry.delivery || entry.pending || entry.lateInput || entry.paused || !ENDED.has(entry.state)) return 'open';
+    if (entry.delivery || entry.accepted || entry.pending || entry.lateInput || entry.paused || !ENDED.has(entry.state)) return 'open';
     if (typeof entry.rowOver !== 'boolean') return 'unknown';
     return entry.rowOver ? 'over' : 'open';
   };

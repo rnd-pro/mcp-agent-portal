@@ -179,6 +179,8 @@ import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORK
 import { journalEventId, journalEvents } from './orchestration/orchestration-journal.js';
 import { createChildOutcomes, lostResultsBlock } from './orchestration/child-outcomes.js';
 import { createMainResults } from './orchestration/main-results.js';
+import { createOwnerAcceptance } from './orchestration/owner-acceptance.js';
+import { operationHistory } from './main-rights/operation-history.js';
 import { createStopVerdicts } from './orchestration/stop-verdicts.js';
 import { createStopLadder } from './orchestration/stop-ladder.js';
 import { MAX_PREREQUISITE_RESUMES, resolvedPrerequisites, yieldsToPrerequisite } from './orchestration/resolved-prerequisites.js';
@@ -1317,7 +1319,10 @@ export function createWorkflowBoardService(opts = {}) {
     ruleOf: async (projectId, repository) => milestoneSavesRule(projectId ? stateGraph.get(`projects/${projectId}`) : null, repository),
     placeOf: cardId => {
       let card = stateGraph.get(`workflowCards/${cardId}`);
-      return !card ? 'gone' : closedAs(card) ? 'closed' : 'open';
+      if (!card || !closedAs(card)) return card ? 'open' : 'gone';
+      // The end of a tracker task reads the pushes of its closed cards (orchestration/owner-acceptance.js).
+      let root = stateGraph.get(`workflowCards/${rootIdOf(card)}`);
+      return root?.metadata?.tracker && !closedAs(root) ? 'kept' : 'closed';
     },
     isBusy: cardId => {
       let { commitDecisionPending, commitDecision } = asObject(stateGraph.get(`workflowCards/${cardId}`)?.metadata);
@@ -20209,6 +20214,20 @@ export function createWorkflowBoardService(opts = {}) {
     createWorkItem,
     daemonPrincipal,
   });
+  let ownerAcceptance = createOwnerAcceptance({
+    stateGraph,
+    pendingResult: mainResults.pendingResult,
+    unusedRoute: mainResults.unusedRoute,
+    childrenOf: childCardsForParent,
+    cardsBelow: allCardsBelow,
+    closedAs,
+    waitingOf: cardWaiting,
+    splitRefusal,
+    deliveryOf: closedDelivery,
+    taskDelivery: trackerDelivery,
+    runsOf: getRunsForCard,
+    history: gitMergeOptions?.history ?? operationHistory,
+  });
   let api = {
     ensureBoard,
     getCard,
@@ -20216,6 +20235,7 @@ export function createWorkflowBoardService(opts = {}) {
     cardsBelow: (rootId, options) => allCardsBelow(rootId, options).map(clone),
     openTaskCards: cardId => openTaskCards(cardId).map(clone),
     pendingResult: mainResults.pendingResult,
+    ownerAcceptance,
     retryPush: branchPush.retry,
     trackerDelivery,
     createOrUpdateCard,

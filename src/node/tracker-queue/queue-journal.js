@@ -16,7 +16,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {string} [sessionId]
  * @property {string} [claimedStatus] the row's status when the claim was won
  * @property {string} [startGuard] fingerprint of the claimed row before writing the start status
- * @property {{state: 'done'|'failed', before: string, receipt: string, evidence?: Record<string, string>, outputField?: string}} [delivery]
+ * @property {{state: 'done'|'failed', accepted?: boolean, statusKept?: boolean, before: string, receipt: string, evidence?: Record<string, string>, outputField?: string}} [delivery]
  *   evidence for recovering a terminal write without copying the result into the journal; `evidence` holds hashes of
  *   the written texts by column
  * @property {number} [revision] the input revision this worker has applied
@@ -32,6 +32,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {string} [lastStatus] the row status at the last poll
  * @property {boolean} [rowOver] whether the last status seen on the row of an ended task was one that accepts or cancels it
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
+ * @property {boolean} [accepted] the queue wrote an accepted done status itself: the card closes at the next poll
  * @property {boolean} [paused] paused by a status event
  * @property {{ reported: string, since: number, hasRetriedPush?: boolean }} [handoff] reassigned and not released yet, with the
  *   `reported` state before it

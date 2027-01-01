@@ -1,7 +1,8 @@
 import { createTaskArtifacts } from '../artifacts/artifact-index.js';
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { createTaskHandoff } from '../orchestration/task-handoff.js';
-import { cardReport, cardRests } from './board-progress.js';
+import { acceptanceGap, cardReport, cardRests } from './board-progress.js';
+import { createRowTexts } from './owner-waiver.js';
 import { createRowProjects } from './row-project.js';
 import { trackerGroup } from '../resource-policy/execution-groups.js';
 import { daemonPrincipal } from '../server/principal.js';
@@ -381,6 +382,10 @@ export function createBoardDispatcher(options) {
     ];
   }
 
+  let rowTexts = createRowTexts({
+    contextFields, cardFields, inputFields, stageField,
+  });
+
   let main = createMainIntake({
     rowInput,
     service,
@@ -453,6 +458,10 @@ export function createBoardDispatcher(options) {
         state: 'ready',
         detail: 'Its card no longer exists here.',
       };
+    },
+    acceptanceGap(sessionId, task) {
+      let card = existingCard(sessionId);
+      return card ? acceptanceGap(service, card, rowTexts(task)) : 'its card no longer exists';
     },
     retryPush: cardId => service.retryPush(cardId),
     rests: sessionId => cardRests(service, service.getCard(sessionId)),
@@ -568,7 +577,7 @@ export function createBoardDispatcher(options) {
           message: `Could not follow the questions of workflow card ${sessionId}: ${error?.message ?? String(error)}. Retrying on the next poll.`,
         });
       }
-      return cardReport(service, service.getCard(sessionId));
+      return cardReport(service, service.getCard(sessionId), task ? rowTexts(task) : null);
     },
   };
 }

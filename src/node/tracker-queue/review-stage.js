@@ -1,8 +1,10 @@
 // The end of the work and the owner's acceptance are separate. A configured end status that is not an accepted
-// done status waits for the owner's review: the row says so, and Done follows only when the owner accepts.
+// done status waits for the owner's review: the row says so, and Done follows when the owner accepts, or at once when the
+// board's records end the task without a separate acceptance (orchestration/owner-acceptance.js).
 import { DEFAULT_STATUS_EVENTS } from './input-revision.js';
 import { DONE_STAGE, REVIEW_WAIT_STAGE } from './owner-stage.js';
 
+const ACCEPTED_ENDING = /(?<=^Board [^\n]*, )no separate acceptance required: "[^"\n]*"/;
 const HINT_LINE = /^New input was seen after this work finished\. If it asks for more work, set the status to "[^"\n]*"; otherwise nothing is needed\.$/;
 
 /**
@@ -15,6 +17,35 @@ export function awaitsOwnerReview(endStatus, statusEvents = {}) {
   if (!status) return false;
   let accepted = (statusEvents.done ?? DEFAULT_STATUS_EVENTS.done).map(item => item.toLowerCase());
   return !accepted.includes(status);
+}
+
+/**
+ * @param {{ done?: string[] }} [statusEvents] configured done statuses of the installation
+ * @returns {string|null} the status for a result that needs no separate acceptance, as the installation spells it; null
+ *   when no status accepts a result there
+ */
+export function acceptedStatusOf(statusEvents = {}) {
+  return (statusEvents.done ?? [DONE_STAGE]).find(status => status.trim()) ?? null;
+}
+
+/**
+ * How the result text of a row says whether the task still waits for its owner.
+ * @param {string|null} waiver the sentence of the owner that needs no acceptance
+ * @param {string|null} [reason] what keeps the review although the owner wrote such a sentence
+ * @returns {string}
+ */
+export function endingOf(waiver, reason = null) {
+  return waiver && !reason ? `no separate acceptance required: "${waiver}"`
+    : `open until the owner accepts it${reason ? ` (${reason})` : ''}`;
+}
+
+/**
+ * @param {string} output a result text
+ * @param {string|null} reason
+ * @returns {string} the same text for a row that waits for the owner after all
+ */
+export function withReviewEnding(output, reason) {
+  return output.replace(ACCEPTED_ENDING, () => endingOf(null, reason));
 }
 
 /**
