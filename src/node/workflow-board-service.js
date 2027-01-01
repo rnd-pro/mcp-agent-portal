@@ -179,6 +179,8 @@ import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORK
 import { journalEventId, journalEvents } from './orchestration/orchestration-journal.js';
 import { createChildOutcomes, lostResultsBlock } from './orchestration/child-outcomes.js';
 import { createMainResults } from './orchestration/main-results.js';
+import { createOwnerAcceptance } from './orchestration/owner-acceptance.js';
+import { operationHistory } from './main-rights/operation-history.js';
 import { createStopVerdicts } from './orchestration/stop-verdicts.js';
 import { createStopLadder } from './orchestration/stop-ladder.js';
 import { contextStopOf, fitsNow, withoutContextStop } from './orchestration/context-hold.js';
@@ -20064,6 +20066,20 @@ export function createWorkflowBoardService(opts = {}) {
     createWorkItem,
     daemonPrincipal,
   });
+  let ownerAcceptance = createOwnerAcceptance({
+    stateGraph,
+    pendingResult: mainResults.pendingResult,
+    unusedRoute: mainResults.unusedRoute,
+    childrenOf: childCardsForParent,
+    cardsBelow: allCardsBelow,
+    closedAs,
+    waitingOf: cardWaiting,
+    splitRefusal,
+    deliveryOf: closedDelivery,
+    taskDelivery: trackerDelivery,
+    runsOf: getRunsForCard,
+    history: gitMergeOptions?.history ?? operationHistory,
+  });
   let api = {
     ensureBoard,
     getCard,
@@ -20071,6 +20087,7 @@ export function createWorkflowBoardService(opts = {}) {
     cardsBelow: (rootId, options) => allCardsBelow(rootId, options).map(clone),
     openTaskCards: cardId => openTaskCards(cardId).map(clone),
     pendingResult: mainResults.pendingResult,
+    ownerAcceptance,
     retryPush: branchPush.retry,
     trackerDelivery,
     createOrUpdateCard,

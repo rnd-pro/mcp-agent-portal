@@ -63,6 +63,9 @@ function progressPatch(source, fields, shown, previous = {}) {
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {{ claimed: Record<string, string>, done: Record<string, string>, failed: Record<string, string>, waiting: Record<string, string> }} context.patches
  * @param {ReturnType<typeof import('./tracker-checked-writes.js').createCheckedWrites>['write']} context.writeChecked
+ * @param {boolean} [context.endAwaitsReview] the end status waits for the owner's review
+ * @param {string} [context.acceptedStatus] the status of a result that needs no separate acceptance
+ * @param {(status: string) => boolean} [context.asksToRun] whether a status is a start status
  * @param {Record<string, string>} context.notifications
  * @param {import('./tracker-rows.js').TrackerDateFormat} context.dateFormat
  * @param {number} context.leaseTtlMs
@@ -146,6 +149,24 @@ export function createRowWriter(context) {
     };
   }
 
+  // The queue never replaces a status a person set during the run. A start status is no state of its own and is replaced.
+  function statusOfPerson(entry, task) {
+    let known = entry.writtenStatus ?? entry.claimedStatus;
+    return known !== undefined && task.status.toLowerCase() !== known.toLowerCase();
+  }
+
+  function endPatch(state, { accepted, statusKept } = {}) {
+    if (state !== 'done') return patches.failed;
+    if (accepted) return {
+      ...patches.done,
+      [fields.status]: context.acceptedStatus,
+    };
+    if (!statusKept) return patches.done;
+    let kept = { ...patches.done };
+    delete kept[fields.status];
+    return kept;
+  }
+
   let deliveryFields = [...(context.guardFields ?? []), fields.stage];
 
   async function recoverDelivery(entry, task, result) {
@@ -159,17 +180,22 @@ export function createRowWriter(context) {
     await complete({ ...original, answeredKey: delivery.answeredKey ?? original.answeredKey }, delivery.state, result, {
       output: delivery.outputField ? task.fields[delivery.outputField] : null,
       delivered: true,
+      accepted: delivery.accepted,
+      statusKept: delivery.statusKept,
       shown: delivery.state === 'done' ? { progress: 100, stage: endStageOf(Boolean(delivery.review)) } : entry.shown,
     });
     return 'done';
   }
 
   async function finish(entry, task, state, reason, result, report = {}) {
-    let awaits = state === 'done' && endAwaitsReview;
+    let ownsClaim = task && task.claim?.token === entry.token;
+    let byPerson = Boolean(ownsClaim && state === 'done' && statusOfPerson(entry, task));
+    let accepted = Boolean(ownsClaim && state === 'done' && endAwaitsReview && report.accepted && !byPerson);
+    let statusKept = byPerson && !context.asksToRun?.(task.status);
+    let awaits = statusKept || (state === 'done' && endAwaitsReview && !accepted);
     let shown = state === 'done'
       ? { progress: 100, stage: endStageOf(awaits) }
       : { progress: entry.shown?.progress, stage: `Failed: ${reason ?? report.reason ?? 'run failed'}` };
-    let ownsClaim = task && task.claim?.token === entry.token;
     if (ownsClaim) {
       let message = awaits
         ? withReviewLine(notifications.review, report.notification)
@@ -185,7 +211,7 @@ export function createRowWriter(context) {
       // The claim is cleared first, so a claim field shared with the notification field ends up holding the message.
       let patch = {
         [fields.claim]: '',
-        ...(state === 'done' ? patches.done : patches.failed),
+        ...endPatch(state, { accepted, statusKept }),
         ...finishedPatch(),
         ...commitIdPatch(task, fields, report.commitId),
         ...mappedPatch([
@@ -201,6 +227,8 @@ export function createRowWriter(context) {
         delivery: {
           state,
           ...(awaits ? { review: true } : {}),
+          ...(accepted ? { accepted } : {}),
+          ...(statusKept ? { statusKept } : {}),
           answeredKey,
           before: rowReceipt(task, fields, deliveryFields),
           receipt: rowReceipt(task, fields, deliveryFields, patch),
@@ -223,11 +251,13 @@ export function createRowWriter(context) {
       reason,
       output: report.output ?? reason ?? null,
       delivered: ownsClaim,
+      accepted,
+      statusKept,
       shown: ownsClaim ? shown : entry.shown,
     });
   }
 
-  async function complete(entry, state, result, { output, delivered, shown, reason = undefined }) {
+  async function complete(entry, state, result, { output, delivered, shown, accepted = false, statusKept = false, reason = undefined }) {
     if (delivered) {
       try {
         await onDelivered({
@@ -243,8 +273,9 @@ export function createRowWriter(context) {
       }
     }
     journal.put({
-      ...withWrittenStatus(entry, state === 'done' ? patches.done : patches.failed),
+      ...withWrittenStatus(entry, endPatch(state, { accepted, statusKept })),
       state,
+      ...(accepted ? { accepted } : {}),
       ...(reason ? { reason } : {}),
       shown,
       updatedAt: now(),

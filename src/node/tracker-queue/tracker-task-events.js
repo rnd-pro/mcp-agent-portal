@@ -12,6 +12,7 @@ import {
 } from './input-revision.js';
 import { outcomeOf } from './acceptance-patch.js';
 import { PAUSED_STATUS } from './tracker-continuity.js';
+import { runReport } from './tracker-reports.js';
 
 /** @typedef {import('./queue-journal.js').JournalEntry} JournalEntry */
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
@@ -182,6 +183,7 @@ export function createTaskEvents(context) {
   /**
    * The owner's word on a finished result whose card is still open: a done status accepts it, a cancel status drops
    * it. The status is the owner's own, so the row needs no write; a start status reopens the task (continuation.js).
+   * A done status the queue wrote for an accepted result closes the card the same way, while that result stands.
    * @param {JournalEntry|undefined} entry
    * @param {TrackerTask} task
    * @param {{events: Array<{taskId: string, kind: string, revision: number}>}} result
@@ -189,10 +191,12 @@ export function createTaskEvents(context) {
   async function applyAcceptance(entry, task, result) {
     if (entry?.state !== 'done' || !entry.sessionId || !dispatcher.applyEvent || !assignedHere(task)) return;
     let status = task.status.toLowerCase();
-    if (status === String(entry.writtenStatus ?? '').toLowerCase()) return;
+    let isOwn = status === String(entry.writtenStatus ?? '').toLowerCase();
+    if (isOwn && !entry.accepted) return;
     let kind = statusEvents.done.includes(status) ? 'completion' : statusEvents.cancel.includes(status) ? 'cancellation' : null;
     let card = kind && dispatcher.locate?.(task, entry.sessionId).card;
     if (!card || card.closed) return;
+    if (isOwn && !runReport(await dispatcher.status(entry.sessionId)).accepted) return;
     let revision = entry.revision ?? 1;
     let event = {
       kind,

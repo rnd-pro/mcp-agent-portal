@@ -4,7 +4,7 @@ import { tryFileLock } from '../ops/file-lock.js';
 import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
 import { createQueueJournal, sourceKeyOf } from './queue-journal.js';
 import { reportDisplacedWrite } from './displaced-writes.js';
-import { awaitsOwnerReview } from './review-stage.js';
+import { acceptedStatusOf, awaitsOwnerReview } from './review-stage.js';
 import { createClaimWriter, ownerFields } from './tracker-claim.js';
 import { createArchiveRules } from './archive-rules.js';
 import { createArchivedTasks } from './archived-tasks.js';
@@ -270,6 +270,8 @@ export function createTrackerQueue(options) {
   } = createRowWriter({
     writeChecked: checked.write,
     source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now, endAwaitsReview,
+    acceptedStatus: acceptedStatusOf(options.statusEvents),
+    asksToRun: status => asksToRun(status),
     patches: {
       claimed: claimedPatch,
       done: donePatch,

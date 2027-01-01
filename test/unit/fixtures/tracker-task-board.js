@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
+import { scopeRevision } from '../../../src/node/owner-controls/independent-audit.js';
 import { handleWorkflowBoardTool } from '../../../src/node/proxy/workflow-board-tools.js';
 import { agentPrincipal, humanPrincipal } from '../../../src/node/server/principal.js';
 import { createTrackerHarness, useMainCoordinator } from './tracker-main-board.js';
@@ -256,4 +257,38 @@ export async function started(ids = ['a', 'b'], options = {}, prepare = () => {}
   await harness.finish(MAIN, `WAIT_FOR: ${ids.join(', ')} | the parts\nWORKFLOW_RESULT: completed`);
   await harness.tick();
   return harness;
+}
+
+// A closed child with the reviewed commit decision the board records.
+export function reviewedResult(h, id, commits) {
+  h.closeChild(id);
+  let artifactRevision = 'reviewed';
+  let proof = {
+    runId: 'review-' + id,
+    artifactRevision,
+    scopeRevision: scopeRevision(h.card(id)),
+    at: h.clock.value++,
+  };
+  h.sg.set('workflowChecks/' + id, {
+    cardId: id,
+    checks: {
+      audit: {
+        ...proof,
+        status: 'passed',
+        source: 'review_run',
+        signedBy: 'code-reviewer',
+      },
+    },
+  });
+  h.patchCard(id, {
+    commitDecision: {
+      ...proof,
+      decision: commits.length ? 'committed' : 'no_commit',
+      reason: 'Accepted the verified result.',
+      commits,
+    },
+    releasedArtifactRevision: artifactRevision,
+    publication: { commits: commits.map(sha => ({ sha })) },
+    ...(commits.length ? { commitApproval: { artifactRevision, committedSha: commits.at(-1) } } : {}),
+  });
 }

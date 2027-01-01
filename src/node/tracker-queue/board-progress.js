@@ -323,10 +323,14 @@ export function cardReport(service, card) {
   let pending = service.pendingResult(card);
   if (pending) {
     let delivery = service.trackerDelivery(card);
+    let left = service.ownerAcceptance(card);
+    let ending = left === null ? `no separate acceptance required: "${pending.basis}"`
+      : `open until the owner accepts it${pending.basis ? ` (${left})` : ''}`;
     return {
       state: 'done',
+      ...(left === null ? { accepted: true } : {}),
       revision: card.metadata?.tracker?.revision ?? null,
-      output: `Board ${board.id}, card ${card.id} (${columnTitle(column)}), open until the owner accepts it\n\n${pending.summary}`,
+      output: `Board ${board.id}, card ${card.id} (${columnTitle(column)}), ${ending}\n\n${pending.summary}`,
       ...(delivery ? { commitId: delivery.noCommit ? '' : delivery.commits.join(', ') } : {}),
       ...resultAnswer(card),
     };

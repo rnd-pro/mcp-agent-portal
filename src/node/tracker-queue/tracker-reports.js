@@ -6,6 +6,7 @@
  * A run's state, optionally with what to write back once it finished.
  * @typedef {object} TrackerRunReport
  * @property {TrackerRunState} state
+ * @property {boolean} [accepted] the board's records end the task without a separate acceptance by the owner
  * @property {number|null} [revision] the input revision the run's result belongs to
  * @property {string} [output] where the run's output lives (the mapped output field)
  * @property {string} [notification] result message for people (overrides the configured template)

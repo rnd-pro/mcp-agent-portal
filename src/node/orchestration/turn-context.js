@@ -158,7 +158,9 @@ const START_CONDITIONS = [
   'A finished prerequisite is not owner acceptance or activation. An edited row is activation only if it says so. Never lift or work around a pause of the owner.',
   'Run independent tasks in parallel. Order tasks that share files or results.',
   'While your child cards work, end the turn: the board wakes you when one closes, stops or asks.',
-  'Finish: when every child card is closed, the delivered ones are committed and audited and you checked the results, report them to the owner and end with WORKFLOW_RESULT: completed and no WAIT_FOR line. The row then shows the result, and the owner closes the task. A child closed as rejected does not prevent this if another child was delivered and nothing of the task is missing: say what replaced its work. If work is missing or a child has no passed audit, use Ask.',
+  'Finish: when every child card is closed, the delivered ones are committed and audited and you checked the results, report them to the owner and end with WORKFLOW_RESULT: completed and no WAIT_FOR line. The row then shows the result and waits for the review of the owner, who closes the task. A child closed as rejected does not prevent this if another child was delivered and nothing of the task is missing: say what replaced its work. If work is missing or a child has no passed audit, use Ask.',
+  'Close without the owner: if the task needs no separate acceptance, add the line OWNER_ACCEPTANCE: not required | <literal quote from the task text that is the basis> above WORKFLOW_RESULT: completed. The board then sets the row to done itself, but only if its records agree: every child card delivered and none rejected, at least one commit, a current independent audit and recorded passed tests of each commit (or the testing decision none), and nothing open. Otherwise the row waits for the owner as above.',
+  'Leave that line out if the task, its context or a word of the owner asks in any language for acceptance, review, a choice or an approval, if the result is a report or has to be looked at, or if you are not sure.',
 ];
 
 /**

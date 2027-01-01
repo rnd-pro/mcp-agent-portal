@@ -1,5 +1,6 @@
 // The end of the work and the owner's acceptance are separate. A configured end status that is not an accepted
-// done status waits for the owner's review: the row says so, and Done follows only when the owner accepts.
+// done status waits for the owner's review: the row says so, and Done follows when the owner accepts, or at once when the
+// board's records end the task without a separate acceptance (orchestration/owner-acceptance.js).
 import { DEFAULT_STATUS_EVENTS } from './input-revision.js';
 import { DONE_STAGE, REVIEW_WAIT_STAGE } from './owner-stage.js';
 
@@ -15,6 +16,14 @@ export function awaitsOwnerReview(endStatus, statusEvents = {}) {
   if (!status) return false;
   let accepted = (statusEvents.done ?? DEFAULT_STATUS_EVENTS.done).map(item => item.toLowerCase());
   return !accepted.includes(status);
+}
+
+/**
+ * @param {{ done?: string[] }} [statusEvents] configured done statuses of the installation
+ * @returns {string} the status for a result that needs no separate acceptance, as the installation spells it
+ */
+export function acceptedStatusOf(statusEvents = {}) {
+  return statusEvents.done?.[0] ?? DONE_STAGE;
 }
 
 /**
