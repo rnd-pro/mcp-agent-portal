@@ -188,7 +188,7 @@ To bring a row back, send `POST /api/tracker-queue/restore` with the JSON body `
 ### Review and acceptance
 
 - While the end status (`donePatch`) is not one of `statusEvents.done`, a delivered task waits for its owner: the stage shows `Waiting for owner review` and the notification starts with the `review` text. The queue writes no `Done` stage and no `Done by` text yet.
-- When the owner sets a done status, the row shows stage `Done` and the `done` text once. A cancel status shows `Cancelled`. The queue writes no status, finish date or claim for this acceptance, and a failed display write is retried by the next poll. Either status also ends the open cards below the task; files and commits stay. An end status that the app wrote itself, such as `Ready for Review`, ends none.
+- When the owner sets a done status, the row shows stage `Done` and the `done` text once. A cancel status shows `Cancelled`. The queue writes no status, finish date or claim for this acceptance, and a failed display write is retried by the next poll. Either status also ends the open cards below the task, also when its own card was closed before; their paused runs end and files and commits stay. An end status that the app wrote itself, such as `Ready for Review`, ends none.
 - The finish date is the end of the work. It does not change on acceptance; a new round after the owner sets a start status writes a new finish date.
 - Input the owner changes after the finish starts nothing. While the row is not at a done, cancel, pause or draft status, its notification gets one line below the text that is there: `New input was seen after this work finished. If it asks for more work, set the status to "New"; otherwise nothing is needed.` (or the first start status in `eligibleStatuses` when that has no `New`). The line stands for every later edit and is not written again unless a new edit follows its removal. It goes when the edit is taken back, the task starts again, or the row gets one of the named statuses; an accepted row moves to the history tab without it. A failed task gets the same line. A new priority alone adds none.
   - A poll works on at most five of these rows, after the running tasks and new claims; the next polls do the rest. A row whose write was refused goes last. The claim of a task that starts again takes the line away with its start status.
@@ -293,7 +293,7 @@ A changed assignee starts the handoff. It needs no extra test, audit or approval
 - The release note marks the work as unfinished and names the repository, branch, commit, whether it is pushed, the open cards and the recorded checks. It holds no local path.
 - A cancel or done status on the row before the release ends the task as usual and clears the claim.
 - Setting the assignee back before the release cancels the handoff: the claim stays, the work goes on, and an open question is shown again.
-- When the row later gets a done or cancel status under the other worker, the card that stayed here closes as handed over, with its history. The row is not written. A status that waits for a review does not close it.
+- When the row later gets a done or cancel status under the other worker, the card that stayed here closes as handed over, with its history and the open cards below it. The row is not written. A status that waits for a review does not close it.
 
 ## Input revisions
 

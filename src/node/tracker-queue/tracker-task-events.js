@@ -179,22 +179,31 @@ export function createTaskEvents(context) {
     };
   }
 
+  // The card of an ended row while it or a card below is open. Below a closed card one look is enough.
+  function cardToEnd(entry, task, key) {
+    let card = dispatcher.locate?.(task, entry.sessionId ?? '').card;
+    if (!card?.closed) return card ?? null;
+    if (entry.handled?.includes(key)) return null;
+    if (dispatcher.rests?.(card.sessionId) === false) return card;
+    journal.put(markHandled(entry, key));
+    return null;
+  }
+
   /**
-   * The owner's word on a finished result whose card is still open: a done status accepts it, a cancel status drops
-   * it. The status is the owner's own, so the row needs no write; a start status reopens the task (continuation.js).
+   * The owner's word on an ended task while its card or a card below is open: a done status accepts it, a cancel status
+   * drops it. The status is the owner's own, so the row needs no write; a start status reopens the task (continuation.js).
    * A done status the queue wrote itself closes the card the same way, once automatic-done.js has looked at it again.
    * @param {JournalEntry|undefined} entry
    * @param {TrackerTask} task
    * @param {{events: Array<{taskId: string, kind: string, revision: number}>}} result
    */
   async function applyAcceptance(entry, task, result) {
-    if (entry?.state !== 'done' || !entry.sessionId || !dispatcher.applyEvent || !assignedHere(task)) return;
+    if (!['done', 'failed'].includes(entry?.state ?? '') || !entry?.sessionId || !dispatcher.applyEvent || !assignedHere(task)) return;
     let status = task.status.toLowerCase();
     let isOwn = status === String(entry.writtenStatus ?? '').toLowerCase();
     if (isOwn && !entry.accepted) return;
     let kind = statusEvents.done.includes(status) ? 'completion' : statusEvents.cancel.includes(status) ? 'cancellation' : null;
-    let card = kind && dispatcher.locate?.(task, entry.sessionId).card;
-    if (!card || card.closed) return;
+    if (!kind) return;
     let revision = entry.revision ?? 1;
     let event = {
       kind,
@@ -202,6 +211,7 @@ export function createTaskEvents(context) {
       revision,
       status: task.status,
     };
+    if (!cardToEnd(entry, task, event.key)) return;
     await deliver(entry.sessionId, task, event);
     journal.put({
       ...markHandled(entry, event.key),
@@ -225,8 +235,7 @@ export function createTaskEvents(context) {
   async function closeHandedOver(entry, task, result) {
     if (entry?.state !== 'released' || !entry.sessionId || !dispatcher.applyEvent || assignedHere(task)) return;
     let outcome = outcomeOf(task.status, statusEvents);
-    let card = outcome && dispatcher.locate?.(task, entry.sessionId).card;
-    if (!card || card.closed) return;
+    if (!outcome) return;
     let revision = entry.revision ?? 1;
     /** @type {import('./input-revision.js').TaskEvent} */
     let event = {
@@ -237,7 +246,7 @@ export function createTaskEvents(context) {
       assignee: String(task.fields[fields.assignee] ?? '').trim(),
       isCancelled: outcome === 'cancel',
     };
-    if (entry.handled?.includes(event.key)) return;
+    if (entry.handled?.includes(event.key) || !cardToEnd(entry, task, event.key)) return;
     await deliver(entry.sessionId, task, event);
     journal.put(markHandled(entry, event.key));
     result.events.push({

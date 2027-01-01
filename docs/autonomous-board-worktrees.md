@@ -931,7 +931,10 @@ agent stays a technical stop.
 A person who cancels a card ends it with every open card below it. The cards
 beside it go on. A card cancelled in the app stays open with its question while
 its process may still run. A card that ends with the task above it closes and
-keeps the note about that process.
+keeps the note about that process. A paused run ends with its card: Agent Pool is
+asked to end a worker that has not reached its checkpoint, and a stop that is not
+proven is recorded like any other. A card whose run is paused shows as running only
+until that worker has stopped.
 
 A task ends only when a person ends it: Done or a cancel on the tracker row, or a
 cancel or rejection of the task card in the app. The open cards below it end on the
