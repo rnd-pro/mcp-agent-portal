@@ -116,9 +116,9 @@ function checkPull(pull, repository, request) {
     throw new RightRefusal('merge_target', 'Check the project repository, PR, main target and reviewed head.');
   }
   if (pull.merged === true) return;
-  if (pull.base.sha !== request.base || pull.state !== 'open' || pull.draft !== false || pull.merged !== false
+  if (pull.state !== 'open' || pull.draft !== false || pull.merged !== false
     || pull.mergeable !== true || pull.mergeable_state !== 'clean' || pull.auto_merge) {
-    throw new RightRefusal('merge_pending', 'Check the current main SHA, PR readiness, required checks and protections. No write submitted.');
+    throw new RightRefusal('merge_pending', 'Check the PR readiness, required checks and protections. No write submitted.');
   }
 }
 
@@ -170,6 +170,13 @@ export function createCardMerge(deps, options = {}) {
     stateGraph.commit([{ op: 'set', path, value: [...rest, entry] }], source, { durable: true });
   }
 
+  // The last remote read before a decision. GitHub's merge call pins the head only, so main itself is compared here.
+  async function checkMain(repo, base) {
+    if (await github.mainTip(repo) !== base) {
+      throw new RightRefusal('merge_base', 'The requested base is not the current commit of main. Update the PR, then test and audit its new head. No write submitted.');
+    }
+  }
+
   async function confirm(entry, pull, expected = null) {
     checkPull(pull, entry.repository, entry);
     let sha = pull.merge_commit_sha;
@@ -212,6 +219,7 @@ export function createCardMerge(deps, options = {}) {
       || await repository(link.path) !== repo || !await clean(link.path, head, base)) {
       throw new RightRefusal('prepare_changed', 'Project permission or checkout changed during preparation.');
     }
+    await checkMain(repo, base);
     let current = participants(args, context);
     let runs = deps.runsOf(cardId);
     if (!isDeepStrictEqual(current, initial) || previous(repo, number) || deps.busy(card, link.path)
@@ -288,6 +296,7 @@ export function createCardMerge(deps, options = {}) {
       || (await revisionOf(audited))?.commit !== head || !await clean(dir, head, base))) {
       throw new RightRefusal('merge_binding', 'The prepared checkout no longer matches the PR.');
     }
+    if (!pull.merged) await checkMain(repo, base);
     let current = evidence(args, participants(args, context), grant, repo);
     if (current.actor !== actor || !isDeepStrictEqual(current.project, project)
       || !isDeepStrictEqual(current.audited.metadata.assignedCheckout?.pull, binding)

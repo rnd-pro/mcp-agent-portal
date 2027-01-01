@@ -152,6 +152,19 @@ export function createPullRequestGithub() {
       }
       return commit.parents.map(parent => parent.sha);
     },
+
+    /**
+     * The actual commit of main. The base of a pull request can keep an older one after main has moved.
+     * @param {string} repository
+     * @returns {Promise<string>}
+     */
+    async mainTip(repository) {
+      let ref = await pullRequestCall(repository, 'git/ref/heads/main');
+      if (ref.ref !== 'refs/heads/main' || ref.object?.type !== 'commit' || !isCommit(ref.object.sha)) {
+        throw new GithubUnavailable('GitHub did not identify the commit of main');
+      }
+      return ref.object.sha;
+    },
   };
 }
 

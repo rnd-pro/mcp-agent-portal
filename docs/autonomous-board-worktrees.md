@@ -459,8 +459,11 @@ card or a directly related card in the same project. A shared checkout can prove
 commit when the audit covers all its changed files. Reuse the verified host `tests` field
 on the reviewed execution or a successful Agent Pool `npm test` operation on that exact commit.
 GitHub checks and branch protections still apply. The signed-in GitHub CLI on the host
-submits the expected head. Portal checks the target before submission and verifies
-both parents afterwards.
+submits the expected head. As its last remote read before submission, Portal compares
+the requested base with the actual commit of `main`; if `main` has moved, nothing is
+submitted and the pull request needs an update, new tests and a new audit. GitHub's merge
+call cannot pin the base, so a push to `main` in the moment after this read is found only
+by the check of both parents afterwards.
 
 After an uncertain response, repeat the same request to reconcile the recorded
 attempt. Portal checks the result without sending another merge. Inspect any mismatch

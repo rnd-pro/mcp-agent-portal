@@ -26,6 +26,7 @@ it('routes the real execute and audit handoffs read-only while the project turn 
       return { merged: true, sha: 'c'.repeat(40) };
     },
     parents: async () => [base, head],
+    mainTip: async () => base,
   };
   let harness = createBoardHarness({ drive: true, gitMergeOptions: { github, ruleOf: async () => grant, history: () => [] } });
   t.after(async () => {

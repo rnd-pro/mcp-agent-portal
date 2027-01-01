@@ -55,6 +55,7 @@ function fixture(t, { mockCommands = false, localGit = false } = {}) {
       return { merged: true, sha: LANDED };
     },
     async parents() { return [state.pull.base.sha, state.pull.head.sha]; },
+    async mainTip() { return state.main ?? state.pull.base.sha; },
   };
   let gitMergeOptions = {
     ...(!mockCommands ? { github } : {}),
@@ -189,7 +190,7 @@ it('checks current project permission, repository, branch, head, base and provid
   let { base, head } = state.pull;
   let pull = github.pull;
   for (let patch of [
-    { number: 8 }, { base: { ...base, ref: 'release' } }, { base: { ...base, sha: LANDED } },
+    { number: 8 }, { base: { ...base, ref: 'release' } },
     { head: { ...head, sha: LANDED } }, { head: { ...head, repo: { full_name: 'other/site' } } },
     { draft: true }, { state: 'closed' }, { mergeable: false }, { mergeable_state: 'blocked' },
   ]) {
@@ -201,6 +202,34 @@ it('checks current project permission, repository, branch, head, base and provid
   state.clean = false;
   assert.equal((await call()).error, 'merge_revision');
   assert.deepEqual(state.writes, []);
+});
+
+it('submits nothing after main has moved, also when GitHub still reports the old base as clean', async t => {
+  let { state, call, github, sg } = fixture(t);
+  state.main = LANDED;
+  assert.equal((await call()).error, 'merge_base');
+  assert.deepEqual(state.writes, []);
+  assert.equal(sg.get('workflowCards/delivery/metadata/gitMerges'), undefined);
+
+  state.main = null;
+  let { mainTip } = github;
+  github.mainTip = async () => { throw new Error('no answer'); };
+  assert.equal((await call()).error, 'merge_unavailable');
+  github.mainTip = async () => {
+    state.caller.taskId = 'expired';
+    return mainTip();
+  };
+  assert.equal((await call()).error, 'merge_caller');
+  assert.deepEqual(state.writes, []);
+});
+
+it('takes the current main as the base when GitHub still reports an older one', async t => {
+  let { state, call, github } = fixture(t);
+  state.pull.base.sha = LANDED;
+  state.main = BASE;
+  github.parents = async () => [BASE, HEAD];
+  assert.equal((await call()).ok, true);
+  assert.equal(state.writes.length, 1);
 });
 
 it('rechecks authority just before writing, including pause and revocation during remote reads', async t => {
@@ -357,6 +386,8 @@ it('follows the guarded MCP route down to fixed Git and GitHub arguments, includ
       result = { ...state.pull, merged: state.merged, merge_commit_sha: state.merged ? LANDED : null };
     } else if (args.at(-1) === 'repos/example/site/git/commits/' + LANDED) {
       result = { sha: LANDED, parents: [{ sha: BASE }, { sha: HEAD }] };
+    } else if (args.at(-1) === 'repos/example/site/git/ref/heads/main') {
+      result = { ref: 'refs/heads/main', object: { type: 'commit', sha: state.main ?? BASE } };
     }
     return done(null, JSON.stringify(result), '');
   });
@@ -372,6 +403,9 @@ it('follows the guarded MCP route down to fixed Git and GitHub arguments, includ
   changed = 'foreign.js';
   assert.equal((await call()).error, 'merge_revision');
   changed = 'src/main.js';
+  state.main = LANDED;
+  assert.equal((await call()).error, 'merge_base');
+  state.main = BASE;
   assert.equal((await call()).ok, true);
   assert.deepEqual(calls.filter(args => args.includes('PUT')), [
     ['gh', 'api', '--hostname', 'github.com', '--method', 'PUT', '-f', 'sha=' + HEAD, '-f', 'merge_method=merge', 'repos/example/site/pulls/7/merge'],
@@ -520,6 +554,9 @@ it('refuses an unregistered or dirty checkout, another PR, a pause and a revoked
   git('-C', checkout, 'switch', '--detach');
   assert.equal((await call()).error, 'prepare_checkout');
   git('-C', checkout, 'switch', branch);
+  state.main = LANDED;
+  assert.equal((await call()).error, 'merge_base');
+  state.main = null;
   let pull = f.github.pull;
   f.github.pull = async () => {
     state.grants = GRANT;
