@@ -11,7 +11,7 @@ import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { ROOT, set } from './fixtures/tracker-handoff.js';
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
-import { OWNER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
+import { OWNER_PAUSE_REASON, resumeTree } from '../../src/node/orchestration/card-pause.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { readFinishTimes } from '../../src/node/workspace-lifecycle/finished-cards.js';
 import { pruneToolResults } from '../../src/node/workspace-lifecycle/stored-results.js';
@@ -21,6 +21,8 @@ const AGENT = { principal: agentPrincipal({ slug: 'orchestrator' }) };
 const HUMAN = { principal: humanPrincipal({ label: 'owner' }) };
 const OPEN = ['suspended', 'suspending', 'guarded', 'publish', 'deep'];
 const DAY_MS = 24 * 60 * 60 * 1000;
+// An invented start of a worker that is not running.
+const RECORDED_AT = 1_700_000_000_000;
 const RUN_ENDS = ['completed', 'error', 'failed', 'cancelled', 'stopped'];
 let { pid: ENDED_PID } = spawnSync(process.execPath, ['-e', '']);
 
@@ -299,6 +301,41 @@ describe('a terminal status on the row', () => {
     assert.equal(await tools.isKept(harness.clock.value), false);
   });
 
+  for (let status of ['Rejected', 'Done']) {
+    it(`${status} starts the retention period of a part that was closed long before, when a pause held the task`, async () => {
+      let harness = await tree();
+      let tools = await toolFile(harness, 'deep');
+      change(harness, 'deep', {
+        columnId: 'done',
+        lifecycle: 'idle',
+      }, {
+        enteredColumn: 'done',
+        enteredColumnAt: harness.clock.value,
+      });
+      harness.editRow('T-1', { status: 'Paused' });
+      await harness.poll();
+      harness.clock.value += 60 * DAY_MS;
+      assert.equal(await tools.isKept(harness.clock.value), true);
+      harness.editRow('T-1', { status });
+      await harness.poll();
+      await pass(harness);
+      harness.clock.value += 29 * DAY_MS;
+      assert.equal(await tools.isKept(harness.clock.value), true);
+      harness.clock.value += 2 * DAY_MS;
+      assert.equal(await tools.isKept(harness.clock.value), false);
+    });
+  }
+
+  it('lets a part of a task without a pause expire at the latest 30 days after the end of the task', async () => {
+    let harness = await tree();
+    let tools = await toolFile(harness, 'deep');
+    harness.editRow('T-1', { status: 'Done' });
+    await harness.poll();
+    await pass(harness);
+    harness.clock.value += 31 * DAY_MS;
+    assert.equal(await tools.isKept(harness.clock.value), false);
+  });
+
   it('leaves a part alone that was closed earlier with its pause, and a resume of the board does not start it', async () => {
     let harness = await tree();
     let tools = await toolFile(harness, 'suspended');
@@ -322,8 +359,16 @@ describe('a terminal status on the row', () => {
     await harness.service.controlWorkflowBoard({ action: 'resume' }, HUMAN);
     await pass(harness);
     assert.deepEqual([harness.service.getCard('suspended'), harness.service.getRunsForCard('suspended')], before);
+    let refused = harness.service.resumeWorkItem({
+      cardId: 'suspended',
+      reason: OWNER_PAUSE_REASON,
+    }, HUMAN);
+    assert.deepEqual([refused.ok, refused.reason], [false, 'card_closed']);
+    assert.match(refused.error, /the task above it has ended/);
     assert.equal(await tools.finishedAt(), null);
     assert.equal(await tools.isKept(harness.clock.value), true);
+    resumeTree(harness.service, ROOT, OWNER_PAUSE_REASON, HUMAN);
+    assert.equal(harness.runOf('suspended').status, 'paused');
   });
 
   it('leaves a part alone that a person continued after an agent had closed the task', async () => {
@@ -411,9 +456,9 @@ describe('a card whose run is paused', () => {
     let run = latest(harness);
     await pause(harness, 'work');
     await harness.suspend('work');
-    assert.equal(lifecycleOf(harness), 'idle');
     let calls = harness.pool.calls.length;
     await pass(harness);
+    assert.equal(lifecycleOf(harness), 'idle');
     assert.deepEqual([latest(harness).id, latest(harness).status, harness.pool.calls.length], [run.id, 'paused', calls]);
     let resumed = harness.service.resumeWorkItem({
       cardId: 'work',
@@ -440,7 +485,7 @@ describe('a card whose run is paused', () => {
         workerProcesses: [
           {
             pid: ENDED_PID,
-            startedAt: 1798313631000,
+            startedAt: RECORDED_AT,
             name: 'claude',
             state: 'alive',
           },
@@ -509,7 +554,7 @@ describe('a card whose run is paused', () => {
   it('does not work when its task still reads as running but the recorded worker has ended', async () => {
     let harness = await restarted({
       pid: ENDED_PID,
-      startedAt: 1798313631000,
+      startedAt: RECORDED_AT,
       name: 'claude',
       state: 'alive',
     }, (_, run) => new Map(run.taskIds.map(id => [id, {
@@ -551,7 +596,7 @@ describe('a card whose run is paused', () => {
     harness.readyCard('delivered');
     change(harness, 'delivered', { columnId: 'done' });
     // The look at the delivered card is the first wait of the pass.
-    let reconciled = harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(), { drive: false });
+    let reconciled = harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(), { drive: true });
     harness.service.updateWorkItem({
       cardId: 'work',
       patch: { title: 'Edited meanwhile' },
@@ -565,6 +610,107 @@ describe('a card whose run is paused', () => {
     assert.deepEqual([title, lifecycle, blockers], ['Edited meanwhile', 'running', []]);
     assert.equal(latest(harness).status, 'running');
   });
+
+  let countRuns = harness => harness.service.getRunsForCard('work').filter(run => !run.id.startsWith('recovery-')).length;
+  let lift = harness => harness.service.resumeWorkItem({
+    cardId: 'work',
+    reason: OWNER_PAUSE_REASON,
+  }, HUMAN);
+  let recorded = (pid, startedAt = RECORDED_AT) => [
+    {
+      pid,
+      startedAt,
+      name: 'claude',
+      state: 'alive',
+    },
+  ];
+  let checkpointTasks = (harness, run) => new Map(run.taskIds.map(id => [id, {
+    id,
+    status: 'completed',
+    suspended: { reachedAt: harness.clock.value },
+  }]));
+
+  for (let [name, tasksOf] of [
+    ['a lost worker', lostTasks],
+    ['a worker without a task record', () => new Map()],
+    ['a worker at its checkpoint', checkpointTasks],
+  ]) {
+    it(`goes on after a resume during the pass that settles ${name}`, async () => {
+      let harness = await running();
+      let run = latest(harness);
+      await pause(harness, 'work');
+      set(harness, `workflowRuns/${run.id}`, {
+        ...latest(harness),
+        workerProcesses: recorded(ENDED_PID),
+      });
+      harness.readyCard('delivered');
+      change(harness, 'delivered', { columnId: 'done' });
+      // The look at the delivered card is the first wait of the pass.
+      let reconciled = harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, tasksOf(harness, run), { drive: true });
+      assert.deepEqual(lift(harness).resumedRunIds, [run.id]);
+      await reconciled;
+      assert.deepEqual([latest(harness).id, latest(harness).status, lifecycleOf(harness)], [run.id, 'running', 'running']);
+      let count = countRuns(harness);
+      await pass(harness, tasksOf === checkpointTasks ? tasksOf(harness, run) : lostTasks(harness, run));
+      await pass(harness);
+      await pass(harness);
+      assert.equal(countRuns(harness), count + 1, 'one new run goes on');
+      assert.deepEqual([latest(harness).status, lifecycleOf(harness)], ['running', 'running']);
+    });
+  }
+
+  it('is not settled by a read of the board', async () => {
+    let harness = await running();
+    let run = latest(harness);
+    await pause(harness, 'work');
+    set(harness, `workflowRuns/${run.id}`, {
+      ...latest(harness),
+      workerProcesses: recorded(ENDED_PID),
+    });
+    let before = [harness.service.getCard('work'), latest(harness)];
+    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, lostTasks(harness, run));
+    assert.deepEqual([harness.service.getCard('work'), latest(harness)], before);
+  });
+
+  // What the paused cards of an earlier version hold, and the tasks the first passes find.
+  for (let [name, suspension, workerProcesses, tasksOf, hasRecovery] of [
+    ['without a checkpoint, its worker lost', {}, recorded(ENDED_PID), lostTasks],
+    ['without a checkpoint or a task record', {}, recorded(ENDED_PID), () => new Map()],
+    ['at its checkpoint', { reachedAt: 2, sessionId: 'session-1' }, recorded(ENDED_PID), () => new Map()],
+    ['at its checkpoint, with a newer recovery record', { reachedAt: 2, sessionId: 'session-1' }, null, () => new Map(), true],
+  ]) {
+    it(`starts one new run when the pause is lifted after an update: ${name}`, async () => {
+      let harness = await running();
+      let run = latest(harness);
+      await pause(harness, 'work');
+      change(harness, 'work', { lifecycle: 'running' });
+      set(harness, `workflowRuns/${run.id}`, {
+        ...latest(harness),
+        suspension: {
+          ...latest(harness).suspension,
+          ...suspension,
+        },
+        workerProcesses,
+      });
+      if (hasRecovery) set(harness, 'workflowRuns/recovery-work', {
+        id: 'recovery-work',
+        boardId: harness.board.id,
+        cardId: 'work',
+        status: 'recovery_detected',
+        taskIds: run.taskIds,
+        startedAt: harness.clock.value,
+        updatedAt: harness.clock.value,
+      });
+      let [count, calls] = [countRuns(harness), harness.pool.calls.length];
+      for (let turn = 0; turn < 3; turn++) await pass(harness, tasksOf(harness, run));
+      assert.equal(lifecycleOf(harness), 'idle');
+      assert.deepEqual([countRuns(harness), harness.pool.calls.length], [count, calls], 'nothing starts before the lift');
+      lift(harness);
+      for (let turn = 0; turn < 3; turn++) await pass(harness, turn ? new Map() : lostTasks(harness, run));
+      assert.equal(countRuns(harness), count + 1);
+      assert.deepEqual([latest(harness).status, lifecycleOf(harness)], ['running', 'running']);
+    });
+  }
 
   it('is still shown as working while its worker runs to the checkpoint, also after a pass without its task', async () => {
     let harness = await running();

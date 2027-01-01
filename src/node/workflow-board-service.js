@@ -248,6 +248,7 @@ import { auditVerdict, continueRunsReason, escalationFields, lastWorkflowResult,
 import { declaredWait, missingDecision, TECHNICAL_WAIT_RULE } from './orchestration/turn-wait.js';
 import { boundedAnswer, decidingTurn, quotedText, sentence } from './run-answer-turns.js';
 import { sanitizeToken } from './card-worktree-location.js';
+import { finishTimeOf } from './workspace-lifecycle/finished-cards.js';
 import { resultsFolder, resultsFolderName } from './workspace-lifecycle/stored-results.js';
 import { orchestratorReports, REPORT_LIMIT } from './orchestration/stored-reports.js';
 import { normalizeChatGoalInput } from '../iso/chat-goals.js';
@@ -334,6 +335,7 @@ const MAIN_STOP_TURN = '\n\nYou are MAIN. The project orchestrator of this card 
   + 'end without a decision, the owner is asked.';
 const STOP_UNCONFIRMED_BLOCKER = 'Stop requested, not confirmed by Agent Pool:';
 let isStopBlocker = blocker => blocker.startsWith(STOP_UNCONFIRMED_BLOCKER);
+const RESTART_TASK_REMEDY = 'Set the status of its tracker row to start the task again, or create a new card.';
 const OWNER_REMEDY = 'Reply how to go on, or cancel the task.';
 const AUDIT_ORDER_TEXT = 'A new audit needs an order of the orchestrator or of a person.';
 const SILENT_UNPROVEN_TEXT = 'The run is silent and its process is not proven ended.';
@@ -1517,10 +1519,13 @@ export function createWorkflowBoardService(opts = {}) {
     let isNamed = id => resultsFolderName(sanitizeToken(id)).toLowerCase() === folderName.toLowerCase();
     let cards = Object.values(stateGraph.get('workflowCards') ?? {});
     let known = new Set(cards.map(card => card.id));
-    let isOver = card => closedAs(card) && !activeRunForCard(card.id) && !finishedCardIsHeld(card)
-      && !cardsAbove(card, rootIdOf(card)).some(waitsForOwnerOrPause);
+    let timeOf = (card) => {
+      if (!closedAs(card) || activeRunForCard(card.id) || finishedCardIsHeld(card)) return null;
+      let above = cardsAbove(card, rootIdOf(card));
+      return above.some(waitsForOwnerOrPause) ? null : finishTimeOf(card, above.map(id => stateGraph.get(`workflowCards/${id}`)));
+    };
     let times = [
-      ...cards.filter(card => isNamed(card.id)).map(card => (isOver(card) ? card.metadata?.enteredColumnAt : null)),
+      ...cards.filter(card => isNamed(card.id)).map(timeOf),
       ...storedRuns().filter(run => !known.has(run.cardId) && isNamed(run.cardId)).map(run => run.deletedCard?.deletedAt),
     ];
     let ts = now();
@@ -11651,7 +11656,7 @@ export function createWorkflowBoardService(opts = {}) {
       ok: false,
       reason: 'card_closed',
       error: `Card ${card.id} is closed, so nobody reads a reply on it. ${above ? `Reply on card ${above.id} instead.`
-        : 'Set the status of its tracker row to start the task again, or create a new card.'}`,
+        : RESTART_TASK_REMEDY}`,
     };
   }
 
@@ -12014,6 +12019,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (drive) settleOperations(board, principal, currentNow);
     settleStaleAudits(board, principal, currentNow);
     let ops = [];
+    // The writes to runs that do not work, each with the run as this pass has read it.
+    let runOps = new Map();
     let pendingPauses = [];
     if (drive) recoverDispatches(board, runtimeTasks, principal, currentNow);
     let ownershipChecks = [];
@@ -12126,9 +12133,10 @@ export function createWorkflowBoardService(opts = {}) {
           if (run.suspension.supersededByRevision && ['lost', 'stale'].includes(status)) {
             return task.continuity?.outcome === 'lost' || taskWorkerState(task) === WORKER_EXITED;
           }
-          // A worker that ended without an answer, for example over a restart, never reports its checkpoint.
+          // A worker that ended without an answer, for example over a restart, never reports its checkpoint. A read of the
+          // board does not look for its processes.
           if (!task || ['lost', 'stale'].includes(status)) {
-            return stopEnd(run.stopRequest ?? null, runTaskRecords(run, runtimeTasks), run.workerProcesses) === 'ended';
+            return drive && stopEnd(run.stopRequest ?? null, runTaskRecords(run, runtimeTasks), run.workerProcesses) === 'ended';
           }
           return task?.suspended || RUNTIME_DONE_STATUSES.has(status)
             || ['error', 'failed', 'cancelled'].includes(status);
@@ -12138,17 +12146,19 @@ export function createWorkflowBoardService(opts = {}) {
           let evidence = reached
             ? { reachedAt: reached.reachedAt ?? currentNow, sessionId: reached.sessionId }
             : { settledAt: workflowRunCompletedAt(run, runtimeTasks, currentNow) };
-          ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput({
+          let settledOps = [{ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput({
             ...run,
             ...(run.suspension.supersededByRevision ? { status: 'stopped', completedAt: currentNow } : {}),
             suspension: { ...run.suspension, pendingRequest: false, ...evidence },
-          }, { id: run.id, now: currentNow, updatedAt: currentNow }) });
+          }, { id: run.id, now: currentNow, updatedAt: currentNow }) }];
           let checkpointLease = stateGraph.get(`workflowLeases/${run.cardId}`);
           // A recorded stage request is applied after the pause and needs the lease of its run.
           let keepsRequest = evidence.settledAt && run.stageIntent && !run.suspension.supersededByRevision;
           if (!keepsRequest && checkpointLease && (!checkpointLease.runId || checkpointLease.runId === run.id)) {
-            ops.push({ op: 'delete', path: `workflowLeases/${run.cardId}` });
+            settledOps.push({ op: 'delete', path: `workflowLeases/${run.cardId}` });
           }
+          for (let op of settledOps) runOps.set(op, run);
+          ops.push(...settledOps);
           continue;
         }
         if (drive && pending && run.suspension.pendingRequest) pendingPauses.push(run.id);
@@ -12162,7 +12172,7 @@ export function createWorkflowBoardService(opts = {}) {
         let effortCheck = run.effortCheck == null ? runtimeEffortCheck(run, runtimeTasks) : null;
         let routing = runtimeBillingRoute(run, runtimeTasks);
         if ([tokens, usage, cost, chatId, stopped, effortCheck, routing].every(item => item == null)) continue;
-        ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput(
+        let usageOp = { op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput(
           {
             ...run,
             tokens: tokens ?? run.tokens ?? null,
@@ -12174,7 +12184,9 @@ export function createWorkflowBoardService(opts = {}) {
             routing: routing ?? run.routing,
           },
           { id: run.id, now: currentNow, updatedAt: run.updatedAt ?? currentNow },
-        ) });
+        ) };
+        runOps.set(usageOp, run);
+        ops.push(usageOp);
       }
       let runs = allRuns.filter(run => RUNNING_RUN_STATUSES.has(run.status))
         .map(run => runWithLinkedRuntimeTasks(run, runtimeTasks));
@@ -13427,19 +13439,25 @@ export function createWorkflowBoardService(opts = {}) {
     for (let id of ownerReturnDrafts.keys()) {
       if (!isDeepStrictEqual(inputs.get(id), stateGraph.get(`workflowCards/${id}`))) return abortOwnershipPass();
     }
-    if (ops.length) {
+    // A resume or a stop during the pass is newer than what the pass has read.
+    let isCurrent = (run) => {
+      let latest = stateGraph.get(`workflowRuns/${run.id}`);
+      return ['status', 'suspension', 'taskIds'].every(key => isDeepStrictEqual(latest?.[key], run[key]));
+    };
+    let currentOps = ops.filter(op => !runOps.has(op) || isCurrent(runOps.get(op)));
+    if (currentOps.length) {
       // The daemon's self-driven reconcile is slot/step/lease bookkeeping — gated on
       // daemon.bookkeeping (DAEMON). A non-daemon principal here would fail the gate and
       // the reconcile would not commit (fail-closed).
       let result = gate('daemon.bookkeeping', principal, { boardId: board.id });
       if (result.ok) {
         let durable = recoveryChecks.length > 0 || stageChecks.length > 0 || [...settledTurns.values()].some(turn => turn.waiting);
-        stateGraph.commit(ops, sourceForPrincipal(principal), { durable });
+        stateGraph.commit(currentOps, sourceForPrincipal(principal), { durable });
         committed = true;
         for (let turn of settledTurns.values()) applyTurnDependencies(board, turn, principal);
       }
     }
-    correctLifecycles(board, runtimeTasks, stopEnd, principal);
+    if (drive) correctLifecycles(board, runtimeTasks, stopEnd, principal);
     for (let id of pendingPauses) await deliverPendingPause(id, proxyManager, principal);
     // on_enter drive (opt-in): an auto-advanced card (e.g. into quality-audit) only fires its
     // destination column's on_enter automation on the explicit transition/create paths today. The
@@ -14983,6 +15001,7 @@ export function createWorkflowBoardService(opts = {}) {
           cardId: card.id,
           reason: WORKFLOW_PAUSE_REASON,
         }, childContext);
+        if (!result.ok) continue;
         affectedCards.push(card.id);
         sideEffects.push({
           type: 'card_resume',
@@ -18086,7 +18105,11 @@ export function createWorkflowBoardService(opts = {}) {
     let actor = principal.label;
     let card = getCard(cardId);
     // Nothing goes on below an ended task, and the pause keeps the files of the card.
-    if (closedAs(card) && stopLadder.isTaskOver(card)) return { ok: true, card, run: null, resumedRunIds: [] };
+    if (closedAs(card) && stopLadder.isTaskOver(card)) return {
+      ok: false,
+      reason: 'card_closed',
+      error: `Card ${card.id} is not resumed, because the task above it has ended. ${RESTART_TASK_REMEDY}`,
+    };
     let ts = now();
     // A paused run reports again: a task that reached its safe checkpoint ends the run as suspended and the
     // card is queued to continue the session (reconcile); a task that has not reached it goes on, the

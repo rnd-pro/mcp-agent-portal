@@ -323,6 +323,14 @@ describe('removing packed conversations of finished work', () => {
       await assertRemoved();
     });
 
+    it('keeps it after words of a person between the close of its card and the close of the task', async () => {
+      closeCards({ root: null, card: 'root' });
+      at += HOUR_MS;
+      assert.equal(write.comment('card').ok, true);
+      harness.sg.merge('workflowCards/root/metadata', { enteredColumnAt: at + HOUR_MS }, 'test');
+      await assertKept(/person wrote/);
+    });
+
     for (let way of ['reply', 'comment']) {
       for (let cardId of ['root', 'middle']) {
         it(`keeps it after a ${way} of a person on the ${cardId} card and 60 comments of agents`, async () => {

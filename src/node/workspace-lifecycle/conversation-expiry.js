@@ -98,7 +98,9 @@ function roleProblem(stateGraph, { byTask }, id, places, chatIds, inChats) {
 
 // What a person wrote after the end of the work makes it a personal chat, which stays. The task record that says so too is
 // soon deleted. A chat from before `personAt` only has its messages; those of the host are older than the end.
-function personProblem(stateGraph, chatIds, cards, tree, finishedAt, personTimes) {
+function personProblem(stateGraph, chatIds, cards, tree, personTimes) {
+  // The own close of a card: its files can be kept from a later time on.
+  let closedAt = id => stateGraph.get('workflowCards')?.[id]?.metadata?.enteredColumnAt;
   let ofPerson = 'a person wrote in its chat or on its card';
   // A reply can stamp the end of a card anew, with its own time.
   let isLater = (at, end) => timeOf(at) >= end;
@@ -107,9 +109,9 @@ function personProblem(stateGraph, chatIds, cards, tree, finishedAt, personTimes
     let times = (card.metadata?.comments ?? []).filter(isFromPerson).map(comment => comment.at);
     if (personTimes.has(id)) times.push(personTimes.get(id));
     if (card.metadata?.humanAnswer) times.push(card.metadata.humanAnswer.at);
-    if (times.some(at => isLater(at, finishedAt(id)))) return ofPerson;
+    if (times.some(at => isLater(at, closedAt(id)))) return ofPerson;
   }
-  let end = Math.min(...cards.map(finishedAt));
+  let end = Math.min(...cards.map(closedAt));
   for (let chatId of chatIds) {
     if (chatAccess(stateGraph, chatId)?.personAt) return ofPerson;
     let chat = stateGraph.readWorkingChat(chatId);
@@ -222,7 +224,7 @@ export async function removeOldConversations({
     let trees = worked.map(view.treeOf);
     if (trees.some(({ hasRoot }) => !hasRoot)) return UNKNOWN.tree;
     let tree = [...new Set(trees.flatMap(({ ids }) => [...ids]))];
-    return cardProblem(tree, before) ?? personProblem(stateGraph, chatIds, worked, tree, view.finishedAt, journal.personTimes);
+    return cardProblem(tree, before) ?? personProblem(stateGraph, chatIds, worked, tree, journal.personTimes);
   }
 
   async function removeUnderLock(session, known) {
