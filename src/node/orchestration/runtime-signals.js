@@ -20,6 +20,8 @@ const RESULT_PREFIX = Object.freeze({
   [RUNTIME_CHANNEL.RESTART]: 'restart',
 });
 const NOTICE_PREFIX = 'runtime-notice';
+const STALL_PREFIX = 'runtime-stall';
+const STALLED = 'stalled';
 
 /**
  * @param {{type?: string, payload?: any}} event an inbox event
@@ -36,7 +38,21 @@ export function isRuntimeSignal(event) {
  * @returns {{channel: string, handoverId: string, outcome: string, journalId: string, at: number}|null} null before its end
  */
 export function runtimeResultOf(stateGraph, changeId) {
-  let event = Object.values(RESULT_PREFIX).map(prefix => journalEvent(stateGraph, journalEventId(prefix, changeId)))
+  return signalOf(stateGraph, changeId, Object.values(RESULT_PREFIX));
+}
+
+/**
+ * The notice that a restart or an update gave no result in its time, in the form of its inbox payload.
+ * @param {object} stateGraph
+ * @param {string} changeId
+ * @returns {{channel: string, handoverId: string, outcome: string, journalId: string, at: number}|null}
+ */
+export function runtimeStallOf(stateGraph, changeId) {
+  return signalOf(stateGraph, changeId, [STALL_PREFIX]);
+}
+
+function signalOf(stateGraph, changeId, prefixes) {
+  let event = prefixes.map(prefix => journalEvent(stateGraph, journalEventId(prefix, changeId)))
     .find(found => found !== null);
   return event ? {
     ...eventRecords(event, 'notification')[0],
@@ -174,6 +190,30 @@ export function signalManagedRestart(stateGraph, restart) {
 }
 
 /**
+ * Tell MAIN once that a restart or an update it started gave no result in its time. The change stays open: its result,
+ * when it comes, is a signal of its own.
+ * @param {object} stateGraph
+ * @param {{id: string, right: string, phase: string, since: number, dueAt: number, detail: string}} change
+ * @returns {boolean} whether the inbox accepted a new signal
+ */
+export function signalStalledChange(stateGraph, { id, right, phase, since, dueAt, detail }) {
+  return signalMain(stateGraph, {
+    channel: right === 'restart' ? RUNTIME_CHANNEL.RESTART : RUNTIME_CHANNEL.HANDOVER,
+    prefix: STALL_PREFIX,
+    changeId: id,
+    outcome: STALLED,
+    reason: `The Portal ${right} gave no result in its time. MAIN should diagnose it.`,
+    facts: {
+      right,
+      phase,
+      since,
+      dueAt,
+      detail,
+    },
+  });
+}
+
+/**
  * Publish that the desktop app had given up on the backend.
  * @param {object} stateGraph
  * @param {{id: string, at: number}} failure
@@ -237,6 +277,11 @@ function appliedText(applied) {
  * @returns {string}
  */
 export function runtimeSignalText({ channel, handoverId, outcome, journalId, ...facts }) {
+  if (outcome === STALLED) {
+    return `Portal ${facts.right} ${handoverId} gave no result in its time: phase ${facts.phase}${timeText(facts.since)}, `
+      + `due${timeText(facts.dueAt)}. ${facts.detail} (journal:${journalId}). Nothing was repeated. Diagnose it from this `
+      + 'evidence and decide: wait for its result, name a next step, or ask the owner. A later result comes as its own notification.';
+  }
   if (channel === RUNTIME_CHANNEL.RESTART) {
     return `Managed restart ${handoverId}: ${outcome} after ${Math.round(facts.durationMs / 1000)} s, `
       + `${facts.suspended} running tasks were suspended${facts.detail ? `. ${facts.detail}` : ''} (journal:${journalId}). `

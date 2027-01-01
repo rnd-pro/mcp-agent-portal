@@ -122,7 +122,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   }
 
   // The progress of a card or of the work below it. A card reached again while it is judged proves nothing.
-  function progressWithBelow(card, seen) {
+  function progressWithBelow(card, seen, ownOf = progressOf) {
     if (seen.has(card.id)) return seen.get(card.id);
     let result = {
       proof: null,
@@ -130,11 +130,11 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
       circle: true,
     };
     seen.set(card.id, result);
-    let own = closedAs(card) ? { proof: null } : progressOf(card);
-    let upstream = (own.upstream ?? []).map(item => 'proof' in item ? item : progressWithBelow(item, seen));
+    let own = closedAs(card) ? { proof: null } : ownOf(card);
+    let upstream = (own.upstream ?? []).map(item => 'proof' in item ? item : progressWithBelow(item, seen, ownOf));
     let held = upstream.find(item => !item.proof);
     let released = own.anyUpstream || held === undefined ? upstream.find(item => item.proof) : null;
-    let below = own.proof || released ? [] : childrenOf(card.id).filter(isOpen).map(child => progressWithBelow(child, seen));
+    let below = own.proof || released ? [] : childrenOf(card.id).filter(isOpen).map(child => progressWithBelow(child, seen, ownOf));
     let proven = own.proof ? own : released ?? ['works', 'gap', 'person'].flatMap(proof => below.filter(item => item.proof === proof))[0];
     if (proven) {
       return Object.assign(result, {
@@ -243,6 +243,12 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     hasUnreadOutcome,
     isOpen,
     pendingResult,
+    /**
+     * @param {object} card an open card
+     * @param {(card: object) => Progress} [ownOf] reads the proof of one card, for a caller that asks for many cards at once
+     * @returns {Progress} what proves that the card or the work below it goes on, or why nothing does
+     */
+    progress: (card, ownOf) => progressWithBelow(card, new Map(), ownOf),
     resultOf,
     undeliveredChild,
     workBelow,

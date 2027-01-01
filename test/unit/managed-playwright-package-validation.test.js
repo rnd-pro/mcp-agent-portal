@@ -2,19 +2,37 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import {
-  enableManagedPlaywright,
-  managedPlaywrightPaths,
-  managedPlaywrightStatus,
-  provisionManagedPlaywright,
-  resolveManagedPlaywright,
-} from '../../src/node/browser/managed-playwright.js';
 import { validatePlaywrightInstallation } from '../../src/node/browser/playwright-provisioner.js';
 import {
   fakeChromiumExecutable,
   fakeDownload,
   fakeProvisioner,
 } from './support/managed-playwright-fixtures.js';
+
+// A launch asks the host for a slot, so the memory of the computer would decide how long these tests wait. The module
+// binds the source of the host signals when it loads.
+const IDLE_HOST = {
+  cpuCount: 14,
+  load1m: 0,
+  totalMb: 24576,
+  availableMb: 20000,
+  pressureLevel: 1,
+  swapTotalMb: 7168,
+  swapUsedMb: 100,
+  gpuUtilizationPct: 0,
+  diskFreeMb: 100_000,
+};
+let { AGENT_POOL_INJECTED_SIGNALS: hostSignals } = process.env;
+process.env.AGENT_POOL_INJECTED_SIGNALS = JSON.stringify(IDLE_HOST);
+const {
+  enableManagedPlaywright,
+  managedPlaywrightPaths,
+  managedPlaywrightStatus,
+  provisionManagedPlaywright,
+  resolveManagedPlaywright,
+} = await import('../../src/node/browser/managed-playwright.js');
+if (hostSignals === undefined) delete process.env.AGENT_POOL_INJECTED_SIGNALS;
+else process.env.AGENT_POOL_INJECTED_SIGNALS = hostSignals;
 
 test('installation validation accepts only pinned Chromium layouts for supported platforms', async () => {
   let installRoot = path.join(managedPlaywrightPaths().installRoot, `layouts-${process.pid}`);

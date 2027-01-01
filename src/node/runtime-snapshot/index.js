@@ -17,6 +17,7 @@ import { reportFailure } from './failure.js';
 import { pausedRunsOf } from './paused-run-binding.js';
 import { pausedRunItems } from './paused-runs.js';
 import { createRuntimeSampler } from './sampler.js';
+import { stoppedCardsOf } from './stopped-card-binding.js';
 import { existingStateGraph } from '../state-graph.js';
 import { taskOwnerOf } from './task-binding.js';
 import {
@@ -207,7 +208,7 @@ function appGroup(identity, status, at) {
  * @param {object} input
  * @returns {RuntimeSnapshot}
  */
-function assembleSnapshot({ sample, failure, slots, operations, attribution, identityFailure = null, paused, app, backend, at }) {
+function assembleSnapshot({ sample, failure, slots, operations, attribution, identityFailure = null, paused, stopped, app, backend, at }) {
   let sampledAt = sample?.readAt ?? null;
   let missing = failure ?? 'not sampled yet';
   let signal = (value, unit) => reading(value?.value ?? null, unit, sampledAt, value?.missing ?? missing);
@@ -285,6 +286,11 @@ function assembleSnapshot({ sample, failure, slots, operations, attribution, ide
       items: paused.items,
       otherProjects: 0,
     },
+    stoppedCards: {
+      count: reading(stopped.reason ? null : stopped.items.length, 'cards', at, stopped.reason ?? undefined),
+      items: stopped.items,
+      otherProjects: 0,
+    },
     operations: {
       tests: { running: opReading('test', 'running'), queued: opReading('test', 'queued') },
       builds: { running: opReading('build', 'running'), queued: opReading('build', 'queued') },
@@ -318,6 +324,7 @@ function assembleSnapshot({ sample, failure, slots, operations, attribution, ide
  * @param {() => number} [options.now]
  * @param {(taskId: string) => ({projectId: string|null, cardId: string|null}|null)} [options.taskOwner]
  * @param {() => Array<import('./paused-runs.js').PausedRunInput>} [options.pausedRuns]
+ * @param {() => ReturnType<typeof stoppedCardsOf>} [options.stoppedCards]
  */
 export function createRuntimeSnapshotService({
   ledgerDir = () => process.env.AGENT_POOL_LEDGER_DIR || path.join(portalStateDir(), 'agent-pool-ledger'),
@@ -328,6 +335,7 @@ export function createRuntimeSnapshotService({
   now = () => Date.now(),
   taskOwner = () => null,
   pausedRuns = () => [],
+  stoppedCards = () => [],
   backendReaders = () => backendMemoryReaders(null),
 } = {}) {
   let records = null;
@@ -377,6 +385,14 @@ export function createRuntimeSnapshotService({
       return { items: pausedRunItems(pausedRuns(), context), reason: null };
     } catch (error) {
       return { items: [], reason: reportFailure('paused runs not readable', error) };
+    }
+  }
+
+  function stoppedGroup() {
+    try {
+      return { items: stoppedCards(), reason: null };
+    } catch (error) {
+      return { items: [], reason: reportFailure('stopped cards not readable', error) };
     }
   }
 
@@ -439,6 +455,7 @@ export function createRuntimeSnapshotService({
       attribution,
       identityFailure,
       paused,
+      stopped: stoppedGroup(),
       app: appGroup(identity(), appStatus(), at),
       backend: backend(at),
       at,
@@ -479,6 +496,7 @@ export function createRuntimeSnapshotService({
         failure: failure ?? 'not sampled yet',
         slots: { running: [], leases: [], waiting: null, reason: failure ?? 'not sampled yet' },
         paused: { items: [], reason: failure ?? 'not sampled yet' },
+        stopped: stoppedGroup(),
         operations: [],
         attribution: null,
         app: appGroup(identity(), appStatus(), now()),
@@ -508,5 +526,6 @@ export function createRuntimeSnapshotService({
 export const runtimeSnapshot = createRuntimeSnapshotService({
   taskOwner: taskOwnerOf,
   pausedRuns: pausedRunsOf,
+  stoppedCards: stoppedCardsOf,
   backendReaders: () => backendMemoryReaders(existingStateGraph()),
 });

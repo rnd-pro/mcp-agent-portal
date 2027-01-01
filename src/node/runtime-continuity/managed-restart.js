@@ -17,6 +17,11 @@ const STOP_DEADLINE_MS = 15_000;
 const FAILURE_RECORD_TIMEOUT_MS = 5_000;
 const RECORD_RETRY_MS = 1000;
 const HEALTH_DEADLINE_MS = 60_000;
+/** How long an open phase may take until the next one or the result is recorded. */
+export const RESTART_LIMITS_MS = Object.freeze({
+  draining: DRAIN_DEADLINE_MS + STOP_DEADLINE_MS,
+  stop_backend: STOP_DEADLINE_MS + HEALTH_DEADLINE_MS,
+});
 const restartDrainId = id => `restart-${id}`;
 const TERMINAL_PHASES = new Set([
   'done',

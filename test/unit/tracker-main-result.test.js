@@ -1847,6 +1847,7 @@ describe('a MAIN card that waits for its open child cards', () => {
     let turns = harness.turns().length;
     assert.equal(harness.service.cardWaiting(MAIN), null);
     assert.equal(harness.service.cardWaiting('a'), null);
+    harness.clock.value += 2 * HOUR;
     assert.ok(harness.service.auditBoardLiveness(harness.board.id).frozen.some(item => item.cardId === MAIN));
     assert.ok(harness.service.getBoardProjection({ boardId: harness.board.id }).cards.some(card => card.id === 'other'));
     await hours(harness, 3);
