@@ -1002,6 +1002,61 @@ describe('an owner answer for a card below the card of the row', () => {
     });
   }
 
+  // The queue stops around the write that shows the second question of the card.
+  async function stopAtQuestion(written) {
+    await childrenAsk('kid');
+    await answer({
+      notes: 'Use A.',
+    });
+    await tick();
+    failStatusWrite('Waiting for user', () => new Error('stopped'), {
+      written,
+    });
+    await assert.rejects(askAgain('kid'), /stopped/);
+    assert.equal(harness.row('T-1').status, written ? 'Waiting for user' : 'In progress');
+  }
+
+  let secondAlerts = () => harness.alerts.filter(alert => /Which template now/.test(alert.message)).length;
+
+  it('takes a start status for the answer to a question whose write was not recorded before a stop', async () => {
+    await stopAtQuestion(true);
+    harness.editRow('T-1', {
+      status: 'New',
+    });
+    let polled = await harness.poll();
+    assert.deepEqual(polled.events.map(event => event.kind), ['owner_response']);
+    assert.match(answerOf('kid'), /the status was set to "New"/);
+    await tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'In progress');
+    assert.equal(repliesTo('kid').length, 2);
+  });
+
+  it('shows a question whose write was not recorded before a stop with one alert', async () => {
+    await stopAtQuestion(true);
+    assert.equal(secondAlerts(), 0);
+    for (let turn = 0; turn < 3; turn++) assert.deepEqual((await harness.poll()).events, []);
+    assertShowsQuestion();
+    assert.equal(secondAlerts(), 1);
+  });
+
+  it('takes no start status for the answer to a question that did not reach the row before a stop', async () => {
+    await stopAtQuestion(false);
+    harness.editRow('T-1', {
+      status: 'New',
+    });
+    assert.deepEqual((await harness.poll()).events, []);
+    await harness.poll();
+    assert.equal(harness.service.cardWaiting('kid').reason, 'human');
+    assertShowsQuestion();
+    assert.equal(secondAlerts(), 1);
+    harness.editRow('T-1', {
+      status: 'New',
+    });
+    await harness.poll();
+    assert.match(answerOf('kid'), /the status was set to "New"/);
+  });
+
   it('takes no status left from an unconfirmed write for an answer, after a person edits the notification', async () => {
     await childrenAsk('kid');
     await answer({

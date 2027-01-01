@@ -282,7 +282,7 @@ export function createRowWriter(context) {
     let atStart = Boolean(context.ownerAsksToRun?.(task.status));
     // An edit that still settles may answer the question together with the start status.
     let asksStill = atStart && decision && !entry.pending && Boolean(patches.waiting[fields.status]);
-    let runsOn = atStart && !waiting && !report.assumed && Boolean(patches.claimed[fields.status]);
+    let runsOn = atStart && !decision && Boolean(report.working && patches.claimed[fields.status]);
     let stateChanged = (entry.reported ?? 'running') !== reported || Boolean(entry.reshow) || asksStill;
     let shown = shownOf(report, entry.shown);
     let shownChanged = !sameShown(shown, entry.shown);
@@ -324,6 +324,10 @@ export function createRowWriter(context) {
     if (shownChanged) Object.assign(patch, progressPatch(source, fields, shown, entry.shown));
     if (Object.keys(patch).length) {
       Object.assign(patch, lastUpdatePatch());
+      let text = patch[fields.notification];
+      if (decision && stateChanged && text && text !== task.fields[fields.notification]) {
+        journal.put({ ...entry, asking: { entry: updated, text } });
+      }
       await writeRow(task, patch, REPEAT);
     }
     journal.put(updated);

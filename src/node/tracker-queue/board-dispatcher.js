@@ -565,7 +565,6 @@ export function createBoardDispatcher(options) {
         });
         return {
           state: 'running',
-          assumed: true,
         };
       }
       if (!card) return 'unknown';

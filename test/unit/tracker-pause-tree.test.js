@@ -570,6 +570,118 @@ describe('a start status on a claimed row', () => {
     assert.equal(statusOf(harness), 'In progress');
   });
 
+  // The card of the row waits for its own next turn while one of its children works.
+  async function rootWaitsBesideWork(refusal) {
+    let harness = await runningRow();
+    await harness.service.decomposeWorkItem({
+      cardId: ROOT,
+      childColumnId: 'ready',
+      childItems: [child('a'), child('b')],
+    }, AGENT);
+    await harness.finish(ROOT, 'WAIT_FOR: a, b | the children\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    let send = harness.pool.proxy.requestFromChild;
+    // Only a turn of MAIN has all projects in its prompt.
+    let isMainTurn = payload => payload?.name === 'delegate_task' && /snapshot at .*, all projects\./.test(payload.arguments.prompt);
+    harness.pool.proxy.requestFromChild = async (server, method, payload) => isMainTurn(payload) ? {
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: refusal.message,
+        },
+      ],
+      structuredContent: {
+        admission: {
+          notStarted: true,
+          ...refusal,
+        },
+      },
+    } : send(server, method, payload);
+    await harness.finish('a', 'ESCALATION_KIND: needs_human\nESCALATION_DETAIL: Which template?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    assert.deepEqual(harness.statuses('b'), ['running']);
+    return harness;
+  }
+
+  let rootWaits = {
+    'the group is full': {
+      reason: 'group_capacity',
+      message: 'The group runs its limit of agents.',
+    },
+    'the provider is at its limit': {
+      reason: 'quota',
+      message: 'Codex quota window exhausted',
+    },
+  };
+  for (let [name, refusal] of Object.entries(rootWaits)) {
+    it(`becomes the claimed status while a child works, although ${name}`, async () => {
+      let harness = await rootWaitsBesideWork(refusal);
+      await harness.poll();
+      await setStatus(harness, 'Paused');
+      for (let round = 0; round < 2; round++) {
+        await setStatus(harness, 'New');
+        await harness.poll();
+        let report = await harness.dispatcher.status(ROOT);
+        assert.equal(report.state, 'waiting', JSON.stringify(report));
+        assert.notEqual(report.kind, 'decision');
+        assert.ok(harness.statuses('b').includes('running'));
+        assert.equal(statusOf(harness), 'In progress');
+        assert.match(harness.row('T-1').stage, /^(?:Waiting|.*waiting for)/);
+      }
+      let writes = watchStatusWrites(harness);
+      await harness.poll();
+      assert.deepEqual(writes, []);
+    });
+  }
+
+  it('follows the working run beside any wait but an open question', async () => {
+    for (let kind of ['capacity', 'dependency', 'backoff', 'run_error', 'decision']) {
+      for (let working of [true, false]) {
+        let harness = await runningRow();
+        harness.dispatcher.status = async () => ({
+          state: 'waiting',
+          kind,
+          reason: 'a wait',
+          working,
+        });
+        await setStatus(harness, 'New');
+        await harness.poll();
+        let expected = kind === 'decision' ? 'Waiting for user' : working ? 'In progress' : 'New';
+        assert.equal(statusOf(harness), expected, `${kind}, working: ${working}`);
+      }
+    }
+  });
+
+  it('stays during a handoff, where it belongs to the recipient', async () => {
+    let harness = await runningRow();
+    await harness.service.decomposeWorkItem({
+      cardId: ROOT,
+      childColumnId: 'ready',
+      childItems: [child('kid')],
+    }, AGENT);
+    await harness.finish(ROOT, 'WAIT_FOR: kid | the child\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    await setStatus(harness, 'New', { assignee: 'w2' });
+    await harness.poll();
+    assert.equal(statusOf(harness), 'New');
+    assert.match(harness.row('T-1').stage, /handoff to w2/);
+    assert.ok(harness.row('T-1').claim);
+    await harness.suspend('kid');
+    await harness.poll();
+    assert.equal(statusOf(harness), 'New');
+    assert.equal(harness.row('T-1').claim, '');
+  });
+
+  it('is known in any letter case and with blanks around it', async () => {
+    for (let status of ['new', 'NEW', '  New ']) {
+      let harness = await runningRow();
+      await setStatus(harness, status);
+      await harness.poll();
+      assert.equal(statusOf(harness), 'In progress', JSON.stringify(status));
+    }
+  });
+
   it('stays while the card cannot be read', async () => {
     let harness = await runningRow();
     let { getCard } = harness.service;
