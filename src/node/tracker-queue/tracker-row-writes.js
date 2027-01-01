@@ -264,7 +264,7 @@ export function createRowWriter(context) {
     });
     // Completion event: alert plugins on both outcomes, so whoever submitted the task resumes on it.
     if (state === 'failed') alert('task_failed', `Task ${entry.taskId} failed: ${reason ?? 'run failed'}.`, entry.taskId);
-    else if (!accepted || !entry.doneTold) alert('task_done', `Task ${entry.taskId} is done${output ? `: ${output}` : ''}.`, entry.taskId);
+    else if (!accepted || entry.doneTold !== (entry.revision ?? 1)) alert('task_done', `Task ${entry.taskId} is done${output ? `: ${output}` : ''}.`, entry.taskId);
   }
 
   // Running and waiting runs report their state to the row once per change: a decision wait writes

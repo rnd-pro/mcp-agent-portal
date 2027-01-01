@@ -7,6 +7,8 @@ import path from 'node:path';
 import {
   AGENT, closeTasks, HOUR, HUMAN, LAYOUT, MAIN, open, reviewedResult, started, THEME,
 } from './fixtures/tracker-task-board.js';
+import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
+import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
 import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import { registerAmendment, unregisterAmendment } from '../../src/node/tracker-queue/amendments.js';
 import { leavesNothingOpen } from '../../src/node/orchestration/owner-acceptance.js';
@@ -549,6 +551,135 @@ describe('a finished result beside an open turn', () => {
       assert.equal(restarted.row('T-1').status, 'Done');
       assert.equal(restarted.card().columnId, 'done');
     }
+  });
+});
+
+// What the owner sets on a row after the write that took the done status back, and where the task is then.
+let ownerStatuses = {
+  async Cancelled(h, name) {
+    assert.equal(h.row('T-1').status, 'Cancelled', name);
+    assert.equal(h.card().columnId, 'rejected', name);
+    assert.equal(h.row('T-1').claim, '', name);
+    let started = h.turns('tracker-t-2').length;
+    await h.tick();
+    assert.equal(h.turns('tracker-t-2').length, started, `${name}: what depends on the task does not start`);
+  },
+  async Paused(h, name) {
+    assert.equal(h.row('T-1').status, 'Paused', name);
+    assert.equal(h.row('T-1').stage, 'Paused by owner', name);
+    assert.ok(h.card().blockers.length, `${name}: the card is paused`);
+    endTurns(h, 'a');
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'Paused', name);
+    assert.equal(h.card().columnId, 'ready', name);
+  },
+  async Done(h, name) {
+    assert.equal(h.row('T-1').status, 'Done', name);
+    assert.equal(h.row('T-1').stage, 'Done', name);
+    assert.equal(h.card().columnId, 'done', name);
+  },
+  async 'Waiting for user'(h, name) {
+    assert.equal(h.row('T-1').status, 'Waiting for user', name);
+    endTurns(h, 'a');
+    await h.poll();
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'Waiting for user', name);
+    assert.match(h.row('T-1').output, /was set by a person/, name);
+    assert.equal(h.card().columnId, 'ready', name);
+  },
+};
+
+// The write that takes the done status back reaches the row, and the queue does not learn of it.
+async function interruptTakeBack(h, how, isOwn = patch => patch.claim && patch.status !== undefined) {
+  let { updateRow } = h.source;
+  h.source.updateRow = async (rowKey, patch, guard, identity) => {
+    if (!isOwn(patch)) return updateRow(rowKey, patch, guard, identity);
+    h.source.updateRow = updateRow;
+    let rows = await h.source.listRows();
+    await updateRow(rowKey, patch, guard, identity);
+    if (how !== 'an unconfirmed write') throw Object.assign(new Error('stopped'), { code: 'generation_fenced' });
+    throw new WriteUnconfirmedError(createWriteCheck({ rowKey, identity, patch, guard, rows }));
+  };
+  if (how === 'an unconfirmed write') await h.poll();
+  else await assert.rejects(h.poll(), /stopped/);
+}
+
+describe('a status of the owner right behind the write that takes the done status back', () => {
+  for (let [status, check] of Object.entries(ownerStatuses)) {
+    for (let how of ['a stop', 'a restart', 'an unconfirmed write']) {
+      for (let claimedPatch of [undefined, {}]) {
+        let name = `${status} after ${how}${claimedPatch ? ' without an in-progress status' : ''}`;
+        it(name, async () => {
+          let queueOptions = {
+            eligibleStatuses: ['New'],
+            donePatch: {
+              status: 'Ready for Review',
+            },
+            ...(claimedPatch ? { claimedPatch } : {}),
+          };
+          let h = await finished({ queueOptions });
+          await h.poll();
+          assert.equal(h.row('T-1').status, 'Done');
+          queueTurn(h, 'a');
+          await interruptTakeBack(h, how);
+          assert.equal(h.row('T-1').status, claimedPatch ? 'New' : 'In progress');
+          assert.notEqual(h.row('T-1').claim, '', name);
+          h.editRow('T-1', { status });
+          if (how === 'a restart') {
+            await h.close();
+            h = open({
+              rows: [],
+              dir: h.dir,
+              queueOptions,
+            });
+          }
+          await h.poll();
+          await h.poll();
+          await check(h, name);
+        });
+      }
+    }
+  }
+
+  for (let [status, column] of [['Done', 'done'], ['Cancelled', 'rejected']]) {
+    for (let how of ['a stop', 'an unconfirmed write']) {
+      it(`${status} closes the card after ${how} behind the write that sets the row back to review`, async () => {
+        let h = await finished();
+        await h.poll();
+        recordTestRun(h, SHA, 1);
+        await interruptTakeBack(h, how, patch => patch.status === 'Ready for Review');
+        assert.equal(h.row('T-1').status, 'Ready for Review');
+        h.editRow('T-1', { status });
+        await h.poll();
+        await h.poll();
+        assert.equal(h.row('T-1').status, status);
+        assert.equal(h.row('T-1').stage, status);
+        assert.equal(h.card().columnId, column);
+      });
+    }
+  }
+
+  it('sends the done alert again for the result of a later edit, and only then', async () => {
+    let h = await finished();
+    await h.poll();
+    assert.equal(doneAlerts(h).length, 1);
+    await turns['a lifted stop queued a turn of MAIN'].open(h);
+    await h.poll();
+    assertInProgress(h, MAIN);
+    h.editRow('T-1', { description: `${WORK} Use 14 px on mobile.\n\n${WAIVER}` });
+    await h.settle();
+    await h.tick();
+    await h.split(['b']);
+    await h.finish(MAIN, 'WAIT_FOR: b | the mobile margin\nWORKFLOW_RESULT: completed');
+    await h.tick();
+    endTurns(h, 'b');
+    deliver(h, 'b');
+    await h.tick();
+    await h.finish(MAIN, ACCEPTED.replace('The margin is set.', 'The margin is 14 px on mobile.'));
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'Done', h.row('T-1').output);
+    assert.equal(doneAlerts(h).length, 2);
+    assert.match(doneAlerts(h)[1].message, /14 px on mobile/);
   });
 });
 

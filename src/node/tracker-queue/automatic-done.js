@@ -142,6 +142,12 @@ export function createAutomaticDone(context) {
     return dispatcher.acceptanceGap ? dispatcher.acceptanceGap(entry.sessionId, task) : { reason: 'its result cannot be checked again' };
   }
 
+  // The status a taken back row gets. After a stop the row may already hold a later one of its owner, so the record of the
+  // queue never comes from the row.
+  function runningStatus(entry) {
+    return claimedPatch[fields.status] ?? entry.claimedStatus ?? entry.writtenStatus;
+  }
+
   // The task runs again under its old claim token, and this poll already reports on it like on any running task.
   function keepRunning(entry, task, expiresAt) {
     task.claim = {
@@ -150,18 +156,18 @@ export function createAutomaticDone(context) {
       expiresAt,
     };
     journal.put({
-      ...entry,
+      ...withWrittenStatus(entry, {
+        [fields.status]: runningStatus(entry),
+      }),
       state: 'running',
       rowKey: task.rowKey,
       accepted: undefined,
       rowOver: undefined,
       turnSince: undefined,
-      doneTold: true,
+      doneTold: entry.revision ?? 1,
       note: '',
       reported: 'running',
       reshow: true,
-      writtenStatus: task.status,
-      lastStatus: task.status,
       expiresAt,
       updatedAt: now(),
     });
@@ -171,7 +177,7 @@ export function createAutomaticDone(context) {
     let expiresAt = now() + leaseTtlMs;
     await writeRow(task, {
       ...claimedPatch,
-      [fields.status]: claimedPatch[fields.status] ?? entry.claimedStatus ?? task.status,
+      [fields.status]: runningStatus(entry),
       [fields.claim]: claimCell({
         ...entry,
         note: '',
@@ -200,8 +206,10 @@ export function createAutomaticDone(context) {
       keepRunning(entry, task, task.claim.expiresAt);
       return;
     }
+    // The same after the write that set the row back to review: a done status beside that stage is the owner's.
+    let isSetBack = Boolean(fields.stage) && task.fields[fields.stage] === REVIEW_WAIT_STAGE;
     // A person gave the row another status or moved it to the history tab, which is the owner's word.
-    if (isArchived || task.status.toLowerCase() !== String(entry.writtenStatus ?? '').toLowerCase()) {
+    if (isArchived || isSetBack || task.status.toLowerCase() !== String(entry.writtenStatus ?? '').toLowerCase()) {
       waitForOwner(entry, task);
       return;
     }
