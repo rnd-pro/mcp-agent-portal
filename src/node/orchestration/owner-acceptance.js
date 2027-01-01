@@ -41,6 +41,7 @@ function auditIsOld(card) {
  * @param {(cardId: string) => object[]} board.childrenOf
  * @param {(cardId: string) => object[]} board.cardsBelow
  * @param {(card: object) => 'done'|'rejected'|null} board.closedAs
+ * @param {(card: object) => boolean} board.hasOpenTurn a turn of the card runs, is queued or is due
  * @param {(cardId: string) => {reason: string}|null} board.waitingOf
  * @param {(card: object) => string|null} board.splitRefusal
  * @param {(card: object) => {commits: string[], noCommit: boolean}|null} board.deliveryOf the reviewed decision of a closed card
@@ -147,6 +148,9 @@ export function createOwnerAcceptance(board) {
     let pending = board.pendingResult(card);
     if (!pending) return 'the card has no result that waits for acceptance';
     if (!pending.nothingOpen) return 'MAIN did not report that nothing is left for the owner';
+    // Such a turn may change the result that stands now.
+    let busy = [card, ...board.cardsBelow(card.id)].find(board.hasOpenTurn);
+    if (busy) return `"${busy.title}" has a turn that is due, queued or running`;
     if (board.waitingOf(card.id)?.reason !== 'acceptance') return 'the card still waits for something else';
     let request = openRequest(card);
     if (request) return `the task ${request}`;

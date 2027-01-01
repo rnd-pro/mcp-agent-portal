@@ -222,6 +222,7 @@ All of this must hold as well. Otherwise the row waits for review, and its outpu
 - The board has a record that each commit was pushed. A missing record keeps the review. No push is needed when the project has no remote or its owner allows no push.
 - Each child card with a commit has a passed `tests` check of the host for the audited execution, a successful `npm test` operation on that commit or the testing decision `none`. A recorded failed check, a failed `npm test` on the delivered commit or an operation history that cannot be read always keeps the review.
 - The task delivered at least one commit. A report alone waits for the owner.
+- No card of the task has a turn that is due, queued or running.
 - No card of the task has an open question, stop, pause, preview, review or commit decision, and no person wrote on one since the task was taken from the row.
 
 The result, finish date and other cells are the same as at any end. The next poll checks all of this again. When it still holds, the card closes and releases the tasks that wait for it, as after the owner's `Done`. When it does not, the row goes back to the end status, the notification names the reason and the app alerts once, unless a person changed the status meanwhile. The output keeps its text. A `Done` of the owner then closes the card as usual. If a `Done` is wrong later, set a start status: the same card continues.

@@ -124,6 +124,22 @@ function deliver(h, id) {
   recordPush(h, id);
 }
 
+// The board closes a card only after its turns; the fixture closes it at once.
+function endTurns(h, cardId) {
+  for (let run of h.turns(cardId).filter(item => item.status === 'running')) {
+    h.sg.set(`workflowRuns/${run.id}`, {
+      ...run,
+      status: 'completed',
+      completedAt: h.clock.value++,
+    });
+  }
+  let entries = h.service.listQueueEntries(h.board.id).filter(item => item.cardId === cardId);
+  h.sg.commit([`workflowLeases/${cardId}`, ...entries.map(entry => `workflowQueueEntries/${entry.admissionId}`)].map(place => ({
+    op: 'delete',
+    path: place,
+  })), 'test');
+}
+
 // The turn of MAIN has ended, and no poll has read its result yet.
 async function finished({ row = {}, answer = ACCEPTED, ids = ['a'], close = deliver, change = () => {}, ...options } = {}) {
   let h = await started(ids, {
@@ -139,7 +155,10 @@ async function finished({ row = {}, answer = ACCEPTED, ids = ['a'], close = deli
     ...options,
   });
   await h.finish('tracker-t-2', `WAIT_FOR: ${MAIN} | the layout\nWORKFLOW_RESULT: completed`);
-  for (let id of ids) close(h, id);
+  for (let id of ids) {
+    endTurns(h, id);
+    close(h, id);
+  }
   await h.tick();
   await h.finish(MAIN, answer);
   await change(h);
@@ -247,6 +266,72 @@ describe('a delivered task without a separate acceptance', () => {
     assert.equal(h.row('T-1').status, 'Accepted');
   });
 });
+
+function queueTurn(h, cardId) {
+  h.sg.set(`workflowQueueEntries/queued-${cardId}`, {
+    admissionId: `queued-${cardId}`,
+    boardId: h.board.id,
+    cardId,
+    enqueuedAt: h.clock.value++,
+  });
+}
+
+// A turn that the board still starts although the result of MAIN stands.
+let turns = {
+  'a lifted stop queued a turn of MAIN': {
+    cardId: MAIN,
+    async open(h) {
+      let linked = await h.service.linkDependency({
+        cardId: MAIN,
+        dependsOn: [
+          {
+            cardId: h.readyCard('fix', { columnId: 'ideas' }).id,
+          },
+        ],
+      }, HUMAN);
+      assert.equal(linked.ok, true);
+      h.patchCard(MAIN, {
+        orchestratorBlock: {
+          cause: 'reengagement_cap',
+          detail: 'Automatic retries stopped.',
+          at: h.clock.value++,
+        },
+      }, { lifecycle: 'idle' });
+      h.closeChild('fix');
+      let { released } = h.service.releaseDependencies(h.board.id);
+      assert.deepEqual(released.map(item => item.cardId), [MAIN]);
+      assert.equal(h.service.pendingResult(h.card())?.nothingOpen, true);
+    },
+  },
+  'a turn of a child card is queued': {
+    cardId: 'a',
+    open: h => queueTurn(h, 'a'),
+  },
+  'a turn of MAIN holds its lease': {
+    cardId: MAIN,
+    open: h => h.sg.set(`workflowLeases/${MAIN}`, {
+      cardId: MAIN,
+      boardId: h.board.id,
+      expiresAt: h.clock.value + WEEK,
+    }),
+  },
+  'a turn of MAIN is due but not queued yet': {
+    cardId: MAIN,
+    open: h => h.patchCard(MAIN, {
+      returns: [
+        {
+          eventId: 'news',
+          kind: 'discovered',
+          detail: 'New fact.',
+          actionable: true,
+          raisedBy: 'board',
+          raisedAt: h.clock.value++,
+          correlationId: MAIN,
+        },
+      ],
+    }),
+  },
+};
 
 describe('a delivered task that keeps the review of the owner', () => {
   it('when MAIN does not deny every request, question and failure in the exact line', async () => {
@@ -424,6 +509,26 @@ describe('a delivered task that keeps the review of the owner', () => {
     assertReview(h, /the operation history is damaged/);
     assert.equal(h.row('T-3').status, 'In progress');
   });
+
+  for (let [name, { cardId, open: openTurn }] of Object.entries(turns)) {
+    it(`when ${name}, before Done and between Done and the close of the card`, async () => {
+      let before = await finished({ change: openTurn });
+      await before.poll();
+      assertReview(before, new RegExp(`"${before.card(cardId).title}" has a turn that is due, queued or running`), name);
+
+      let after = await finished();
+      await after.poll();
+      assert.equal(after.row('T-1').status, 'Done');
+      await openTurn(after);
+      await after.poll();
+      assert.equal(after.card().columnId, 'ready', name);
+      assert.equal(after.row('T-1').status, 'Ready for Review', name);
+      assert.match(after.row('T-1').notification, /has a turn that is due, queued or running/, name);
+      after.editRow('T-1', { status: 'Done' });
+      await after.poll();
+      assert.equal(after.card().columnId, 'done', `${name}: the Done of the owner`);
+    });
+  }
 
   it('keeps the record of a push while the task is open, so a stopped one still counts after a week', async () => {
     for (let isPushed of [true, false]) {
@@ -677,7 +782,7 @@ describe('the status of a person and a restart', () => {
 // What can happen between the done status the queue wrote and the poll that closes the card.
 let changes = {
   'a comment of a person': [h => h.service.addCardComment({ cardId: 'a', body: 'The footer moved.' }, HUMAN), /a person wrote/],
-  'a reply of a person': [h => h.service.replyToCard({ cardId: MAIN, message: 'Use 14 px on mobile.' }, HUMAN), /the card still waits for something else/],
+  'a reply of a person': [h => h.service.replyToCard({ cardId: MAIN, message: 'Use 14 px on mobile.' }, HUMAN), /has a turn that is due, queued or running/],
   'a failed npm test': [h => recordTestRun(h, SHA, 1), /failed test run/],
   'damage to the operation history': [damageHistory, /operation history is damaged/],
   'a new text on the row': [h => h.editRow('T-1', { description: WORK }), /the row has new input/],

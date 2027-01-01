@@ -10437,6 +10437,12 @@ export function createWorkflowBoardService(opts = {}) {
       || Boolean(activeRunForCard(card.id));
   }
 
+  // Whether a turn of the card runs, is queued or is due. No turn reads the returns of a closed card.
+  function hasOpenTurn(card) {
+    return hasRuntimeAdvanceOwner(card) || Boolean(liveQueueEntryForCard(card.boardId, card.id))
+      || !closedAs(card) && (inPlaceTurnDue(ensureBoard(card.boardId), card) || hasQueuedActionableReturn(card));
+  }
+
   // A daemon runtime advance records the column change and transition together.
   function runtimeAdvanceCardOps(board, card, toColumnId, principal, at, reason, sideEffectType) {
     if (isSuccessfulClose(board, toColumnId) && splitRefusal(card)) return null;
@@ -20216,6 +20222,7 @@ export function createWorkflowBoardService(opts = {}) {
   });
   let ownerAcceptance = createOwnerAcceptance({
     stateGraph,
+    hasOpenTurn,
     pendingResult: mainResults.pendingResult,
     unusedRoute: mainResults.unusedRoute,
     childrenOf: childCardsForParent,
