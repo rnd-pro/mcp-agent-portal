@@ -479,6 +479,43 @@ describe('a finished result beside an open turn', () => {
     assert.equal(row.row('T-1').status, 'Done', row.row('T-1').output);
   });
 
+  it('keeps a start status while the turn is only queued, also on a paused board, and then waits for review', async () => {
+    for (let mode of ['autonomous', 'paused']) {
+      let h = await finished({ change: item => queueTurn(item, 'a') });
+      h.service.updateWorkflowBoard({
+        patch: {
+          mode,
+        },
+        actor: 'test',
+        reason: 'test',
+      });
+      await h.poll();
+      h.editRow('T-1', { status: 'New' });
+      await h.poll();
+      await h.poll();
+      assert.equal(h.row('T-1').status, 'New', mode);
+      assert.match(h.row('T-1').stage, /has a turn/, mode);
+      endOpenTurn(h, 'a');
+      await h.poll();
+      assertReview(h, null, mode);
+    }
+  });
+
+  it('replaces a start status once the turn runs', async () => {
+    let h = await finished({ change: queued });
+    await h.poll();
+    h.editRow('T-1', { status: 'New' });
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'New');
+    await h.tick();
+    assert.equal(h.runOf(MAIN).status, 'running');
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'In progress');
+    await h.finish(MAIN, ACCEPTED);
+    await h.poll();
+    assert.equal(h.row('T-1').status, 'Done', h.row('T-1').output);
+  });
+
   it('does not count an expired lease', async () => {
     let h = await finished({
       change: item => item.sg.set(`workflowLeases/${MAIN}`, {
@@ -939,6 +976,15 @@ describe('the status of a person and a restart', () => {
       assert.equal(h.row('T-1').status, status);
       assert.deepEqual(ends, [], status);
     }
+  });
+
+  it('waits for review when the work ends before a poll replaced a start status', async () => {
+    let h = await finished();
+    h.editRow('T-1', { status: 'New' });
+    await h.poll();
+    assertReview(h);
+    await h.poll();
+    assertReview(h);
   });
 
   it('leaves the result beside a waiting status a person set, until the owner accepts it', async () => {
