@@ -336,19 +336,6 @@ export function createBoardDispatcher(options) {
     return contextLines(added.map(name => [name, String(task.fields[name] ?? '').trim()]));
   }
 
-  // Whether the card description holds exactly these inputs: the row context or the end follows them.
-  function statesInput(card, input) {
-    let block = ['', ...input, ''].join('\n\n');
-    let [, ...rest] = `\n\n${card.body ?? ''}\n\n`.split(block);
-    return !input.length || rest.some(after => !after || Object.values(ROW_CONTEXT).some(label => after.startsWith(`${label}: `)));
-  }
-
-  // An open project question outlasts an edit of the row, unless the project is known now or the owner wrote new input.
-  function openProjectQuestion(card, task) {
-    let question = projects.stillOpen(card, rowValue(task, cardFields.project));
-    return question && statesInput(card, ownerInput(task)) ? question : null;
-  }
-
   function rowProject(task, projectId) {
     return projects.assignment(task.taskId, {
       root: rowValue(task, cardFields.projectRoot),
@@ -395,8 +382,6 @@ export function createBoardDispatcher(options) {
     cardContent,
     contextFields,
     resultDocumentOf: rowResultDocument,
-    openQuestionOf: openProjectQuestion,
-    asksIntakeQuestion: projects.asksForProject,
   });
 
   let handoffState = createTaskHandoff(service, main.closedKind);
@@ -490,8 +475,6 @@ export function createBoardDispatcher(options) {
       }
       let { deliverable, ...target } = placement(task);
       let project = rowProject(task, fromRow.projectId);
-      let column = service.ensureBoard(boardId).columns.find(item => item.id === target.columnId);
-      let question = project.cwd ? {} : projects.openQuestion(column, fromRow.projectId);
       let revision = task.revision ?? 1;
       // Named from the first delegation on, so that delegation records the document's baseline revision.
       let resultDocumentId = documentIdOf(rowResultDocument(task));
@@ -523,7 +506,6 @@ export function createBoardDispatcher(options) {
               relatedCardIds,
             } : {}),
           },
-          ...question,
           ...(deliverable ? { deliverable } : {}),
           ...(resultDocumentId ? {
             resultDocument: {
@@ -537,7 +519,7 @@ export function createBoardDispatcher(options) {
         throw new Error(`Workflow board refused task ${task.taskId}: ${reason}`);
       }
       takeIntake(task, existingCard(result.card.id) ?? result.card);
-      if (target.owner && !question.escalation && result.orchestration?.ok === false) {
+      if (target.owner && result.orchestration?.ok === false) {
         warnNotStarted(task, result.orchestration.reason);
       }
       return {
@@ -563,10 +545,12 @@ export function createBoardDispatcher(options) {
           reason: 'status_unavailable',
           message: `Could not observe workflow card ${sessionId}: ${error?.message ?? String(error)}. Retrying on the next poll.`,
         });
-        return 'running';
+        return {
+          state: 'running',
+        };
       }
       if (!card) return 'unknown';
-      if (projects.answerWhenRegistered(card)) card = service.getCard(sessionId);
+      if (!main.isClosed(card) && projects.withdrawIntakeQuestion(card)) card = service.getCard(sessionId);
       try {
         if (task) main.followQuestions(card, task, {
           settling,

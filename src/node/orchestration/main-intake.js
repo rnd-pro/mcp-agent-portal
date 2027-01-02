@@ -45,9 +45,6 @@ export function documentIdOf(value) {
  * @param {(task: object) => [string, string][]} options.rowInput the input fields of a row with their names
  * @param {(task: object) => string|null} [options.resultDocumentOf] the result document a row names: a Google
  *   Docs link or a document id
- * @param {(card: object, task: object) => object|null} [options.openQuestionOf] the question of the intake that a
- *   change of the row leaves open, so that no run starts for it
- * @param {(card: object) => boolean} [options.asksIntakeQuestion] whether the card still asks the question of the intake
  */
 export function createMainIntake({
   service,
@@ -58,8 +55,6 @@ export function createMainIntake({
   rowInput,
   contextFields = [],
   resultDocumentOf = () => null,
-  openQuestionOf = () => null,
-  asksIntakeQuestion = () => false,
 }) {
   let orchestration = service.orchestration;
   let {
@@ -339,28 +334,6 @@ export function createMainIntake({
     return (asked && !received) || waiting.length > 0 || keepsAsking;
   }
 
-  // The card takes the change of the row and keeps asking.
-  async function keepAsking(card, task, event, question) {
-    let content = event.fingerprint ? cardContent(task, card) : null;
-    syncResultDocument(card, task);
-    if (content) {
-      let applied = await service.applyInputRevision({
-        cardId: card.id,
-        revision: event.revision,
-        fingerprint: event.fingerprint,
-        changed: event.changed,
-        ...content,
-        question,
-        reason: `Task input revision ${event.revision}; the question of the intake stays open.`,
-      }, context);
-      if (applied.ok === false) throw new Error(applied.reason ?? applied.error ?? 'revision refused');
-    }
-    return {
-      note: `Update received by ${owner ?? 'MAIN'}. Still open: ${question.detail}`,
-      stillOpen: true,
-    };
-  }
-
   // A run that could not be cancelled leaves the card open; the event is then delivered again at the next poll.
   async function retire(cardId, options) {
     let retired = await service.retireWorkItem({ cardId, ...options }, context);
@@ -373,14 +346,10 @@ export function createMainIntake({
       let content = cardContent(task, card);
       // The row may show work in progress while a card below asks: the owner's text answers that question then.
       let asked = hasQuestion(card);
-      // The intake asked for the project, and the row states it now or holds new input about it.
-      let settled = asksIntakeQuestion(card);
       let answered = giveAnswer(card, task, {
         status: event.status,
         changed: event.changed,
         forCard: event.kind === 'owner_response',
-        request: settled,
-        intake: settled,
         replyId: `tracker:${event.key}`,
         revision: event.revision,
       });
@@ -395,7 +364,7 @@ export function createMainIntake({
         changed: event.changed,
         affectsWork: !onlyContext,
         // An edit that is no answer leaves the question of the card open.
-        keepQuestion: asked && !answered.received && !settled,
+        keepQuestion: asked && !answered.received,
         ...content,
         reason: `Task input revision ${event.revision} (${(event.changed ?? []).join(', ') || 'input'} changed).${passedOn}`,
       }, context);
@@ -488,12 +457,11 @@ export function createMainIntake({
       // A status change can arrive one poll before the edited project binding is applied.
       if (event.settling && card.metadata?.mainRequest) cardContent(task, card);
       let resumed = resumeTree(service, card.id, TRACKER_PAUSE_REASON, context);
-      let question = Boolean(openQuestionOf(resumed, task));
-      // An edit that is still settling carries the answer itself, and no status answers the question of the intake.
-      let answered = event.settling || question ? {
+      // An edit that is still settling carries the answer itself.
+      let answered = event.settling ? {
         given: [],
         waiting: [],
-        asked: question || showsQuestion(resumed),
+        asked: showsQuestion(resumed),
         received: false,
       } : giveAnswer(resumed, task, {
         status: event.answersDecision ? event.status : null,
@@ -563,8 +531,7 @@ export function createMainIntake({
         stillOpen: Boolean(eventRecords(applied, 'intake')[0]?.stillOpen),
       };
     }
-    let question = ['requirement_change', 'owner_response', 'priority'].includes(event.kind) ? openQuestionOf(card, task) : null;
-    let handled = question ? await keepAsking(card, task, event, question) : await handlers[event.kind](card, task, event);
+    let handled = await handlers[event.kind](card, task, event);
     let records = [
       {
         type: 'intake',
@@ -634,7 +601,6 @@ export function createMainIntake({
     let reviewed = Boolean(service.pendingResult(card));
     let closed = isClosed(card);
     let held = null;
-    let question = closed ? null : openQuestionOf(card, task);
     if (content) {
       let applied = await service.applyInputRevision({
         cardId: card.id,
@@ -642,7 +608,6 @@ export function createMainIntake({
         fingerprint: task.fingerprint,
         affectsWork: closed || reviewed || tracker.fingerprint !== task.fingerprint,
         ...content,
-        question,
         reason: `The tracker task was claimed again with status "${task.claimedStatus ?? task.status}" (revision ${task.revision}).`,
       }, context);
       if (applied.ok === false) throw new Error(applied.reason ?? applied.error ?? 'revision refused');
@@ -651,7 +616,6 @@ export function createMainIntake({
       if (closed && applied.orchestration?.ok === false) held = applied.orchestration.reason ?? 'the board holds it';
     }
     if (changedProject) resume();
-    if (question) return { card, held };
     let forCard = (held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || needsAnswer(card)));
     if (forCard || task.asksToRun) {
       giveAnswer(card, task, {
@@ -679,7 +643,7 @@ export function createMainIntake({
    * @param {boolean} [state.asked] the row already showed a question before this poll
    */
   function followQuestions(card, task, { settling = false, asked = false } = {}) {
-    if (!settling && !openQuestionOf(card, task)) {
+    if (!settling) {
       giveAnswer(card, task, {
         revision: task.revision ?? card.metadata?.tracker?.revision ?? 1,
       });

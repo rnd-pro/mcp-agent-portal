@@ -303,6 +303,11 @@ function resultAnswer(card) {
   return answer && !answer.key.startsWith('receipt-') ? { answer: { key: answer.key, text: answer.text } } : {};
 }
 
+function worksNow(service, card) {
+  return [card, ...service.descendantCardsOf(card.id)]
+    .some(({ id }) => service.getRunsForCard(id).some(run => isRunWorking(run, Date.now())));
+}
+
 /**
  * Whether nothing is left to do or to accept on a card or below it.
  * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
@@ -312,8 +317,7 @@ function resultAnswer(card) {
 export function cardRests(service, card) {
   let board = service.ensureBoard(card.boardId);
   let column = board.columns?.find(item => item.id === card.columnId);
-  return !boardProgress(service, card, board, column).report && !service.pendingResult(card)
-    && ![card, ...service.descendantCardsOf(card.id)].some(item => cardStatus(service, item, column).active);
+  return !boardProgress(service, card, board, column).report && !service.pendingResult(card) && !worksNow(service, card);
 }
 
 /**
@@ -348,6 +352,7 @@ export function cardReport(service, card, rowTexts = null, turnWaitedMs = 0) {
       return {
         state: 'running',
         openTurn: true,
+        working: worksNow(service, card),
         progress: 99,
         stage: oneLine(redactText(`Waiting: ${gap.reason}`)),
         ...resultAnswer(card),
@@ -367,7 +372,11 @@ export function cardReport(service, card, rowTexts = null, turnWaitedMs = 0) {
   let { report, rejectedChild } = boardProgress(service, card, board, column);
   if (report) {
     let answer = card.metadata?.ownerAnswer;
-    return answer ? { ...report, answer: { key: answer.key, text: answer.text } } : report;
+    return {
+      ...report,
+      working: worksNow(service, card),
+      ...(answer ? { answer: { key: answer.key, text: answer.text } } : {}),
+    };
   }
   let failed = column.automation.closeKind === 'rejected' || Boolean(rejectedChild);
   let published = commitOutput(card);

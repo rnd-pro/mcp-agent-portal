@@ -1,6 +1,6 @@
 // The tasks this installation runs: their events, reports and results at each poll.
 import { claimedRow } from './tracker-claim.js';
-import { inputSnapshot, isDecision } from './input-revision.js';
+import { inputSnapshot, isDecision, withShownQuestion } from './input-revision.js';
 import { RETRY_CODES } from './tracker-checked-writes.js';
 import { rowReceipt } from './tracker-continuity.js';
 import { runReport, skip } from './tracker-reports.js';
@@ -198,6 +198,7 @@ export function createRunningTasks(context) {
     }
     for (let active of journal.active()) {
       let task = claimedRow(tasks, active) ?? findTask(tasks, active.taskId, active.rowKey);
+      active = withShownQuestion(active, task, fields.notification);
       if (journal.openWrite(active.taskId)) {
         if (task) skip(result, task, 'write_unconfirmed');
         continue;

@@ -52,6 +52,8 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  *   with the owner's last reply at that time
  * @property {string} [reason]
  * @property {boolean} [reshow] the owner acted on the row but a question is still open: it is written again
+ * @property {{ entry: JournalEntry, text: string }} [asking] a question on its way to the row: the entry once the row shows it,
+ *   and its notification text, which tells that
  * @property {string[]} [announced] keys of the questions the owner was last alerted about
  * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>';
  *   'reclaimed' while the row shows the note of an earlier claim

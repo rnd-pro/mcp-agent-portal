@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
+import { normalizeWorkflowEscalationState } from '../../src/iso/workflow-board.js';
+import { cardReport } from '../../src/node/tracker-queue/board-progress.js';
 import { createLoadReconciler } from '../../src/node/runtime-continuity/load-reconcile.js';
 
 const CARD_ID = 'tracker-t-1';
@@ -60,12 +62,53 @@ describe('project of a tracker row before MAIN starts', () => {
     });
   }
 
-  function assertAsked(pattern) {
-    let row = harness.readRows()[0];
-    assert.equal(harness.pool.calls.length, 0, 'no run is spent on an unknown project');
-    assert.equal(harness.service.getRunsForCard(CARD_ID).length, 0);
-    assert.equal(row.status, 'Waiting for user');
-    assert.match(harness.service.getCard(CARD_ID).metadata.escalation.detail, pattern);
+  // The question an earlier version asked at intake instead of starting MAIN.
+  function parkAtIntake(detail = '"docs" is not a registered Portal project. Register it, or answer with the registered project this task belongs to.') {
+    let { service } = harness;
+    let create = service.createWorkItem;
+    service.createWorkItem = (input, context) => {
+      service.createWorkItem = create;
+      return create({
+        ...input,
+        metadata: {
+          ...input.metadata,
+          escalation: normalizeWorkflowEscalationState({
+            lastEscalation: { kind: 'needs_human', detail: `Project ${detail}`, raisedBy: 'daemon', raisedAt: 1 },
+            firstAt: 1,
+            lastAt: 1,
+          }),
+        },
+      }, context);
+    };
+  }
+
+  // The dispatcher of the earlier version left the question open: the row shows it.
+  async function parkedRow(options) {
+    start('docs', options);
+    parkAtIntake();
+    let { status } = harness.dispatcher;
+    harness.dispatcher.status = async cardId => cardReport(harness.service, harness.service.getCard(cardId));
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    harness.dispatcher.status = status;
+    assert.equal(harness.pool.calls.length, 0);
+    assert.equal(harness.row('T-1').status, 'Waiting for user');
+    assert.equal(harness.service.getCard(CARD_ID).columnId, 'needs-decision');
+  }
+
+  async function assertGoesOnOnce() {
+    for (let time = 0; time < 3; time++) {
+      await harness.poll(1500);
+      await tick();
+    }
+    assert.equal(harness.pool.calls.length, 1, 'MAIN starts once');
+    assert.equal(harness.runOf(CARD_ID).projectOrchestrator, 'main');
+    assert.equal(harness.service.getRunsForCard(CARD_ID).length, 1);
+    assert.equal(harness.service.getCard(CARD_ID).metadata.escalation, undefined);
+    assert.equal(Object.keys(harness.sg.get('workflowCards')).filter(id => id.startsWith('tracker-')).length, 1);
+    assert.equal(harness.row('T-1').status, 'In progress');
+    assert.doesNotMatch(harness.row('T-1').notification, /not a registered/);
   }
 
   function routeTrackerToMain() {
@@ -138,211 +181,111 @@ describe('project of a tracker row before MAIN starts', () => {
     assert.deepEqual(harness.service.getCard(related.sessionId).metadata.tracker.relatedCardIds, [id]);
   });
 
-  it('asks for the project the registry does not know, and starts the same card once it is registered', async () => {
-    start('docs');
-    routeTrackerToMain();
-    await harness.poll();
-    await tick();
-    await tick();
-    await harness.poll();
-    assertAsked(/"docs" is not a registered/);
-    assert.equal(harness.service.getCard(CARD_ID).columnId, 'needs-decision');
-    assert.equal(harness.records('decision', CARD_ID).filter(record => record.kind === 'project_unresolved').length, 1);
-
-    register('docs');
-    await harness.poll();
-    await tick();
-    await harness.poll();
-    await tick();
-
-    assert.equal(harness.pool.calls.length, 1, 'MAIN starts once');
-    assert.equal(harness.runOf(CARD_ID).projectOrchestrator, 'main');
-    assert.equal(Object.keys(harness.sg.get('workflowCards')).filter(id => id.startsWith('tracker-')).length, 1);
-    assert.equal(Object.keys(harness.sg.get('projects')).length, 2, 'the board registers nothing itself');
-  });
-
-  it('names the candidates of an ambiguous project', async () => {
-    start('docs');
-    register('docs', 'docs-a');
-    register('Docs', 'docs-b');
-    await harness.poll();
-    await tick();
-    await harness.poll();
-    assertAsked(/matches several registered projects/);
-  });
-
-  it('starts MAIN once the owner corrects the project of the row', async () => {
-    start('docs');
-    await harness.poll();
-    await tick();
-    await harness.poll();
-    harness.editRow('T-1', { project: 'shop' });
-    await harness.settle();
-    await tick();
-    assert.equal(harness.pool.calls.length, 1);
-    assert.match(harness.pool.calls[0].prompt, /Project named in the tracker: shop/);
-  });
-
-  it('keeps the question while the row changes and the project stays unknown', async () => {
-    start('docs');
-    await harness.poll();
-    await tick();
-    await harness.poll();
-    for (let patch of [{ title: 'Fix the guide' }, { priority: 'High' }, { status: 'Ready' }, { project: 'manual' }]) {
-      harness.editRow('T-1', patch);
-      await harness.settle();
-      await tick();
-      await harness.poll();
-      assertAsked(patch.project ? /"manual" is not a registered/ : /"docs" is not a registered/);
-    }
-    assert.equal(harness.service.getCard(CARD_ID).title, 'Fix the guide');
-    register('docs');
-    await harness.poll();
-    await tick();
-    assert.equal(harness.pool.calls.length, 0, 'the row no longer names this project');
-    register('manual');
-    await harness.poll();
-    await tick();
-    assert.equal(harness.pool.calls.length, 1);
-    assert.match(harness.pool.calls[0].prompt, /Project named in the tracker: manual/);
-  });
-
-  it('keeps the question when an edit arrives before the row shows it', async () => {
-    start('docs');
-    await harness.poll();
-    harness.editRow('T-1', { title: 'Fix the guide' });
-    await harness.settle();
-    await tick();
-    await harness.poll();
-    assertAsked(/"docs" is not a registered/);
-  });
-
-  it('starts MAIN when the owner writes new input for a project that stays unknown', async () => {
-    start('docs', { contextFields: ['input'] });
-    await harness.poll();
-    await tick();
-    await harness.poll();
-    harness.editRow('T-1', { input: 'It belongs to shop.' });
-    await harness.settle();
-    await tick();
-    assert.equal(harness.pool.calls.length, 1);
-    assert.match(harness.pool.calls[0].prompt, /It belongs to shop/);
-  });
-
-  it('takes a shortened input for new input', async () => {
-    start('docs', { contextFields: ['input'] });
-    harness.editRow('T-1', { input: 'shop\n\nor site?' });
-    await harness.poll();
-    await tick();
-    await harness.poll();
-    assertAsked(/"docs" is not a registered/);
-    harness.editRow('T-1', { title: 'Fix the guide' });
-    await harness.settle();
-    await tick();
-    await harness.poll();
-    assertAsked(/"docs" is not a registered/);
-    harness.editRow('T-1', { input: 'shop' });
-    await harness.settle();
-    await tick();
-    assert.equal(harness.pool.calls.length, 1);
-  });
-
-  for (let paused of [false, true]) {
-    it(`keeps the question when the owner sets New${paused ? ' after a pause' : ''}`, async () => {
-      start('docs');
-      await harness.poll();
-      await tick();
-      await harness.poll();
-      if (paused) {
-        harness.editRow('T-1', { status: 'Paused' });
-        await harness.poll();
-      }
-      harness.editRow('T-1', { status: 'New' });
-      await harness.settle();
-      await tick();
-      await harness.poll();
-      assertAsked(/"docs" is not a registered/);
-      assert.match(harness.readRows()[0].notification, /"docs" is not a registered/);
-    });
-  }
-
-  it('starts MAIN when the owner clears the project of the row', async () => {
-    start('docs');
-    await harness.poll();
-    await tick();
-    await harness.poll();
-    harness.editRow('T-1', { project: '' });
-    await harness.settle();
-    await tick();
-    assert.equal(harness.pool.calls.length, 1);
-  });
-
-  for (let [name, before, edits] of [
-    ['written in the edit that pauses', '', [{ status: 'Paused', input: 'It is shop.' }]],
-    ['written after the pause', '', [{ status: 'Paused' }, { input: 'It is shop.' }]],
-    ['shortened after the pause', 'It is shop.\n\nOr site?', [{ status: 'Paused' }, { input: 'It is shop.' }]],
+  for (let [title, project, patterns] of [
+    ['a typo', 'shpo', [/Not identified: \["shpo"\]/]],
+    ['a new goal', 'Customs research', [/Not identified: \["Customs research"\]/]],
+    ['a known and an unknown name', 'Conveyor / Shop', [/Identified \(id, name\): \[\["shop","shop"\]\]/, /Not identified: \["Conveyor"\]/]],
+    ['an ambiguous name', 'docs', [/"docs" matches /]],
   ]) {
-    it(`starts MAIN once after New with an input ${name}`, async () => {
-      start('docs', { contextFields: ['input'] });
-      harness.editRow('T-1', { input: before });
+    it(`starts MAIN once for ${title} and tells it what the registry knows`, async () => {
+      start(project);
+      routeTrackerToMain();
+      register('docs', 'docs-a');
+      register('Docs', 'docs-b');
       await harness.poll();
-      await tick();
+      assert.equal(harness.row('T-1').session, CARD_ID);
+      await assertGoesOnOnce();
+      let [{ prompt, system_prompt: rules }] = harness.pool.calls;
+      assert.ok(prompt.includes(`Requested project: ${JSON.stringify(project)}`), prompt);
+      for (let pattern of patterns) assert.match(prompt, pattern);
+      assert.match(rules, /Registered projects \(id, name\): .*"shop","shop"/);
+      assert.equal(Object.keys(harness.sg.get('projects')).length, 3, 'the board registers nothing itself');
+      await assert.rejects(harness.service.decomposeWorkItem({
+        cardId: CARD_ID,
+        childItems: [{ title: 'Part', projectId: project, owner: 'orchestrator', acceptanceCriteria: ['Done'] }],
+      }), /Resolve the child project/);
+      await harness.close();
+      harness = createTrackerHarness({ dir: harness.dir, rows: [] });
+      await harness.poll(1500);
       await harness.poll();
-      assertAsked(/"docs" is not a registered/);
-      for (let edit of edits) {
-        harness.editRow('T-1', edit);
-        await harness.settle();
-        await tick();
-        await harness.poll();
-      }
-      assert.equal(harness.pool.calls.length, 0, 'nothing runs during the pause');
-      harness.editRow('T-1', { status: 'New' });
-      await harness.settle();
-      await tick();
-      await harness.poll();
-      await tick();
-      assert.equal(harness.pool.calls.length, 1);
-      assert.match(harness.pool.calls[0].prompt, /It is shop\./);
-      assert.doesNotMatch(harness.pool.calls[0].prompt, /Or site/);
+      assert.equal(harness.pool.calls.length, 0, 'a restart starts nothing again');
+      assert.equal(harness.service.getRunsForCard(CARD_ID).length, 1);
     });
   }
 
-  it('keeps the question when the row is assigned back and claimed again with New', async () => {
-    start('docs');
+  it('lets a card parked by an earlier version go on once', async () => {
+    await parkedRow();
+    await assertGoesOnOnce();
+    assert.match(harness.pool.calls[0].prompt, /Not identified: \["docs"\]/);
+  });
+
+  it('lets a card parked by an earlier version go on after a restart', async () => {
+    await parkedRow();
+    await harness.close();
+    harness = createTrackerHarness({ dir: harness.dir, rows: [] });
+    await assertGoesOnOnce();
+    await harness.close();
+    harness = createTrackerHarness({ dir: harness.dir, rows: [] });
+    await harness.poll(1500);
     await harness.poll();
-    await tick();
-    await harness.poll();
+    assert.equal(harness.pool.calls.length, 0);
+    assert.equal(harness.service.getRunsForCard(CARD_ID).length, 1);
+  });
+
+  for (let [title, patch] of [
+    ['its title', { title: 'Fix the guide' }],
+    ['its project', { project: 'shop' }],
+    ['its input', { input: 'It belongs to shop.' }],
+    ['its status to New', { status: 'New' }],
+  ]) {
+    it(`starts a parked card once when the owner changes ${title} at the update`, async () => {
+      await parkedRow({ contextFields: ['input'] });
+      harness.editRow('T-1', patch);
+      await assertGoesOnOnce();
+    });
+  }
+
+  it('starts a parked card that the owner paused only after the pause', async () => {
+    await parkedRow();
+    harness.editRow('T-1', { status: 'Paused' });
+    for (let time = 0; time < 3; time++) {
+      await harness.poll(1500);
+      await tick();
+    }
+    assert.equal(harness.pool.calls.length, 0);
+    harness.editRow('T-1', { status: 'In progress' });
+    await assertGoesOnOnce();
+  });
+
+  it('starts a parked card once when its row is claimed again at the update', async () => {
+    await parkedRow();
     harness.editRow('T-1', { assignee: 'w2' });
     await harness.poll();
     harness.editRow('T-1', { assignee: 'w1', status: 'New' });
-    assert.deepEqual((await harness.poll()).claimed.map(item => item.taskId), ['T-1']);
-    await tick();
-    await harness.poll();
-    assertAsked(/"docs" is not a registered/);
+    await assertGoesOnOnce();
   });
 
-  it('starts MAIN when the owner clears the project before the row shows the question', async () => {
+  it('leaves the other questions of a card without a run open', async () => {
     start('docs');
-    await harness.poll();
-    harness.editRow('T-1', { project: '' });
-    await harness.settle();
-    await tick();
-    assert.equal(harness.pool.calls.length, 1);
+    parkAtIntake('budget is used up.');
+    for (let time = 0; time < 3; time++) {
+      await harness.poll(1500);
+      await tick();
+    }
+    assert.equal(harness.pool.calls.length, 0);
+    assert.match(harness.service.getCard(CARD_ID).metadata.escalation.detail, /budget/);
   });
 
-  it('starts MAIN when the owner clears the project during a pause and resumes', async () => {
+  it('leaves a question of MAIN about the project open', async () => {
     start('docs');
     await harness.poll();
-    await tick();
-    await harness.poll();
-    harness.editRow('T-1', { status: 'Paused' });
-    await harness.poll();
-    harness.editRow('T-1', { project: '' });
-    await harness.settle();
-    harness.editRow('T-1', { status: 'In progress' });
-    await harness.settle();
-    await tick();
+    await harness.finish(CARD_ID, 'Project "docs" matches several registered projects: a, b.\nWORKFLOW_RESULT: needs_human');
+    for (let time = 0; time < 3; time++) {
+      await tick();
+      await harness.poll(1500);
+    }
     assert.equal(harness.pool.calls.length, 1);
+    assert.equal(harness.row('T-1').status, 'Waiting for user');
   });
 
   it('does not infer the service project for a global row before or after a title edit', async () => {
@@ -493,19 +436,6 @@ describe('project of a tracker row before MAIN starts', () => {
     assert.equal(harness.service.getCard(CARD_ID).metadata.requestedProject, 'shop');
     assert.equal(harness.runOf(CARD_ID).status, 'running');
     assert.deepEqual((await harness.poll(1500)).events, []);
-  });
-
-  it('starts MAIN on the owner answer', async () => {
-    start('docs');
-    await harness.poll();
-    await tick();
-    harness.service.replyToCard({
-      cardId: CARD_ID,
-      body: 'It belongs to shop.',
-    }, {});
-    await tick();
-    assert.equal(harness.pool.calls.length, 1);
-    assert.match(harness.pool.calls[0].prompt, /It belongs to shop/);
   });
 
   for (let [title, project] of [

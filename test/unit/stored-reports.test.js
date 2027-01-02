@@ -262,6 +262,8 @@ describe('the reports an orchestrator gets', () => {
     });
 
     it('count a card as finished only when it is done, rejected or deleted', () => {
+      // The card above changed its column last when this one was closed.
+      harness.patchCard('task', {}, { enteredColumnAt: FINISHED });
       for (let [columnId, expected] of [['done', FINISHED], ['rejected', FINISHED], ['ready', null], ['in-progress', null], ['quality-audit', null], ['backlog', null]]) {
         place('b', columnId);
         assert.equal(finishedAt('b'), expected, columnId);

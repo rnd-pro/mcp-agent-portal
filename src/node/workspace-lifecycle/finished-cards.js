@@ -25,6 +25,24 @@ function linksAbove(card) {
   return [card?.parentCardId, card?.metadata?.rootCardId, card?.metadata?.countedUnder].filter(id => id && id !== card.id);
 }
 
+/**
+ * When the files of a closed card are over: at its own close, or later, when a card above it last changed its column. So
+ * the end of a task that held its parts, for example with a pause, starts their time and does not find it used up.
+ * An own time that is not valid stays so: nothing is known of the close then.
+ * @param {any} card
+ * @param {Iterable<any>} above
+ * @returns {number|undefined}
+ */
+export function finishTimeOf(card, above) {
+  let at = card.metadata?.enteredColumnAt;
+  if (!(Number.isFinite(at) && at > 0)) return at;
+  for (let upper of above) {
+    let changedAt = upper?.metadata?.enteredColumnAt;
+    if (Number.isFinite(changedAt)) at = Math.max(at, changedAt);
+  }
+  return at;
+}
+
 /** The card and every card above it. */
 function* lineOf(cardId, cards) {
   let seen = new Set([cardId]);
@@ -147,7 +165,7 @@ export async function readFinishTimes(stateGraph, now = Date.now) {
     return !copy || !baseFolders.has(await realPath(copy));
   };
   for (let card of cards) {
-    note(card.id, await isOver(card) ? card.metadata?.enteredColumnAt : null);
+    note(card.id, await isOver(card) ? finishTimeOf(card, [...lineOf(card.id, byId)].map(id => byId[id])) : null);
     await pace();
   }
   for (let run of deleted) note(run.cardId, run.deletedCard?.deletedAt);

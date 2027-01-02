@@ -581,6 +581,20 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
     });
   }
 
+  it('keeps the worktree, the pause and the run of a card that the owner ended earlier while it was paused', async () => {
+    publishMain();
+    let wt = await plantCard('ended', { metadata: { resolution: { status: 'cancelled', at: 1, byPerson: true } } });
+    holds['a pause']('ended');
+    holds['a paused run']('ended');
+    for (let pass = 0; pass < 3; pass += 1) {
+      await driveLater();
+      await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+    }
+    assert.ok(fs.existsSync(wt.path));
+    assert.deepEqual(service.getCard('ended').blockers, [OWNER_PAUSE_REASON]);
+    assert.equal(sg.get('workflowRuns/run-ended').status, 'paused');
+  });
+
   function plantDependent(cardId, id = 'dependent') {
     service.createOrUpdateCard({
       id,

@@ -101,7 +101,8 @@ export async function pauseTree(service, cardId, reason, context) {
 }
 
 /**
- * Lift one pause from a card and the cards below it. A card another pause still holds stays paused.
+ * Lift one pause from a card and the cards below it. A card another pause still holds stays paused, and so does a part
+ * that is over.
  * @param {object} service the workflow board service
  * @param {string} cardId
  * @param {string} reason
@@ -115,7 +116,7 @@ export function resumeTree(service, cardId, reason, context) {
       cardId: card.id,
       reason,
     }, context);
-    if (resumed.ok === false) throw new Error(resumed.reason ?? resumed.error ?? `Card ${card.id} was not resumed.`);
+    if (resumed.ok === false && resumed.reason !== 'card_closed') throw new Error(resumed.reason ?? resumed.error ?? `Card ${card.id} was not resumed.`);
   }
   return service.getCard(cardId);
 }

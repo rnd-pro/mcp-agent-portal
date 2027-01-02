@@ -20,7 +20,9 @@ export function sharedCopyHint(brief) {
     ...(brief.baseGap ? [`${brief.baseGap} Read a newer file with \`git show ${brief.baseName}:<file>\`, and say in your answer if this task depends on it.`] : []),
     ...(brief.baseNote ? [`Base of the copy: ${brief.baseNote}. Say in your answer if this task depends on newer work.`] : []),
     'This project works in one shared copy on purpose. It replaces any general rule to make a branch, a worktree or a clean checkout for a task.',
-    ...(brief.held.length ? ['Files this card holds:', ...listed(brief.held.map(file => `- ${file}`))] : ['This card holds no file now.']),
+    ...(brief.held.length ? ['Files this card holds:', ...listed(brief.held.map(file => `- ${file}`))]
+      : [brief.reportOnly ? 'This card delivers a report and holds no file. Change no file of the project, also not with a script, and write only to '
+        + `\`${brief.folder}/\`. A project file that changes during the run is reported and not delivered.` : 'This card holds no file now.']),
     ...(brief.foreign.length ? [
       'Changed files of other cards, not part of this task:',
       ...listed(brief.foreign.map(({ path, cardId }) => `- ${path} (${cardId ?? 'held by no card'})`)),
@@ -40,7 +42,8 @@ export function sharedCopyRules({ cardId, folder }) {
   return [
     'Rules of the shared copy:',
     `- Change only files this card holds. For another file call workflow_board action=claim_files with cardId=${cardId} and files. `
-      + 'If another card holds it, finish what you can without it and name the file in your answer. Do not wait in a loop.',
+      + 'If another card holds it, finish what you can without it and name the file in your answer. Do not wait in a loop. '
+      + 'The run of a report card without files claims none: it names the file in its answer.',
     '- Hold a file many cards need as late as you can and keep the change small.',
     '- Do not run git commit, push, pull, merge, rebase, reset, stash, clean, restore, checkout, switch, add, rm, mv or apply, and install nothing: '
       + 'they change the files or packages of other cards. Undo your own edit by editing the file.',
@@ -68,7 +71,8 @@ export function sharedAuditLines(brief) {
 }
 
 export const SHARED_PLAN_RULE = '- The cards of this project work in one shared copy at the same time. Give each execute card its exact files in '
-  + '`files` (childItems, or claim_files for an existing card): the board holds them for the card until its commit, and a card without files cannot start. New files are '
+  + '`files` (childItems, or claim_files for an existing card): the board holds them for the card until its commit, and a card without files cannot start, except '
+  + 'one that only delivers a report (`metadata.deliverable` is `result`): it changes no project file and writes to its own folder. New files are '
   + 'named too; folders and patterns are not accepted. claim_files with replace=true sets a shorter list. Cut cards so that they do not need the same files; one that does waits for the commit of the '
   + 'other. A change of package.json and its lock file is a card of its own. Do not ask for a branch or a worktree per card. If a card must hand over '
   + 'files Git ignores, say in its plan which: the executor names each on an `OUTPUT_FILE:` line, and the host keeps them after the audit.';

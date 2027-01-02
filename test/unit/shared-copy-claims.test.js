@@ -451,6 +451,22 @@ describe('changes outside the held files', () => {
     assert.deepEqual(copies.records()[0].unassigned, []);
   });
 
+  it('belong to nobody after the run of a report card without files, also when it ran alone', async () => {
+    let [report, code] = [await fixture.card('report', { deliverable: 'result' }), await fixture.card('code')];
+    let dir = report.metadata.worktree.path;
+    assert.match(await copies.startRun(code, { runId: 'run-0', edits: true, files: [] }), /no longer held/);
+    assert.match(await copies.startRun(report, { runId: 'run-0', edits: true, files: ['src/a.js'] }), /src\/a\.js/, 'it named a file');
+    assert.equal(await copies.startRun(report, { runId: 'run-1', edits: true, files: [] }), null);
+    writeFiles(dir, { 'tmp/cards/report/report.md': 'findings\n', 'src/a.js': 'by a script\n' });
+    await copies.settleRuns(() => true);
+    let [record] = copies.records();
+    assert.deepEqual([record.runs, record.claims], [[], []]);
+    assert.deepEqual(record.unassigned.map(entry => [entry.path, entry.cards]), [['src/a.js', ['report']]]);
+    assert.deepEqual(fixture.notes.map(note => note.cardId), ['report']);
+    assert.match(fixture.notes[0].detail, /^src\/a\.js changed, and no card holds them/);
+    assert.equal(await copies.hasWork(report), false);
+  });
+
   it('do not start a run whose files went to another card', async () => {
     let [a, b] = [await fixture.card('a'), await fixture.card('b')];
     await copies.hold(a, ['src/a.js']);

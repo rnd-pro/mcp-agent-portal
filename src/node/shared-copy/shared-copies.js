@@ -1,6 +1,7 @@
 // The cards that work in a shared copy: which files each one holds, what its runs changed, and what happens to the files
 // of a card that stops. The board state is the authority. A claim is read, decided and written in one step of this process,
 // so two cards never get one file.
+import { isResultOnlyCard } from '../../iso/workflow-board.js';
 import { sanitizeToken } from '../card-worktree-location.js';
 import { writeJsonAtomic } from '../ops/file-lock.js';
 import { cardAlias } from '../workflow-commit-gate.js';
@@ -290,8 +291,11 @@ export function createSharedCopies({
     // The start brings all parked files back, so an open entry means that a parking has begun since.
     if (edits && recordOf(record.id).parked.some(entry => entry.cardId === card.id && !entry.merge)) return 'Files of the card are being parked.';
     let lost = paths.filter(file => !held.has(file));
-    if (edits && (lost.length || !held.size)) return `Files of the card are no longer held for it: ${lost.join(', ') || 'all'}.`;
-    update(record.id, item => withRun(item, { runId, cardId: card.id, edits, changed, at: now() }));
+    let reportOnly = edits && !files.length && !held.size && isResultOnlyCard(card);
+    if (edits && !reportOnly && (lost.length || !held.size)) return `Files of the card are no longer held for it: ${lost.join(', ') || 'all'}.`;
+    update(record.id, item => withRun(item, {
+      runId, cardId: card.id, edits, changed, at: now(), ...(reportOnly ? { reportOnly } : {}),
+    }));
     return null;
   }
 
@@ -431,6 +435,7 @@ export function createSharedCopies({
       baseGap: record.baseGap ? baseGapText(record.baseGap) : null,
       folder: cardFolder(card.id),
       held,
+      reportOnly: !held.length && isResultOnlyCard(card),
       commit: (await commitOf(card, record))?.sha ?? null,
       foreign: foreign.map(file => ({ path: file, cardId: record.claims.find(claim => claim.path === file)?.cardId ?? null })),
       merge: record.parked.filter(entry => entry.cardId === card.id && entry.merge).map(({ branch, paths }) => ({ branch, paths })),
@@ -486,6 +491,7 @@ export function createSharedCopies({
  * @property {string|null} baseGap why the copy lacks commits of the base
  * @property {string} folder
  * @property {string[]} held
+ * @property {boolean} reportOnly the card delivers a report and holds no file
  * @property {string|null} commit
  * @property {{ path: string, cardId: string|null }[]} foreign
  * @property {{ branch: string, paths: string[] }[]} merge

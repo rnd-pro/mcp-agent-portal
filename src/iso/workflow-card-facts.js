@@ -609,7 +609,8 @@ export function taskDisplayStatus(task) {
 
 /**
  * Where a paused run stands: 'suspending' while it runs to its next safe checkpoint, 'suspended' once it
- * reached one, 'paused' for a pause without a suspension record; null for a run that is not paused.
+ * reached one, 'paused' for a pause without a suspension record or a worker that ended before the checkpoint; null for a
+ * run that is not paused.
  * @param {object|null} run
  * @returns {'suspending'|'suspended'|'paused'|null}
  */
@@ -617,6 +618,6 @@ export function runPauseState(run) {
   if (text(run?.status).toLowerCase() !== 'paused') return null;
   let suspension = rawRun(run).suspension;
   if (suspension?.reachedAt) return 'suspended';
-  if (suspension?.requestedAt) return 'suspending';
+  if (suspension?.requestedAt && !suspension.settledAt) return 'suspending';
   return 'paused';
 }

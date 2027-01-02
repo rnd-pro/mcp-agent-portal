@@ -376,7 +376,7 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
       let { targets, reason } = resumePlan(state);
       for (let card of targets) {
         let result = service.resumeWorkItem({ cardId: card.id, reason }, context);
-        if (result.ok === false) return { ok: false, outcome: 'refused', detail: result.reason };
+        if (result.ok === false) return { ok: false, outcome: 'refused', detail: result.error ?? result.reason };
       }
       return { outcome: 'resumed', affected: targets.map(card => card.id) };
     },

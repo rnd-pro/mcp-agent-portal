@@ -238,6 +238,12 @@ Files instead of copies keep the cards apart:
 - A card holds exact paths, all of them or none, from the start of its execute
   run until its commit. The files come from `files` of the card. A card without
   files does not start and returns to the orchestrator.
+- Only a card with `metadata.deliverable: "result"` starts without files, to
+  write a report. Its run may edit only `tmp/cards/<card>/` and cannot claim a
+  file; the orchestrator can. It names the report on an
+  [`OUTPUT_FILE:` line](#output-files-outside-git). If a file of the project
+  changed during the run, for example by a script, the card does not get it, also
+  when no other card worked: it is reported as a change no card holds.
 - A run that needs another file calls `workflow_board` with
   `action: "claim_files"`, `cardId` and `files`. The orchestrator uses the same
   action for a card before its first run. `replace: true` sets a new list.
@@ -931,7 +937,16 @@ agent stays a technical stop.
 A person who cancels a card ends it with every open card below it. The cards
 beside it go on. A card cancelled in the app stays open with its question while
 its process may still run. A card that ends with the task above it closes and
-keeps the note about that process.
+keeps the note about that process. When a person ends a card, its paused run and its
+pause end too: Agent Pool is asked to end a worker that has not reached its
+checkpoint, and a stop that is not proven is recorded like any other. Stored results
+and conversations are kept for their full time from that moment, also those of parts
+that were closed before. A card that was closed earlier with its pause stays as it
+is, with its files.
+
+A card whose run is paused shows as running only while its worker is known to work.
+Without that, for example after a restart, it shows as paused. The run keeps its slot
+and its lease until the end of the recorded worker processes is proven.
 
 A task ends only when a person ends it: Done or a cancel on the tracker row, or a
 cancel or rejection of the task card in the app. The open cards below it end on the
@@ -963,6 +978,21 @@ card or an owner's answer on the MAIN task above it allows one more restart. Chi
 scope, start in a planning column and need existing prerequisites without a
 cycle. An agent adds dependencies but never changes the conditions of an
 existing one.
+
+An orchestrator ends a superseded part that it manages with `transition` to the
+reject column and a `reason`, for example a required child that waits for files
+its parent holds. The part keeps its history and files, leaves the queue and no
+longer blocks the audit of its parent. That audit names each rejected part with
+its reason. The board refuses the rejection without a change for:
+
+- a card above all parts, such as a global task or the card of a tracker row
+- a card with a run, paused, waiting for the owner or stopped by a person
+- a card with open cards below it, or one that another open card waits for; the
+  refusal names them
+- a card with changed files, parked files or a commit that is not delivered
+
+Every other move of another card into a stage, close or decision column stays
+refused.
 
 A root convergence limit stops admission: a depth, child or spend limit for the
 whole wave, the run limit for one card and the cards below it. Running work can

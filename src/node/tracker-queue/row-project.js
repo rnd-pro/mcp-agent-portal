@@ -1,12 +1,12 @@
 // The Portal project of a tracker row: the approved checkout the row names, and the project name it states. A name
-// the registry cannot identify is asked about before MAIN starts, so no run is spent to find that out.
+// the registry cannot identify is for MAIN to read (orchestration/project-text.js); it grants no checkout.
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { mainCoordinatesRoot, normalizeWorkflowEscalationState } from '../../iso/workflow-board.js';
 import { projectTabsFor } from '../project-tabs.js';
 
-const NOT_REGISTERED = 'is not a registered Portal project. Register it, or answer with the registered project this task belongs to.';
+// Earlier versions asked the owner about such a name at intake, in these words, before MAIN had read the task.
+const INTAKE_QUESTION = /^Project "[^]*" (is not a registered Portal project\. Register it, or|matches several registered projects: )/;
 
 /**
  * @param {object} options
@@ -62,90 +62,28 @@ export function createRowProjects({
     return { cwd, ...(directory.projectId ? { projectId: directory.projectId } : {}) };
   }
 
-  // The names of a row that the registry cannot identify. A row may name several projects for MAIN to coordinate.
-  function unresolvedNames(text) {
-    let resolves = name => tabs().resolveProjectIdentity({ projectId: name }).status === 'resolved';
-    if (!text || resolves(text)) return [];
-    return text.split(/[,;\n]/).map(name => name.trim()).filter(name => name && !resolves(name));
-  }
-
-  function questionAbout(name) {
-    let { candidates } = tabs().resolveProjectIdentity({ projectId: name });
-    return candidates.length
-      ? `Project "${name}" matches several registered projects: ${candidates.join(', ')}. Answer with the one this task belongs to.`
-      : `Project "${name}" ${NOT_REGISTERED}`;
-  }
-
   /**
-   * Card metadata that asks the owner about the project of a new MAIN request, or nothing when the row names no
-   * project or every name is known. The open question keeps the card from starting a run.
-   * @param {object} column the column the card is created in
-   * @param {string|undefined} projectId the project text of the row
-   * @returns {{escalation?: object}}
+   * Withdraws the project question an earlier version asked at intake, so that MAIN reads the task. A question of a run
+   * is never withdrawn.
+   * @param {object} card
+   * @returns {boolean} whether the question was withdrawn now
    */
-  function openQuestion(column, projectId) {
-    if (!mainCoordinatesRoot(column, true)) return {};
-    let names = unresolvedNames(projectId);
-    return names.length ? { escalation: questionState(names) } : {};
-  }
-
-  function questionState(names) {
-    let at = Date.now();
-    return normalizeWorkflowEscalationState({
-      lastEscalation: {
-        kind: 'needs_human',
-        detail: names.map(questionAbout).join(' '),
-        raisedBy: context.principal.label,
-        raisedAt: at,
-      },
-      firstAt: at,
-      lastAt: at,
-    });
-  }
-
-  // The card still waits for the answer to the question the intake asked: no run has read it.
-  function asksForProject(card) {
+  function withdrawIntakeQuestion(card) {
     let escalation = card.metadata?.escalation;
-    return escalation?.kind === 'needs_human' && !escalation.lastRunId && Boolean(card.metadata?.requestedProject)
-      && !service.getRunsForCard(card.id).length;
-  }
-
-  /**
-   * The project question that stays open after a change of the row, about the project the row names now.
-   * @param {object} card
-   * @param {string|undefined} projectId the project text of the row now
-   * @returns {object|null} the escalation of the card, or null when no question is open or the project is known now
-   */
-  function stillOpen(card, projectId) {
-    if (!asksForProject(card)) return null;
-    let names = unresolvedNames(projectId);
-    if (!names.length) return null;
-    let same = names.join() === unresolvedNames(card.metadata.requestedProject).join();
-    return same ? card.metadata.escalation : questionState(names);
-  }
-
-  /**
-   * Answers the open project question of a card once its project is registered: the same card starts, once.
-   * @param {object} card
-   * @returns {boolean} whether the question was answered now
-   */
-  function answerWhenRegistered(card) {
-    let requested = card.metadata?.requestedProject;
-    if (!asksForProject(card) || unresolvedNames(requested).length) return false;
+    let asked = escalation?.kind === 'needs_human' && !escalation.lastRunId
+      && INTAKE_QUESTION.test(escalation.detail ?? '') && !service.getRunsForCard(card.id).length;
+    if (!asked) return false;
     let reply = service.replyToCard({
       boardId: card.boardId,
       cardId: card.id,
-      body: `Project "${requested}" is registered now.`,
-      replyId: `project-registered:${requested}`,
+      body: 'The board withdrew its question about the project. This is no answer of the owner: decide from the project text of the task.',
+      replyId: `project-question-withdrawn:${escalation.firstAt}`,
     }, context);
     return reply.ok !== false;
   }
 
   return {
-    asksForProject,
     assignment,
-    openQuestion,
-    stillOpen,
-    answerWhenRegistered,
+    withdrawIntakeQuestion,
   };
 }

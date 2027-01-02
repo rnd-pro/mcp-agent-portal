@@ -13,6 +13,7 @@ const QUESTION = 'owner_question';
 const DECISION = 'owner_answer';
 // Starts the lines of a relayed row that the owner wrote since the question.
 export const NEW_LINES = 'New since the question was shown:\n';
+const WHOLE_ROW = 'The whole row as it is now, older text included:';
 
 function hash(text) {
   return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
@@ -183,8 +184,6 @@ export function createOwnerAnswers({
    * @property {string[]} [changed] the row fields the owner edited
    * @property {boolean} [forCard] the card of the row gets the answer too when it asks nothing itself
    * @property {boolean} [request] the owner started the task again: the card of the row gets it whatever the row holds
-   * @property {boolean} [intake] the row settles the question of the intake: the card keeps that answer during a pause too,
-   *   because the same edit already changes the card
    * @property {string} [replyId]
    * @property {number} revision
    */
@@ -246,7 +245,7 @@ export function createOwnerAnswers({
       received: false,
       asked: open.length > 0,
     };
-    if ((treePause(card, cardOrNull) && !word.intake) || (!open.length && !word.forCard)) return result;
+    if (treePause(card, cardOrNull) || (!open.length && !word.forCard)) return result;
     let input = inputOf(task);
     let replyId = word.replyId ?? `tracker:held:${open.map(questionOf).join(',')}`;
     let identity = `${replyId}:${input.text}`;
@@ -274,16 +273,15 @@ export function createOwnerAnswers({
     result.given = given.map(({ item }) => item);
     result.waiting = result.waiting.filter(item => !result.given.some(other => other.id === item.id));
     result.received = decision.forCard || given.length > 0;
-    let text = answerText(task, word);
     if (decision.forCard) {
       let question = questionOf(card);
-      reply(card, text + newLines(shown.get(question), input) + relayNote(result), `${replyId}:${input.text}`, source);
+      reply(card, answerText(task, word, newLines(shown.get(question), input) + relayNote(result)), `${replyId}:${input.text}`, source);
       if (asksOn(card, card.id, question, identity, input)) result.keepsAsking = true;
     }
     for (let { item, question } of given) {
       // It has the answer already, or asks something else now.
       if (!hasQuestion(item) || questionOf(item) !== question) continue;
-      reply(item, text + newLines(shown.get(question), input), `${replyId}:${input.text}:${item.id}`, source);
+      reply(item, answerText(task, word, newLines(shown.get(question), input)), `${replyId}:${input.text}:${item.id}`, source);
       if (asksOn(card, item.id, question, identity, input)) result.keepsAsking = true;
     }
     return result;
@@ -298,18 +296,21 @@ export function createOwnerAnswers({
     return true;
   }
 
-  function answerText(task, { status = null, changed = [], revision }) {
+  // A prompt shows only the start of a long reply, so what the reader needs first stands before the row. The first line
+  // tells the relay and its revision (card-replies.js).
+  function answerText(task, { status = null, changed = [], revision }, lead) {
     let what = [
       changed.length ? `the task was updated (${changed.join(', ')})` : null,
       status ? `the status was set to "${status}"` : null,
     ].filter(Boolean).join('; ') || 'the row holds an answer';
     let text = rowInput(task).filter(([, value]) => value.trim()).map(([name, value]) => `\n${name}: ${value.trim()}`).join('');
-    return `Tracker owner response on row ${task.rowKey} (revision ${revision}): ${what}.${text}`;
+    return `Tracker owner response on row ${task.rowKey} (revision ${revision}): ${what}.${lead}`
+      + (lead && text ? `\n\n${WHOLE_ROW}${text}` : text);
   }
 
   function newLines(before, input) {
     let added = before ? addedLines(before, input) : [];
-    return added.length ? `\n\n${NEW_LINES}${added.map(line => `- ${line}`).join('\n')}` : '';
+    return added.length ? `\n${NEW_LINES}${added.map(line => `- ${line}`).join('\n')}` : '';
   }
 
   /**

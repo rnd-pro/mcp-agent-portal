@@ -9,6 +9,7 @@ import path from 'node:path';
 import { conversationFolders, restoreConversation } from '../../packages/agent-pool-mcp/src/runner/conversation-archive.js';
 import { takeLock } from '../../packages/agent-pool-mcp/src/runner/conversation-files.js';
 import { prepareDelegateTaskCall } from '../../src/node/proxy/chat-delegate-routing.js';
+import { OWNER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import { agentPrincipal } from '../../src/node/server/principal.js';
 import { createQueueJournal, sourceKeyOf } from '../../src/node/tracker-queue/queue-journal.js';
 import { createRowEndCheck } from '../../src/node/tracker-queue/row-end.js';
@@ -301,6 +302,32 @@ describe('removing packed conversations of finished work', () => {
       assert.deepEqual([before.removed, before.kept, before.failed], [1, {}, []]);
       at += HOUR_MS;
       assert.equal(write.reply('root').ok, true);
+      await assertKept(/person wrote/);
+    });
+
+    it('keeps it while a closed card is paused, and for the whole period after the end of a paused one', async () => {
+      closeCards({ root: null, card: 'root' });
+      let { sg, service } = harness;
+      let owner = { blockers: [OWNER_PAUSE_REASON] };
+      sg.merge('workflowCards/card', owner, 'test');
+      for (let pass = 0; pass < 3; pass += 1) {
+        await service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(), { drive: true });
+        await service.reconcileWorkflowEscalations({ boardId: harness.board.id });
+      }
+      await assertKept(/blocked/);
+      sg.merge('workflowCards/card', { columnId: 'ready' }, 'test');
+      at = Date.now() + 5 * HOUR_MS;
+      assert.equal((await service.retireWorkItem({ cardId: 'card' })).ok, true);
+      await assertKept(/finished a short time ago/);
+      later = 30 * HOUR_MS;
+      await assertRemoved();
+    });
+
+    it('keeps it after words of a person between the close of its card and the close of the task', async () => {
+      closeCards({ root: null, card: 'root' });
+      at += HOUR_MS;
+      assert.equal(write.comment('card').ok, true);
+      harness.sg.merge('workflowCards/root/metadata', { enteredColumnAt: at + HOUR_MS }, 'test');
       await assertKept(/person wrote/);
     });
 
