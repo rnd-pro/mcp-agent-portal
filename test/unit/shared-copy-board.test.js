@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
+import { sharedCopyRefusal } from '../../packages/agent-pool-mcp/src/runner/shared-copy-guard.js';
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { NO_CONTENT_REVISION } from '../../src/node/project-graph/content-revision.js';
@@ -44,12 +45,12 @@ function runOf(id) {
 }
 
 // The run of a card ends with an answer, and the board looks at it.
-async function finish(id, output = 'Done.\nWORKFLOW_RESULT: completed') {
+async function finish(id, output = 'Done.\nWORKFLOW_RESULT: completed', drive = false) {
   let run = runOf(id);
   let tasks = new Map(run.taskIds.map(taskId => [taskId, {
-    id: taskId, status: 'done', completedAt: clock + 1, updatedAt: clock + 1, result: { response: output },
+    id: taskId, status: 'done', completedAt: clock + 1, updatedAt: clock + 1, result: { response: output }, events: [{ text: output }],
   }]));
-  await service.reconcileWorkflowRuntimeTasks({ boardId: run.boardId }, tasks, { drive: false });
+  await service.reconcileWorkflowRuntimeTasks({ boardId: run.boardId }, tasks, { drive });
 }
 
 function copyOf(id) {
@@ -257,6 +258,65 @@ describe('board with one shared copy', () => {
     assert.equal(delegated().length, 0);
     assert.match(JSON.stringify(cardOf('none').metadata), /names no files/);
     assert.equal(cardOf('none').metadata.routeRefusal.kind, 'file_claims');
+  });
+
+  describe('with a report card that names no files', () => {
+    const REPORT = 'tmp/cards/report/report.md';
+
+    beforeEach(async () => {
+      createCard('report', [], { metadata: { deliverable: 'result' } });
+      let started = await start('report');
+      assert.equal(started.ok, true, JSON.stringify(started));
+    });
+
+    function auditRun() {
+      stateGraph.merge('workflowCards/report', { columnId: 'quality-audit', lifecycle: 'idle', assignedAgent: 'code-reviewer' }, 'test');
+      return start('report', { force: true });
+    }
+
+    it('starts it without a claim, and lets it write only in its folder', async () => {
+      let [{ prompt, cwd, access_scope: { sharedCopy } }] = delegated();
+      assert.deepEqual(Object.values(stateGraph.get('workflowSharedCopies'))[0].claims, []);
+      assert.match(prompt, /This card delivers a report and holds no file\. Change no file of the project[^\n]*tmp\/cards\/report\//);
+      let edit = file => sharedCopyRefusal('Write', { file_path: path.join(cwd, file) }, { sharedCopy }, cwd);
+      assert.equal(edit(REPORT), null);
+      assert.match(edit('src/a.js'), /not held by this card/);
+      assert.match(edit('tmp/cards/other/report.md'), /not held by this card/);
+
+      let worker = { principal: agentPrincipal({ id: 'backend-engineer', label: 'backend-engineer' }), verifiedTaskId: runOf('report').taskIds[0] };
+      let claimed = await service.claimFiles({ cardId: 'report', files: ['src/a.js'] }, worker);
+      assert.equal(claimed.error, 'orchestrator_required', JSON.stringify(claimed));
+      assert.match(edit('src/a.js'), /not held by this card/);
+      assert.equal((await service.claimFiles({ cardId: 'report', files: ['src/a.js'] }, PERSON)).ok, true, 'the orchestrator can decide otherwise');
+    });
+
+    it('gives its report to the audit and keeps it after the close', async () => {
+      writeFiles(copyOf('report').path, { [REPORT]: 'findings\n' });
+      await finish('report', `The report is written.\nOUTPUT_FILE: ${REPORT}\nWORKFLOW_RESULT: completed`);
+      await auditRun();
+      assert.deepEqual(runOf('report').auditRevision.outputs.files.map(file => file.path), [REPORT]);
+      await finish('report', 'Read everything.\nCOMPLETION_PROOF: PASS', true);
+      let done = await service.completeCard({ cardId: 'report', reason: 'The result is a report.' }, PERSON);
+      assert.equal(done.ok, true, JSON.stringify(done));
+      await service.reconcileWorkflowRuntimeTasks({ boardId: runOf('report').boardId }, new Map(), { drive: true });
+      assert.equal(cardOf('report').columnId, 'done');
+      let { outputs } = cardOf('report').metadata;
+      assert.equal(read(outputs.dir, REPORT), 'findings\n');
+    });
+
+    it('reports a project file it changed, and commits nothing of it', async () => {
+      writeFiles(copyOf('report').path, { 'src/a.js': 'by a script\n' });
+      await finish('report');
+      let [record] = Object.values(stateGraph.get('workflowSharedCopies'));
+      assert.deepEqual([record.claims, record.unassigned.map(entry => entry.path)], [[], ['src/a.js']]);
+      assert.ok(cardOf('report').metadata.returns.some(item => /src\/a\.js changed, and no card holds them/.test(item.detail)));
+      await auditRun();
+      assert.match(delegated().at(-1).prompt, /- src\/a\.js \(held by no card\)/);
+      let reviewed = await service.reviewCardCommitForCard({
+        cardId: 'report', commitReview: { paths: ['src/a.js'], message: { subject: 'fix: change a', body: '' } },
+      }, PERSON);
+      assert.notEqual(reviewed.committable, true, JSON.stringify(reviewed));
+    });
   });
 
   it('holds another file for a running card, and gives files to a card before its first run', async () => {
