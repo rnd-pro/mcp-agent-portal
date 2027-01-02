@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
 import { HUMAN } from './fixtures/card-ordering-board.js';
+import { ownerGuidanceText, repliesBlock } from '../../src/node/orchestration/card-replies.js';
 import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
 import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
 import { agentPrincipal } from '../../src/node/server/principal.js';
@@ -105,16 +106,37 @@ describe('an owner answer for a card below the card of the row', () => {
     assert.deepEqual(answered.events.map(item => item.kind), ['owner_response']);
 
     let { humanAnswer, escalation } = card('kid').metadata;
-    assert.equal(humanAnswer.answer, 'Tracker owner response on row 1 (revision 2): the task was updated (notes).\nnotes: Use the 2026 template.\n'
-      + 'description: Build it.\ntitle: Feature\n\nNew since the question was shown:\n- Use the 2026 template.');
+    assert.equal(humanAnswer.answer, 'Tracker owner response on row 1 (revision 2): the task was updated (notes).\n'
+      + 'New since the question was shown:\n- Use the 2026 template.\n\n'
+      + 'The whole row as it is now, older text included:\nnotes: Use the 2026 template.\ndescription: Build it.\ntitle: Feature');
     assert.match(humanAnswer.source, /^tracker:.*#row1@rev2$/);
     assert.equal(escalation, undefined, 'the question is answered');
-    assert.match(card(ROOT).metadata.humanAnswer.answer, /notes: Use the 2026 template\.\n[^]*\n\nThe host gave this answer to the cards that asked: kid \("Child kid"\)/);
+    assert.match(card(ROOT).metadata.humanAnswer.answer, /\n\nThe host gave this answer to the cards that asked: kid \("Child kid"\)[^]*\n\nThe whole row as it is now[^]*\nnotes: Use the 2026 template\.\n/);
 
     await harness.settle();
     assert.equal(repliesTo('kid').length, 1);
     await tick();
     assert.equal(harness.service.getRunsForCard('kid').length, runs + 1, 'the child continues');
+  });
+
+  it('shows the new lines of a row that is longer than a prompt shows of one reply', async () => {
+    await childrenAsk('kid', 'other');
+    let older = Array.from({ length: 600 }, (_, index) => `Earlier note ${index}: keep the layout as it is.`).join('\n');
+    assert.ok(older.length > 20_000);
+    await answer({
+      notes: older,
+      description: 'Build it.\nChild kid: Use the 2026 template.',
+    });
+    // The second answer comes on a row that is long already.
+    await answer({
+      description: 'Build it.\nChild kid: Use the 2026 template.\nChild other: Use the blue template.',
+    });
+    let events = () => Object.values(harness.sg.get('workflowTransitions'));
+    let expected = /^[^\n]*\n<<<\nTracker owner response on row 1 [^\n]*\nNew since the question was shown:\n[^]*- Child other: Use the blue template\.\n/m;
+    assert.ok(answerOf('other').length > 20_000);
+    assert.match(repliesBlock(card('other'), []), expected);
+    assert.match(ownerGuidanceText(card('other'), events), expected);
+    assert.match(repliesBlock(card(ROOT), []), /The host gave this answer to the cards that asked: kid [^]*still wait for the owner: other /);
   });
 
   it('gives a repeated event to no card twice', async () => {
@@ -1429,7 +1451,7 @@ describe('an owner answer for a card below the card of the row', () => {
           notes: text,
         });
         assert.equal(repliesTo('kid').length, 1);
-        assert.match(answerOf('kid'), new RegExp(`New since the question was shown:\\n- ${text}$`));
+        assert.match(answerOf('kid'), new RegExp(`New since the question was shown:\\n- ${text}\\n\\n`));
       });
 
       it(`gives "${text}" to the card it is written for, and to no other`, async () => {
