@@ -166,6 +166,23 @@ export function isDecision(entry) {
 }
 
 /**
+ * After a stop around the write of a question: when the row shows the question, the entry as of that write, so that a
+ * status the owner set since answers it. The next report writes it again with its alert.
+ * @param {import('./queue-journal.js').JournalEntry} entry
+ * @param {import('./tracker-rows.js').TrackerTask|null|undefined} task
+ * @param {string} field the notification column
+ * @returns {import('./queue-journal.js').JournalEntry}
+ */
+export function withShownQuestion({ asking, ...entry }, task, field) {
+  if (!asking || String(task?.fields[field] ?? '').trim() !== asking.text.trim()) return entry;
+  return {
+    ...asking.entry,
+    announced: entry.announced,
+    reshow: true,
+  };
+}
+
+/**
  * @param {import('./queue-journal.js').JournalEntry} entry
  * @param {number} since
  * @returns {import('./queue-journal.js').JournalEntry} the entry from the reassignment to its release or its return

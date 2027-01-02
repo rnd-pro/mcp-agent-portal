@@ -44,6 +44,22 @@ describe('the finish times of all cards', () => {
   const cases = {
     'every card is done': [() => {}, FINISHED],
     'the card is rejected': [harness => place(harness, 'leaf', 'rejected'), FINISHED],
+    'the card above was closed later': [harness => place(harness, 'top', 'done', {
+      enteredColumnAt: FINISHED + 100,
+    }), FINISHED + 100],
+    'the card above was closed earlier': [harness => place(harness, 'top', 'done', {
+      enteredColumnAt: FINISHED - 100,
+    }), FINISHED],
+    'the card above changed its column later and is open': [harness => place(harness, 'top', 'in-progress', {
+      enteredColumnAt: FINISHED + 100,
+    }), FINISHED + 100],
+    'its own time is not valid and the card above was closed later': [(harness) => {
+      place(harness, 'leaf', 'done', { enteredColumnAt: 0 });
+      place(harness, 'top', 'done', { enteredColumnAt: FINISHED + 100 });
+    }, null],
+    'the time of the card above is not known': [harness => place(harness, 'top', 'done', {
+      enteredColumnAt: null,
+    }), FINISHED],
     'the card is open': [harness => place(harness, 'leaf', 'in-progress'), null],
     'the time is not in the past': [harness => place(harness, 'leaf', 'done', {
       enteredColumnAt: harness.clock.value + 1_000_000,
