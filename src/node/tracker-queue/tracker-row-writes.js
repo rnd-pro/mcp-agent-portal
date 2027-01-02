@@ -52,6 +52,7 @@ function progressPatch(source, fields, shown, previous = {}) {
  * @param {boolean} [context.endAwaitsReview] the end status waits for the owner's review
  * @param {{ done?: string[] }} [context.statusEvents] configured done statuses of the installation
  * @param {(status: string) => boolean} [context.asksToRun] whether a status is a start status
+ * @param {(status: string) => boolean} [context.ownerAsksToRun] whether it is one the queue does not write itself
  * @param {Record<string, string>} context.notifications
  * @param {import('./tracker-rows.js').TrackerDateFormat} context.dateFormat
  * @param {number} context.leaseTtlMs
@@ -271,19 +272,25 @@ export function createRowWriter(context) {
   // waitingPatch and alerts, other waits only a note, and running again clears the note. The last answer to the owner
   // stands below the note.
   // A changed state or snapshot (progress, stage) is one write with its note or status; the last update follows it.
+  // A start status of the owner gives way to the state of the run. The journal already holds the events of this poll,
+  // so a stop behind the write repeats none.
   async function reportProgress(entry, task, report) {
     let waiting = report.state === 'waiting';
     let reported = reportedState(report);
     if (!task || task.claim?.token !== entry.token) return entry;
-    let stateChanged = (entry.reported ?? 'running') !== reported || Boolean(entry.reshow);
+    let decision = waiting && report.kind === 'decision';
+    let atStart = Boolean(context.ownerAsksToRun?.(task.status));
+    // An edit that still settles may answer the question together with the start status.
+    let asksStill = atStart && decision && !entry.pending && Boolean(patches.waiting[fields.status]);
+    let runsOn = atStart && !decision && Boolean(report.working && patches.claimed[fields.status]);
+    let stateChanged = (entry.reported ?? 'running') !== reported || Boolean(entry.reshow) || asksStill;
     let shown = shownOf(report, entry.shown);
     let shownChanged = !sameShown(shown, entry.shown);
-    let decision = waiting && report.kind === 'decision';
     let isNew = isNewAnswer(entry, report.answer);
     let standing = standingAnswer(entry, report, decision);
     let answerChanged = isNew || standing.answerText !== entry.answerText;
     let besideChanged = !isDeepStrictEqual(standing.answerBeside, entry.answerBeside);
-    if (!stateChanged && !shownChanged && !answerChanged && !besideChanged) return entry;
+    if (!stateChanged && !shownChanged && !answerChanged && !besideChanged && !runsOn) return entry;
     // A question stays announced while other questions come and go, and while a turn runs in between.
     let unannounced = (report.questions ?? []).filter(question => !entry.announced?.includes(question.key));
     let patch = {};
@@ -295,26 +302,32 @@ export function createRowWriter(context) {
       updatedAt: now(),
     };
     delete updated.reshow;
+    let goesOn = runsOn || (stateChanged && String(entry.reported ?? '').startsWith('waiting:decision:'));
+    let statusPatch = decision ? (stateChanged ? patches.waiting : {}) : goesOn ? patches.claimed : {};
+    updated = withWrittenStatus(updated, statusPatch);
+    Object.assign(patch, statusPatch);
     if (stateChanged || answerChanged) {
-      let wasDecision = String(entry.reported ?? '').startsWith('waiting:decision:');
       let note = waiting ? fillTemplate(notifications[decision ? 'decision' : 'waiting'], {
         taskId: entry.taskId,
         owner,
         sessionId: entry.sessionId ?? '',
         reason: report.reason ?? report.kind ?? 'waiting',
       }) + (report.hint ? `\n${report.hint}` : '') : '';
-      let statusPatch = !stateChanged ? {} : decision ? patches.waiting : wasDecision ? patches.claimed : {};
-      updated = withWrittenStatus({
+      updated = {
         ...updated,
         reported,
         note: noteWith(note, standing.answerText),
         ...(isNew ? { answeredKey: report.answer.key } : {}),
-      }, statusPatch);
-      Object.assign(patch, statusPatch, notePatch(updated));
+      };
+      Object.assign(patch, notePatch(updated));
     }
     if (shownChanged) Object.assign(patch, progressPatch(source, fields, shown, entry.shown));
     if (Object.keys(patch).length) {
       Object.assign(patch, lastUpdatePatch());
+      let text = patch[fields.notification];
+      if (decision && stateChanged && text && text !== task.fields[fields.notification]) {
+        journal.put({ ...entry, asking: { entry: updated, text } });
+      }
       await writeRow(task, patch, REPEAT);
     }
     journal.put(updated);
