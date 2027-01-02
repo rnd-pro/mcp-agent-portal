@@ -149,7 +149,7 @@ const ACTIONS = {
   },
   transition: {
     method: 'requestWorkflowTransition',
-    description: 'Move a card through the shared gated transition engine. Entering auto columns can trigger orchestration. An orchestrator turn starts the cards it manages with cardId and toColumnId: MAIN those below its global tasks, a project orchestrator those of its project. The target is a planning or orchestrate column such as ready; a linked card starts there by itself when its prerequisites are done. The column an undecided card rests in restarts it. The stage gates, force, paused and running cards and cards that wait for the owner stay closed to it.',
+    description: 'Move a card through the shared gated transition engine. Entering auto columns can trigger orchestration. An orchestrator turn starts the cards it manages with cardId and toColumnId: MAIN those below its global tasks, a project orchestrator those of its project. The target is a planning or orchestrate column such as ready; a linked card starts there by itself when its prerequisites are done. The column an undecided card rests in restarts it. The reject column with a reason ends a superseded part that holds no work. The stage gates, force, paused and running cards and cards that wait for the owner stay closed to it.',
     required: ['cardId', 'toColumnId'],
     mutates: true,
   },

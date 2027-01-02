@@ -973,6 +973,21 @@ scope, start in a planning column and need existing prerequisites without a
 cycle. An agent adds dependencies but never changes the conditions of an
 existing one.
 
+An orchestrator ends a superseded part that it manages with `transition` to the
+reject column and a `reason`, for example a required child that waits for files
+its parent holds. The part keeps its history and files, leaves the queue and no
+longer blocks the audit of its parent. That audit names each rejected part with
+its reason. The board refuses the rejection without a change for:
+
+- a card above all parts, such as a global task or the card of a tracker row
+- a card with a run, paused, waiting for the owner or stopped by a person
+- a card with open cards below it, or one that another open card waits for; the
+  refusal names them
+- a card with changed files, parked files or a commit that is not delivered
+
+Every other move of another card into a stage, close or decision column stays
+refused.
+
 A root convergence limit stops admission: a depth, child or spend limit for the
 whole wave, the run limit for one card and the cards below it. Running work can
 settle, and the verdict of a finished audit is still recorded. Held cards keep

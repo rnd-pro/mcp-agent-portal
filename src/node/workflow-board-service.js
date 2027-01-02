@@ -1241,7 +1241,7 @@ export function createWorkflowBoardService(opts = {}) {
       return !allDependenciesSatisfied(card, board, classifyWorkflowGraph(board), releasedEdgesFor(card));
     },
   });
-  let { splitRefusal, staleAudit, unfinishedPart } = createSplitDelivery({
+  let { rejectedParts, splitRefusal, staleAudit, unfinishedPart } = createSplitDelivery({
     cardOf: id => stateGraph.get(`workflowCards/${id}`),
     closedAs,
     isOpen: mainResults.isOpen,
@@ -15055,17 +15055,44 @@ export function createWorkflowBoardService(opts = {}) {
     return isDecidingTurn(run) && run.taskIds.includes(verifiedTaskId);
   }
 
+  // Changed files, a commit or parked files of the card. In a folder without an own copy only an executed card can have some.
+  async function holdsWork(card) {
+    let worktree = cardWorktree(card);
+    if (!worktree && !storedRunsOf(card.id).some(run => (run.roleRouting?.stage ?? run.routing?.stage) === 'execute')) return false;
+    return sharedCopies.records().some(record => record.parked.some(entry => entry.cardId === card.id)) || cardNeedsPublish(card);
+  }
+
+  // An orchestrator ends a card it manages. Reading the files takes time, so the order is decided again right before the write.
+  async function rejectManagedCard(order) {
+    let { args, cardId, context } = order;
+    let refuse = (reason, detail) => ({ ok: false, status: 'refused', reason, detail, cardId });
+    let card = getCard(cardId);
+    let expected = args.expectedVersion ?? args.expected_version ?? card.version;
+    if (!closedAs(card)) {
+      if (await holdsWork(card)) {
+        return refuse('card_ordering_refused', `Card ${cardId} holds changed or undelivered work. Its own turn delivers or drops that work first.`);
+      }
+      let { refusal } = cardOrdering(order, cardOrderingDeps);
+      if (refusal) return refuse('card_ordering_refused', refusal);
+      if (getCard(cardId).version !== Number(expected)) return refuse('version_conflict', 'The card changed. Read the current card.');
+    }
+    let result = await retireWorkItem({ cardId, reason: args.reason }, context);
+    return result.ok ? { status: 'accepted', ...result } : result;
+  }
+
   async function requestWorkflowTransition(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = textOrNull(args.cardId ?? args.card_id);
-    let { refusal, ordered } = cardOrdering({
+    let order = {
       args,
       cardId,
       toColumnId: textOrNull(args.toColumnId ?? args.to_column_id),
       context,
       principal,
-    }, cardOrderingDeps);
+    };
+    let { refusal, ordered } = cardOrdering(order, cardOrderingDeps);
     if (refusal) return { ok: false, status: 'refused', reason: 'card_ordering_refused', detail: refusal, cardId };
+    if (ordered && order.toColumnId === cardOrderingDeps.rejectColumnId(getCard(cardId))) return rejectManagedCard(order);
     if (ordered) args = { ...args, boardId: getCard(cardId).boardId };
     let current = isRecordId(cardId ?? '') ? stateGraph.get(`workflowCards/${cardId}`) : null;
     let routeRefusal = principal.kind === 'agent' && current
@@ -15625,6 +15652,8 @@ export function createWorkflowBoardService(opts = {}) {
         auditEvidenceBlock(evidence),
         ...auditOutputLines(args.outputs),
         ...(args.sharedBrief ? sharedAuditLines(args.sharedBrief) : []),
+        ...rejectedParts(card).map(part => `- Part ${part.id} "${part.title}" was rejected and delivers nothing. Recorded reason, to check as a claim: `
+          + `${JSON.stringify(compactRedacted(part.metadata?.resolution?.reason ?? 'none', 600))}. Every criterion of this card still applies.`),
         `- Refresh scoped evidence with workflow_board get_board for cardId=${card.id}`
           + `${card.projectId ? ` and projectId=${card.projectId}` : ''} before deciding the verdict.`,
         '- Check every acceptance criterion and relevant hygiene requirement. Only for an explicit pre-commit review that Portal requires'
@@ -16799,6 +16828,11 @@ export function createWorkflowBoardService(opts = {}) {
     isMain: isMainCard,
     orchestratorKeyOf,
     columnAction: (card, columnId) => cardColumnAction(ensureBoard(card.boardId), { columnId }),
+    rejectColumnId: card => rejectTerminalColumnId(ensureBoard(card.boardId)),
+    closedAs,
+    openBelow: cardId => allCardsBelow(cardId, { open: true }).map(card => card.id),
+    openDependents: cardId => workCards().filter(card => !closedAs(card)
+      && cardDependsOn(card).some(edge => edge.cardId === cardId)).map(card => card.id),
     waitsForOwner,
     restartSpent,
     restartHeld: card => ensureBoard(card.boardId).mode === 'paused' || hasRuntimeAdvanceOwner(card)
