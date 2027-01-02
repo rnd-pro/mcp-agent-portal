@@ -210,6 +210,7 @@ export async function prepareRunContext(input) {
         cwd: args.cwd ?? process.cwd(),
         text: [
           workItem?.title,
+          workItem?.body,
           args.prompt,
         ].filter(Boolean).join('\n'),
       };
