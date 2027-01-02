@@ -25,6 +25,7 @@ import { fileKey as keyOf } from '../../../packages/agent-pool-mcp/src/runner/sh
  * @property {Record<string, string>} changed the changed paths at its start, with what they held
  * @property {string[]} beside other cards whose edits ran at the same time
  * @property {number} at
+ * @property {boolean} [reportOnly] it started without files to write a report, so no project file it changes is its own
  *
  * @typedef {{ path: string, cards: string[], at: number }} Unassigned
  */
@@ -191,15 +192,15 @@ export function withRun(record, run) {
  * @param {RunStart} run
  * @param {Record<string, string>} changed the changed paths now
  * @returns {{ own: string[], unassigned: string[], foreign: Claim[] }} `own`: changed by this run alone, held by nobody;
- *   `unassigned`: more than one card could have made it, or its folder is a file another card holds; `foreign`: held by a
- *   card that did not run in that time
+ *   `unassigned`: more than one card could have made it, its folder is a file another card holds, or the run was to write
+ *   a report only; `foreign`: held by a card that did not run in that time
  */
 export function changesOfRun(record, run, changed) {
   let touched = Object.keys(changed).filter(path => run.changed[path] !== changed[path]);
   let free = touched.filter(path => !holderOf(record, path));
   let foreign = record.claims.filter(claim => claim.cardId !== run.cardId && claim.at <= run.at
     && !run.beside.includes(claim.cardId) && touched.some(path => keyOf(path) === keyOf(claim.path)));
-  let isSure = run.edits && !run.beside.length;
+  let isSure = run.edits && !run.beside.length && !run.reportOnly;
   let isOpen = path => !claimConflicts(record, run.cardId, [path]).length;
   // An auditor changes nothing. Beside an editing run the change is judged when that run ends.
   let isJudged = run.edits || !run.beside.length;

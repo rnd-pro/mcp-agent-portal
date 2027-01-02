@@ -84,9 +84,10 @@ describe('orders that stay refused for both roles', () => {
     it(`${role === 'task' ? 'MAIN' : 'a project orchestrator'}: force and the stage, close and decision columns`, async () => {
       let harness = await ordering();
       for (let route of ROUTES) {
-        for (let column of ['in-progress', 'quality-audit', 'commit-publish', 'done', 'needs-decision', 'rejected']) {
+        for (let column of ['in-progress', 'quality-audit', 'commit-publish', 'done', 'needs-decision']) {
           assertRefused(await harness.call(role, move('b', column), { route }), /orchestrate column instead/, column);
         }
+        assertRefused(await harness.call(role, move('b', 'rejected'), { route }), /Give a reason/, 'rejected without a reason');
         let forced = await harness.call(role, { ...move('b'), force: true }, { route });
         assert.match(forced.guard, /transition \(cardId, toColumnId\)/);
       }

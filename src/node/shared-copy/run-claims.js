@@ -1,6 +1,8 @@
 // The claims of a card at the start of its runs and during them, in the terms of the workflow board.
 import path from 'node:path';
 
+import { isResultOnlyCard } from '../../iso/workflow-board.js';
+
 /** @typedef {ReturnType<typeof import('./shared-copies.js').createSharedCopies>} SharedCopies */
 
 const NO_FILES = 'This project works in one shared copy, and the card names no files, so nothing can be held for it. Name every file it changes '
@@ -46,7 +48,8 @@ export function createRunClaims({ copies, scopeOf, getCard, cardIdOf, principalO
   }
 
   /**
-   * Holds the files of a card for an editing run.
+   * Holds the files of a card for an editing run. Only a card that delivers a report starts without any: its run writes
+   * in the folder of the card, which the run guard allows beside the held files.
    * @param {any} card
    * @param {any} run
    * @param {string} stage
@@ -55,7 +58,9 @@ export function createRunClaims({ copies, scopeOf, getCard, cardIdOf, principalO
    */
   async function admit(card, run, stage, args) {
     let files = filesOf(card, args);
-    if (!files.length && !copies.heldFiles(card).length) return notStarted(card, run, stage, { reason: NO_FILES, routing: 'no_files' });
+    if (!files.length && !copies.heldFiles(card).length && !isResultOnlyCard(card)) {
+      return notStarted(card, run, stage, { reason: NO_FILES, routing: 'no_files' });
+    }
     let answer = await copies.hold(card, files);
     if (answer.granted === true) return null;
     return notStarted(card, run, stage, { reason: answer.reason, routing: answer.kind === 'wait' ? null : answer.kind });
@@ -84,7 +89,7 @@ export function createRunClaims({ copies, scopeOf, getCard, cardIdOf, principalO
   async function claimFiles(args = {}, context = {}) {
     let card = getCard(cardIdOf(args));
     let principal = principalOf(context);
-    let editing = new Set(copies.records().flatMap(record => record.runs).filter(run => run.edits).map(run => run.runId));
+    let editing = new Map(copies.records().flatMap(record => record.runs).filter(run => run.edits).map(run => [run.runId, run]));
     let taskId = context.verifiedTaskId ?? context.callerContext?.verifiedTaskId;
     let ownRun = taskId ? activeRuns(card.id).find(run => editing.has(run.id) && run.taskIds?.includes(taskId)) : null;
     let refusal = ownRun ? null : controlRefusal(card, principal);
@@ -92,6 +97,10 @@ export function createRunClaims({ copies, scopeOf, getCard, cardIdOf, principalO
     let refuse = (error, reason) => ({ ok: false, error, cardId: card.id, reason });
     if (!Array.isArray(args.files) || !args.files.length || args.files.some(file => typeof file !== 'string' || !file.trim())) {
       return refuse('files_required', 'files is a list of file paths relative to the repository');
+    }
+    if (ownRun && editing.get(ownRun.id).reportOnly) {
+      return refuse('orchestrator_required', 'this run started without files to write a report, so it changes no file of the project; '
+        + 'name the files and the reason in your answer, and the project orchestrator decides');
     }
     if (ownRun && (args.adopt === true || args.replace === true)) {
       return refuse('orchestrator_required', 'only the project orchestrator adopts changes that no card holds or replaces the files of a card; '

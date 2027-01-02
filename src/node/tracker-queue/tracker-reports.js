@@ -7,6 +7,8 @@
  * @typedef {object} TrackerRunReport
  * @property {TrackerRunState} state
  * @property {boolean} [accepted] the board's records end the task without a separate acceptance by the owner
+ * @property {boolean} [working] a run works on the task now, whatever else the task waits for; without it a start status
+ *   stays on the row. The plain state 'running' says the same
  * @property {boolean} [openTurn] the work is finished and only a turn that did not end yet keeps the task running
  * @property {number|null} [revision] the input revision the run's result belongs to
  * @property {string} [output] where the run's output lives (the mapped output field)
@@ -41,6 +43,7 @@
 export function runReport(value) {
   return typeof value === 'string' ? {
     state: value,
+    working: value === 'running',
   } : value;
 }
 

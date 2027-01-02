@@ -64,6 +64,16 @@ export function createSplitDelivery({ cardOf, closedAs, isOpen, auditOf }) {
     return null;
   }
 
+  /**
+   * The parts of a card that its result goes without, for the audit of the whole.
+   * @param {object} card
+   * @returns {object[]}
+   */
+  function rejectedParts(card) {
+    return (card.metadata?.executionChildren ?? []).map(ref => cardOf(ref.id))
+      .filter(part => part && closedAs(part) === 'rejected');
+  }
+
   // The part that left or entered its last column after the audit of the whole.
   function changedPart(card, auditedAt, seen = new Set([card.id])) {
     for (let { id } of card.metadata?.executionChildren ?? []) {
@@ -107,6 +117,7 @@ export function createSplitDelivery({ cardOf, closedAs, isOpen, auditOf }) {
   }
 
   return {
+    rejectedParts,
     splitRefusal,
     staleAudit,
     unfinishedPart,

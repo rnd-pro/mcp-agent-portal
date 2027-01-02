@@ -22,6 +22,7 @@ export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is 
   + '`link_dependency` with cardId and dependsOn lets a card start by itself when the other cards are done; '
   + '`transition` with cardId and toColumnId starts a card in an orchestrate column such as ready, and with the column '
   + 'the card rests in it restarts, once, a card that stopped without a stage decision. '
+  + 'To drop an open part below a card that is no longer needed, use `transition` to the reject column with a reason; a part with changed files, a run or cards that wait for it is refused. '
   + 'If a project orchestrator below your task stopped for insufficient_permission, first verify what changed. '
   + 'Only then use transition to its current column with boardId, cardId, expectedVersion and reason stating the new evidence or authorized route. This grants no permission. '
   + 'Do not repeat an accepted call. A refusal says what to do instead.';
@@ -36,6 +37,10 @@ export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is 
  * @property {(card: object) => boolean} isMain a global task card of MAIN
  * @property {(card: object) => string} orchestratorKeyOf the project orchestrator of a card
  * @property {(card: object, columnId: string) => string|null} columnAction
+ * @property {(card: object) => string|null} rejectColumnId the column of the card's board for discarded work
+ * @property {(card: object) => 'done'|'rejected'|null} closedAs
+ * @property {(cardId: string) => string[]} openBelow the open cards below a card
+ * @property {(cardId: string) => string[]} openDependents the open cards that wait for a card
  * @property {(card: object) => boolean} waitsForOwner
  * @property {(card: object) => boolean} restartSpent a previous order has not led to a stage yet
  * @property {(card: object) => boolean} restartHeld the board is paused or the card already has work pending
@@ -130,13 +135,27 @@ function permissionRestartRefusal(run, card, args, deps) {
   return null;
 }
 
+// A rejected card delivers nothing, so it must be a part that no other open card counts on.
+function rejectionRefusal(card, args, deps) {
+  let closed = deps.closedAs(card);
+  if (closed === 'rejected') return null;
+  if (closed) return `Card ${card.id} is closed as done. Only open work can be rejected.`;
+  if (!card.parentCardId || card.metadata?.tracker) return `Card ${card.id} is a task of its own, not a part of one. Its own turn or a person ends it.`;
+  if (typeof args.reason !== 'string' || !args.reason.trim()) return `Give a reason for rejecting card ${card.id}. The audit of the whole reads it.`;
+  let below = deps.openBelow(card.id);
+  if (below.length) return `Card ${card.id} has open cards below it: ${below.join(', ')}. Finish or reject them first.`;
+  let dependents = deps.openDependents(card.id);
+  if (dependents.length) return `Open cards wait for ${card.id}: ${dependents.join(', ')}. Finish or reject them first.`;
+  return null;
+}
+
 /**
  * Why a run may not order a card, or null. On its own card a run only adds prerequisites. The scope comes from the run
  * and the board.
  *
  * @param {object} order
  * @param {object} order.run the orchestrate run that gives the order
- * @param {object} [order.args] board, version and changed condition for a technical restart
+ * @param {object} [order.args] board, version and changed condition for a technical restart, or the reason of a rejection
  * @param {string} order.cardId the card to link or to move
  * @param {string[]} [order.upstreamIds] the prerequisites of a link
  * @param {string|null} [order.toColumnId] the target of a move; the card's own column restarts an undecided card
@@ -155,6 +174,7 @@ export function orderingRefusal({
     let unavailable = scopeOf(run, deps).unavailable(cardId);
     if (unavailable) return unavailable;
     if (isStoppedByPerson(card)) return `The owner stopped card ${cardId}. Only a person starts it again. Go on without it, or ask the owner.`;
+    if (toColumnId && toColumnId === deps.rejectColumnId(card)) return rejectionRefusal(card, args, deps);
     let cause = card.metadata?.orchestratorBlock?.cause;
     if (cause === RESTART_CAP || (cause === 'run_recovery' && !isUndecided(card))) return restartCapAdvice(cardId);
     let action = deps.columnAction(card, card.columnId);

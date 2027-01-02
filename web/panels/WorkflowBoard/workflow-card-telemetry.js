@@ -27,13 +27,19 @@ function leaseIsLive(card = null) {
   return Number.isFinite(expires) && expires > Date.now();
 }
 
+// The board sets a card to idle while no worker of its pausing run is known.
+function pauseState(card) {
+  let pause = runPauseState(latestRun(card));
+  return pause === 'suspending' && cardLifecycle(card) === 'idle' ? 'paused' : pause;
+}
+
 // A card is active when its newest run reports an active status, OR it holds an unexpired lease (a run
 // is in flight regardless of the status token), OR its lifecycle is mid-execution. `queued` is excluded:
 // a queued card is waiting in line, not working, so it gets a status label but no spinner.
 // A paused card is not working, whatever its lease and lifecycle say, unless its own run is still running
 // to its safe checkpoint ('suspending').
 export function isCardActive(card = null) {
-  let pause = runPauseState(latestRun(card));
+  let pause = pauseState(card);
   if (pause) return pause === 'suspending';
   if (cardPauses(card).length) return false;
   if (ACTIVE_RUN_STATUSES.has(asText(latestRun(card)?.status).toLowerCase())) return true;
@@ -48,7 +54,7 @@ export function isCardActive(card = null) {
 // "Completed" run sitting in Ready awaiting rework reads as nonsense). Returns '' when the column says
 // it all, so no chip is drawn.
 export function effectiveStatus(card = null) {
-  let pause = runPauseState(latestRun(card));
+  let pause = pauseState(card);
   if (pause) return pause;
   if (cardPauses(card).length) return 'paused';
   if (isCardActive(card)) return 'running';
