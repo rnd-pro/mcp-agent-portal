@@ -238,6 +238,12 @@ Files instead of copies keep the cards apart:
 - A card holds exact paths, all of them or none, from the start of its execute
   run until its commit. The files come from `files` of the card. A card without
   files does not start and returns to the orchestrator.
+- Only a card with `metadata.deliverable: "result"` starts without files, to
+  write a report. Its run may edit only `tmp/cards/<card>/` and cannot claim a
+  file; the orchestrator can. It names the report on an
+  [`OUTPUT_FILE:` line](#output-files-outside-git). If a file of the project
+  changed during the run, for example by a script, the card does not get it, also
+  when no other card worked: it is reported as a change no card holds.
 - A run that needs another file calls `workflow_board` with
   `action: "claim_files"`, `cardId` and `files`. The orchestrator uses the same
   action for a card before its first run. `replace: true` sets a new list.
