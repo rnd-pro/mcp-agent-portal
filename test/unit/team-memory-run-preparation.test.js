@@ -299,6 +299,54 @@ describe('run preparation from Team Memory', () => {
     assert.match(orchestrator.agentPrompt, /\*\*developer\*\* \(executor\): Implements/);
   });
 
+  it('activates a skill by the task body on a resumed turn whose prompt is only a delta', async () => {
+    let { memory, documents } = teamMemoryFixture();
+    documents[IDS.catalog] = CATALOG_MARKDOWN.replace('- publish the package', '- publish the package\n- marketing website');
+    let input = {
+      args: {
+        agent_slug: 'developer',
+        stage: 'execute',
+        prompt: 'Rework: the button spacing is wrong, fix it.',
+        session_id: 'resumed-session-1',
+        files: [],
+        cwd: tmpDir,
+        route: {
+          model: 'model-a',
+          approvalMode: 'auto',
+        },
+      },
+      project: null,
+      workItem: {
+        id: 'TASK-8',
+        title: 'Fix button spacing',
+        body: 'Build the marketing website header.',
+        acceptance: [],
+        inputRevision: 1,
+      },
+      memory,
+      routeAccess: async (route, docs) => ({
+        docsRead: true,
+        documents: docs.map(item => ({
+          ...item,
+          read: true,
+        })),
+      }),
+      googleGrant: () => ({
+        docs: 'read',
+        drive: 'read',
+        sheets: 'none',
+        write: [],
+        trackerDenied: true,
+        scope: 'enforced',
+      }),
+      teamMemoryRoot: tmpDir,
+      config: CONFIG,
+    };
+    let resumed = await prepareRunContext(input);
+    assert.equal(resumed.refusal, null);
+    assert.ok(resumed.record.skills.mandatory.includes('release'), 'the body of the task activates the skill');
+  });
+
   it('parks the run with the reason when mandatory context cannot be resolved', async () => {
     let { memory, documents } = teamMemoryFixture();
     delete documents[IDS.codeStyle];
