@@ -250,6 +250,7 @@ import { boundedAnswer, decidingTurn, quotedText, sentence } from './run-answer-
 import { sanitizeToken } from './card-worktree-location.js';
 import { finishTimeOf } from './workspace-lifecycle/finished-cards.js';
 import { resultsFolder, resultsFolderName } from './workspace-lifecycle/stored-results.js';
+import { projectTextBlock } from './orchestration/project-text.js';
 import { orchestratorReports, REPORT_LIMIT } from './orchestration/stored-reports.js';
 import { normalizeChatGoalInput } from '../iso/chat-goals.js';
 import { projectReviewFacts } from './workflow-review-facts.js';
@@ -16804,7 +16805,9 @@ export function createWorkflowBoardService(opts = {}) {
   });
 
   function mainTurnBlock(card) {
-    return isMainCard(card) ? 'MAIN triage and owner handoff. Requested project: ' + JSON.stringify(card.metadata.requestedProject) : MAIN_STOP_TURN;
+    if (!isMainCard(card)) return MAIN_STOP_TURN;
+    let { requestedProject } = card.metadata;
+    return 'MAIN triage and owner handoff. Requested project: ' + JSON.stringify(requestedProject) + projectTextBlock(stateGraph, requestedProject);
   }
 
   // The execute column a finished orchestrator turn hands its card to, or null when the run is not a
@@ -18392,8 +18395,7 @@ export function createWorkflowBoardService(opts = {}) {
     let running = storedRunsOf(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
     let action = textOrNull(board.columns.find(column => column.id === card.columnId)?.automation?.action);
     let orchestrateId = columnIdByAction(board, 'orchestrate');
-    // An open question of the intake holds the card: it takes the new input, and no run starts before the answer.
-    let affectsWork = args.affectsWork !== false && !args.question;
+    let affectsWork = args.affectsWork !== false;
     let ts = now();
     // A closed card always reopens: its result belongs to the older revision, even when a run still ends.
     let replan = Boolean(affectsWork && !args.keepQuestion && orchestrateId
@@ -18422,7 +18424,6 @@ export function createWorkflowBoardService(opts = {}) {
       },
       ...(affectsWork && principal.kind !== 'agent' ? { workRevisedAt: ts } : {}),
     };
-    if (args.question) metadata.escalation = args.question;
     if (metadata.mainRequest && args.requestedProject !== undefined) metadata.requestedProject = args.requestedProject;
     if (wake) {
       metadata.ownerAnswer = {
